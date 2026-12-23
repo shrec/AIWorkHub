@@ -17,58 +17,30 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
-# NF-2026-00992: PYTHONSAFEPATH drops the script directory from sys.path, so the
-# direct-script fallback imports below need the trusted install dir (not cwd).
-if not __package__:
-    _script_dir = str(Path(__file__).resolve().parent)
-    if _script_dir not in sys.path:
-        sys.path.insert(0, _script_dir)
+# NF-2026-03085: the launcher starts this file by path, where no relative import
+# resolves -- neither here nor in any module reached later.  Run the package
+# module instead, from the trusted install dir (never cwd; NF-2026-00992).
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from aiworkhub.worker_supervisor import main as _package_main
 
-try:
-    from . import appcontainer_loopback_relay, windows_appcontainer
-    from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-except ImportError:  # direct-script entrypoint
-    # NF-2026-00992: PYTHONSAFEPATH=1 drops the script dir from sys.path; put
-    # back the trusted install dir (never cwd) so sibling modules resolve.
-    if str(Path(__file__).resolve().parent) not in sys.path:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import appcontainer_loopback_relay  # type: ignore[no-redef]
-    import windows_appcontainer  # type: ignore[no-redef]
-    from windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    raise SystemExit(_package_main())
 
-try:
-    from .platform_io import atomic_replace, chmod_fd, chmod_path, retrying_unlink
-    from .provider_usage import live_total_tokens, read_provider_usage
-    from .token_budget import (
-        SampleKind,
-        TelemetryAuthority,
-        TokenBudgetDecision,
-        TokenBudgetState,
-        TokenSample,
-        consume_sample,
-        supervisor_evidence,
-    )
-except ImportError:  # direct-script entrypoint
-    if str(Path(__file__).resolve().parent) not in sys.path:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from platform_io import atomic_replace, chmod_fd, chmod_path, retrying_unlink
-    from provider_usage import live_total_tokens, read_provider_usage
-    from token_budget import (  # type: ignore[no-redef]
-        SampleKind,
-        TelemetryAuthority,
-        TokenBudgetDecision,
-        TokenBudgetState,
-        TokenSample,
-        consume_sample,
-        supervisor_evidence,
-    )
-
-try:
-    from .process_launcher_ext9 import make_request_dir
-    from .runtime_temp import process_start_ticks
-except ImportError:  # direct-script entrypoint
-    from process_launcher_ext9 import make_request_dir  # type: ignore[no-redef]
-    from runtime_temp import process_start_ticks  # type: ignore[no-redef]
+from . import appcontainer_loopback_relay, windows_appcontainer
+from .platform_io import atomic_replace, chmod_fd, chmod_path, retrying_unlink
+from .process_launcher_ext9 import make_request_dir
+from .provider_usage import live_total_tokens, read_provider_usage
+from .runtime_temp import process_start_ticks
+from .token_budget import (
+    SampleKind,
+    TelemetryAuthority,
+    TokenBudgetDecision,
+    TokenBudgetState,
+    TokenSample,
+    consume_sample,
+    supervisor_evidence,
+)
+from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 
 
 POLL_SECONDS = 0.1
@@ -724,10 +696,8 @@ def _launch_appcontainer_process(
         environment = os.environ.copy()
         grants = _worker_filesystem_grants(argv, cwd, environment)
         if spec.get("read_roots"):
-            try:
-                from .card_read_roots import read_root_grants
-            except ImportError:  # direct-script entrypoint
-                from card_read_roots import read_root_grants  # type: ignore[no-redef]
+            from .card_read_roots import read_root_grants
+
             grants.extend(
                 read_root_grants(
                     spec["read_roots"],
@@ -738,10 +708,8 @@ def _launch_appcontainer_process(
             # NF-2026-02238: one explicit deny-read ACE per denied file, only
             # inside this launch's own isolated worktree (deleted with it), so
             # no teardown removal exists; a path escaping it refuses the launch.
-            try:
-                from .linux_read_roots import apply_appcontainer_deny
-            except ImportError:  # direct-script entrypoint
-                from linux_read_roots import apply_appcontainer_deny  # type: ignore[no-redef]
+            from .linux_read_roots import apply_appcontainer_deny
+
             deny_refused = apply_appcontainer_deny(
                 list(spec["deny_read_paths"]),
                 _bound_sid(),

@@ -45,3 +45,26 @@ def test_supervisor_appcontainer_siblings_import_as_top_level_modules() -> None:
         check=True,
     )
     assert result.stdout.strip() == ""
+
+
+_SCRIPT_RUN = """
+import runpy, sys
+sys.argv = [sys.argv[1], "--help"]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit as exc:
+    print(exc.code, "windows_appcontainer" in sys.modules, "aiworkhub.windows_appcontainer" in sys.modules)
+"""
+
+
+def test_supervisor_started_by_path_runs_the_package_module() -> None:
+    """NF-2026-03085: an unguarded function-local ``from . import x`` anywhere on the
+    launch path resolves, because nothing is loaded as a top-level sibling."""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _SCRIPT_RUN, str(PACKAGE / "worker_supervisor.py")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert result.stdout.splitlines()[-1] == "0 False True"
