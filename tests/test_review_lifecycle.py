@@ -1769,25 +1769,27 @@ def test_drain_projection_answers_depth_and_targets_from_one_authentication(
 ) -> None:
     """Counts and drain targets are two questions about the same rows.
 
-    Answering them through two entry points ran the whole-store chain
-    authentication twice.  The grouped count is cheap; the authenticated scan
-    in front of it is the cost a caller must not pay again.
+    Answering them through two entry points ran the chain authentication
+    twice.  The grouped count is cheap; the authenticated scan in front of it
+    is the cost a caller must not pay again.  NF-2026-03083: the projection
+    authenticates the chains that can still act, each exactly once, instead of
+    the whole store, so the single open chain here is verified once.
     """
 
     db = tmp_path / "task.sqlite"
-    _chain(db)
+    chain = _chain(db)
 
     calls: list[int] = []
-    verify_all = review_lifecycle._verify_all_chains
+    verify_chain = review_lifecycle._verify_chain
 
-    def _counted(conn: sqlite3.Connection) -> None:
-        calls.append(1)
-        verify_all(conn)
+    def _counted(conn: sqlite3.Connection, chain_row: sqlite3.Row) -> None:
+        calls.append(int(chain_row["chain_id"]))
+        verify_chain(conn, chain_row)
 
-    monkeypatch.setattr(review_lifecycle, "_verify_all_chains", _counted)
+    monkeypatch.setattr(review_lifecycle, "_verify_chain", _counted)
     projection = review_lifecycle.drain_projection(db, max_actions=4, now=NOW)
 
-    assert len(calls) == 1
+    assert calls == [chain.chain_id]
     assert projection.counts["pending"] == len(review_lifecycle.PLAN)
     assert projection.counts["pending_reservable"] == len(review_lifecycle.PLAN)
     # Four actions ahead, every one of them reading the same target request.

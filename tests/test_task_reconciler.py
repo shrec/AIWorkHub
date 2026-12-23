@@ -380,7 +380,8 @@ def test_one_recovery_pass_authenticates_the_review_store_once(monkeypatch, tmp_
 
     Two entry points each ran ``_verify_all_chains``, so every 30 s pass paid
     for a second whole-store authenticated scan of rows that had not moved in
-    between.
+    between. Since NF-2026-03083 the pass authenticates each open chain
+    exactly once, not the store-wide review history.
     """
     review_lifecycle = task_reconciler.review_lifecycle
     review_db = tmp_path / "review.sqlite"
@@ -396,13 +397,13 @@ def test_one_recovery_pass_authenticates_the_review_store_once(monkeypatch, tmp_
         )
 
     calls: list[int] = []
-    verify_all = review_lifecycle._verify_all_chains
+    verify_chain = review_lifecycle._verify_chain
 
-    def _counted(conn) -> None:
-        calls.append(1)
-        verify_all(conn)
+    def _counted(conn, chain_row) -> None:
+        calls.append(int(chain_row["chain_id"]))
+        verify_chain(conn, chain_row)
 
-    monkeypatch.setattr(review_lifecycle, "_verify_all_chains", _counted)
+    monkeypatch.setattr(review_lifecycle, "_verify_chain", _counted)
     monkeypatch.setattr(
         task_reconciler.review_orchestrator,
         "canonical_review_db",
@@ -440,12 +441,12 @@ def test_one_recovery_pass_authenticates_the_review_store_once(monkeypatch, tmp_
     recovery = task_reconciler._scan_review_ready_recovery(mgr)
     drain = recovery["review_recovery_drain"]
 
-    # The pass really took the drain path, and paid for the store-wide chain
-    # authentication exactly once while doing it.
+    # The pass really took the drain path, and authenticated each open chain
+    # exactly once while doing it (NF-2026-03083), not the store-wide history.
     assert drain["state"] == "ok"
     assert drain["budget"] == task_reconciler.REVIEW_DRAIN_MAX_ACTIONS
     assert drain["backlog"]["pending_reservable"] == 3 * len(review_lifecycle.PLAN)
-    assert calls == [1]
+    assert len(calls) == 3 and len(set(calls)) == 3
     # Lenses inside one parent stay sequential, so a fresh cursor spends the
     # whole budget on one chain and one request answers the batch.
     assert mgr.primed == [["req-0"]]

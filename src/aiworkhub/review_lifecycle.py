@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from . import db_writer
 from .sqlite_readonly import connect_readonly
@@ -830,10 +830,10 @@ def lifecycle_counts(db_path: str | Path) -> dict[str, int]:
 def _state_counts(conn: sqlite3.Connection) -> dict[str, int]:
     """Bounded state counts over an already-authenticated connection.
 
-    Split out so one caller can ask for counts AND the drain's request ids
-    while paying for a single ``_verify_all_chains``. The grouped count is
-    cheap; the whole-store chain authentication in front of it is what a 30 s
-    reconciler pass must not run twice.
+    Split out so ``drain_projection`` can ask for counts AND the drain's
+    request ids under the one authentication it already paid for. The grouped
+    count is cheap and reads no row bodies; the chain authentication in front
+    of it is what a 30 s reconciler pass must not run twice.
     """
     counts = {state: 0 for state in sorted(VALID_STATES)}
     for row in conn.execute(
@@ -941,22 +941,42 @@ def drain_projection(
     reviewer child inside ``receipt_json`` are read straight out of the outbox,
     so a tampered row would hand the caller a request id no chain ever claimed
     and the drain would project -- and wake a manager on -- someone else's
-    process. Every chain is verified first, exactly as ``lifecycle_counts``
-    does, and a tampered chain raises instead of returning a hint.
+    process. Every chain that can still act -- one holding a pending or
+    reserved action -- is verified first, whole chain each, with the same
+    per-chain verification ``lifecycle_counts`` runs; a tampered open chain
+    raises instead of returning a hint, and every returned id comes from a
+    chain verified in the same read transaction the ids are read in.
+
+    What this 30 s projection no longer does is authenticate TERMINAL chains:
+    their rows can name no request this pass would read, and verifying them
+    made every pass cost the whole review history (measured: 2,834 chains,
+    ~61.5 MB hashed, 2.2-3.7 s with nothing pending). With no open chain it
+    returns without reading or hashing any chain row. A tampered terminal
+    chain is still noticed by ``lifecycle_counts`` (whole-store
+    verification), which the reconciler's slower GC pass runs through
+    ``task_reconciler._audit_review_chains`` and every non-empty orchestrator
+    drain runs after its pass, and by ``reserve_next_action`` /
+    ``complete_action`` on that chain.
     """
 
     moment = now if now is not None else datetime.now(timezone.utc)
     _ensure_schema_released(db_path)
     conn = _read_connection(db_path)
     try:
-        _verify_all_chains(conn)
+        # Verification, counts and row reads must see ONE snapshot, or a row
+        # written between them could be returned unverified.
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        chain_ids = _verify_open_chains(conn)
         return DrainProjection(
             counts=_state_counts(conn),
             action_request_ids=_predicted_drain_request_ids(
-                conn, moment, max(0, int(max_actions))
+                conn, moment, max(0, int(max_actions)), chain_ids=chain_ids
             ),
         )
     finally:
+        if conn.in_transaction:
+            conn.rollback()
         conn.close()
 
 
@@ -976,7 +996,11 @@ def drain_process_request_ids(
 
 
 def _predicted_drain_request_ids(
-    conn: sqlite3.Connection, now: datetime, max_actions: int
+    conn: sqlite3.Connection,
+    now: datetime,
+    max_actions: int,
+    *,
+    chain_ids: tuple[int, ...] | None = None,
 ) -> tuple[tuple[str, ...], ...]:
     """Walk the exact reservation order a drain is about to consume.
 
@@ -994,15 +1018,33 @@ def _predicted_drain_request_ids(
     the drain does before reserving the next one, so a chain's next action
     appears here exactly where the drain will meet it. Nothing is written: the
     cursor is read, never advanced.
+
+    ``chain_ids`` restricts the walk to the whole rows of those chains;
+    ``None`` walks the entire outbox. Every row the walk can select -- a
+    reserved row with an expired lease, a pending row -- and every row the
+    pending watermark reads lives in a chain holding a pending or reserved
+    action, so passing exactly ``_open_chain_ids`` yields the identical
+    result while reading none of the terminal history.
     """
 
     if max_actions <= 0:
         return ()
-    rows = conn.execute(
+    columns = (
         "SELECT action_id, chain_id, action_index, state, lease_expires_at, "
-        "target_request_id, receipt_json FROM review_action_outbox "
-        "ORDER BY action_id"
-    ).fetchall()
+        "target_request_id, receipt_json FROM review_action_outbox"
+    )
+    if chain_ids is None:
+        rows = conn.execute(f"{columns} ORDER BY action_id").fetchall()
+    else:
+        rows = []
+        for batch in _chain_id_batches(chain_ids):
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(
+                conn.execute(
+                    f"{columns} WHERE chain_id IN ({placeholders})", batch
+                ).fetchall()
+            )
+        rows.sort(key=lambda row: int(row["action_id"]))
     if not rows:
         return ()
 
@@ -1657,18 +1699,85 @@ def _verify_chain_actions(
     _CHAIN_VERIFY_MEMO.store(identity_sha256, chain_id, digests)
 
 
+def _verify_chain(conn: sqlite3.Connection, chain_row: sqlite3.Row) -> None:
+    """Authenticate one whole chain: its identity row, then every action row.
+
+    The single per-chain verification both the whole-store pass
+    (``_verify_all_chains``) and the open-work pass (``_verify_open_chains``)
+    run, so neither can authenticate a chain more weakly than the other.
+    """
+    identity = _verify_chain_row(chain_row)
+    _verify_chain_actions(
+        conn,
+        int(chain_row["chain_id"]),
+        identity,
+        str(chain_row["chain_identity_sha256"]),
+    )
+
+
 def _verify_all_chains(conn: sqlite3.Connection) -> None:
     chain_rows = conn.execute(
         "SELECT * FROM review_chains ORDER BY chain_id"
     ).fetchall()
     for chain_row in chain_rows:
-        identity = _verify_chain_row(chain_row)
-        _verify_chain_actions(
-            conn,
-            int(chain_row["chain_id"]),
-            identity,
-            str(chain_row["chain_identity_sha256"]),
+        _verify_chain(conn, chain_row)
+
+
+# A chain can still act while one of its rows is in one of these states; every
+# other state is terminal.  Both are leading-column keys of the outbox's
+# (state, action_id) and (state, lease_expires_at, action_id) indexes.
+_OPEN_ACTION_STATES = ("pending", "reserved")
+# Bound on bound parameters per ``IN (...)`` statement, far below SQLite's
+# historical SQLITE_MAX_VARIABLE_NUMBER of 999.
+_CHAIN_ID_BATCH = 500
+
+
+def _chain_id_batches(chain_ids: tuple[int, ...]) -> Iterator[tuple[int, ...]]:
+    for start in range(0, len(chain_ids), _CHAIN_ID_BATCH):
+        yield chain_ids[start:start + _CHAIN_ID_BATCH]
+
+
+def _open_chain_ids(conn: sqlite3.Connection) -> tuple[int, ...]:
+    """Ids of the chains holding at least one pending or reserved action.
+
+    Read through the state indexes: the cost follows the open rows, never the
+    terminal history.
+    """
+    placeholders = ",".join("?" for _ in _OPEN_ACTION_STATES)
+    return tuple(
+        int(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT chain_id FROM review_action_outbox "
+            f"WHERE state IN ({placeholders}) ORDER BY chain_id",
+            _OPEN_ACTION_STATES,
         )
+    )
+
+
+def _verify_open_chains(conn: sqlite3.Connection) -> tuple[int, ...]:
+    """Authenticate every chain that can still act, whole chain each.
+
+    Returns the verified chain ids in ``chain_id`` order, the order
+    ``_verify_all_chains`` meets them in, so the first tampered open chain
+    raises the same error the whole-store pass would.  An open action whose
+    chain row is missing fails closed: nothing could authenticate it.
+    """
+    chain_ids = _open_chain_ids(conn)
+    for batch in _chain_id_batches(chain_ids):
+        placeholders = ",".join("?" for _ in batch)
+        found = {
+            int(row["chain_id"]): row
+            for row in conn.execute(
+                f"SELECT * FROM review_chains WHERE chain_id IN ({placeholders})",
+                batch,
+            )
+        }
+        for chain_id in batch:
+            chain_row = found.get(chain_id)
+            if chain_row is None:
+                raise ReviewLifecycleError("descriptor_tamper")
+            _verify_chain(conn, chain_row)
+    return chain_ids
 
 
 def _action_gates_on(phase: str, prior_phase: str) -> bool:

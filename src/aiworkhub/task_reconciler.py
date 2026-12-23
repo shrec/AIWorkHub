@@ -563,6 +563,7 @@ def run_scan(
         result = mgr.reconcile(include_gc=include_gc)
     callback_prune: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
     task_hygiene: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
+    review_chain_audit: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
     if include_gc:
         with _phase("callback_prune"):
             try:
@@ -579,6 +580,11 @@ def run_scan(
                 task_hygiene = core._schedule_task_hygiene(run_when_due=True)
             except Exception as exc:  # noqa: BLE001 -- see above
                 task_hygiene = {"state": "skipped", "reason": f"{type(exc).__name__}"[:80]}
+        # Whole-store review chain authentication: the 30 s drain projection
+        # verifies only chains that can still act, so terminal history is
+        # audited here, on the GC cadence.
+        with _phase("review_chain_audit"):
+            review_chain_audit = _audit_review_chains(mgr)
     with _phase("review_recovery"):
         review_recovery = _scan_review_ready_recovery(mgr)
     # Bounded to cards whose durable exact binding has no verdict yet; a pass
@@ -644,6 +650,7 @@ def run_scan(
         "gc_included": bool(include_gc),
         "callback_prune": callback_prune,
         "task_hygiene": task_hygiene,
+        "review_chain_audit": review_chain_audit,
         **result,
         "review_recovery": review_recovery,
         "wave_goal_bindings": wave_goal_bindings,
@@ -831,6 +838,10 @@ def _settle_required_review_lenses(manager: Any, review_db: Path) -> dict[str, A
 def _review_drain_projection(review_db: Path) -> review_lifecycle.DrainProjection:
     """Read this pass's outbox depth and drain targets under one authentication.
 
+    The projection authenticates the chains holding open actions only, so its
+    cost follows open work, not review history; ``_audit_review_chains`` keeps
+    the whole-store verification on the slower GC cadence.
+
     ``REVIEW_DRAIN_MAX_ACTIONS`` bounds the prediction because no pass may
     reserve more than that; the batch actually primed is sliced back to the
     budget this pass computes, and a prefix of the drain's own reservation
@@ -839,6 +850,30 @@ def _review_drain_projection(review_db: Path) -> review_lifecycle.DrainProjectio
     return review_lifecycle.drain_projection(
         review_db, max_actions=REVIEW_DRAIN_MAX_ACTIONS
     )
+
+
+def _audit_review_chains(manager: Any) -> dict[str, Any]:
+    """Authenticate the WHOLE review store, on the reconciler's GC cadence.
+
+    The 30 s drain projection verifies only chains that can still act, so a
+    tampered terminal chain is invisible to it. This pass runs
+    ``review_lifecycle.lifecycle_counts`` -- every chain, whole chain each --
+    once every ``GC_SCAN_EVERY_N_PASSES`` scans (``run_scan`` with
+    ``include_gc``), so terminal history is still audited even when no drain
+    ever runs. A tampered chain is reported as ``state: tamper`` with the
+    lifecycle's own error, never swallowed as a skip; any other failure is
+    ``state: error`` with its type, never ``ok``.
+    """
+    try:
+        review_db = review_orchestrator.canonical_review_db(manager)
+        if review_db is None:
+            return {"state": "skipped", "reason": "review_db_unavailable"}
+        counts = review_lifecycle.lifecycle_counts(review_db)
+    except review_lifecycle.ReviewLifecycleError as exc:
+        return {"state": "tamper", "reason": str(exc)[:200]}
+    except Exception as exc:  # noqa: BLE001 -- a scan must never fail on the audit
+        return {"state": "error", "reason": f"{type(exc).__name__}"[:80]}
+    return {"state": "ok", "counts": dict(counts)}
 
 
 def _review_backlog(counts: Mapping[str, int]) -> dict[str, int]:
@@ -938,9 +973,9 @@ def _scan_review_ready_recovery_unlocked(manager: Any) -> dict[str, Any]:
         # worked off at all.
         # ONE authenticated read of the outbox for the whole pass. The same
         # projection sizes the batch and names the process requests that batch
-        # will read; asking those two questions through two entry points ran
-        # the lifecycle's full-store chain authentication twice per pass, on a
-        # 30 s cadence, for rows that had not moved in between.
+        # will read. It authenticates only the chains that can still act; the
+        # whole-store audit of terminal history runs on the GC cadence
+        # (``_audit_review_chains``), never on this 30 s path.
         projection = _review_drain_projection(review_db)
         backlog = _review_backlog(projection.counts)
         ensured = int(recovery.get("review_recovery_ensured") or 0)
