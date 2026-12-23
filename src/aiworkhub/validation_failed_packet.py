@@ -125,6 +125,59 @@ def _stream_tail(stderr_tail: str, stdout_tail: str) -> str:
     return _last_bytes("\n".join(part for part in (stderr_tail, stdout_tail) if part), _TAIL_MAX_BYTES)
 
 
+# NF-2026-03071: a row's ``failure_excerpt`` (the cause lines the host stage
+# read from the full output) leads the tail, separated from the plain stream
+# tail by this mark, so every later cut can keep the cause and shorten the
+# stream tail first.
+TAIL_CAUSE_MARK = "\n-- tail --\n"
+
+
+def _excerpt_head(excerpt: str, budget: int) -> str:
+    """The whole leading lines of ``excerpt`` within ``budget`` bytes, else its first bytes."""
+    head = _first_bytes(excerpt, budget)
+    if head == excerpt or excerpt.startswith(head + "\n") or "\n" not in head:
+        return head
+    return head.rsplit("\n", 1)[0]
+
+
+def _compose_tail(excerpt: str, stream: str, limit: int) -> str:
+    """``excerpt`` head first, then the mark and the last bytes of ``stream``, in ``limit`` bytes.
+
+    The excerpt keeps its first whole lines: at least three quarters of the
+    room, and always its whole first line when that fits; the plain stream
+    tail is what shrinks first.
+    """
+    if not stream:
+        return _excerpt_head(excerpt, limit)
+    room = max(0, limit - len(TAIL_CAUSE_MARK.encode("utf-8")))
+    first_line = len(excerpt.split("\n", 1)[0].encode("utf-8"))
+    budget = min(room, max(room - len(stream.encode("utf-8")), room * 3 // 4, first_line))
+    head = _excerpt_head(excerpt, budget)
+    rest = room - len(head.encode("utf-8"))
+    if rest <= 0:
+        return head
+    return head + TAIL_CAUSE_MARK + _last_bytes(stream, rest)
+
+
+def cut_tail(tail: str, limit: int) -> str:
+    """Bound a packet tail to ``limit`` bytes; a leading failure excerpt survives the cut.
+
+    A tail without :data:`TAIL_CAUSE_MARK` is cut exactly like ``_last_bytes``.
+    """
+    head, mark, stream = tail.partition(TAIL_CAUSE_MARK)
+    if not mark or not head:
+        return _last_bytes(tail, limit)
+    return _compose_tail(head, stream, limit)
+
+
+def _excerpt_tail(row: dict[str, Any], tail: str) -> str:
+    """``tail`` led by the row's bounded ``failure_excerpt``; ``tail`` itself when it has none."""
+    excerpt = row.get("failure_excerpt")
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return tail
+    return _compose_tail(excerpt.strip(), tail, _TAIL_MAX_BYTES)
+
+
 def _failing_row(row: dict[str, Any], index: int, roles: list[Any]) -> dict[str, Any]:
     stderr_tail = str(row.get("stderr_tail") or "")
     stdout_tail = str(row.get("stdout_tail") or "")
@@ -143,7 +196,7 @@ def _failing_row(row: dict[str, Any], index: int, roles: list[Any]) -> dict[str,
         "duration_s": duration,
         "timed_out": bool(row.get("timed_out")),
         "failing_nodeids": nodeids,
-        "tail": _stream_tail(stderr_tail, stdout_tail),
+        "tail": _excerpt_tail(row, _stream_tail(stderr_tail, stdout_tail)),
     }
 
 
@@ -199,7 +252,8 @@ def _host_entry(row: dict[str, Any], command: str) -> dict[str, Any]:
         "duration_s": row.get("duration_seconds"),
         "timed_out": bool(row.get("timed_out")),
         "failing_nodeids": _row_nodeids(row, stdout_tail or tail, stderr_tail),
-        "tail": tail,
+        # NF-2026-03071: the row's failure_excerpt (the cause) leads the tail.
+        "tail": _excerpt_tail(row, tail),
         # Not a declared validation command: never rerun on the base commit.
         "source": HOST_STAGE_SOURCE,
     }
@@ -303,7 +357,8 @@ def _bound(packet: dict[str, Any], tails: list[str]) -> dict[str, Any]:
     while limit > _TAIL_MIN_BYTES and _packet_bytes(packet) > MAX_PACKET_BYTES:
         limit = max(_TAIL_MIN_BYTES, limit // 2)
         for entry, tail in zip(failing, tails):
-            entry["tail"] = _last_bytes(tail, limit)
+            # NF-2026-03071: a leading failure excerpt is kept; the stream tail shrinks.
+            entry["tail"] = cut_tail(tail, limit)
     if _packet_bytes(packet) > MAX_PACKET_BYTES:
         for entry in failing:
             entry["failing_nodeids"] = entry["failing_nodeids"][:_NODEIDS_CAPPED]

@@ -142,9 +142,24 @@ _FAILURE_LINE = re.compile(r"(?:FAILED|ERROR) \S")
 # FAILED/ERROR line, so failures are also read from the FAILURES/ERRORS banners.
 _SECTION_HEADER = re.compile(r"=+ (?P<name>.+?) =+")
 _FAILURE_SECTIONS = {"FAILURES": "FAILED", "ERRORS": "ERROR"}
-_FAILURE_BANNER = re.compile(r"_{3,} (?P<name>.+?) _{3,}")
+# NF-2026-03071: pytest centres the name in the terminal width, so a long name
+# gets a single underscore on each side (``_ test_long_name _``). The name must
+# start with neither ``_`` nor a space, so the ``_ _ _ _`` traceback separator
+# is never read as a name.
+_FAILURE_BANNER = re.compile(r"_+ (?P<name>[^_\s].*?) _+")
 _ERROR_BANNER_PREFIX = re.compile(r"ERROR (?:at (?:setup|call|teardown) of |collecting )")
 _TRACE_LOCATION = re.compile(r"(?P<path>(?:[A-Za-z]:)?[^\s:]+\.py):\d+:(?:\s|$)")
+# NF-2026-03071: a FAILED row's ``failure_excerpt``: the cause lines read from
+# the full output (pytest ``E `` lines and error-like lines of any tool), in
+# output order and deduplicated, each line and the whole string bounded.
+MAX_FAILURE_EXCERPT_CHARS = 6000
+MAX_FAILURE_EXCERPT_LINE_CHARS = 300
+_EXCERPT_READ_BYTES = 64 * 1024
+_EXCERPT_PYTEST_LINE = re.compile(r"E\s")
+_EXCERPT_CAUSE = re.compile(
+    r"\b(?:errors?|fatal|denied|refused)\b|\bnot found\b|\bno such file\b|\bdoes not exist\b",
+    re.IGNORECASE,
+)
 # Shown in an accept refusal's ``host_stage`` detail (NF-2026-01176).
 MAX_REFUSAL_FAILED_TESTS = 8
 MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
@@ -946,6 +961,60 @@ def failure_summary_lines(*paths: Path) -> list[str]:
     return found
 
 
+def _bounded_lines(handle: Any) -> Iterator[bytes]:
+    """Each line of a binary ``handle``, cut to :data:`_EXCERPT_READ_BYTES`.
+
+    An overlong line yields its first fragment only; the rest is read and
+    dropped piecewise, so memory stays bounded even without newlines.
+    """
+    while True:
+        raw = handle.readline(_EXCERPT_READ_BYTES)
+        if not raw:
+            return
+        if not raw.endswith(b"\n"):
+            while True:
+                more = handle.readline(_EXCERPT_READ_BYTES)
+                if not more or more.endswith(b"\n"):
+                    break
+        yield raw
+
+
+def failure_excerpt(*paths: Path) -> str:
+    """NF-2026-03071: the cause lines of a failed run, read from the FULL output files.
+
+    The stored tails keep only :data:`SECTION_TAIL_CHARS`, so a cause printed
+    above the summary (``CMake Error: ... does not exist``) would be lost. In
+    output order and deduplicated: pytest ``E `` lines and lines matching
+    :data:`_EXCERPT_CAUSE`, of any tool. Each line is cut to
+    :data:`MAX_FAILURE_EXCERPT_LINE_CHARS`; the joined string never exceeds
+    :data:`MAX_FAILURE_EXCERPT_CHARS`. Empty when nothing matches; an
+    unreadable file adds nothing.
+    """
+    kept: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for path in paths:
+        try:
+            handle = open(path, "rb")
+        except OSError:
+            continue
+        with handle:
+            for raw in _bounded_lines(handle):
+                text = raw.decode("utf-8", "replace").rstrip()
+                if not (_EXCERPT_PYTEST_LINE.match(text) or _EXCERPT_CAUSE.search(text)):
+                    continue
+                line = text.strip()[:MAX_FAILURE_EXCERPT_LINE_CHARS]
+                if not line or line in seen:
+                    continue
+                cost = len(line) + (1 if kept else 0)
+                if used + cost > MAX_FAILURE_EXCERPT_CHARS:
+                    return "\n".join(kept)
+                seen.add(line)
+                kept.append(line)
+                used += cost
+    return "\n".join(kept)
+
+
 TREE_EXIT_WAIT_SECONDS = 3.0
 TASKKILL_TIMEOUT_SECONDS = 10.0
 
@@ -1196,6 +1265,9 @@ def run_argv(
         stdout_tail, stdout_truncated = _tail(out_path)
         stderr_tail, stderr_truncated = _tail(err_path)
         failed_tests = failure_summary_lines(out_path, err_path)
+        # NF-2026-03071: only a FAILED row reads its cause lines; a passed row
+        # stays byte for byte as before.
+        excerpt = failure_excerpt(out_path, err_path) if timed_out or returncode != 0 else ""
     row.update(
         returncode=returncode,
         timed_out=timed_out,
@@ -1206,6 +1278,8 @@ def run_argv(
         failed_tests=failed_tests,
         duration_seconds=round(time.monotonic() - started, 3),
     )
+    if excerpt:
+        row["failure_excerpt"] = excerpt
     if stalled:
         row.update(stalled=True, stall_reason=f"{STALL_REASON_PREFIX}:{int(window)}")
     if log_dir is not None:
@@ -1704,7 +1778,7 @@ def _exhausted_row(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
 _SUMMARY_KEYS = (
     "argv", "declared_argv", "returncode", "timed_out", "duration_seconds", "spawn_error",
     "argv_error", "failed_tests", "executable", "env_path", "stdout_log", "stderr_log",
-    "log_error", "stalled", "stall_reason", "stall_limits_error",
+    "log_error", "stalled", "stall_reason", "stall_limits_error", "failure_excerpt",
     *hub_resource_queue.CLASSIFICATION_KEYS,
 )
 

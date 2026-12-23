@@ -287,7 +287,8 @@ def reason_with_feedback(
                 lines.extend(f"    {header}" for header in headers)
                 if omitted:
                     lines.append(f"    ... {omitted} more failing case header(s) omitted")
-        tail = validation_failed_packet._last_bytes(str(entry.get("tail") or ""), tail_budget)
+        # NF-2026-03071: a leading failure excerpt (the cause) survives the cut.
+        tail = validation_failed_packet.cut_tail(str(entry.get("tail") or ""), tail_budget)
         if tail:
             lines.append("  failure tail:")
             lines.append(tail)
