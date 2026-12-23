@@ -1365,17 +1365,7 @@ def verify_review_packet_candidate(
             raise ReviewerEvidenceError("quality_review_candidate_path_invalid")
         if expected is None:
             evidence_row = source_by_path.get(relative)
-            if (
-                not isinstance(evidence_row, Mapping)
-                or evidence_row.get("candidate_sha256") is not None
-                or evidence_row.get("excerpt") != ""
-                or evidence_row.get("excerpt_bytes") != 0
-                or evidence_row.get("source_bytes") != 0
-                or evidence_row.get("truncated") is not False
-                or evidence_row.get("segments") != []
-                or evidence_row.get("omission_reason") != "candidate_deleted_or_non_file"
-                or candidate.is_file()
-            ):
+            if not _evidence_row_proves_deletion(evidence_row) or candidate.is_file():
                 raise ReviewerEvidenceError("quality_review_candidate_omission_invalid")
             verified_paths.append({"path": relative, "sha256": None})
             continue
@@ -1729,15 +1719,21 @@ def _omitted_hunk_overlay_instruction(
 
     coverage = candidate_hunk_inspection_coverage(packet)
     readable: list[dict[str, Any]] = []
+    deleted: set[str] = set()
     unreadable: set[str] = set(coverage["unreachable"])
     for row in coverage["paths"]:
+        if row.get("deleted") is True:
+            # NF-2026-03081: a deleted path has no candidate bytes; it is
+            # reviewed as a deletion and is never an unreadable process_limit.
+            deleted.add(row["path"])
+            continue
         if row["inline"]:
             continue
         if row["overlay_reachable"]:
             readable.append(row)
         else:
             unreadable.add(row["path"])
-    if not readable:
+    if not readable and not deleted:
         return ""
 
     def _listed_row(row: Mapping[str, Any]) -> str:
@@ -1786,12 +1782,33 @@ def _omitted_hunk_overlay_instruction(
             "(no sealed candidate digest matches): "
             f"{named}. Escalate them as process_limit findings.\n"
         )
-    return (
+    deleted_block = ""
+    if deleted:
+        ordered_deleted = sorted(deleted)
+        deleted_names = ", ".join(
+            json.dumps(path, ensure_ascii=False)
+            for path in ordered_deleted[:MAX_OVERLAY_INSTRUCTION_PATHS]
+        )
+        if len(ordered_deleted) > MAX_OVERLAY_INSTRUCTION_PATHS:
+            deleted_names += (
+                f" and {len(ordered_deleted) - MAX_OVERLAY_INSTRUCTION_PATHS} more"
+            )
+        deleted_block = (
+            "DELETED PATHS. The candidate deleted these paths, so there are no "
+            f"candidate bytes to read: {deleted_names}. Review each deletion by "
+            "checking with source_graph_query bodygrep that no remaining file "
+            "imports or names the module or its symbols, and list each one in "
+            "inspected_files with sha256 null. A deletion is never a "
+            "process_limit finding.\n"
+        )
+    inspection = (
         _OVERLAY_INSPECTION_HEADER
         + listed
         + _OVERLAY_INSPECTION_STEPS.format(packet_digest=packet_digest)
-        + unreadable_line
+        if readable
+        else ""
     )
+    return inspection + unreadable_line + deleted_block
 
 
 def _lens_reviewed_predecessor(
@@ -2106,12 +2123,29 @@ def build_review_prompt(
         packet, packet_digest=packet_digest
     )
     rework_instruction = _rework_delta_instruction(packet, lens=lens)
-    unread_evidence = (
-        "changed-segment evidence for any changed path that is still missing "
-        "or stale after the omitted-hunk inspection below"
-        if overlay_instruction
-        else "missing or stale changed-segment evidence for any changed path"
-    )
+    if any(
+        row.get("deleted") is True
+        for row in candidate_hunk_inspection_coverage(packet)["paths"]
+    ):
+        # NF-2026-03081: a deleted path has no candidate bytes, so its missing
+        # segments are not missing evidence; the deletion block names how it is
+        # reviewed.  A packet with no deletion keeps the sentence below as is.
+        unread_evidence = (
+            "changed-segment evidence for any changed path that was not deleted "
+            "and is still missing or stale"
+            + (
+                " after the omitted-hunk inspection below"
+                if overlay_instruction
+                else ""
+            )
+        )
+    else:
+        unread_evidence = (
+            "changed-segment evidence for any changed path that is still missing "
+            "or stale after the omitted-hunk inspection below"
+            if overlay_instruction
+            else "missing or stale changed-segment evidence for any changed path"
+        )
     # A narrowed rework round's rework_hunks already carry every line under
     # review and its instruction says an omitted source_evidence hunk is neither
     # read nor escalated, so the fail-closed sentence must not demand the
@@ -5061,6 +5095,26 @@ SUPPLEMENTAL_INSPECTION_NOTICE = (
 )
 
 
+def _evidence_row_proves_deletion(row: Any) -> bool:
+    """True when a source-evidence row is the producer's record of a deletion.
+
+    The one definition of that shape: no candidate digest, no excerpt, no bytes,
+    no segments and the ``candidate_deleted_or_non_file`` omission reason.  The
+    caller still owns the sealed side (``changed_paths`` sha256 is None).
+    """
+
+    return (
+        isinstance(row, Mapping)
+        and row.get("candidate_sha256") is None
+        and row.get("excerpt") == ""
+        and row.get("excerpt_bytes") == 0
+        and row.get("source_bytes") == 0
+        and row.get("truncated") is False
+        and row.get("segments") == []
+        and row.get("omission_reason") == "candidate_deleted_or_non_file"
+    )
+
+
 def candidate_hunk_inspection_coverage(
     packet: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -5137,18 +5191,23 @@ def candidate_hunk_inspection_coverage(
         except ValueError:
             return {**empty, "reason": "candidate_source_evidence_invalid"}
         segments = row.get("segments")
-        paths.append(
-            {
-                "path": path,
-                "inline": inline,
-                "overlay_reachable": overlay,
-                "authority_source": "candidate_overlay" if overlay else "",
-                "candidate_sha256": digest if overlay else None,
-                "changed_hunks": len(segments) if isinstance(segments, list) else 0,
-                "omitted_hunks": omitted_hunks,
-            }
-        )
-        if not inline and not overlay:
+        # NF-2026-03081: a path the candidate DELETED has no candidate bytes to
+        # read: the sealed sha256 is None and the row carries the producer's own
+        # deletion marker.  It is reviewed as a deletion, never unreachable.
+        deleted = declared[path] is None and _evidence_row_proves_deletion(row)
+        entry: dict[str, Any] = {
+            "path": path,
+            "inline": inline,
+            "overlay_reachable": overlay,
+            "authority_source": "candidate_overlay" if overlay else "",
+            "candidate_sha256": digest if overlay else None,
+            "changed_hunks": len(segments) if isinstance(segments, list) else 0,
+            "omitted_hunks": omitted_hunks,
+        }
+        if deleted:
+            entry["deleted"] = True
+        paths.append(entry)
+        if not inline and not overlay and not deleted:
             unreachable.append(path)
     if seen != set(declared):
         return {**empty, "reason": "candidate_source_evidence_path_mismatch"}

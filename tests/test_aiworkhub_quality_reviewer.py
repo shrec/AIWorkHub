@@ -1007,11 +1007,16 @@ def test_deleted_candidate_path_keeps_the_ordinary_fail_closed_prompt():
 
     prompt = quality_reviewer.build_review_prompt(packet, lens="correctness")
 
+    # NF-2026-03081: a proven deletion is reviewed as a deletion, never escalated.
     assert "OMITTED CHANGED HUNKS." not in prompt
+    assert "DELETED PATHS." in prompt
+    assert '"src/deleted.py"' in prompt
+    assert "A deletion is never a process_limit finding." in prompt
+    assert "for any changed path that was not deleted" in prompt
     assert (
         "or missing or stale changed-segment evidence for any changed path, must be "
         "escalated as a process_limit finding"
-    ) in prompt
+    ) not in prompt
 
 
 # --- NF-2026-01086: the manager's rework amendment rides in the sealed packet ---
