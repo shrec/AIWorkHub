@@ -435,6 +435,10 @@ def brief_task_card(card: Any) -> Any:
         return card
     result = {key: _brief_member(card[key]) for key in _BRIEF_CARD_KEYS if key in card}
     review = card.get("terminal_review")
+    # A stored card names this fact ``terminal_substatus``; ``substatus`` is the reply name.
+    substatus = card.get("terminal_substatus") or (review.get("substatus") if isinstance(review, dict) else None)
+    if substatus and not result.get("substatus"):
+        result["substatus"] = _brief_member(substatus)
     if isinstance(review, dict):
         result["terminal_review"] = {
             key: _brief_member(review[key]) for key in _BRIEF_TERMINAL_REVIEW_KEYS if key in review

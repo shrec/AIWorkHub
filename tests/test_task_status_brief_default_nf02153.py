@@ -12,6 +12,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -261,3 +263,21 @@ def test_brief_status_projection_keeps_identity_fields_and_drops_bodies() -> Non
     assert "history" not in projected
     assert projected["task_card"] == {"task_id": "T-9", "status": "finished"}
     assert projected["latest_event"] == {"event": "finished"}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"terminal_substatus": "review_ready", "terminal_review": {"substatus": "review_ready"}},
+        {"terminal_review": {"substatus": "review_ready"}},
+    ],
+)
+def test_brief_card_reports_the_substatus_a_stored_card_really_carries(monkeypatch, stored) -> None:
+    """The store writes ``terminal_substatus``; a stored card has no ``substatus`` key."""
+    card = {key: value for key, value in _realistic_card().items() if key != "substatus"}
+    card.update(status="review", **stored)
+    _patch_status(monkeypatch, {**_status_result(), "task_card": card})
+    _patch_show(monkeypatch, card)
+
+    assert server.aiworkhub_agent_task_status("req-0001")["task_card"]["substatus"] == "review_ready"
+    assert json.loads(server.aiworkhub_task_show("TASK_BRIEF_FIXTURE")["stdout"])["substatus"] == "review_ready"
