@@ -967,6 +967,197 @@ def _git_index_identity(repo: Path) -> str:
     return f"{info.st_mtime_ns}:{info.st_size}"
 
 
+# NF-2026-02603: launch pre-claim paid ``evaluate`` in full on every launch
+# (0.13.46: ~4.5 s wall / ~4.4 s thread CPU, the dominant pre-claim phase). The
+# CPU is the capability probe's sparse dependency closure (measured above at
+# 13.5 of 15.0 s), which lives in ``worker_workspace_validation_authority``.
+# Two accidental costs lived here: a repository without a project registry
+# consulted no cache at all, and a snapshot loaded from disk had every
+# executable re-hashed twice. ``evaluate`` now memoises an AVAILABLE verdict in
+# ``launch_phase_timing.TOOLCHAIN_AUTHORITY_CACHE`` (bounded LRU, hits/misses
+# counted per launch) keyed by the sha256 of every input the derivation reads:
+# the existing cache identity (registry, lockfiles, git index, PATH, platform,
+# validation contract), the whole card minus the bookkeeping fields below, the
+# interpreter, the delegated callables, where every command head resolves now
+# (with the mtime of each site-packages under its unresolved prefix, so an
+# installed or uninstalled ``-m`` module misses), the stat state of every path
+# the card declares, and every ``git status`` entry with its stat state (the
+# probe follows imports through undeclared files, so an uncommitted edit or a
+# new untracked file misses). A refusal is never memoised, and an input the
+# digest cannot describe -- including a non-git directory or a failed status
+# probe -- is never cached.
+_MEMO_SCHEMA_ID = "aiworkhub.toolchain_authority_memo_inputs.v2"
+_MEMO_MAX_DECLARED_PATHS = 256
+_MEMO_STATUS_TIMEOUT_SECONDS = 60
+_MEMO_MAX_STATUS_ENTRIES = 20_000
+_MEMO_MAX_STATUS_BYTES = 8 * 1024 * 1024
+# Environment that would point the status probe at another index or tree.
+_MEMO_GIT_REDIRECT_ENV = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+)
+# Launch bookkeeping that changes between two launches of an unchanged
+# contract and that the derivation never reads. Any other key -- including one
+# added later -- is part of the digest, so an unknown field misses, never hits.
+_MEMO_VOLATILE_CARD_KEYS = frozenset(
+    {
+        "request_id",
+        "claimed_request_id",
+        "accepted_request_id",
+        "launch_request_id",
+        "reserved_request_id",
+        "claimed_by",
+        "claimed_at",
+        "updated_at",
+        "launch_phase_timings",
+    }
+)
+
+
+def _memo_card_digest(card: Mapping[str, Any]) -> str | None:
+    volatile = _MEMO_VOLATILE_CARD_KEYS | {RECEIPT_CARD_KEY, RECEIPT_REFRESH_FACT_KEY}
+    projection = {str(key): value for key, value in card.items() if str(key) not in volatile}
+    try:
+        encoded = json.dumps(
+            projection,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode()
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _memo_declared_paths(card: Mapping[str, Any]) -> list[str] | None:
+    """Every concrete path the card's contract names, or ``None`` if unbounded."""
+    from .reject_review_amendments import READ_FIRST_ENTRY
+
+    paths: list[str] = []
+    for field in ("read_first", "immutable_inputs", "allowed_writes", "required_outputs"):
+        values = card.get(field) or ()
+        if not isinstance(values, (list, tuple)):
+            return None
+        for value in values:
+            text = str(value).strip()
+            if field == "read_first":
+                match = READ_FIRST_ENTRY.match(text)
+                text = match.group("path") if match else text
+            paths.append(text)
+    for command in _receipt_validation_commands(card):
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return None
+        for token in tokens:
+            head = token.split("::", 1)[0]
+            if not head.startswith("-") and ("/" in head or "\\" in head):
+                paths.append(head)
+    unique = sorted({item for item in paths if item and not any(ch in item for ch in "*?[")})
+    if len(unique) > _MEMO_MAX_DECLARED_PATHS:
+        return None
+    return unique
+
+
+def _memo_path_state(repo: Path, relative: str) -> list[object]:
+    try:
+        candidate = Path(relative)
+        info = (candidate if candidate.is_absolute() else repo / relative).stat()
+    except (OSError, ValueError):
+        return [relative, None]
+    return [relative, stat.S_IFMT(info.st_mode), info.st_size, info.st_mtime_ns]
+
+
+def _memo_worktree_state(repo: Path) -> list[list[object]] | None:
+    """Every uncommitted or untracked path with its stat state, else ``None``.
+
+    The capability probe follows imports through repository files the card
+    never declares, so each ``git status`` entry is a memo input as
+    ``[XY, path, size, mtime_ns]`` (``None`` size/mtime for a deleted path).
+    ``--no-optional-locks`` keeps the probe from rewriting the index that
+    ``_cache_identity`` stats. Not a work-tree root, a failed or timed-out
+    probe, or output beyond the bound is unknown, never clean: ``None``.
+    """
+    if not (repo / ".git").exists():
+        return None
+    env = {key: value for key, value in os.environ.items() if key.upper() not in _MEMO_GIT_REDIRECT_ENV}
+    env["GIT_CEILING_DIRECTORIES"] = str(repo.parent)
+    try:
+        completed = subprocess.run(
+            [
+                "git", "-C", str(repo), "--no-optional-locks", "status",
+                "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=_MEMO_STATUS_TIMEOUT_SECONDS,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or len(completed.stdout) > _MEMO_MAX_STATUS_BYTES:
+        return None
+    rows: list[list[object]] = []
+    for entry in completed.stdout.split(b"\0"):
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2:3] != b" " or len(rows) >= _MEMO_MAX_STATUS_ENTRIES:
+            return None
+        code = entry[:2].decode("ascii", "replace")
+        relative = entry[3:].decode("utf-8", "surrogateescape")
+        try:
+            info = (repo / relative).lstat()
+        except FileNotFoundError:
+            rows.append([code, relative, None, None])
+            continue
+        except (OSError, ValueError):
+            return None
+        rows.append([code, relative, info.st_size, info.st_mtime_ns])
+    return rows
+
+
+def _memo_site_packages_state(executable: str) -> list[list[object]] | None:
+    """``[dir, mtime_ns]`` of each site-packages under the interpreter prefix.
+
+    The prefix is the UNRESOLVED head's ``parent.parent`` (a venv or POSIX
+    layout) and ``parent`` (a Windows system install): a POSIX venv python
+    symlinks to the system interpreter, so resolving would read the wrong
+    tree. Installing or uninstalling a ``-m`` module changes the directory's
+    entry list and so its mtime. An existing but unreadable candidate is
+    unknown: ``None``.
+    """
+    head = Path(executable)
+    rows: list[list[object]] = []
+    seen: set[str] = set()
+    for prefix in (head.parent.parent, head.parent):
+        try:
+            candidates = [prefix / "Lib" / "site-packages", *sorted(prefix.glob("lib/python*/site-packages"))]
+        except (OSError, ValueError):
+            return None
+        for directory in candidates:
+            key = str(directory)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                info = directory.stat()
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return None
+            rows.append([key, info.st_mtime_ns])
+    return rows
+
+
+def _interpreter_identity() -> list[object]:
+    try:
+        executable = str(Path(sys.executable).resolve(strict=True))
+    except OSError:
+        executable = sys.executable
+    return [executable, sys.version, sys.hexversion, sys.prefix]
+
+
 class ToolchainAuthority:
     """Build and cache immutable snapshots for one canonical repository."""
 
@@ -1264,7 +1455,133 @@ class ToolchainAuthority:
                     )
         return sorted(facts.values(), key=lambda fact: fact.canonical_path), modules, missing
 
+    def _memo_code_identity(self) -> list[str]:
+        """Identity of every callable the derivation delegates to (NF-2026-02603).
+
+        A substituted probe, resolver or derivation is a different input, so it
+        misses rather than reusing a verdict another implementation produced.
+        """
+        from . import worker_workspace
+        from .launch_phase_timing import _code_identity
+
+        probe = self._capability_probe or worker_workspace.preflight_validation_capabilities
+        return [
+            _code_identity(fn)
+            for fn in (
+                probe,
+                type(self)._derive,
+                type(self)._commands,
+                repository_tracked_paths,
+                worker_workspace_unresolvable_paths,
+                _executable_fact,
+                worker_workspace._parse_validation_command_detailed,
+                worker_workspace._normalize_trusted_validation_executable_argv_with_roots,
+                worker_workspace.trusted_validation_module_version,
+                worker_workspace.trusted_validation_executable_version,
+            )
+        ]
+
+    def _memo_resolution_vector(
+        self, card: Mapping[str, Any], registry: ProjectToolchainRegistry
+    ) -> list[list[object]]:
+        """Where every candidate command head resolves now, in derivation order.
+
+        This is the cheap half of ``_derive`` (parse + normalize + stat, no
+        version probe, no closure): a symlink swap, a new executable earlier on
+        a search path, or an in-place upgrade of any candidate changes a row.
+        """
+        from . import worker_workspace
+
+        rows: list[list[object]] = []
+        for _name, commands, _minimum, _source in self._commands(card, registry):
+            for candidate in commands:
+                try:
+                    argv, _parts, _tmpdir, _cwd = worker_workspace._parse_validation_command_detailed(candidate)
+                    normalized, _roots = worker_workspace._normalize_trusted_validation_executable_argv_with_roots(argv, self.repo)
+                except (ValueError, worker_workspace.WorkspaceError) as exc:
+                    rows.append([candidate, "unresolved", type(exc).__name__, str(exc)[:512]])
+                    continue
+                if not normalized:
+                    rows.append([candidate, "empty", list(argv)])
+                    continue
+                try:
+                    canonical = Path(normalized[0]).resolve(strict=True)
+                    info = canonical.stat()
+                except OSError:
+                    rows.append([candidate, "absent", list(argv), list(normalized)])
+                    continue
+                rows.append([
+                    candidate, "resolved", list(argv), list(normalized), str(canonical),
+                    info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                    stat.S_IMODE(info.st_mode), os.access(canonical, os.X_OK),
+                    _memo_site_packages_state(normalized[0]),
+                ])
+        return rows
+
+    def _memo_key(
+        self,
+        registry: ProjectToolchainRegistry,
+        card: Mapping[str, Any],
+        cache_identity: str,
+    ) -> str | None:
+        """sha256 of every input ``_derive`` reads, or ``None`` when undescribable."""
+        card_digest = _memo_card_digest(card)
+        declared = _memo_declared_paths(card)
+        if card_digest is None or declared is None:
+            return None
+        # The probe's closure follows imports through undeclared repo files:
+        # an uncommitted edit or new untracked file anywhere is an input.
+        worktree = _memo_worktree_state(self.repo)
+        if worktree is None:
+            return None
+        executables = self._memo_resolution_vector(card, registry)
+        # An unreadable site-packages is an unknown input, never a clean one.
+        if any(row[1] == "resolved" and row[-1] is None for row in executables):
+            return None
+        payload = {
+            "schema_id": _MEMO_SCHEMA_ID,
+            "repository": str(self.repo),
+            "cache_identity": cache_identity,
+            "card": card_digest,
+            "interpreter": _interpreter_identity(),
+            "code": self._memo_code_identity(),
+            "executables": executables,
+            "declared_paths": [_memo_path_state(self.repo, item) for item in declared],
+            "worktree": worktree,
+        }
+        try:
+            encoded = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode()
+        except (TypeError, ValueError):
+            return None
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _memo_recall(self, memo: Any, memo_key: str | None) -> AuthoritySnapshot | None:
+        """The verified memoised snapshot for ``memo_key``, else ``None``."""
+        from .launch_phase_timing import note_toolchain_authority_cache
+
+        if memo_key is None:
+            note_toolchain_authority_cache("uncacheable")
+            return None
+        raw = memo.get(memo_key)
+        remembered = self._snapshot_from_dict(raw.get("snapshot")) if raw else None
+        if (
+            remembered is None
+            or not remembered.available
+            or remembered.digest != self._payload_digest(remembered)
+            or not self._executable_identities_match(remembered)
+        ):
+            note_toolchain_authority_cache("misses")
+            return None
+        note_toolchain_authority_cache("hits")
+        if self._cached is not None and self._cached.digest == remembered.digest:
+            return self._cached
+        return remembered
+
     def evaluate(self, card: Mapping[str, Any]) -> AuthoritySnapshot:
+        from .launch_phase_timing import TOOLCHAIN_AUTHORITY_CACHE as memo
+
         with self._lock:
             registry = _load_project_registry(self.repo)
             cache_identity, metadata, path_fingerprint = self._cache_identity(registry, card)
@@ -1272,10 +1589,22 @@ class ToolchainAuthority:
                 if cache_identity == self._cache_key and self._cached is not None:
                     if self._executable_identities_match(self._cached):
                         return self._cached
+                # NF-2026-02603: ``_load_snapshot`` already re-hashed every
+                # executable; checking the same snapshot again hashed each twice.
                 loaded = self._load_snapshot(cache_identity)
-                if loaded is not None and self._executable_identities_match(loaded):
+                if loaded is not None:
                     self._cache_key, self._cached = cache_identity, loaded
                     return loaded
+            # NF-2026-02603: every project, registry or not, reuses a verdict
+            # whose full input digest is unchanged. A miss, an undescribable
+            # input or a negative verdict runs the full derivation below.
+            memo_key = self._memo_key(registry, card, cache_identity) if memo.enabled else None
+            if memo.enabled:
+                remembered = self._memo_recall(memo, memo_key)
+                if remembered is not None:
+                    self._cache_key = cache_identity if registry.fingerprint else remembered.digest
+                    self._cached = remembered
+                    return remembered
             facts, modules, missing = self._derive(card, registry)
             payload: dict[str, object] = {
                 "schema_id": SCHEMA_ID,
@@ -1291,21 +1620,25 @@ class ToolchainAuthority:
             encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
             digest = hashlib.sha256(encoded).hexdigest()
             if digest == self._cache_key and self._cached is not None:
-                return self._cached
-            snapshot = AuthoritySnapshot(
-                schema_id=SCHEMA_ID,
-                repository=str(self.repo),
-                path=str(payload["path"]),
-                executables=tuple(facts),
-                modules=tuple(sorted(modules)),
-                repository_fingerprint=metadata,
-                missing=tuple(sorted(missing, key=lambda item: (item.kind, item.value, item.command))),
-                digest=digest,
-                registry_fingerprint=registry.fingerprint,
-                cache_identity=cache_identity,
-            )
-            self._cache_key = cache_identity if registry.fingerprint else digest
-            self._cached = snapshot
+                snapshot = self._cached
+            else:
+                snapshot = AuthoritySnapshot(
+                    schema_id=SCHEMA_ID,
+                    repository=str(self.repo),
+                    path=str(payload["path"]),
+                    executables=tuple(facts),
+                    modules=tuple(sorted(modules)),
+                    repository_fingerprint=metadata,
+                    missing=tuple(sorted(missing, key=lambda item: (item.kind, item.value, item.command))),
+                    digest=digest,
+                    registry_fingerprint=registry.fingerprint,
+                    cache_identity=cache_identity,
+                )
+                self._cache_key = cache_identity if registry.fingerprint else digest
+                self._cached = snapshot
+            # Fail closed: a refusal is re-derived on every launch, never reused.
+            if memo_key is not None and snapshot.available:
+                memo.put(memo_key, {"snapshot": snapshot.as_dict()})
             return snapshot
 
     def repair(self, snapshot: AuthoritySnapshot) -> bool:

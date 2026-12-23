@@ -120,6 +120,11 @@ class LaunchPhaseRecorder:
         self._frozen: dict[str, Any] | None = None
         self._persisted: dict[str, Any] | None = None
         self.collision_guard_cache = {"hits": 0, "misses": 0, "uncacheable": 0}
+        # NF-2026-02603: the toolchain authority memo's outcomes for this launch.
+        # Kept off the frozen report: its key list is a pinned contract
+        # (test_launch_phase_cpu_split_nf02696); TOOLCHAIN_AUTHORITY_CACHE.stats()
+        # carries the process-wide hit rate.
+        self.toolchain_authority_cache = {"hits": 0, "misses": 0, "uncacheable": 0}
         # NF-2026-03019: the launch's explicit parallel_overlap override.
         self.parallel_overlap = False
 
@@ -346,12 +351,27 @@ class CollisionVerdictCache:
 
 COLLISION_GUARD_CACHE = CollisionVerdictCache()
 
+# NF-2026-02603: the same bounded LRU memoises ``ToolchainAuthority.evaluate``
+# across launches (and across ``ProcessManager`` instances) by a digest of every
+# input the derivation reads; see ``toolchain_authority`` for the key.
+TOOLCHAIN_AUTHORITY_CACHE_MAX_ENTRIES = 64
+TOOLCHAIN_AUTHORITY_CACHE = CollisionVerdictCache(TOOLCHAIN_AUTHORITY_CACHE_MAX_ENTRIES)
 
-def _note_cache(outcome: str) -> None:
-    COLLISION_GUARD_CACHE.count(outcome)
+
+def _note_cache(
+    outcome: str,
+    cache: CollisionVerdictCache | None = None,
+    field: str = "collision_guard_cache",
+) -> None:
+    (COLLISION_GUARD_CACHE if cache is None else cache).count(outcome)
     recorder = _ACTIVE.get()
     if recorder is not None:
-        recorder.collision_guard_cache[outcome] += 1
+        getattr(recorder, field)[outcome] += 1
+
+
+def note_toolchain_authority_cache(outcome: str) -> None:
+    """Count one toolchain-authority memo outcome (hits/misses/uncacheable)."""
+    _note_cache(outcome, TOOLCHAIN_AUTHORITY_CACHE, "toolchain_authority_cache")
 
 
 def _code_identity(fn: Any) -> str:
