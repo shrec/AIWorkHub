@@ -78,6 +78,10 @@ def _cut(release_cut: ModuleType, root: Path, version: str, tags: Sequence[str])
     ) -> Any:
         command = list(argv)
         calls.append(command)
+        if command[:2] == ["git", "status"]:
+            # NF-2026-02888: the local build check asks for the release files' status; a dirty
+            # release document gives the release commit its content, so the step goes on.
+            return release_cut.Completed(0, " M CHANGELOG.md\0")
         assert command[:2] == ["git", "rev-parse"], f"unexpected command {command}"
         found = command[-1].removeprefix("refs/tags/") in tags
         return release_cut.Completed(0 if found else 1)

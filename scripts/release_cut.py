@@ -2,7 +2,8 @@
 """Cut one AIWorkHub release as a single deterministic, ordered run.
 
     python scripts/release_cut.py VERSION [--dry-run] [--push] [--skip-wsl] [--full-suite]
-        [--wsl-baseline PATH] [--wsl-python PATH] [--allow-dirty PATH ...]
+        [--skip-first-contact] [--wsl-baseline PATH] [--wsl-python PATH]
+        [--allow-dirty PATH ...]
 
 Write the release documents first: CHANGELOG.md, vscode-extension/CHANGELOG.md
 and both READMEs name VERSION, and that prose is the one manual part. This
@@ -35,6 +36,18 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   POSIX path --wsl-python names) imports pytest, xdist and
                   pytest_timeout, whose wslpath -a names .scratch/release/VERSION
                   under /mnt/, and a readable --wsl-baseline
+  first_contact   scripts/first_contact_canary.py --replay of each
+                  scripts/first_contact_baselines/*.json, sorted, one after another
+                  (each run's index already uses every core but the headroom), against
+                  the clone in .aiworkhub/runtime/first_contact/sources/CORPUS_ID, its
+                  artifact in .scratch/release/VERSION/first_contact_CORPUS_ID.json.
+                  Token-free: --with-card is never passed. A baseline that does not
+                  parse, a missing clone (named with the corpus id, its clone URL and
+                  the directory), a replay that exits non-zero (named by its regressions
+                  or its failed steps) fails the step before the bump changes anything;
+                  no baseline files skips it. --dry-run only checks that the baselines
+                  parse and the clones exist; --skip-first-contact skips it, and the
+                  JSON summary's skip_first_contact says so
   store_snapshot  aiworkhub.shared_store_guard copies .aiworkhub's four tracked
                   stores (needfix, roadmap, memory, kb) and a sentinel of their
                   row counts to .aiworkhub/runtime/store_snapshots/; a store that
@@ -506,6 +519,7 @@ PREFLIGHT_STEPS: tuple[str, ...] = (
     "branch",
     "tag_free",
     "wsl",
+    "first_contact",
     "store_snapshot",
     "private_names",
 )
@@ -522,6 +536,17 @@ CUT_STEPS: tuple[str, ...] = (
     "push",
 )
 STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS
+
+# The first_contact step: this checkout's canary replays each tracked baseline against a
+# local clone of its corpus (docs/FIRST_CONTACT_CANARY.md).
+FIRST_CONTACT_SCRIPT = "scripts/first_contact_canary.py"
+FIRST_CONTACT_BASELINE_PARTS = ("scripts", "first_contact_baselines")
+FIRST_CONTACT_SOURCE_PARTS = (".aiworkhub", "runtime", "first_contact", "sources")
+# A corpus id becomes one directory name, so it may not carry a separator or a leading dot.
+FIRST_CONTACT_CORPUS_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# One replay: a clean-room clone, a cold and a warm index of the corpus. The cold index of the
+# largest tracked corpus measured 154 s, so this only ends a hung run.
+FIRST_CONTACT_TIMEOUT_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -1077,6 +1102,7 @@ class Options:
     dry_run: bool = False
     push: bool = False
     skip_wsl: bool = False
+    skip_first_contact: bool = False
     wsl_baseline: Path | None = None
     allow_dirty: tuple[str, ...] = ()
     wsl_python: str = WSL_PYTHON
@@ -1782,6 +1808,7 @@ class ReleaseCut:
             "branch": self._step_branch,
             "tag_free": self._step_tag_free,
             "wsl": self._step_wsl,
+            "first_contact": self._step_first_contact,
             "store_snapshot": self._step_store_snapshot,
             "private_names": self._step_private_names,
             "bump": self._step_bump,
@@ -1949,6 +1976,7 @@ class ReleaseCut:
             "dry_run": self.options.dry_run,
             "push": self.options.push,
             "skip_wsl": self.options.skip_wsl,
+            "skip_first_contact": self.options.skip_first_contact,
             "host_test_workers": self.workers,
             "test_selection": dict(self.test_selection),
             "pruned_basetemps": self.pruned_basetemps,
@@ -2149,6 +2177,8 @@ class ReleaseCut:
     def _plan(self, name: str) -> str:
         if self.options.skip_wsl and name in ("wsl", "wsl_tests"):
             return "skipped: --skip-wsl"
+        if self.options.skip_first_contact and name == "first_contact":
+            return "skipped: --skip-first-contact"
         if name == "push" and not self.options.push:
             return "skipped: --push not given"
         scratch = self._relative(self.scratch)
@@ -2163,6 +2193,11 @@ class ReleaseCut:
             "tag_free": f"git rev-parse --quiet --verify refs/tags/{self.tag} finds nothing",
             "wsl": f"wsl -e {self.options.wsl_python} -c {shlex.quote(WSL_IMPORT_PROBE)}; "
             f"wslpath -a {scratch} must lie under {WSL_MOUNT_ROOT}; baseline {baseline}",
+            "first_contact": f"{FIRST_CONTACT_SCRIPT} --replay each {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}"
+            f"/*.json, one after another, against its clone in {'/'.join(FIRST_CONTACT_SOURCE_PARTS)}"
+            f"/CORPUS_ID, artifacts in {scratch}/first_contact_CORPUS_ID.json; token-free, never "
+            "--with-card; skipped without baselines; --dry-run only checks that they parse and the "
+            "clones exist",
             "bump": f"release_metadata.bump {self.version}",
             "metadata_check": f"release_metadata.check --tag {self.tag}",
             "host_tests": f"{shlex.join(self._host_test_argv())}; faulthandler dumps every "
@@ -3476,6 +3511,127 @@ class ReleaseCut:
                 "wait for the accept to finish and rerun the cut"
             )
 
+    # -- the first-contact replays (scripts/first_contact_canary.py --replay) ---
+
+    def _first_contact_baselines(self) -> list[Path]:
+        """Every tracked baseline artifact, sorted; none when the directory is absent."""
+
+        folder = self.root.joinpath(*FIRST_CONTACT_BASELINE_PARTS)
+        return sorted(folder.glob("*.json")) if folder.is_dir() else []
+
+    def _first_contact_replays(self) -> list[tuple[Path, str, Path]]:
+        """(baseline, corpus id, source clone) of each baseline, all checked before any runs.
+
+        The canary owns what a replayable artifact is (``load_replay``), so this script
+        restates none of it. A baseline that cannot be replayed, or whose clone is missing,
+        fails the step: an unreadable baseline never turns the gate off.
+        """
+
+        canary = _load_sibling("first_contact_canary")
+        replays: list[tuple[Path, str, Path]] = []
+        for baseline in self._first_contact_baselines():
+            name = self._relative(baseline)
+            try:
+                artifact = canary.load_replay(baseline)
+            except canary.Refused as exc:
+                raise StepFailed(f"{name} cannot be replayed: {exc}") from None
+            corpus_id = artifact.get("corpus_id")
+            if not isinstance(corpus_id, str) or not FIRST_CONTACT_CORPUS_ID.fullmatch(corpus_id):
+                raise StepFailed(
+                    f"{name} names no usable corpus_id ({corpus_id!r}), so it has no clone to replay in"
+                )
+            clone = self.root.joinpath(*FIRST_CONTACT_SOURCE_PARTS, corpus_id)
+            if not clone.is_dir():
+                url = artifact.get("repository_url") or "its recorded URL (the baseline names none)"
+                raise StepFailed(
+                    f"first-contact corpus {corpus_id} has no clone in {self._relative(clone)}: "
+                    f"git clone {url} there and check out {artifact['repository_revision']}, "
+                    "or pass --skip-first-contact"
+                )
+            replays.append((baseline, corpus_id, clone))
+        return replays
+
+    def _step_first_contact(self) -> str:
+        """Replay each tracked first-contact baseline; a regression or a failed step fails the cut.
+
+        Token-free: the replay never passes --with-card. ``--dry-run`` only checks that the
+        baselines parse and their clones exist.
+        """
+
+        if self.options.skip_first_contact:
+            raise StepSkipped("--skip-first-contact")
+        if not self._first_contact_baselines():
+            raise StepSkipped(f"no baselines under {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}")
+        replays = self._first_contact_replays()
+        names = ", ".join(corpus_id for _, corpus_id, _ in replays)
+        if self.options.dry_run:
+            return f"dry run, nothing replayed: {len(replays)} baseline(s) parse and their clones exist ({names})"
+        # One after another, never together: each run's index already uses every core but
+        # the headroom (parallelism rule), so two at once would only slow both.
+        findings = [self._replay_first_contact(*replay) for replay in replays]
+        return f"{len(replays)} replay(s) show no regression: {'; '.join(findings)}"
+
+    def _replay_first_contact(self, baseline: Path, corpus_id: str, clone: Path) -> str:
+        out = self.scratch / f"first_contact_{corpus_id}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)  # a stale artifact is never read as this run's
+        done = self._run(
+            [
+                self.host.python,
+                FIRST_CONTACT_SCRIPT,
+                "--replay",
+                self._relative(baseline),
+                "--source",
+                self._relative(clone),
+                "--out",
+                self._relative(out),
+            ],
+            timeout=FIRST_CONTACT_TIMEOUT_SECONDS,
+        )
+        result = self._read_json(out)
+        problems = self._first_contact_problems(result)
+        if done.returncode != 0 or problems:
+            exited = f" exited {done.returncode}" if done.returncode != 0 else ""
+            if not problems:
+                problems = [_last_line(done.output)]
+            raise StepFailed(f"first_contact replay of {corpus_id}{exited}: {'; '.join(problems)}")
+        replay = result.get("replay") if isinstance(result, dict) else None
+        improved = len(replay.get("improvements") or []) if isinstance(replay, dict) else 0
+        return f"{corpus_id}: no regression, {improved} improvement(s)"
+
+    @staticmethod
+    def _read_json(path: Path) -> Any:
+        """The JSON object a command wrote to ``path``; None when it is absent or unreadable."""
+
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _first_contact_problems(result: Any) -> list[str]:
+        """What a replay's artifact names as wrong: its regressions, failed steps, cleanup error."""
+
+        if not isinstance(result, dict):
+            return []
+        problems: list[str] = []
+        replay = result.get("replay")
+        regressions = replay.get("regressions") if isinstance(replay, dict) else None
+        if regressions:
+            problems.append("regressed: " + "; ".join(str(line) for line in regressions))
+        steps = result.get("steps") if isinstance(result.get("steps"), list) else []
+        failed = [
+            f"{row.get('name')} ({row.get('reason')})"
+            for row in steps
+            if isinstance(row, dict) and row.get("state") == "fail"
+        ]
+        if failed:
+            problems.append("failed step(s): " + ", ".join(failed))
+        room = result.get("room") if isinstance(result.get("room"), dict) else {}
+        if room.get("cleanup_error"):
+            problems.append(f"room cleanup failed: {room['cleanup_error']}")
+        return problems
+
     # -- the shared-store guard (aiworkhub.shared_store_guard) ---------------
 
     @staticmethod
@@ -3693,6 +3849,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--skip-wsl", action="store_true", help="do not run the WSL suite")
     parser.add_argument(
+        "--skip-first-contact",
+        action="store_true",
+        help="do not replay the tracked first-contact baselines",
+    )
+    parser.add_argument(
         "--full-suite",
         action="store_true",
         help="run the whole suite on the host and in WSL, never the test-impact selection",
@@ -3733,6 +3894,7 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
         dry_run=args.dry_run,
         push=args.push,
         skip_wsl=args.skip_wsl,
+        skip_first_contact=args.skip_first_contact,
         wsl_baseline=args.wsl_baseline,
         wsl_python=args.wsl_python,
         allow_dirty=tuple(args.allow_dirty),

@@ -8,10 +8,17 @@ existing product functions step by step and writes one JSON artifact
 
 ``--launch-card CARD.json`` opts in to one real card (spends provider tokens):
 the room's own stdio MCP server creates and launches it, and the product's
-auto-accept lane decides it; the canary only observes and never accepts.
+auto-accept lane decides it; the canary only observes and never accepts. The
+artifact stores the card it sent as ``outcome.card``.
 
-Exit codes: 0 no step failed (unknown allowed), 1 a step failed or the room
-could not be removed, 2 bad arguments or a refused source.
+``--replay ARTIFACT.json`` measures the artifact's corpus id and revision again
+(token-free steps only) and stores ``replay`` in the new artifact: the baseline's
+run id and revision, each regression, each improvement and both elapsed times of
+every step. ``--with-card`` also runs the stored card. Times are never judged.
+
+Exit codes: 0 no step failed and no regression (unknown allowed), 1 a step
+failed, a replay regressed or the room could not be removed, 2 bad arguments or
+a refused source or replay.
 """
 
 from __future__ import annotations
@@ -125,7 +132,7 @@ def _public_remote_url(source: Path) -> str | None:
     return f"{scp.group(1)}:{scp.group(2)}" if scp else None
 
 
-def _plan(args: argparse.Namespace) -> dict[str, Any]:
+def _plan(args: argparse.Namespace, replay: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate the source and arguments before anything is written."""
     text = str(args.source)
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]+://", text) or re.match(r"^[^/\\]+@[^/\\]+:", text):
@@ -155,34 +162,43 @@ def _plan(args: argparse.Namespace) -> dict[str, Any]:
     else:
         url = _public_remote_url(source)
     plan: dict[str, Any] = {"source": source, "revision": revision, "corpus_id": corpus_id, "repository_url": url}
-    launch = _launch_plan(args)
+    launch = _launch_plan(args, replay)
     if launch is not None:
         plan["launch"] = launch
     return plan
 
 
-def _launch_plan(args: argparse.Namespace) -> dict[str, Any] | None:
-    """The opt-in --launch-card options; a half-given set is refused by name."""
-    card = getattr(args, "launch_card", None)
+def _launch_plan(args: argparse.Namespace, replay: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The opt-in --launch-card options; a half-given set is refused by name.
+
+    A replay with --with-card launches the card its artifact stored, with the artifact's
+    runner, adapter, model and deadline unless the matching option is given.
+    """
+    card: Any = getattr(args, "launch_card", None)
     options = {
         "runner": getattr(args, "runner", None),
         "adapter_id": getattr(args, "adapter_id", None),
         "model": getattr(args, "model", None),
         "deadline_seconds": getattr(args, "deadline_seconds", None),
     }
+    if replay is not None and getattr(args, "with_card", False):
+        stored = replay.get("outcome")
+        stored = stored if isinstance(stored, dict) else {}
+        options = {name: stored.get(name) if value is None else value for name, value in options.items()}
+        card = _replay_card(replay)
     if card is None:
         given = sorted(name for name, value in options.items() if value is not None)
         if given:
             raise Refused("launch_options_without_launch_card", ",".join(given))
         return None
     for name in ("runner", "adapter_id"):
-        if not options[name]:
+        if not options[name] or not isinstance(options[name], str):
             raise Refused(f"launch_card_requires_{name}")
     deadline = options["deadline_seconds"]
     deadline = DEFAULT_DEADLINE_SECONDS if deadline is None else deadline
-    if deadline <= 0:
+    if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline <= 0:
         raise Refused("deadline_seconds_invalid", str(deadline))
-    return {**options, "card": Path(card).expanduser(), "deadline_seconds": deadline}
+    return {**options, "card": card if isinstance(card, dict) else Path(card).expanduser(), "deadline_seconds": deadline}
 
 
 # --------------------------------------------------------------------------
@@ -439,6 +455,11 @@ def _load_card(path: Path) -> dict[str, Any]:
         card = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise _CardRefused("card_not_json", type(exc).__name__) from None
+    return _validate_card(card)
+
+
+def _validate_card(card: Any) -> dict[str, Any]:
+    """The one shape check of a card, whether it was read from a file or stored in an artifact."""
     if not isinstance(card, dict):
         raise _CardRefused("card_not_object")
     reserved = sorted(set(card) & set(CARD_CANARY_KEYS))
@@ -622,6 +643,7 @@ def _reply_reason(reply: dict[str, Any]) -> str:
 def _new_outcome(launch: dict[str, Any], run_id: str) -> dict[str, Any]:
     return {
         "launch": launch,
+        "card": None,
         "task_id": f"first_contact_{run_id}",
         "request_ids": [],
         "attempts": {},
@@ -820,9 +842,12 @@ def _outcome_card(ctx: dict[str, Any]) -> StepResult:
     started = time.monotonic()
     ctx["outcome_deadline"] = started + launch["deadline_seconds"]
     try:
-        card = _load_card(launch["card"])
+        # A replay hands over the card its artifact stored; a card file is read as before.
+        source = launch["card"]
+        card = _validate_card(source) if isinstance(source, dict) else _load_card(source)
     except _CardRefused as exc:
         return "fail", str(exc), {"stored": False}
+    out["card"] = card  # the card file's own fields: _validate_card refused task_id, runner and topic
     from aiworkhub import auto_accept_lane, task_store
 
     room: Path = ctx["room"]
@@ -1078,6 +1103,7 @@ def _outcome_artifact(out: dict[str, Any]) -> dict[str, Any]:
         for record in out["attempts"].values()
     ]
     return {
+        "card": out["card"],
         "runner": launch["runner"],
         "adapter_id": launch["adapter_id"],
         "model": launch["model"],
@@ -1266,6 +1292,154 @@ def _aiworkhub_revision() -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------
+# Replay (--replay): measure a stored artifact's revision again and compare.
+# --------------------------------------------------------------------------
+
+# A step state ranks pass > unknown > fail; a replay never lowers it.
+STATE_RANK = {"fail": 0, "unknown": 1, "pass": 2}
+# index_cold facts the new run is held to; entities_written may drop by this much (percent).
+INDEX_FACTS = ("files_seen", "entities_written", "error_count")
+ENTITIES_TOLERANCE_PERCENT = 1
+REPLAY_MAX_BYTES = 8 * 1024 * 1024
+
+
+def load_replay(path: str | Path) -> dict[str, Any]:
+    """A stored first-contact artifact, or the refusal that names why it cannot be replayed.
+
+    Parses only: the corpus pin and the source are checked later by ``_plan``. A baseline's
+    own ``exit_code`` and ``room.cleanup_error`` are not a reason to refuse it.
+    """
+    target = Path(path).expanduser()
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise Refused("replay_unreadable", type(exc).__name__) from None
+    if size > REPLAY_MAX_BYTES:
+        raise Refused("replay_unreadable", f"too_large:{size}>{REPLAY_MAX_BYTES}")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise Refused("replay_unreadable", type(exc).__name__) from None
+    if not isinstance(data, dict) or data.get("schema_id") != SCHEMA_ID:
+        raise Refused("replay_not_a_first_contact_artifact")
+    steps = data.get("steps")
+    rows_valid = isinstance(steps, list) and bool(steps)
+    rows_valid = rows_valid and all(
+        isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and row.get("state") in STATES
+        and isinstance(row.get("facts"), dict)
+        for row in steps
+    )
+    if not rows_valid:
+        raise Refused("replay_not_a_first_contact_artifact", "steps")
+    corpus_id = data.get("corpus_id")
+    if corpus_id is not None and not isinstance(corpus_id, str):
+        raise Refused("replay_not_a_first_contact_artifact", "corpus_id")
+    revision = data.get("repository_revision")
+    if not isinstance(revision, str) or not revision.strip():
+        raise Refused("replay_lacks_revision")
+    return data
+
+
+def _replay_card(baseline: dict[str, Any]) -> dict[str, Any]:
+    """The card a replay with ``--with-card`` sends: ``outcome.card``, shape-checked as a card file is."""
+    outcome = baseline.get("outcome")
+    card = outcome.get("card") if isinstance(outcome, dict) else None
+    if not isinstance(card, dict):
+        raise Refused("replay_lacks_card")
+    try:
+        return _validate_card(card)
+    except _CardRefused as exc:
+        raise Refused("replay_lacks_card", str(exc)) from None
+
+
+def _prepare_replay(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Every --replay and --with-card refusal; nothing is written and no source is read yet.
+
+    A replay takes the corpus id and revision from the artifact, so it sets them on ``args``
+    for ``_plan``, which then checks them against the fixed corpus pin as for any other run.
+    """
+    if args.replay is None:
+        if args.with_card:
+            raise Refused("with_card_requires_replay")
+        return None
+    given = (("--corpus-id", args.corpus_id), ("--revision", args.revision), ("--launch-card", args.launch_card))
+    conflicts = [flag for flag, value in given if value is not None]
+    if conflicts:
+        raise Refused("replay_conflicts_with", ",".join(conflicts))
+    baseline = load_replay(args.replay)
+    if args.with_card:
+        _replay_card(baseline)
+    args.corpus_id, args.revision = baseline.get("corpus_id"), baseline["repository_revision"]
+    return baseline
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _index_cold_changes(before: dict[str, Any], after: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(regressions, improvements) of the index_cold facts; a fact the baseline holds and the new run lacks regresses."""
+    regressions: list[str] = []
+    improvements: list[str] = []
+    for key in INDEX_FACTS:
+        old, new = before.get(key), after.get(key)
+        if not _is_count(old):
+            continue
+        if not _is_count(new):
+            regressions.append(f"index_cold: {key} {old} -> missing")
+            continue
+        if key == "files_seen":
+            worse, better = new < old, new > old
+        elif key == "entities_written":
+            # Integer math: lower by more than ENTITIES_TOLERANCE_PERCENT of the baseline.
+            worse = (old - new) * 100 > old * ENTITIES_TOLERANCE_PERCENT
+            better = (new - old) * 100 > old * ENTITIES_TOLERANCE_PERCENT
+        else:
+            worse, better = new > old, new < old
+        if worse:
+            regressions.append(f"index_cold: {key} {old} -> {new}")
+        elif better:
+            improvements.append(f"index_cold: {key} {old} -> {new}")
+    return regressions, improvements
+
+
+def compare_replay(baseline: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """What a replay found against its baseline; pure, only the steps the new run ran.
+
+    Regressions: a step whose state ranks lower, and for ``index_cold`` fewer ``files_seen``,
+    ``entities_written`` lower by more than 1 percent, or a higher ``error_count``. Times are
+    reported and never judged, because hosts and their load differ.
+    """
+    prior_rows = {row["name"]: row for row in baseline["steps"]}
+    regressions: list[str] = []
+    improvements: list[str] = []
+    elapsed: dict[str, dict[str, Any]] = {}
+    for row in new["steps"]:
+        name = row["name"]
+        prior = prior_rows.get(name)
+        if prior is None:
+            continue
+        elapsed[name] = {"baseline": prior.get("elapsed_seconds"), "new": row.get("elapsed_seconds")}
+        before, after = STATE_RANK[prior["state"]], STATE_RANK[row["state"]]
+        if after != before:
+            line = f"{name}: state {prior['state']} -> {row['state']}"
+            (regressions if after < before else improvements).append(line)
+        if name == "index_cold" and after >= before:
+            worse, better = _index_cold_changes(prior["facts"], row.get("facts") or {})
+            regressions.extend(worse)
+            improvements.extend(better)
+    return {
+        "baseline_run_id": baseline.get("run_id"),
+        "baseline_aiworkhub_revision": baseline.get("aiworkhub_revision"),
+        "regressions": regressions,
+        "improvements": improvements,
+        "elapsed_seconds": elapsed,
+    }
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="first_contact_canary", description=__doc__.splitlines()[0])
     parser.add_argument("--source", required=True, help="local git clone to enter (never written to)")
@@ -1285,6 +1459,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=int,
         help=f"wall-clock stop of the measurement for --launch-card (default {DEFAULT_DEADLINE_SECONDS})",
     )
+    parser.add_argument(
+        "--replay",
+        metavar="ARTIFACT.json",
+        help="re-measure the corpus_id and repository_revision of a stored artifact and compare",
+    )
+    parser.add_argument(
+        "--with-card",
+        action="store_true",
+        help="with --replay: also run the artifact's stored card (spends provider tokens)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1300,7 +1484,8 @@ def main(argv: list[str] | None = None) -> int:
         [(AIWORKHUB_ROOT, "<aiworkhub>"), (Path.home(), "<home>"), (args.source, "<source>")], user
     )
     try:
-        plan = _plan(args)
+        replay = _prepare_replay(args)  # every replay refusal comes before any source check
+        plan = _plan(args, replay)
     except Refused as exc:
         print(f"refused: {base_scrub(str(exc))}", file=sys.stderr)
         return EXIT_REFUSED
@@ -1375,12 +1560,21 @@ def main(argv: list[str] | None = None) -> int:
         artifact["outcome"] = outcome
         artifact["provider_tokens"] = outcome["tokens"]
         artifact["network_used"] = True
+    regressions: list[str] = []
+    if replay is not None:
+        artifact["replay"] = compare_replay(replay, artifact)
+        regressions = artifact["replay"]["regressions"]
+        if regressions:
+            exit_code = EXIT_STEP_FAILED
+            artifact["exit_code"] = exit_code
     text = json.dumps(_scrub_tree(artifact, scrub), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
     for row in steps:
         reason = f" ({scrub(row['reason'])})" if row["reason"] else ""
         print(f"{row['name']}: {row['state']}{reason}")
+    for line in regressions:
+        print(f"regression: {scrub(line)}")
     if cleanup_error:
         print(f"room cleanup failed: {scrub(cleanup_error)}")
     print(f"artifact: {scrub(str(out))}")

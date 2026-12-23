@@ -196,6 +196,7 @@ When the stage ran, the artifact also carries:
 | field | meaning |
 |---|---|
 | `runner`, `adapter_id`, `model`, `deadline_seconds`, `task_id` | the route that was measured |
+| `card` | the card the run sent: the card file's own fields, without `task_id`, `runner` and `topic` (`null` when the card was refused); `--replay --with-card` starts exactly this card |
 | `request_ids` | every request of the card, oldest first |
 | `attempts` | `[{request_id, state, failure_kind, failure_class, cause, reason}]`; `failure_class`/`cause` come from `terminal_failure_classification.failure_disposition_from_substatus`, so mechanical delays and retries stay separate from model-quality failures without a second taxonomy |
 | `reviewers` | the number of required reviewer lenses the status reply named (`null` plus `reviewers_reason` otherwise) |
@@ -209,3 +210,80 @@ When the stage ran, the artifact also carries:
 | `server` | the tools called, the server's `exit_code`, `server_exited`, and `tree_gone` with its `tree_reason`: probed through the server's process group on POSIX, `null` with `tree_unprobed_on_windows` on Windows (the tree is still killed there if the server does not exit by itself), plus any `close_error` |
 
 Every recorded string goes through the same scrubber as the rest of the artifact.
+
+## Replay: measure a stored artifact again (`--replay`)
+
+A tracked artifact is a baseline. `--replay` measures the same repository
+revision again and compares the result with it.
+
+```
+python scripts/first_contact_canary.py --source <local clone> --replay scripts/first_contact_baselines/py-airflow.json [--out <artifact.json>]
+```
+
+- `corpus_id` and `repository_revision` come from the artifact. `--corpus-id`, `--revision` and `--launch-card` beside `--replay` are refused.
+- By default a replay runs only the token-free steps: no server starts, nothing is spent, and `outcome_*` steps never run.
+- `--with-card` also runs the card the artifact stored in `outcome.card`, with the artifact's `outcome.runner`, `adapter_id`, `model` and `deadline_seconds`. A matching option (`--runner`, `--adapter-id`, `--model`, `--deadline-seconds`) replaces that one value. **This spends provider tokens.**
+- The source must still be a clone that holds the artifact's revision. A corpus id is checked against the fixed corpus pin as for `--corpus-id`.
+
+Every refusal is named, exits 2 and happens before a room or an artifact is written:
+
+- `replay_unreadable:<error type>`: the file is absent, too large, not UTF-8 or not JSON
+- `replay_not_a_first_contact_artifact`: not schema `aiworkhub.first_contact.v1`, or its steps are not a non-empty list of `{name, state, facts}` with a valid state
+- `replay_lacks_revision`
+- `replay_lacks_card:<reason>`: only with `--with-card`; `outcome.card` is absent or is not a valid card (the card file rules above apply)
+- `replay_conflicts_with:<options>`: `--corpus-id`, `--revision` or `--launch-card` was given
+- `with_card_requires_replay`
+
+The baseline's own `exit_code` and `room.cleanup_error` are not a reason to refuse it.
+`--runner` and the other launch options without `--with-card` are refused as
+`launch_options_without_launch_card`.
+
+### What counts as a regression
+
+The new artifact carries `replay`: `baseline_run_id`, `baseline_aiworkhub_revision`,
+`regressions`, `improvements`, and for every compared step `elapsed_seconds`
+`{baseline, new}`. Only steps the replay ran are compared. A step state ranks
+`pass` > `unknown` > `fail`. A regression is one of these:
+
+| rule | regression when |
+|---|---|
+| step state | the state ranks lower than in the baseline |
+| `index_cold` `files_seen` | lower than in the baseline |
+| `index_cold` `entities_written` | lower by more than 1 percent of the baseline |
+| `index_cold` `error_count` | higher than in the baseline |
+
+A fact the baseline holds and the new `index_cold` lacks is also a regression. The
+mirror image of each rule is listed as an improvement. **Times are reported and
+never judged**: hosts and their load differ, so a slower run alone is never a
+regression.
+
+Each regression prints one line (`regression: index_cold: files_seen 5746 -> 5700`)
+and the exit code is 1. The exit codes are otherwise those above.
+
+### How to add or refresh a baseline
+
+1. Clone the corpus repository to `.aiworkhub/runtime/first_contact/sources/<corpus_id>` and check out nothing special: the canary reads the pinned revision itself.
+2. Run the canary once with the corpus pin and, to record a card, with a card file:
+   `python scripts/first_contact_canary.py --source .aiworkhub/runtime/first_contact/sources/<corpus_id> --corpus-id <corpus_id> --launch-card CARD.json --runner <runner> --adapter-id <adapter> --out scripts/first_contact_baselines/<corpus_id>.json`.
+   The file name is the corpus id. The artifact stores the card it sent as `outcome.card`: the card file's own fields, without `task_id`, `runner` and `topic`.
+3. Read the artifact. A baseline that records a failed step bakes that failure in, so refresh it only from a run you accept.
+4. Replay it once (`--replay`) and commit the file. `tests/test_first_contact_replay_nf03112.py` parses every tracked baseline through the replay parser, so a broken file fails a test without a clone.
+
+## The release gate: `release_cut.py` step `first_contact`
+
+`scripts/release_cut.py` runs the replays as a preflight step, directly after
+`wsl` and before `store_snapshot`, so a regression stops the cut before the bump
+changes anything. For every `scripts/first_contact_baselines/*.json`, sorted, it runs
+
+```
+python scripts/first_contact_canary.py --replay <baseline> --source .aiworkhub/runtime/first_contact/sources/<corpus_id> --out .scratch/release/<version>/first_contact_<corpus_id>.json
+```
+
+- The replays run one after another: each run's index already uses every core but the headroom.
+- The gate is token-free and never passes `--with-card`.
+- No baseline files: the step is skipped, with that reason.
+- A baseline that cannot be replayed, or names no usable `corpus_id`, fails the step.
+- A missing clone fails the step and names the corpus id, the clone URL the baseline recorded and the directory. Clone the repository there, or pass `--skip-first-contact`.
+- A replay that exits non-zero fails the step and names its regressions, or its failed steps, or what it printed last.
+- `--dry-run` only checks that the baselines parse and the clones exist.
+- `--skip-first-contact` skips the step, as `--skip-wsl` does, and the JSON summary reports `skip_first_contact`.

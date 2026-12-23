@@ -90,6 +90,7 @@ STEP_ORDER = [
     "branch",
     "tag_free",
     "wsl",
+    "first_contact",
     "store_snapshot",
     "private_names",
     "bump",
@@ -108,16 +109,19 @@ CUT = STEP_ORDER[len(PREFLIGHT) :]
 # The fixture repositories carry no private-name list (NF-2026-02512), so that preflight
 # step reports skipped, never ok, and is not among the completed steps.
 NO_LIST_STEP = "private_names"
+# Nor do they carry first-contact baselines (NF-2026-03112): that step is skipped as well.
+NO_BASELINE_STEP = "first_contact"
+SKIPPED_IN_A_FIXTURE = (NO_LIST_STEP, NO_BASELINE_STEP)
 
 
 def _passed(steps: Sequence[str]) -> dict[str, str]:
     """The status of each of ``steps`` in a cut that passed them all."""
 
-    return {name: "skipped" if name == NO_LIST_STEP else "ok" for name in steps}
+    return {name: "skipped" if name in SKIPPED_IN_A_FIXTURE else "ok" for name in steps}
 
 
 def _completed(steps: Sequence[str]) -> list[str]:
-    return [name for name in steps if name != NO_LIST_STEP]
+    return [name for name in steps if name not in SKIPPED_IN_A_FIXTURE]
 # Every command of a full cut, in order (see ``label``).
 FULL_CUT = [
     "git status",
@@ -227,6 +231,8 @@ def label(argv: Sequence[str]) -> str:
         return "npm package"
     if argv[1:3] == ["-m", "pytest"]:
         return "pytest"
+    if len(argv) > 2 and argv[1] == release_cut.FIRST_CONTACT_SCRIPT:
+        return "first_contact"
     if len(argv) > 2 and argv[1] == "scripts/release_receipt.py":
         return f"receipt {argv[2]}"
     raise AssertionError(f"the cut ran an unexpected command: {argv}")
@@ -2796,3 +2802,256 @@ def test_a_cut_that_fails_with_healthy_stores_adds_nothing_to_its_recovery(
 
     assert code == 1 and summary["failed_step"] == "receipt"
     assert "shared store" not in summary["recovery"]
+
+
+# -- the first_contact replays (NF-2026-03112) ---------------------------------
+
+BASELINES = "scripts/first_contact_baselines"
+SOURCES = ".aiworkhub/runtime/first_contact/sources"
+CLONE_URL = "https://example.invalid/org/py-x"
+SCRATCH = f".scratch/release/{VERSION}"
+
+
+def _baseline_text(corpus_id: str | None = "py-x", **overrides: Any) -> str:
+    artifact: dict[str, Any] = {
+        "schema_id": "aiworkhub.first_contact.v1",
+        "run_id": "20260101T000000Z-aaaaaaaa",
+        "aiworkhub_revision": "a" * 40,
+        "corpus_id": corpus_id,
+        "repository_url": CLONE_URL,
+        "repository_revision": "b" * 40,
+        "steps": [
+            {"name": "clean_room", "state": "pass", "reason": "", "elapsed_seconds": 1.0, "facts": {}}
+        ],
+    }
+    artifact.update(overrides)
+    return json.dumps(artifact)
+
+
+def _with_baselines(root: Path, *corpus_ids: str, clones: bool = True) -> Path:
+    """Tracked baselines under ``root``, and (by default) a clone directory for each."""
+
+    for corpus_id in corpus_ids:
+        _write(root / BASELINES / f"{corpus_id}.json", _baseline_text(corpus_id))
+        if clones:
+            (root / SOURCES / corpus_id).mkdir(parents=True)
+    return root
+
+
+def _replay_result(
+    root: Path, *, code: int, regressions: Sequence[str] = (), failed: Sequence[tuple[str, str]] = ()
+) -> Any:
+    """A canary answer that writes the artifact its --out names, as the real one does."""
+
+    def respond(call: Call) -> Completed:
+        out = root / call.argv[call.argv.index("--out") + 1]
+        steps = [
+            {"name": name, "state": "fail", "reason": reason, "elapsed_seconds": 0.1, "facts": {}}
+            for name, reason in failed
+        ]
+        replay = {"regressions": list(regressions), "improvements": []}
+        _write(out, json.dumps({"steps": steps, "replay": replay, "room": {"cleanup_error": ""}}))
+        return Completed(code, "artifact: <out>\n", "")
+
+    return respond
+
+
+def _expect_stopped_before_the_bump(root: Path, summary: dict[str, Any], runner: FakeRunner) -> None:
+    statuses = _statuses(summary)
+    after = PREFLIGHT[PREFLIGHT.index("first_contact") + 1 :] + CUT
+    assert {statuses[name] for name in after} == {"not_run"}
+    assert summary["recovery"] is None
+    assert release_metadata.canonical_version(root) == CURRENT
+    assert not {"git commit", "pytest", "npm package"} & set(runner.labels)
+
+
+def test_first_contact_sits_directly_after_wsl_and_before_the_store_snapshot() -> None:
+    assert tuple(STEP_ORDER) == release_cut.STEPS
+    assert STEP_ORDER.index("first_contact") == STEP_ORDER.index("wsl") + 1
+    assert STEP_ORDER.index("store_snapshot") == STEP_ORDER.index("first_contact") + 1
+    assert "first_contact" in release_cut.PREFLIGHT_STEPS
+
+
+def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_card(
+    tmp_path: Path,
+) -> None:
+    root = _with_baselines(_repo(tmp_path), "sub-b", "py-x")
+
+    code, summary, _, runner = _cut(root)
+
+    assert code == 0, summary["reason"]
+    assert _statuses(summary)["first_contact"] == "ok"
+    expected = [
+        (
+            "python",
+            release_cut.FIRST_CONTACT_SCRIPT,
+            "--replay",
+            f"{BASELINES}/{corpus_id}.json",
+            "--source",
+            f"{SOURCES}/{corpus_id}",
+            "--out",
+            f"{SCRATCH}/first_contact_{corpus_id}.json",
+        )
+        for corpus_id in ("py-x", "sub-b")
+    ]
+    assert runner.argv_of("first_contact") == expected
+    # No --push: the cut ends before its last command.
+    assert runner.labels == READ_ONLY + ["first_contact"] * 2 + FULL_CUT[len(READ_ONLY) : -1]
+    for call in runner.calls:
+        assert "--with-card" not in call.argv
+        if label(call.argv) == "first_contact":
+            assert call.cwd == root and call.timeout == release_cut.FIRST_CONTACT_TIMEOUT_SECONDS
+
+
+def test_a_regressing_replay_fails_the_step_naming_it_before_the_bump_changes_anything(
+    tmp_path: Path,
+) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x")
+    regression = "index_cold: files_seen 10 -> 9"
+    runner = FakeRunner(root, {"first_contact": _replay_result(root, code=1, regressions=[regression])})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert "py-x" in summary["reason"] and regression in summary["reason"]
+    _expect_stopped_before_the_bump(root, summary, runner)
+
+
+def test_a_replay_that_fails_a_step_names_the_step_and_its_reason(tmp_path: Path) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x")
+    runner = FakeRunner(
+        root, {"first_contact": _replay_result(root, code=1, failed=[("index_cold", "ValueError: boom")])}
+    )
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert "failed step(s): index_cold (ValueError: boom)" in summary["reason"]
+    _expect_stopped_before_the_bump(root, summary, runner)
+
+
+def test_a_replay_that_exits_non_zero_without_an_artifact_names_what_it_printed(tmp_path: Path) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x")
+    refused = Completed(2, "", "refused: source_not_a_git_clone\n")
+    runner = FakeRunner(root, {"first_contact": refused})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert "py-x" in summary["reason"] and "exited 2" in summary["reason"]
+    assert "refused: source_not_a_git_clone" in summary["reason"]
+    _expect_stopped_before_the_bump(root, summary, runner)
+
+
+def test_a_replay_artifact_that_names_a_regression_fails_even_when_the_exit_code_was_zero(
+    tmp_path: Path,
+) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x")
+    regression = "index_cold: error_count 0 -> 3"
+    runner = FakeRunner(root, {"first_contact": _replay_result(root, code=0, regressions=[regression])})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert regression in summary["reason"]
+    _expect_stopped_before_the_bump(root, summary, runner)
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+def test_a_missing_clone_fails_the_step_naming_the_corpus_the_url_and_the_directory(
+    tmp_path: Path, flags: tuple[str, ...]
+) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x", clones=False)
+
+    code, summary, _, runner = _cut(root, *flags)
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    reason = summary["reason"]
+    assert "py-x" in reason and CLONE_URL in reason and f"{SOURCES}/py-x" in reason
+    assert runner.labels == READ_ONLY  # no replay ran, and nothing after the check did either
+    _expect_stopped_before_the_bump(root, summary, runner)
+
+
+def test_a_missing_clone_of_the_second_baseline_stops_the_step_before_the_first_replay(
+    tmp_path: Path,
+) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x")
+    _write(root / BASELINES / "sub-b.json", _baseline_text("sub-b"))
+
+    code, summary, _, runner = _cut(root)
+
+    assert code == 1 and "sub-b" in summary["reason"]
+    assert "first_contact" not in runner.labels
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{not json",
+        json.dumps({"schema_id": "aiworkhub.other.v1"}),
+        _baseline_text(repository_revision=None),
+        _baseline_text(None),
+        _baseline_text("../escape"),
+    ],
+    ids=["not_json", "other_schema", "no_revision", "no_corpus_id", "unsafe_corpus_id"],
+)
+def test_a_baseline_that_cannot_be_replayed_fails_the_step_and_never_disables_it(
+    tmp_path: Path, text: str
+) -> None:
+    root = _repo(tmp_path)
+    _write(root / BASELINES / "broken.json", text)
+
+    code, summary, _, runner = _cut(root, "--dry-run")
+
+    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert "scripts/first_contact_baselines/broken.json" in summary["reason"]
+    assert runner.labels == READ_ONLY
+
+
+@pytest.mark.parametrize("empty_directory", [False, True])
+def test_without_baseline_files_the_step_is_skipped_with_that_reason(
+    tmp_path: Path, empty_directory: bool
+) -> None:
+    root = _repo(tmp_path)
+    if empty_directory:
+        (root / BASELINES).mkdir(parents=True)
+
+    code, summary, _, runner = _cut(root)
+
+    assert code == 0, summary["reason"]
+    step = summary["steps"][STEP_ORDER.index("first_contact")]
+    assert step["status"] == "skipped" and "no baselines" in step["detail"]
+    assert "first_contact" not in runner.labels
+
+
+def test_a_dry_run_only_checks_that_the_baselines_parse_and_the_clones_exist(tmp_path: Path) -> None:
+    root = _with_baselines(_repo(tmp_path), "py-x", "sub-b")
+
+    code, summary, lines, runner = _cut(root, "--dry-run")
+
+    assert code == 0, summary["reason"]
+    step = summary["steps"][STEP_ORDER.index("first_contact")]
+    assert step["status"] == "ok" and "nothing replayed" in step["detail"]
+    assert "py-x, sub-b" in step["detail"]
+    assert runner.labels == READ_ONLY
+    assert not (root / ".scratch").exists()
+    assert any(line.startswith("plan    first_contact") for line in lines)
+
+
+def test_skip_first_contact_skips_the_step_and_the_summary_says_so(tmp_path: Path) -> None:
+    root = _with_baselines(_repo(tmp_path / "skipped"), "py-x", clones=False)
+
+    code, summary, _, runner = _cut(root, "--skip-first-contact")
+
+    assert code == 0, summary["reason"]
+    step = summary["steps"][STEP_ORDER.index("first_contact")]
+    assert step["status"] == "skipped" and step["detail"] == "--skip-first-contact"
+    assert summary["skip_first_contact"] is True
+    assert "first_contact" not in runner.labels
+
+    _, planned, lines, _ = _cut(_repo(tmp_path / "plan"), "--dry-run", "--skip-first-contact")
+    assert planned["skip_first_contact"] is True
+    assert any("skipped: --skip-first-contact" in line for line in lines if "first_contact" in line)
+
+    _, ordinary, _, _ = _cut(_repo(tmp_path / "ordinary"))
+    assert ordinary["skip_first_contact"] is False
