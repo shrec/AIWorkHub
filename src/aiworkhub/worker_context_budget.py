@@ -6,6 +6,12 @@ MAX_INITIAL_PROJECT_CONTEXT_BYTES with dropped evidence replaced by named
 retrieval pointers; a rework delta re-ships only a digest/pointer to the
 context already delivered. Card-required sections (development_rules) are
 always carried verbatim and never silently dropped.
+
+NF-2026-03098: on BOTH paths the verbatim development_rules are counted
+OUTSIDE the cap (reported as project_context_required_bytes); the cap bounds
+everything else. Counting ~6.3 KB of rules inside the 8 KiB initial cap left
+no room, so ai_memory/kb/skills/project_tools/source_graph always degraded to
+pointers that workers never followed.
 """
 
 from __future__ import annotations
@@ -59,6 +65,7 @@ class RenderedProjectContext:
             "project_context_required_bytes": self.required_bytes,
             "project_context_budgeted_bytes": self.budgeted_bytes,
             "project_context_over_budget": self.over_budget,
+            "project_context_sections": rendered_context_sections(self.text),
         }
 
 
@@ -105,6 +112,10 @@ def context_retrieval_hint(name: str, card: Mapping[str, Any] | None) -> dict[st
         return {"source": ".aiworkhub/config/development_rules.json"}
     if name == "project_tools":
         return {"source": "tools/"}
+    if name == "skills":
+        # NF-2026-03098: no worker MCP tool returns skills, and kb_search reads
+        # the KB, not the skill registry -- so name none rather than a wrong one.
+        return {"source": "none", "reason": "no_worker_skill_tool"}
     return {"tool": "aiworkhub_worker_kb_search", "query": bounded(topic or name)}
 
 
@@ -132,6 +143,47 @@ def _parse_context_evidence(bundle: str) -> tuple[dict[str, Any], dict[str, Any]
     if not isinstance(payload, dict) or not isinstance(payload.get("evidence"), dict):
         return None
     return payload, payload["evidence"]
+
+
+def rendered_context_sections(text: str) -> dict[str, list[str]]:
+    """Name the evidence sections a rendered project_context really carries.
+
+    ``present`` sections reach the prompt verbatim (development_rules too,
+    wherever the prompt lifts it to); ``omitted`` ones are only a named
+    retrieval pointer. A pointer-shaped context names its required sections as
+    present and its pointer ``sections`` as omitted; text that is not a
+    parseable bundle is named ``unparsed_bundle`` instead of being guessed at.
+    """
+
+    present: list[str] = []
+    omitted: list[str] = []
+    parsed = _parse_context_evidence(text)
+    if parsed is not None:
+        for name, value in parsed[1].items():
+            dropped = isinstance(value, Mapping) and value.get("omitted") == "context_budget"
+            (omitted if dropped else present).append(str(name))
+    elif text.startswith(PROJECT_CONTEXT_POINTER_MARKER):
+        head = text[len(PROJECT_CONTEXT_POINTER_MARKER) :].partition(
+            PROJECT_CONTEXT_EXCERPT_MARKER
+        )[0]
+        try:
+            pointer = json.loads(head)
+        except ValueError:
+            pointer = None
+        pointer = pointer if isinstance(pointer, dict) else {}
+        present = [name for name in REQUIRED_CONTEXT_SECTIONS if name in pointer]
+        sections = pointer.get("sections")
+        omitted = (
+            [str(name) for name in sections]
+            if isinstance(sections, list)
+            else ["unparsed_bundle_remainder"]
+        )
+    elif text:
+        present = ["unparsed_bundle"]
+    return {
+        "present": _context_section_order(present),
+        "omitted": _context_section_order(omitted),
+    }
 
 
 def _skip_space(text: str, index: int) -> int:
@@ -257,9 +309,12 @@ def _budget_unstructured(
     def marker(omitted: int) -> str:
         return f"\n[truncated: {omitted} bytes, retrieve via {tools}]"
 
-    # The widest marker (omitted == whole bundle) is reserved exactly.
+    # The widest marker (omitted == whole bundle) is reserved exactly. The
+    # verbatim required sections inside ``head`` sit outside the cap.
+    required_bytes = _required_bytes(required)
     room = (
         budget
+        + required_bytes
         - _utf8_len(head)
         - _utf8_len(PROJECT_CONTEXT_EXCERPT_MARKER)
         - _utf8_len(marker(len(data)))
@@ -267,14 +322,14 @@ def _budget_unstructured(
     excerpt = _utf8_prefix(rest, room)
     omitted = _utf8_len(rest) - _utf8_len(excerpt)
     text = head + PROJECT_CONTEXT_EXCERPT_MARKER + excerpt + marker(omitted)
-    size = _utf8_len(text)
+    budgeted = max(0, _utf8_len(text) - required_bytes)
     return RenderedProjectContext(
         text=text,
         mode="initial_budget",
         max_bytes=budget,
-        required_bytes=_required_bytes(required),
-        budgeted_bytes=size,
-        over_budget=size > budget,
+        required_bytes=required_bytes,
+        budgeted_bytes=budgeted,
+        over_budget=budgeted > budget,
     )
 
 
@@ -283,19 +338,35 @@ def budget_initial_project_context(
 ) -> RenderedProjectContext:
     """Bound the initial project_context to MAX_INITIAL_PROJECT_CONTEXT_BYTES.
 
-    A bundle already within budget is returned byte-identical. Otherwise
+    The cap covers everything EXCEPT the verbatim required sections
+    (development_rules), which are reported as required_bytes -- the same
+    accounting as rework_project_context_pointer. A bundle whose non-required
+    bytes are within budget is returned byte-identical. Otherwise
     lower-priority evidence sections are replaced, in priority order, by
     pointers naming the bytes and sha256 prefix that were dropped and the live
     tool/query that re-derives them -- never silently removed. Required
-    sections are always kept verbatim; if they alone exceed the budget the
-    result is flagged over_budget rather than dropped.
+    sections are always kept verbatim and never make the result over budget.
     """
 
     budget = MAX_INITIAL_PROJECT_CONTEXT_BYTES
     original_bytes = _utf8_len(bundle)
-    if original_bytes <= budget:
-        return RenderedProjectContext(bundle, "passthrough", budget, 0, original_bytes, False)
     parsed = _parse_context_evidence(bundle)
+    if parsed is not None:
+        required = {
+            name: parsed[1][name] for name in REQUIRED_CONTEXT_SECTIONS if name in parsed[1]
+        }
+    else:
+        required, _spans = _extract_required_sections(bundle)
+    required_bytes = _required_bytes(required)
+    if original_bytes - required_bytes <= budget:
+        return RenderedProjectContext(
+            bundle,
+            "passthrough",
+            budget,
+            required_bytes,
+            max(0, original_bytes - required_bytes),
+            False,
+        )
     if parsed is None:
         return _budget_unstructured(bundle, card, budget)
     payload, evidence = parsed
@@ -319,22 +390,20 @@ def budget_initial_project_context(
     def render() -> str:
         return PROJECT_CONTEXT_BUNDLE_MARKER + _compact_json({**base, "evidence": chosen})
 
-    # Upgrade pointer -> full section in priority order while the bundle fits.
-    # O(sections^2) serialisations over <= ~10 bounded sections.
+    # Upgrade pointer -> full section in priority order while the bytes
+    # outside the required sections fit. O(sections^2) serialisations over
+    # <= ~10 bounded sections.
     for name in _context_section_order(evidence):
         previous = chosen[name]
         chosen[name] = evidence[name]
         if name in REQUIRED_CONTEXT_SECTIONS:
             continue
-        if _utf8_len(render()) > budget:
+        if _utf8_len(render()) - required_bytes > budget:
             chosen[name] = previous
     text = render()
-    size = _utf8_len(text)
-    required_bytes = _required_bytes(
-        {name: evidence[name] for name in REQUIRED_CONTEXT_SECTIONS if name in evidence}
-    )
+    budgeted = max(0, _utf8_len(text) - required_bytes)
     return RenderedProjectContext(
-        text, "initial_budget", budget, required_bytes, size, size > budget
+        text, "initial_budget", budget, required_bytes, budgeted, budgeted > budget
     )
 
 

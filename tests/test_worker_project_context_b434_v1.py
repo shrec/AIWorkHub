@@ -667,7 +667,10 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
     context = _fenced_context(prompt)
     rendered = process_launcher._wcb.render_worker_project_context(bundle, card=card, rework=False)
     rendered_bytes = len(rendered.text.encode("utf-8"))
-    assert rendered_bytes <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 8192
+    # NF-2026-03098: development_rules is counted outside the 8 KiB cap.
+    assert budget["project_context_budgeted_bytes"] <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 8192
+    assert budget["project_context_budgeted_bytes"] == rendered_bytes - budget["project_context_required_bytes"]
+    assert budget["project_context_required_bytes"] > 0
     assert len(context.encode("utf-8")) < rendered_bytes
     assert budget["sections"]["project_context_bytes"] == rendered_bytes
     assert budget["project_context_source_bytes"] == len(bundle.encode("utf-8"))
@@ -806,7 +809,10 @@ def test_unparseable_over_budget_bundle_keeps_development_rules() -> None:
             assert result.required_bytes > 0
             assert result.budgeted_bytes <= worker_context_budget.MAX_REWORK_PROJECT_CONTEXT_BYTES
         else:
-            assert len(result.text.encode("utf-8")) <= worker_context_budget.MAX_INITIAL_PROJECT_CONTEXT_BYTES
+            # The verbatim rules sit outside the cap (NF-2026-03098).
+            assert result.required_bytes > 0
+            assert result.budgeted_bytes == len(result.text.encode("utf-8")) - result.required_bytes
+            assert result.budgeted_bytes <= worker_context_budget.MAX_INITIAL_PROJECT_CONTEXT_BYTES
             tail = result.text.rsplit("\n", 1)[1]
             assert tail.startswith("[truncated: ") and "bytes, retrieve via " in tail
             assert "aiworkhub_worker_kb_search" in tail and "BROKEN_KB_" in result.text
@@ -862,7 +868,9 @@ def test_rework_passes_through_a_bundle_that_is_mostly_rules() -> None:
     assert result.budgeted_bytes <= worker_context_budget.MAX_REWORK_PROJECT_CONTEXT_BYTES
 
 
-def test_required_sections_over_budget_are_flagged_not_dropped() -> None:
+def test_required_sections_travel_outside_the_initial_cap() -> None:
+    # NF-2026-03098: the verbatim rules are counted outside the 8 KiB cap, so
+    # huge rules neither flag the context over budget nor crowd out the kb.
     bundle = "PROJECT_CONTEXT_BUNDLE:\n" + json.dumps({"evidence": {
         "development_rules": {"rules": ["HUGE_RULE_" + "r" * 10000]},
         "kb": {"body": "KB_BODY_" + "k" * 3000},
@@ -872,9 +880,28 @@ def test_required_sections_over_budget_are_flagged_not_dropped() -> None:
         task_id="T", runner="claude", topic="t", card={"objective": "o"},
         project_context_bundle=bundle, _budget_report=budget,
     )
+    assert "HUGE_RULE_" in prompt and "KB_BODY_" in prompt
+    assert budget["project_context_mode"] == "passthrough"
+    assert budget["project_context_over_budget"] is False
+    assert budget["project_context_required_bytes"] > budget["project_context_max_bytes"]
+    assert budget["project_context_budgeted_bytes"] <= budget["project_context_max_bytes"]
+    # A non-required section that alone exceeds the cap still degrades.
+    bundle = "PROJECT_CONTEXT_BUNDLE:\n" + json.dumps({"evidence": {
+        "development_rules": {"rules": ["HUGE_RULE_" + "r" * 10000]},
+        "kb": {"body": "KB_BODY_" + "k" * 9000},
+    }})
+    budget = {}
+    prompt = process_launcher.build_worker_prompt(
+        task_id="T", runner="claude", topic="t", card={"objective": "o"},
+        project_context_bundle=bundle, _budget_report=budget,
+    )
     assert "HUGE_RULE_" in prompt and "KB_BODY_" not in prompt
-    assert budget["project_context_over_budget"] is True
-    assert budget["project_context_budgeted_bytes"] > budget["project_context_max_bytes"]
+    assert budget["project_context_mode"] == "initial_budget"
+    assert budget["project_context_over_budget"] is False
+    assert budget["project_context_budgeted_bytes"] <= budget["project_context_max_bytes"]
+    assert budget["project_context_sections"] == {
+        "present": ["development_rules"], "omitted": ["kb"],
+    }
 
 
 def test_workspace_creation_does_not_copy_live_context_databases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

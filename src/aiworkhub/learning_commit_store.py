@@ -1740,6 +1740,79 @@ def read_correction_record(
     return rows
 
 
+# NF-2026-03098: bound on the lesson rows one prompt build reads (the ledger
+# held ~1200 lessons when measured; this leaves an order of magnitude spare).
+MAX_LESSON_LEDGER_ROWS = 20000
+
+
+def read_lesson_ledger(repo: str | Path) -> list[dict[str, Any]] | None:
+    """Every recorded lesson with its card's write set, for worker prompts.
+
+    ONE read-only query joins ``learning_commits`` to ``tasks`` and lets SQLite
+    extract only ``$.lesson_candidate`` and ``$.allowed_writes`` (measured
+    0.6 s over 160 MB of cards), so no card is parsed in Python;
+    ``read_correction_record`` would parse every card and keep only the oldest
+    rows. Rows come newest first, ties by commit id, at most
+    ``MAX_LESSON_LEDGER_ROWS``.
+
+    Returns ``None`` when the ledger table does not exist (nothing recorded).
+    An unreadable store raises :class:`LearningCommitStoreError` naming the
+    cause -- never an empty list that would read as "no lessons".
+    """
+    try:
+        conn = _readonly(Path(repo))
+    except Exception as exc:  # noqa: BLE001 -- named, never swallowed
+        raise LearningCommitStoreError(
+            f"lesson_ledger_unreadable:{type(exc).__name__}"
+        ) from exc
+    try:
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='learning_commits'"
+            ).fetchone()
+            is None
+        ):
+            return None
+        fetched = conn.execute(
+            "SELECT lc.commit_id, lc.task_id, "
+            "CASE WHEN json_valid(lc.payload_json) "
+            "THEN json_extract(lc.payload_json, '$.lesson_candidate') END, "
+            "CASE WHEN json_valid(t.card_json) "
+            "THEN json_extract(t.card_json, '$.allowed_writes') END "
+            "FROM learning_commits AS lc JOIN tasks AS t ON t.task_id = lc.task_id "
+            "ORDER BY lc.created_at DESC, lc.commit_id LIMIT ?",
+            (MAX_LESSON_LEDGER_ROWS,),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise LearningCommitStoreError(
+            f"lesson_ledger_unreadable:{type(exc).__name__}"
+        ) from exc
+    finally:
+        conn.close()
+    rows: list[dict[str, Any]] = []
+    for commit_id, task_id, lesson, writes_json in fetched:
+        if not isinstance(lesson, str) or not lesson.strip():
+            continue
+        try:
+            writes = json.loads(writes_json) if isinstance(writes_json, str) else []
+        except ValueError:
+            writes = []
+        rows.append(
+            {
+                "commit_id": str(commit_id or ""),
+                "task_id": str(task_id or ""),
+                "lesson": lesson[:_MAX_CORRECTION_TEXT],
+                "allowed_writes": (
+                    [item for item in writes if isinstance(item, str)]
+                    if isinstance(writes, list)
+                    else []
+                ),
+            }
+        )
+    return rows
+
+
 def read_card_outcomes(repo: str | Path) -> dict[str, dict[str, Any]]:
     """Return the adjudicated outcome of every card the learning ledger judged.
 

@@ -549,7 +549,13 @@ def build_worker_prompt(
         size_budget_block = worker_prompt_size_budget.render_module_size_budget_block(
             repo_root, card
         )
-    prompt = (
+    # NF-2026-03098: lessons recorded from earlier work on the card's files,
+    # rendered the same way (repo-bound only, never raising, "" when there is
+    # nothing). It follows the evidence fence, which stays the first fence.
+    from . import worker_lessons  # deferred like quality_evidence
+
+    lessons = worker_lessons.render_lessons_block(repo_root, card, task_id=task_id)
+    head = (
         stable_prefix
         + "\n\nTASK_CONTRACT_JSON:\n"
         + contract_json
@@ -558,22 +564,28 @@ def build_worker_prompt(
         + size_budget_block
         + runtime_adapters.render_adapter_tool_names(adapter_id, context_block)
         + runtime_adapters.render_adapter_tool_names(adapter_id, retry_block)
-        # Never tool-name rewritten: it carries predecessor source verbatim.
-        + conflict_block
-        + suffix
     )
-    prompt_bytes = len(prompt.encode("utf-8"))
+    # Never tool-name rewritten: it carries predecessor source verbatim.
+    tail = conflict_block + suffix
     prompt_cap = MAX_REWORK_WORKER_PROMPT_BYTES if rework else MAX_WORKER_PROMPT_BYTES
+    prompt = head + lessons.text + tail
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if lessons.text and prompt_bytes > prompt_cap:
+        # Advice is dropped; it is never the reason a launch is refused.
+        lessons = lessons.dropped("prompt_cap")
+        prompt = head + tail
+        prompt_bytes = len(prompt.encode("utf-8"))
     if prompt_bytes > prompt_cap:
         raise ValueError("worker_prompt_too_large")
     if _budget_report is not None:
         context_bytes = len(rendered.text.encode("utf-8"))
         retry_bytes = len(retry_json.encode("utf-8"))
         conflict_bytes = len(conflict_block.encode("utf-8"))
+        lessons_bytes = len(lessons.text.encode("utf-8"))
         static_bytes = max(
             0,
             prompt_bytes - contract_bytes - context_bytes - owner_bytes - retry_bytes
-            - conflict_bytes,
+            - conflict_bytes - lessons_bytes,
         )
         _budget_report.update({
             "schema_id": "aiworkhub.worker_prompt_budget.v1",
@@ -590,9 +602,12 @@ def build_worker_prompt(
                 "runtime_instructions_bytes": static_bytes,
                 # NF-2026-02723: present only when the block is rendered.
                 **({"rework_conflict_bytes": conflict_bytes} if conflict_block else {}),
+                # NF-2026-03098: likewise only when lessons were delivered.
+                **({"lessons_bytes": lessons_bytes} if lessons.text else {}),
             },
             "project_context_source_bytes": len(project_context_bundle.encode("utf-8")),
             **rendered.report(),
+            "lessons": lessons.receipt(),
             "stable_prefix_bytes": len(stable_prefix.encode("utf-8")),
             "stable_prefix_precedes_task_contract": True,
             "provider_cache_savings_observed": False,
