@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from aiworkhub import (
+    card_read_roots,
     toolchain_registry,
     validation_runner,
     windows_build_env,
@@ -66,9 +67,8 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(os, "access", lambda *_a, **_k: True)
     ambient = _tool(root / "ambient-bin", "gcc")  # a per-user package copy
     monkeypatch.setenv("PATH", str(ambient.parent))
-    monkeypatch.setattr(
-        worker_ai_tools_mcp, "_coordinator_lane_applies_toolchain_env", lambda: True
-    )
+    # The basetemp can sit inside the hub's own .aiworkhub tree (NF-2026-03105).
+    monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset())
     monkeypatch.setattr(
         validation_runner, "validation_child_env", lambda: {"PATH": str(ambient.parent)}
     )

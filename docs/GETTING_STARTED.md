@@ -161,6 +161,20 @@ Two tokens are expanded by the coordinator in `roots`, `path_prepend` and
 temp directory. A path is validated after expansion: absolute, outside the
 repository, never writable by the container.
 
+Every registered entry reaches every sandboxed validation row, on Windows
+(AppContainer) and on Linux (Landlock, bubblewrap), not only rows whose first
+word is a registered executable. When a row's first word is registered, its
+own entry comes first (its `path_prepend`, then its roots), then the other
+entries' directories, then the ambient `PATH`, so a tool it spawns by bare
+name comes from its registered root. When it is not (python, pytest, npm, a
+system tool), the ambient `PATH` comes first and the registered directories
+follow, so a registered `python` or `git` never shadows the row's own. Another
+entry's variables are set only when the row does not set them already, and a
+variable two entries disagree on is set by neither. An entry other than the
+row's own never fails a row: a directory that is missing, writable by the
+container, a volume root, the home directory or a secret directory is left
+out and named under `toolchain_skipped` in the row's evidence.
+
 Qt:
 
 ```json

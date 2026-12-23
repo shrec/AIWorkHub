@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from aiworkhub import toolchain_registry, worker_ai_tools_mcp, worker_workspace
+from aiworkhub import card_read_roots, toolchain_registry, worker_ai_tools_mcp, worker_workspace
 
 TOOL = "nf02767-cc"
 
@@ -87,11 +87,6 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(toolchain_registry, "canonical_repo_root", lambda: ambient_root)
     monkeypatch.setenv("PATH", str(ambient))
     monkeypatch.chdir(worktree)
-    # The lane under test is the one finalization runs through launch_env (the
-    # AppContainer lane); the gate itself is pinned by its own tests below.
-    monkeypatch.setattr(
-        worker_ai_tools_mcp, "_coordinator_lane_applies_toolchain_env", lambda: True
-    )
     workspace = worker_workspace.WorkerWorkspace(
         request_id="req-nf02767",
         repo=canonical,
@@ -252,16 +247,23 @@ def test_without_a_registry_the_worker_env_is_unchanged(
     assert _path_parts(captured[0]) == [str(lane.ambient)]
 
 
-def test_an_unregistered_head_keeps_the_ambient_path(
+def test_an_unregistered_head_keeps_the_ambient_path_first(
     lane: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_registry(lane)
     other = lane.tools / "elsewhere" / "cc"
     other.parent.mkdir()
     other.write_text("", encoding="utf-8")
+    # The basetemp can sit inside the hub's own .aiworkhub tree.
+    monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset())
+    # As in a real worker: home and temp are its own, not directories above the tools.
+    for name in ("HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(name, str(lane.run_dir))
     _reply, captured = _run(lane, monkeypatch, [str(other)])
 
-    assert _path_parts(captured[0]) == [str(lane.ambient)]
+    # NF-2026-03105: the ambient PATH leads, the registered directories only follow it.
+    prepend = [os.path.normpath(str(lane.bin_dir)), os.path.normpath(str(lane.extra_dir))]
+    assert _path_parts(captured[0]) == [str(lane.ambient), *prepend]
 
 
 def test_malformed_registry_is_a_named_refusal_never_no_toolchain(
@@ -275,25 +277,16 @@ def test_malformed_registry_is_a_named_refusal_never_no_toolchain(
     assert "toolchain_registry_invalid:not_json" in reply["reason"]
 
 
-def test_a_lane_finalization_runs_without_launch_env_keeps_the_ambient_path(
+def test_the_worker_lane_applies_the_registered_env_on_every_os(
     lane: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The Linux coordinator lane binds no toolchain env yet, so the worker must
-    # not prepend there either: a worker-only green row would fail at finalization.
-    monkeypatch.setattr(
-        worker_ai_tools_mcp, "_coordinator_lane_applies_toolchain_env", lambda: False
-    )
+    # NF-2026-03105: the Linux coordinator lane applies the registered env too, so
+    # the worker lane has no platform gate any more: both build it through
+    # ``toolchain_registry.launch_row_toolchains``.
+    assert not hasattr(worker_ai_tools_mcp, "_coordinator_lane_applies_toolchain_env")
     _write_registry(lane)
     _reply, captured = _run(lane, monkeypatch, [str(lane.head)])
 
-    assert _path_parts(captured[0]) == [str(lane.ambient)]
-
-
-@pytest.mark.parametrize("windows", [True, False])
-def test_the_gate_is_the_coordinator_appcontainer_platform(
-    monkeypatch: pytest.MonkeyPatch, windows: bool
-) -> None:
-    from aiworkhub import platform_io
-
-    monkeypatch.setattr(platform_io, "is_windows", lambda: windows)
-    assert worker_ai_tools_mcp._coordinator_lane_applies_toolchain_env() is windows
+    parts = _path_parts(captured[0])
+    assert parts[-1] == str(lane.ambient)
+    assert len(parts) > 1

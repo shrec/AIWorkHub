@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import aiworkhub.card_read_roots as card_read_roots
 import aiworkhub.platform_io as platform_io
 import aiworkhub.repository_state as repository_state
 import aiworkhub.toolchain_registry as registry
@@ -405,7 +406,7 @@ def _run(monkeypatch, workspace, argv, sink):
     return sink[-1]
 
 
-def test_appcontainer_launch_grants_and_env_only_for_the_registered_head(env, monkeypatch, tmp_path) -> None:
+def test_appcontainer_launch_grants_and_env_for_the_registered_head(env, monkeypatch, tmp_path) -> None:
     env.write(_document(env.tools))
     gcc = env.make("esp/bin/g++.exe")
     workspace = SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path)
@@ -417,18 +418,34 @@ def test_appcontainer_launch_grants_and_env_only_for_the_registered_head(env, mo
     assert request.environment["PATH"].startswith(str(env.tools / "esp" / "bin"))
 
 
-def test_no_registry_leaves_a_pytest_launch_untouched(env, monkeypatch, tmp_path) -> None:
+def test_an_empty_registry_leaves_a_pytest_launch_untouched(env, monkeypatch, tmp_path) -> None:
     workspace = SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path)
     sink: list = []
     plain = _run(monkeypatch, workspace, ["pytest", "-q"], sink)
-    env.write(_document(env.tools))
-    with_registry = _run(monkeypatch, workspace, ["pytest", "-q"], sink)
-    assert plain.filesystem_grants == with_registry.filesystem_grants
+    env.write({"schema_id": registry.REGISTRY_SCHEMA_ID, "toolchains": {}})
+    empty = _run(monkeypatch, workspace, ["pytest", "-q"], sink)
+    assert plain.filesystem_grants == empty.filesystem_grants
     # Writing the registry touches a directory above the request root, so the
     # ancestors' lstat facts differ between the two launches by construction.
     ancestors = windows_appcontainer.APPCONTAINER_ANCESTORS_ENV
-    assert plain.environment.keys() == with_registry.environment.keys()
+    assert plain.environment.keys() == empty.environment.keys()
     assert {k: v for k, v in plain.environment.items() if k != ancestors} == {
-        k: v for k, v in with_registry.environment.items() if k != ancestors
+        k: v for k, v in empty.environment.items() if k != ancestors
     }
-    assert "IDF_PATH" not in with_registry.environment
+
+
+def test_a_registered_entry_reaches_an_unregistered_pytest_launch(env, monkeypatch, tmp_path) -> None:
+    # NF-2026-03105: every registered entry reaches every row; for an unregistered
+    # head its directories follow the ambient PATH.  The test basetemp can sit in
+    # the hub's own checkout, so card_read_roots' checkout checks are neutralised.
+    monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset())
+    monkeypatch.setattr(card_read_roots, "_nearest_git_ancestor", lambda key: None)
+    env.write(_document(env.tools))
+    workspace = SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path)
+    request = _run(monkeypatch, workspace, ["pytest", "-q"], [])
+    assert request.environment["IDF_PATH"] == str(env.tools / "esp" / "idf")
+    parts = request.environment["PATH"].split(os.pathsep)
+    assert parts[0] == "x"
+    assert str(env.tools / "esp" / "bin") in parts[1:]
+    grant = windows_appcontainer.ContainerGrant(str(env.tools / "esp"), "read_execute", persistent=True)
+    assert grant in request.filesystem_grants

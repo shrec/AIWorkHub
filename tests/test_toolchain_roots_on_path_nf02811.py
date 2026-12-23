@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 
 from aiworkhub import (
+    card_read_roots,
     toolchain_registry,
     validation_runner,
     worker_ai_tools_mcp,
@@ -77,6 +78,11 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.chdir(empty_cwd)  # Windows ``which`` looks in the cwd first
     monkeypatch.setattr(os, "access", lambda *_a, **_k: True)
     monkeypatch.setattr(toolchain_registry, "canonical_repo_root", lambda: canonical)
+    # NF-2026-03105: the test basetemp can sit inside the hub's own checkout
+    # (``.aiworkhub``, a foreign ``.git``); real gap-filler refusals are pinned in
+    # test_toolchain_every_row_nf03105.
+    monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset())
+    monkeypatch.setattr(card_read_roots, "_nearest_git_ancestor", lambda key: None)
 
     def write(toolchains: dict[str, Any]) -> None:
         path = canonical / toolchain_registry.REGISTRY_RELATIVE_PATH
@@ -227,19 +233,16 @@ def test_worker_lane_builds_the_row_env_through_the_shared_helper(
     # The worker process has no canonical-root binding: only the launch-bound repo decides.
     monkeypatch.setattr(toolchain_registry, "canonical_repo_root", lambda: None)
     monkeypatch.setattr(
-        worker_ai_tools_mcp, "_coordinator_lane_applies_toolchain_env", lambda: True
-    )
-    monkeypatch.setattr(
         validation_runner, "validation_child_env", lambda: {"PATH": str(lane.ambient)}
     )
     calls: list[tuple[str, Any]] = []
-    original = toolchain_registry.toolchain_row_env
+    original = toolchain_registry.row_toolchains
 
-    def spy(toolchain: Any, env: Any, *, registry_root: Path | None = None) -> dict[str, str]:
+    def spy(toolchain: Any, env: Any, *, registry_root: Any = None) -> Any:
         calls.append((toolchain.id, registry_root))
         return original(toolchain, env, registry_root=registry_root)
 
-    monkeypatch.setattr(toolchain_registry, "toolchain_row_env", spy)
+    monkeypatch.setattr(toolchain_registry, "row_toolchains", spy)
     run_dir = lane.tmp / "run"
     run_dir.mkdir()
 
@@ -253,6 +256,6 @@ def test_worker_lane_builds_the_row_env_through_the_shared_helper(
 
 
 def test_coordinator_lane_builds_the_row_env_through_the_same_helper() -> None:
-    assert worker_workspace.toolchain_row_env is toolchain_registry.toolchain_row_env
+    assert worker_workspace.launch_row_toolchains is toolchain_registry.launch_row_toolchains
     lane_code = inspect.unwrap(worker_workspace._run_appcontainer_validation).__code__
-    assert {"toolchain_for_launch", "toolchain_row_env"} <= set(lane_code.co_names)
+    assert "launch_row_toolchains" in set(lane_code.co_names)

@@ -11188,41 +11188,23 @@ def _validation_child_env(
     # launch env -- the coordinator lane's own helpers in its own order, read from
     # the launch-bound canonical repo, so a package-manager compiler earlier on
     # PATH cannot win here while the same row passes at finalization.
-    # NF-2026-02811: ``toolchain_row_env`` also puts every registered root ahead
-    # of the ambient PATH, exactly as the coordinator lane does.
+    # NF-2026-03105: ``launch_row_toolchains`` is the ONE call every coordinator
+    # lane makes, on every OS: the head's own entry first, every other registered
+    # entry ahead of the ambient PATH for a registered head, after it otherwise.
     # NF-2026-02847: ``workspace_registry`` reads the bytes sealed at launch; the
     # sandbox cannot open the canonical file and must not mistake that for empty.
-    from .toolchain_registry import (
-        toolchain_for_launch,
-        toolchain_row_env,
-        workspace_registry,
-    )
+    from .toolchain_registry import launch_row_toolchains, workspace_registry
     from .validation_row_env import apply_resolved_overlay
 
     overlay = resolution.get("row_env_overlay")
     env = apply_resolved_overlay(env, overlay if isinstance(overlay, Mapping) else None)
     argv = resolution.get("argv") or ()
-    registry_root = workspace_registry(workspace)
-    toolchain = (
-        toolchain_for_launch(str(argv[0]), registry_root=registry_root)
-        if argv and _coordinator_lane_applies_toolchain_env()
-        else None
-    )
-    if toolchain is None:
-        return env
-    return toolchain_row_env(toolchain, env, registry_root=registry_root)
-
-
-def _coordinator_lane_applies_toolchain_env() -> bool:
-    """Whether finalization applies ``Toolchain.launch_env`` here (NF-2026-02767).
-
-    Only the coordinator's AppContainer (Windows) lane does; the Linux lane binds
-    no toolchain env yet (``toolchain_registry``'s module docstring), so the
-    worker never makes a row green that finalization would run differently.
-    """
-    from . import platform_io
-
-    return platform_io.is_windows()
+    return launch_row_toolchains(
+        str(argv[0]) if argv else "",
+        env,
+        applies=bool(argv),
+        registry_root=workspace_registry(workspace),
+    ).env
 
 
 # NF-2026-03086: the worker lane's default row limit.  1800 s equalled the MCP

@@ -14,8 +14,13 @@ every repository.  The coordinator merges it under the repository file (the
 repository wins by id and by executable) and expands ``{home}``/``{env:NAME}``
 before sealing; a launched worker process never reads it.
 
-The Linux (Landlock/bubblewrap) bind of these roots is a later card; non-Windows
-backends report ``backend_not_probed`` and never refuse.
+NF-2026-03105: every registered entry reaches every sandboxed row on every OS
+(:func:`launch_row_toolchains`).  The head's own entry stays strict and first;
+every other entry is best effort: ahead of the ambient PATH for a registered
+head (NF-2026-02811), after it for an unregistered one.  Landlock
+restricts only writes, so env and PATH suffice there; bubblewrap gets identity
+read-only binds (``validation_interpreter_binds.registered_toolchain_binds``).
+The reachability probe still runs only on Windows (``backend_not_probed``).
 """
 
 from __future__ import annotations
@@ -30,12 +35,12 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import platform_io
-from .card_read_roots import _contains, _real_key as _norm
+from .card_read_roots import _check_root, _contains, _real_key as _norm
 from .validation_toolchains import (
     PYTHON_VALIDATION_EXECUTABLES,
     SYSTEM_VALIDATION_EXECUTABLES,
@@ -719,6 +724,12 @@ def toolchain_for_launch(
     return None
 
 
+def _root_dir(root: str) -> str:
+    """``<root>/bin`` when that is a directory, else ``root``: where a root's tools live."""
+    candidate = os.path.join(root, "bin")
+    return candidate if os.path.isdir(candidate) else root
+
+
 def registered_root_dirs(registry: ToolchainRegistry) -> tuple[str, ...]:
     """The executable directory of every root ``registry`` registers (NF-2026-02811).
 
@@ -729,13 +740,314 @@ def registered_root_dirs(registry: ToolchainRegistry) -> tuple[str, ...]:
     seen: set[str] = set()
     for toolchain in registry.toolchains:
         for root in toolchain.roots:
-            candidate = os.path.join(root, "bin")
-            directory = candidate if os.path.isdir(candidate) else root
+            directory = _root_dir(root)
             key = _norm(directory)
             if key not in seen:
                 seen.add(key)
                 out.append(directory)
     return tuple(out)
+
+
+# NF-2026-03105: the validation record field naming every registered directory or
+# variable a row left out: ``{"toolchain", "path" | "variable" | "registry", "reason"}``.
+TOOLCHAIN_SKIPPED_FIELD = "toolchain_skipped"
+_TEMP_ENV_NAMES = ("TMPDIR", "TEMP", "TMP")
+_OWNED_ENV_NAMES = (*_TEMP_ENV_NAMES, "HOME", "USERPROFILE")
+_MAX_SKIP_DETAIL_CHARS = 240
+
+
+def _env_key(name: str) -> str:
+    return name.upper() if _is_windows() else name
+
+
+def _env_lookup(env: Mapping[str, str], name: str) -> str:
+    key = _env_key(name)
+    return next((value for item, value in env.items() if _env_key(item) == key and value), "")
+
+
+def _path_key(env: Mapping[str, str]) -> str:
+    return next((key for key in env if key.upper() == "PATH"), "PATH")
+
+
+def _lexical(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _skip(toolchain_id: str, kind: str, value: str, reason: str) -> dict[str, str]:
+    return {"toolchain": toolchain_id, kind: value[:_MAX_SKIP_DETAIL_CHARS], "reason": reason}
+
+
+def _root_refusal(directory: str, *, repo_key: str, home_key: str) -> str:
+    """``""`` when ``directory`` may be read, else the ``card_read_roots._check_root`` reason.
+
+    One predicate for card read roots and registered roots: a missing root, a
+    reparse point, a volume root, one holding the repository or the home
+    directory or a profile secret directory (``PROFILE_SECRET_RELATIVE_PATHS``) is
+    named, never read.  Another git checkout is allowed here, unlike for a card read
+    root: it was registered by name, and SDKs (Flutter, ESP-IDF, emsdk) are checkouts.
+    """
+    try:
+        _check_root(directory, repo_key=repo_key, home_key=home_key)
+    except ValueError as exc:  # read_root_invalid:<reason>:<path>
+        reason = str(exc).split(":", 2)[1]
+        return "" if reason == "foreign_git_repository" else reason  # _check_root's last test
+    except OSError as exc:  # an unreadable directory is named, never read
+        return f"unreadable:{type(exc).__name__}"
+    return ""
+
+
+def usable_directories(
+    toolchains: Sequence[Toolchain],
+    *,
+    repo: Path | None,
+    writable: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
+    """``(toolchain id, directory)`` a sandboxed row may read, and a skip row for every other.
+
+    Best effort (NF-2026-03105): each directory of ``toolchains`` (roots, then
+    ``path_prepend``) passes :func:`_root_refusal` and must neither lie inside nor
+    contain ``writable`` (``container_writable``).  ``exclude`` (already covered
+    by the head's own entry) and repeats are dropped without a row.  Never raises.
+    """
+    repo_key = _norm(repo) if repo is not None else ""
+    home_key = _norm(Path.home())
+    writable_keys = [_norm(path) for path in writable if path]
+    seen = {_norm(directory) for directory in exclude}
+    usable: list[tuple[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    for toolchain in toolchains:
+        for directory in toolchain.directories():
+            key = _norm(directory)
+            if key in seen:
+                continue
+            seen.add(key)
+            reason = _root_refusal(directory, repo_key=repo_key, home_key=home_key)
+            if not reason and any(_contains(w, key) or _contains(key, w) for w in writable_keys):
+                reason = "container_writable"
+            if reason:
+                skipped.append(_skip(toolchain.id, "path", directory, reason))
+            else:
+                usable.append((toolchain.id, directory))
+    return usable, skipped
+
+
+@dataclass
+class RowToolchains:
+    """One validation row's registered toolchain environment (NF-2026-03105).
+
+    ``env`` is the row env.  ``head`` is the entry the row's head resolved
+    through (strict, first, as before); ``directories`` are the other entries'
+    usable directories, ``(toolchain id, directory)``, on PATH ahead of the
+    ambient PATH when ``head`` is set and after it when not
+    (:func:`row_toolchains`); ``skipped`` names every directory or variable left out.
+    """
+
+    env: dict[str, str]
+    head: Toolchain | None = None
+    directories: tuple[tuple[str, str], ...] = ()
+    skipped: list[dict[str, str]] = dataclass_field(default_factory=list)
+
+    def evidence(self) -> dict[str, Any]:
+        """The record fields naming what this row left out; empty when nothing was."""
+        return {TOOLCHAIN_SKIPPED_FIELD: [dict(row) for row in self.skipped]} if self.skipped else {}
+
+    def read_grants(
+        self,
+        env: Mapping[str, str],
+        *,
+        covered: Sequence[str],
+        granted: Sequence[ContainerGrant] = (),
+    ) -> tuple[dict[str, str], list[ContainerGrant]]:
+        """``env`` and the persistent read/execute grants this row adds (Windows).
+
+        The head's entry keeps :meth:`Toolchain.read_grants` and its refusal.  A
+        gap-filler directory inside or containing ``covered`` is left out of the
+        grants and of PATH and named; one an earlier grant (``granted``, the
+        head's) already covers is not granted again (grants persist, paid once).
+        """
+        grants = self.head.read_grants(covered=covered) if self.head is not None else []
+        out = dict(env)
+        if not self.directories:
+            return out, grants
+        from .windows_appcontainer import ContainerGrant, outside_system_trees
+
+        writable = [_norm(path) for path in covered]
+        held = [_norm(grant.path) for grant in (*granted, *grants) if grant.access != "traverse"]
+        refused: list[str] = []
+        extra: list[ContainerGrant] = []
+        for toolchain_id, directory in self.directories:
+            key = _norm(directory)
+            if any(_contains(w, key) or _contains(key, w) for w in writable):
+                refused.append(key)
+                self.skipped.append(_skip(toolchain_id, "path", directory, "container_writable"))
+            elif not any(_contains(other, key) for other in held):
+                held.append(key)
+                extra.append(ContainerGrant(directory, "read_execute", persistent=True))
+        if refused:
+            path_key = _path_key(out)
+            out[path_key] = os.pathsep.join(
+                part
+                for part in out.get(path_key, "").split(os.pathsep)
+                if not part or not any(_contains(key, _norm(part)) for key in refused)
+            )
+        return out, [*grants, *outside_system_trees(extra)]
+
+
+def _head_env(toolchain: Toolchain, env: Mapping[str, str]) -> dict[str, str]:
+    """:meth:`Toolchain.launch_env`, then the head entry's own root directories ahead of PATH."""
+    out = toolchain.launch_env(env)
+    leading = {_norm(directory) for directory in toolchain.path_prepend}
+    own: list[str] = []
+    for root in toolchain.roots:
+        directory = _root_dir(root)
+        if _norm(directory) not in leading:
+            leading.add(_norm(directory))
+            own.append(directory)
+    if own:
+        path_key = _path_key(out)
+        existing = env.get(path_key)
+        out[path_key] = os.pathsep.join(
+            [*toolchain.path_prepend, *own, *([existing] if existing else [])]
+        )
+    return out
+
+
+def _gap_filler_env(
+    others: Sequence[Toolchain], out: dict[str, str], skipped: list[dict[str, str]]
+) -> None:
+    """Set each other entry's variable the row does not set yet; a disputed one is named."""
+    values: dict[str, dict[str, list[str]]] = {}
+    names: dict[str, str] = {}
+    for toolchain in others:
+        for name, value in toolchain.env:
+            key = _env_key(name)
+            names.setdefault(key, name)
+            values.setdefault(key, {}).setdefault(value, []).append(toolchain.id)
+    present = {_env_key(name) for name in out}
+    temp = next((v for v in (_env_lookup(out, n) for n in _TEMP_ENV_NAMES) if v), "")
+    for key in sorted(values):
+        if key in present:
+            continue
+        by_value = values[key]
+        if len(by_value) > 1:
+            owners = ",".join(sorted({tc for ids in by_value.values() for tc in ids}))
+            skipped.append(_skip(owners, "variable", names[key], "conflicting_values"))
+            continue
+        ((value, owners_list),) = by_value.items()
+        if REQUEST_TEMP_TOKEN in value and not temp:
+            skipped.append(
+                _skip(",".join(owners_list), "variable", names[key], "request_temp_unavailable")
+            )
+            continue
+        out[names[key]] = value.replace(REQUEST_TEMP_TOKEN, temp)
+
+
+def row_toolchains(
+    toolchain: Toolchain | None,
+    env: Mapping[str, str],
+    *,
+    registry_root: Path | LaunchBoundRegistry | None = None,
+) -> RowToolchains:
+    """The registered toolchain environment of one row whose head resolved to ``toolchain``.
+
+    NF-2026-03105, every row on every OS.  ``toolchain`` (the head's own entry)
+    stays strict and first (:meth:`Toolchain.launch_env`, then its own roots).
+    Every other entry is a best-effort extra whose usable directories go:
+
+    * registered head: after the head's ``path_prepend`` and root dirs and AHEAD
+      of the ambient PATH (NF-2026-02811: a compiler a CMake preset names by bare
+      name comes from its registered root, never from a copy earlier on the
+      ambient PATH -- even when that directory is on the ambient PATH too);
+    * unregistered head (``None``: python, pytest, npm, a system tool): AFTER the
+      ambient PATH, so a registered ``python``/``git`` never shadows the row's own.
+
+    Either way an entry's variable is set only when unset, and one two entries
+    disagree on is set by neither.  A missing, refused or container-writable
+    directory (:func:`usable_directories`) is named in ``skipped`` and never
+    fails the row.  An empty registry returns ``env`` unchanged.
+    """
+    try:
+        registry = load_registry(registry_root)
+    except Exception as exc:  # the head resolved, so only an unregistered head lands here
+        if toolchain is not None:
+            raise
+        reason = f"registry_unavailable:{type(exc).__name__}"
+        return RowToolchains(dict(env), skipped=[_skip("*", "registry", str(exc), reason)])
+    if not registry.toolchains:
+        return RowToolchains(dict(env), head=toolchain)
+    out = dict(env) if toolchain is None else _head_env(toolchain, env)
+    others = [tc for tc in registry.toolchains if toolchain is None or tc.id != toolchain.id]
+    usable, skipped = usable_directories(
+        others,
+        repo=_registry_root(registry_root),
+        writable=[_env_lookup(out, name) for name in _OWNED_ENV_NAMES],
+        exclude=toolchain.directories() if toolchain is not None else (),
+    )
+    accepted = {_norm(directory) for _id, directory in usable}
+    path_key = _path_key(out)
+    ambient = env.get(path_key) or ""  # the row's own PATH, before the head's entry ran
+    current = out.get(path_key) or ""
+    parts = current.split(os.pathsep) if current else []
+    # The head's leading directories: everything _head_env put ahead of the ambient PATH.
+    lead = parts[: len(parts) - (len(ambient.split(os.pathsep)) if ambient else 0)]
+    # Unregistered head: a directory the ambient PATH already has is not repeated.
+    # Registered head: only the head's own leading directories are, so a usable
+    # directory also on the ambient PATH is still placed ahead of it.
+    have = {_lexical(part) for part in (lead if toolchain is not None else parts) if part}
+    tail: list[str] = []
+    for other in others:
+        # A path_prepend directory that is itself usable; a root's tools dir when the root is.
+        candidates = [d for d in other.path_prepend if _norm(d) in accepted]
+        candidates += [_root_dir(root) for root in other.roots if _norm(root) in accepted]
+        for directory in candidates:
+            if _lexical(directory) not in have:
+                have.add(_lexical(directory))
+                tail.append(directory)
+    if tail:
+        ambient_part = [ambient] if ambient else []
+        order = [*ambient_part, *tail] if toolchain is None else [*lead, *tail, *ambient_part]
+        out[path_key] = os.pathsep.join(order)
+    _gap_filler_env(others, out, skipped)
+    return RowToolchains(out, head=toolchain, directories=tuple(usable), skipped=skipped)
+
+
+def launch_row_toolchains(
+    executable: str,
+    env: Mapping[str, str],
+    *,
+    applies: bool = True,
+    registry_root: Path | LaunchBoundRegistry | None = None,
+) -> RowToolchains:
+    """:func:`row_toolchains` for a row launched as ``executable`` -- the ONE call both lanes make.
+
+    The coordinator's AppContainer and Linux lanes and the worker's own test
+    lane all build a row's toolchain environment here (NF-2026-03105).
+    ``applies=False`` (a row another lane owns) leaves ``env`` unchanged.
+    """
+    if not applies:
+        return RowToolchains(dict(env))
+    head = toolchain_for_launch(executable, registry_root=registry_root)
+    return row_toolchains(head, env, registry_root=registry_root)
+
+
+def registered_read_dirs(
+    *, writable: Sequence[str] = (), registry_root: Path | LaunchBoundRegistry | None = None
+) -> list[str]:
+    """Every usable registered directory, head or not: the Linux identity binds (NF-2026-03105).
+
+    An unreadable registry binds nothing: a registered head then refuses at resolution.
+    """
+    try:
+        registry = load_registry(registry_root)
+    except Exception:  # the head's resolution names the refusal; a bind list never does
+        return []
+    if not registry.toolchains:
+        return []
+    usable, _skipped = usable_directories(
+        registry.toolchains, repo=_registry_root(registry_root), writable=writable
+    )
+    return [directory for _id, directory in usable]
 
 
 def toolchain_row_env(
@@ -744,36 +1056,8 @@ def toolchain_row_env(
     *,
     registry_root: Path | LaunchBoundRegistry | None = None,
 ) -> dict[str, str]:
-    """The row env both validation lanes launch ``toolchain``'s head with (NF-2026-02811).
-
-    :meth:`Toolchain.launch_env`, then the executable directory of every root
-    registered in the ``registry_root`` registry (:func:`registered_root_dirs`)
-    after the selected entry's ``path_prepend`` and ahead of the ambient PATH,
-    so a tool the head spawns by bare name (the compiler a CMake preset names,
-    make, ninja) comes from its registered root -- even when it is registered
-    as a different entry -- and not from a copy earlier on the ambient PATH.
-    Directories already in ``path_prepend`` are not repeated; when none remain
-    the :meth:`Toolchain.launch_env` result is returned unchanged.  No toolchain
-    leaves ``env`` as it is.  ``registry_root`` is the root ``toolchain`` was
-    selected from (``None``: the canonical default).
-    """
-    if toolchain is None:
-        return dict(env)
-    out = toolchain.launch_env(env)
-    leading = {_norm(directory) for directory in toolchain.path_prepend}
-    extra = [
-        directory
-        for directory in registered_root_dirs(load_registry(registry_root))
-        if _norm(directory) not in leading
-    ]
-    if not extra:
-        return out
-    path_key = next((key for key in out if key.upper() == "PATH"), "PATH")
-    existing = env.get(path_key)
-    out[path_key] = os.pathsep.join(
-        [*toolchain.path_prepend, *extra, *([existing] if existing else [])]
-    )
-    return out
+    """The row env of :func:`row_toolchains` (NF-2026-02811, NF-2026-03105)."""
+    return row_toolchains(toolchain, env, registry_root=registry_root).env
 
 
 # NF-2026-01090: the POSIX PATH the validation lane runs commands with

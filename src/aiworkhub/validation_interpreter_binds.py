@@ -14,7 +14,7 @@ Landlock, AppContainer and vscode_lm never come through here.
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 _USR = Path("/usr")
@@ -162,6 +162,20 @@ def coordinator_runtime_binds(prior_binds: Sequence[str] = ()) -> list[str]:
     )
 
 
+def _identity_ro_binds(roots: Iterable[Path], seen_dirs: set[str]) -> list[str]:
+    """``--dir`` for every parent not yet in ``seen_dirs``, then one identity ``--ro-bind`` per root."""
+    binds: list[str] = []
+    for root in roots:
+        for parent in reversed(root.parents):
+            text = str(parent)
+            if _is_anchor(parent) or text in seen_dirs:
+                continue
+            binds.extend(("--dir", text))
+            seen_dirs.add(text)
+        binds.extend(("--ro-bind", str(root), str(root)))
+    return binds
+
+
 def dependency_tree_binds(
     repo: Path, tree: Path, prior_binds: Sequence[str] = ()
 ) -> list[str]:
@@ -174,14 +188,41 @@ def dependency_tree_binds(
     from .dependency_trees import grant_targets
 
     _roots, seen_dirs = _prior_identity(prior_binds)
-    binds: list[str] = []
-    for target in grant_targets(repo, tree):
-        root = Path(target)
-        for parent in reversed(root.parents):
-            text = str(parent)
-            if _is_anchor(parent) or text in seen_dirs:
-                continue
-            binds.extend(("--dir", text))
-            seen_dirs.add(text)
-        binds.extend(("--ro-bind", str(root), str(root)))
-    return binds
+    return _identity_ro_binds((Path(target) for target in grant_targets(repo, tree)), seen_dirs)
+
+
+def registered_toolchain_binds(
+    writable: Sequence[Path | str] = (), prior_binds: Sequence[str] = ()
+) -> list[str]:
+    """One identity read-only bind per usable registered toolchain directory (NF-2026-03105).
+
+    ``toolchain_registry.registered_read_dirs`` decides which directories are
+    usable (never a container-``writable`` one, a volume root, the home
+    directory or a secret directory).  Directories under ``/usr`` (already
+    bound), already published in ``prior_binds`` or nested in an earlier one
+    are not bound twice.  An empty registry binds nothing.
+    """
+    from .toolchain_registry import registered_read_dirs
+
+    prior_roots, seen_dirs = _prior_identity(prior_binds)
+    published: list[Path] = []
+    for directory in registered_read_dirs(writable=[str(path) for path in writable]):
+        root = Path(directory)
+        if root.is_relative_to(_USR) or any(
+            root.is_relative_to(other) for other in (*prior_roots, *published)
+        ):
+            continue
+        published.append(root)
+    return _identity_ro_binds(published, seen_dirs)
+
+
+def validation_tree_binds(
+    repo: Path, tree: Path, prior_binds: Sequence[str] = (), *, home: Path | None = None
+) -> list[str]:
+    """``sandbox_argv``'s one call for every adapter: dependency trees, then registered toolchains.
+
+    ``tree`` (the worktree) and ``home`` are what the sandbox can write.
+    """
+    dependency = dependency_tree_binds(repo, tree, prior_binds)
+    writable = [tree, *([home] if home is not None else [])]
+    return [*dependency, *registered_toolchain_binds(writable, [*prior_binds, *dependency])]

@@ -6625,9 +6625,9 @@ if __package__:
     from .toolchain_registry import (  # NF-2026-01843: registered compilers
         LaunchBoundRegistry,
         _resolve_trusted_system_validation_executable,
+        launch_row_toolchains,
         registered_toolchain,
         toolchain_for_launch,
-        toolchain_row_env,
         toolchain_unreachable_reason,
         workspace_registry,
     )
@@ -7987,13 +7987,13 @@ def sandbox_argv(
         ]
     from .validation_interpreter_binds import (
         coordinator_runtime_binds as _coordinator_binds,
-        dependency_tree_binds as _dependency_binds,
         identity_runtime_binds as _identity_binds,
+        validation_tree_binds as _tree_binds,
     )
     validation_binds.extend(
         _identity_binds(adapter_id, adapter_argv[0], validation_python_runtime_identity_root)
-    )
-    validation_binds.extend(_dependency_binds(workspace.repo, workspace.path, validation_binds))  # NF-2026-03088
+    )  # NF-2026-03088 dependency trees + NF-2026-03105 registered toolchains, every adapter:
+    validation_binds.extend(_tree_binds(workspace.repo, workspace.path, validation_binds, home=workspace.home))
     if package_import_root is not None:
         # NF-2026-02332: the worker MCP server the provider CLI spawns runs on
         # the coordinator ``sys.executable`` (never adapter_argv[0], the CLI),
@@ -11871,10 +11871,8 @@ def _run_appcontainer_validation(
         # NF-2026-01337: every command, python scripts included -- a downstream
         # validation script spawns cmake from one, so gating on argv[0] never fires.
         env = {**env, **build_tool_env(env, appcontainer=True)}
-    toolchain = toolchain_for_launch(executable)
-    if toolchain is not None:
-        # NF-2026-02811: launch_env plus every registered root ahead of the ambient PATH.
-        env = toolchain_row_env(toolchain, env)
+    rows = launch_row_toolchains(executable, env)  # NF-2026-03105: head first, the rest fill gaps
+    env = rows.env
     # NF-2026-03066: an LLVM compiler the container cannot start that only CMake's
     # default PATH lookup reaches leaves PATH, so CMake finds the next compiler.
     env, llvm_skipped = llvm_path_lane(effective_argv, env, cwd)
@@ -11938,8 +11936,8 @@ def _run_appcontainer_validation(
         request_grants += python_read_grants(
             executable, str(env.get("PYTHONPATH") or ""), covered=covered
         )
-        if toolchain is not None:
-            request_grants += toolchain.read_grants(covered=covered)
+        env, toolchain_grants = rows.read_grants(env, covered=covered, granted=request_grants)
+        request_grants += toolchain_grants
     except AppContainerError as exc:
         raise OSError(f"windows_appcontainer_validation_launch_failed:{exc}") from exc
 
@@ -12045,7 +12043,7 @@ def _run_appcontainer_validation(
         completed.appcontainer_record_fields = {  # NF-2026-03066: rung, and PATH dirs skipped
             **getattr(completed, "appcontainer_record_fields", {}),
             "sandbox_rung": SANDBOX_RUNG_APPCONTAINER,
-            **({LLVM_PATH_SKIPPED_FIELD: list(llvm_skipped)} if llvm_skipped else {}),
+            **({LLVM_PATH_SKIPPED_FIELD: list(llvm_skipped)} if llvm_skipped else {}), **rows.evidence(),
         }
         return attach_starvation(completed, watchdog.starvation)  # NF-2026-02931
     finally:
@@ -12386,6 +12384,8 @@ def run_validations(
                 env.update(_private_tmp.tmp_env(tmp_env_value))
             except ValueError as exc:
                 raise WorkspaceError(str(exc)) from exc
+            row_tools = launch_row_toolchains(tokens[0], env, applies=execution_boundary == "os_sandbox")
+            env = row_tools.env  # NF-2026-03105: registered PATH/env (AppContainer: in its own lane)
             # Nested validation helpers must provision beneath this same exact
             # request-owned scratch root.  Without the explicit authority,
             # candidate tests that create temporary Git repositories fall back
@@ -12583,7 +12583,7 @@ def run_validations(
                 "python_candidate_authority": candidate_authority_ref,
                 "interpreter_authority": interpreter_authority,
                 "toolchain_authority_receipt": tool_receipt,
-                **row_limits,  # NF-2026-02486: stall_seconds + max_row_seconds
+                **row_limits, **row_tools.evidence(),  # NF-2026-02486 limits; NF-2026-03105 skipped roots
                 **receipt_refresh,  # NF-2026-02546: first-finalization re-mint evidence
             }
             if pytest_argfile_receipt is not None:
