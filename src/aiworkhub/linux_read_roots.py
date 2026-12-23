@@ -335,7 +335,9 @@ def validate_read_surface(
     globs = validate_deny_read(deny_read)
     if globs:
         try:
-            scan_deny_read([repo_root], globs)
+            # fresh_worktree: the launch scans a new checkout, where an absolute
+            # in-repo link no longer resolves inside the tree (NF-2026-01072).
+            scan_deny_read([repo_root], globs, fresh_worktree=True)
         except SandboxVisibilityError as exc:
             if exc.code in _LINK_HINTS:
                 link = str(exc).partition(":")[2]
@@ -555,6 +557,28 @@ def _could_match_beneath(globs: Sequence[str], rel: str) -> bool:
     return False
 
 
+_MAX_LINK_HOPS = 40
+
+
+def _stored_target_absolute(link: str) -> bool:
+    """True when ``link`` or a link on its relative chain stores an absolute target.
+
+    Such a target names the tree it was created in, so it points outside a
+    fresh checkout of that tree.  A chain longer than ``_MAX_LINK_HOPS`` is
+    treated as absolute (fail closed); a non-link ends the chain.
+    """
+    path = link
+    for _ in range(_MAX_LINK_HOPS):
+        try:
+            stored = os.readlink(path)
+        except OSError:
+            return False
+        if os.path.isabs(stored) or stored.startswith(("/", "\\")):
+            return True
+        path = os.path.normpath(os.path.join(os.path.dirname(path), stored))
+    return True
+
+
 class _Scan:
     """One bounded deny_read scan over a fixed set of resolved roots."""
 
@@ -577,6 +601,7 @@ class _Scan:
         self.found: dict[str, None] = {}
         self.unreachable: dict[str, None] = {}
         self.link_roots: Sequence[str] = roots
+        self.fresh_worktree = False
 
     def add(self, path: str) -> None:
         self.found.setdefault(path, None)
@@ -607,6 +632,10 @@ class _Scan:
         real = os.path.realpath(link)
         rel = os.path.relpath(link, root).replace(os.sep, "/")
         target = _under_root(real, self.link_roots)
+        # NF-2026-01072: a fresh worktree keeps an absolute link's stored target,
+        # which names the canonical tree, so it resolves outside the worktree.
+        if target is not None and self.fresh_worktree and _stored_target_absolute(link):
+            target = None
         if target is None:
             if self.granted is not None and _under_root(real, self.granted) is None:
                 self.unreachable.setdefault(rel, None)
@@ -685,6 +714,7 @@ def scan_deny_read(
     link_roots: Iterable[str | os.PathLike[str]] | None = None,
     max_entries: int = MAX_SCAN_ENTRIES,
     max_files: int = MAX_DENIED_FILES,
+    fresh_worktree: bool = False,
 ) -> tuple[list[str], list[str]]:
     """``(denied real paths, outside_link_unreachable relative link paths)``.
 
@@ -711,6 +741,7 @@ def scan_deny_read(
     )
     scan = _Scan(patterns, valid, real_roots, real_granted, max_entries, max_files)
     scan.link_roots = real_links
+    scan.fresh_worktree = fresh_worktree
     for root in real_roots:
         if not os.path.isdir(root):
             raise _refused("root_not_a_directory", root)
