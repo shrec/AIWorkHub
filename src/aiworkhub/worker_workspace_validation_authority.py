@@ -440,6 +440,37 @@ def _declared_workspace_seed_closure(
         support_seeded = tuple(
             sorted(set(support_seeded) | (set(asset_closure) - set(live_seeded)))
         )
+        # NF-2026-02936: a test that opens a file through joined segments
+        # (``path.join(root, "media", "app.css")``, ``REPO / "dir" / "f.py"``
+        # in a local test helper) names no whole path literal.  Seed the
+        # tracked files those segments spell, plus a JS test's package-root
+        # assets, so a missed read widens the tree instead of ending in ENOENT.
+        from .worker_workspace_path_segments import joined_path_segment_support
+
+        segment_seeded = joined_path_segment_support(
+            source_root,
+            (
+                *test_files,
+                *validation_inputs,
+                *(
+                    relative
+                    for relative in live_seeded
+                    if any(relative in row for row in validation_rows)
+                ),
+            ),
+        )
+        # A segment-named JS file is a literal asset too: its relative requires
+        # come with it.  The name is a guess, so an unresolved require drops
+        # only this walk, never the launch.
+        try:
+            segment_seeded = _resolve_literal_asset_requires(
+                source_root, segment_seeded, (*live_seeded, *support_seeded)
+            )
+        except _ww.WorkspaceError:
+            pass
+        support_seeded = tuple(
+            sorted(set(support_seeded) | (set(segment_seeded) - set(live_seeded)))
+        )
     npm_support_seeded = tuple(
         relative
         for relative in _npm_validation_support(source_root, validation_rows)
