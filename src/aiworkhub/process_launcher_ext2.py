@@ -135,7 +135,30 @@ def retire_orphaned_starting_reservations(
             continue
         if _append_terminal(manager, latest, request_id, event, ORPHANED_RESERVATION_REASON):
             retired += 1
+            _note_orphaned_relaunch(manager, request_id, event)
     return retired
+
+
+def _note_orphaned_relaunch(manager: Any, request_id: str, event: Mapping[str, Any]) -> bool:
+    """NF-2026-03031: hand a retired orphan to the owed-relaunch drain.
+
+    Filesystem-only (no task-store I/O under the registry lock): the drain,
+    outside the lock, relaunches the card when the orphan was the auto-rework
+    relaunch and drops the note otherwise.  Never raises into the retire pass.
+    """
+
+    task_id = str(event.get("task_id") or "").strip()
+    if not task_id:
+        return False
+    try:
+        from . import validation_auto_rework  # local import: cycle-safe
+
+        return validation_auto_rework.note_orphaned_relaunch(
+            Path(manager.repo), task_id, request_id,
+            runner=str(event.get("runner") or ""), topic=str(event.get("topic") or ""),
+        )
+    except Exception:  # noqa: BLE001 -- the terminal row already committed
+        return False
 
 
 def _quiescent(manager: Any, event: Mapping[str, Any]) -> bool:

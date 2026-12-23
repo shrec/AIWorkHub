@@ -1286,19 +1286,20 @@ def _wake_manager(repo: Path, task_id: str, request_id: str) -> bool:
 _CLAIM_REQUEST_KEYS = ("request_id", "claimed_request_id", "active_request_id")
 
 
-def _claimed_by_newer_request(card: Mapping[str, Any], request_id: str) -> bool:
-    """True when a request other than the rejected one owns the card now."""
+def _claimed_by_newer_request(card: Mapping[str, Any], request_id: str, *also: str) -> bool:
+    """True when a request other than the rejected one (or ``also``) owns the card now."""
+    own = {request_id, *also}
     for key in _CLAIM_REQUEST_KEYS:
         claimed = str(card.get(key) or "").strip()
-        if claimed and claimed != request_id:
+        if claimed and claimed not in own:
             return True
     review = card.get("terminal_review")
     evidence = review.get("evidence") if isinstance(review, Mapping) else None
     terminal = str(evidence.get("request_id") or "").strip() if isinstance(evidence, Mapping) else ""
-    return bool(terminal and terminal != request_id)
+    return bool(terminal and terminal not in own)
 
 
-def _wake_relaunch_failed(repo: Path, task_id: str, request_id: str) -> bool:
+def _wake_relaunch_failed(repo: Path, task_id: str, request_id: str, *also: str) -> bool:
     """The reject committed but the relaunch did not: the card is pending now.
 
     The review-only wake cannot fire for a pending card, and neither can the
@@ -1306,11 +1307,16 @@ def _wake_relaunch_failed(repo: Path, task_id: str, request_id: str) -> bool:
     ``launch_failed`` transition, bound to the auto-returned ``request_id``.
     A launch that claimed the card before failing (it moved on from pending,
     or a newer request owns it) is not a stranded card: nothing is enqueued.
+    ``also`` names the failed relaunch's own request (NF-2026-03031: an
+    orphaned reservation), which does not count as a newer owner. A rejected
+    card reads ``worker_status='unclaimed'`` (what ``reject_review(to=pending)``
+    writes), so that requeued value is pending too.
     """
     card = task_store.get_task(repo, task_id)
     if not isinstance(card, Mapping):
         return False
-    if str(card.get("worker_status") or "") != "pending" or _claimed_by_newer_request(card, request_id):
+    requeued = str(card.get("worker_status") or "") in ("pending", "unclaimed")
+    if not requeued or _claimed_by_newer_request(card, request_id, *also):
         return False
     return _enqueue_wake(repo, task_id, card, "launch_failed", request_id)
 
@@ -1602,13 +1608,50 @@ def _wake_amend_failed(repo: Path, task_id: str, request_id: str) -> bool:
         return False
 
 
+SIBLING_HANDLED = "skipped_sibling_handled"  # NF-2026-03031
+
+
+def _sibling_rejected(repo: Path, task_id: str, request_id: str, reason: str) -> bool:
+    """Whether the newest durable reject is this request's own planned auto-return.
+
+    NF-2026-03031: two after_finalize calls for one request (the finalize and the
+    retry-finalization call sites) can both pass the review check; the second's
+    reject is then refused. ``core.reject_review`` writes its reject row in the
+    same transaction as the transition, pinned to the predecessor request and
+    carrying the reason it was given, so the sibling is proven by that row --
+    never inferred from a moved card. Unreadable history proves nothing.
+    """
+    planned = str(reason or "").strip()
+    if not planned:
+        return False
+    try:
+        history = _reject_history(repo, task_id)
+    except Exception:  # noqa: BLE001 -- unknown history: the refusal stands
+        return False
+    newest = history[-1] if history else None
+    if not isinstance(newest, Mapping) or str(newest.get("request_id") or "") != request_id:
+        return False
+    # core refuses an over-cap reason rather than cutting it: equal, never a prefix.
+    return str(newest.get("reason") or "").strip() == planned
+
+
 def _reject_refused(
-    repo: Path, task_id: str, request_id: str, receipt: dict[str, Any], reject: Any
+    repo: Path, task_id: str, request_id: str, receipt: dict[str, Any], reject: Any,
+    reason: str = "",
 ) -> bool:
     """Settle ``receipt`` when the pinned reject did not commit; False when it did."""
     if isinstance(reject, Mapping) and reject.get("ok") is True:
         return False
     error = str((reject or {}).get("error") or "reject_review_failed")[:300]
+    if _sibling_rejected(repo, task_id, request_id, reason):
+        # The sibling owns this request's one reject and relaunch. No EVENT
+        # receipt (it would shadow the sibling's, the one the packet and the
+        # owed-relaunch drain read) and no wake: only the decline a later
+        # sequential caller records too, from the closed reason vocabulary.
+        receipt["state"] = SIBLING_HANDLED
+        receipt["refused_error"] = error
+        record_decline(repo, task_id, request_id, relaunch_decision(current_plan=False)["reason"])
+        return True
     receipt["error"] = error
     if error.startswith(STALE_PREDECESSOR_ERROR):
         # The terminal review moved to another request between the plan
@@ -1635,11 +1678,12 @@ def _replay_load_flake(
     """
     receipt.pop("auto_return", None)
     receipt["classification"] = record.get("classification")
+    reason = str(record.get("reason") or "")
     reject = _reject_pinned(
-        manager, task_id, str(record.get("reason") or ""), request_id,
+        manager, task_id, reason, request_id,
         failure_category=LOAD_FLAKE_REJECT_CATEGORY,
     )
-    if _reject_refused(repo, task_id, request_id, receipt, reject):
+    if _reject_refused(repo, task_id, request_id, receipt, reject, reason):
         return receipt
     try:
         if load_flake_replay_entry is None:
@@ -1749,19 +1793,24 @@ def _write_owed_marker(repo: Path, owed: Mapping[str, Any]) -> Path:
 
 
 def _owe_relaunch(
-    repo: Path, task_id: str, request_id: str, kwargs: Mapping[str, str], receipt: dict[str, Any]
+    repo: Path, task_id: str, request_id: str, kwargs: Mapping[str, str], receipt: dict[str, Any],
+    orphaned: str = "",
 ) -> dict[str, Any]:
     """Record the relaunch as owed: no launch call and no ``launch_failed`` wake.
 
     The receipt is recorded before the marker so a concurrent drain never sees
     a marker whose rejection is not yet the latest receipt. A marker that
     cannot be written leaves the card stranded, so that wakes the manager.
+    ``orphaned`` (NF-2026-03031) is the retired relaunch this one replaces.
     """
     receipt["relaunch"] = {**_relaunch_summary({}, kwargs), "owed": True}
     receipt["state"] = STATE_RELAUNCH_OWED
     _record_event(repo, task_id, receipt)
+    marker = {"schema_id": OWED_RELAUNCH_SCHEMA_ID, "request_id": request_id, **kwargs}
+    if orphaned:
+        marker["orphaned_request_id"] = orphaned
     try:
-        _write_owed_marker(repo, {"schema_id": OWED_RELAUNCH_SCHEMA_ID, "request_id": request_id, **kwargs})
+        _write_owed_marker(repo, marker)
     except Exception as exc:  # noqa: BLE001 -- the reject already committed
         receipt["relaunch"] = {**receipt["relaunch"], "owed": False,
                                "error": f"owed_marker_unwritable:{type(exc).__name__}"}
@@ -1787,7 +1836,7 @@ def owed_relaunch_candidates(repo: Path | str, *, limit: int) -> dict[str, Any]:
     return {"markers": names[:limit], "truncated": len(names) > limit}
 
 
-def _owed_card_moved(repo: Path, card: Any, task_id: str, request_id: str) -> str:
+def _owed_card_moved(repo: Path, card: Any, task_id: str, request_id: str, *also: str) -> str:
     """Why the owed relaunch no longer belongs to the card, or ``""`` when it does."""
     if not isinstance(card, Mapping):
         return "card_absent"
@@ -1795,11 +1844,148 @@ def _owed_card_moved(repo: Path, card: Any, task_id: str, request_id: str) -> st
     # blocked, finished and archived cards are all "moved on".
     if task_store.canonical_status(card) != "pending":
         return "card_not_pending"
-    if _claimed_by_newer_request(card, request_id):
+    if _claimed_by_newer_request(card, request_id, *(name for name in also if name)):
         return "claimed_by_newer_request"
     if executed_auto_return_state(repo, task_id, request_id) != STATE_RELAUNCH_OWED:
         return "rejection_not_latest"
     return ""
+
+
+# NF-2026-03031: an auto-rework relaunch whose starting reservation was retired
+# as orphaned (its owner died before the child existed) left the card pending
+# with no callback. The retire pass runs under the registry lock and does no
+# task-store I/O, so it only notes the orphan in the task's owed-marker slot;
+# the owed-relaunch drain decides, outside that lock, whether it was ours.
+ORPHANED_RELAUNCH_SCHEMA_ID = "aiworkhub.validation_auto_rework.orphaned_relaunch.v1"
+
+
+def note_orphaned_relaunch(
+    repo: Path | str, task_id: str, orphaned_request_id: str, *, runner: str, topic: str
+) -> bool:
+    """Filesystem-only note of a retired orphan for the drain; False when not written.
+
+    Replaces only an older orphan note: an owed relaunch of the task is
+    already the drain's work, and the drain settles one marker per task.
+    """
+    if not task_id or not orphaned_request_id:
+        return False
+    path = owed_relaunch_path(repo, task_id)
+    data = json.dumps(
+        {"schema_id": ORPHANED_RELAUNCH_SCHEMA_ID, "task_id": task_id,
+         "orphaned_request_id": orphaned_request_id, "runner": runner, "topic": topic},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+    except FileExistsError:
+        # A newer orphan supersedes an older orphan note; an owed marker stays.
+        try:
+            held = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(held, dict) or held.get("schema_id") != ORPHANED_RELAUNCH_SCHEMA_ID:
+            return False
+        _write_owed_marker(repo, json.loads(data))
+        return True
+    # A torn write reads as marker_unreadable: kept, never dropped.
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return True
+
+
+def _orphan_to_manager(
+    repo: Path, path: Path, task_id: str, request_id: str, orphaned: str, cause: str
+) -> dict[str, str]:
+    """Hand a pending card whose orphaned relaunch is not relaunched again to the manager.
+
+    The ``launch_failed`` wake is bound to the auto-returned ``request_id``; the
+    receipt hands the card over (``relaunch_failed`` is not an owning state).
+    """
+    receipt: dict[str, Any] = {
+        "schema_id": SCHEMA_ID, "reason_code": REASON_CODE, "actor": ACTOR,
+        "rework_kind": "mechanical", "request_id": request_id, "state": "relaunch_failed",
+        "orphaned_request_id": orphaned,
+        "relaunch": {"ok": False, "request_id": orphaned, "error": cause},
+    }
+    try:
+        receipt["manager_woken"] = _wake_relaunch_failed(repo, task_id, request_id, orphaned)
+    except Exception as exc:  # noqa: BLE001 -- keep the note so the next drain retries
+        return {"state": "kept", "reason": f"wake_failed:{type(exc).__name__}"}
+    _record_event(repo, task_id, receipt)
+    path.unlink(missing_ok=True)
+    return {"state": "dropped", "reason": f"manager_woken:{cause}"}
+
+
+def _drain_orphaned_relaunch(
+    manager: Manager, repo: Path, path: Path, owed: Mapping[str, Any]
+) -> dict[str, str]:
+    """Settle an orphan note: owe the auto-rework relaunch again, wake, or drop.
+
+    * The latest receipt is an owning ``relaunched`` one whose relaunch is the
+      orphan: the relaunch is owed again through :func:`_owe_relaunch` (which
+      replaces this note with the standard marker) and drained at once. A
+      relaunch that was itself an orphan's replacement is not relaunched a
+      second time: the manager is woken instead.
+    * No receipt names it, but the newest reject is an auto-return whose
+      request has no receipt at all: its owner died inside the launch, before
+      the receipt. The launch identity is unknown, so the manager is woken.
+    * Otherwise it was not this module's relaunch: the note is dropped.
+    Unreadable reject history keeps the note.
+    """
+    if (
+        any(not isinstance(owed.get(name), str) for name in ("task_id", "orphaned_request_id", "runner", "topic"))
+        or not owed["task_id"] or not owed["orphaned_request_id"]
+        or owed_relaunch_path(repo, owed["task_id"]).name != path.name
+    ):
+        return {"state": "kept", "reason": "marker_invalid"}
+    task_id, orphaned = str(owed["task_id"]), str(owed["orphaned_request_id"])
+    card = task_store.get_task(repo, task_id)
+    if not isinstance(card, Mapping) or task_store.canonical_status(card) != "pending":
+        path.unlink(missing_ok=True)
+        return {"state": "dropped", "reason": "card_not_pending" if isinstance(card, Mapping) else "card_absent"}
+    receipt = validation_failed_packet._latest_event_payload(repo, task_id, EVENT) or {}
+    relaunch = receipt.get("relaunch")
+    request_id = str(receipt.get("request_id") or "")
+    if (
+        request_id
+        and receipt.get("state") in AUTO_RETURN_OWNING_STATES
+        and isinstance(relaunch, Mapping)
+        and str(relaunch.get("request_id") or "") == orphaned
+    ):
+        if receipt.get("orphaned_request_id"):
+            return _orphan_to_manager(repo, path, task_id, request_id, orphaned, "orphaned_again")
+        kwargs = {
+            "task_id": task_id,
+            "runner": str(owed["runner"] or card.get("runner") or ""),
+            "topic": str(owed["topic"] or card.get("topic") or ""),
+            "adapter_id": str(relaunch.get("adapter_id") or ""),
+            "model": str(relaunch.get("model") or ""),
+            "owner_prompt": str(_bound_record(card, request_id).get("owner_prompt") or ""),
+        }
+        owing: dict[str, Any] = {
+            "schema_id": SCHEMA_ID, "reason_code": REASON_CODE, "actor": ACTOR,
+            "rework_kind": "mechanical", "request_id": request_id, "orphaned_request_id": orphaned,
+        }
+        if _owe_relaunch(repo, task_id, request_id, kwargs, owing, orphaned)["state"] != STATE_RELAUNCH_OWED:
+            return {"state": "dropped", "reason": "owed_marker_unwritable"}  # it woke the manager
+        return drain_owed_relaunch(manager, path.name)
+    try:
+        history = _reject_history(repo, task_id)
+    except Exception as exc:  # noqa: BLE001 -- unknown history decides nothing
+        return {"state": "kept", "reason": f"reject_history_unreadable:{type(exc).__name__}"}
+    newest = history[-1] if history else {}
+    rejected = str(newest.get("request_id") or "") if isinstance(newest, Mapping) else ""
+    if (
+        rejected
+        and _HEADER_RE.match(str(newest.get("reason") or "").strip())
+        and not executed_auto_return_state(repo, task_id, rejected)
+    ):
+        return _orphan_to_manager(repo, path, task_id, rejected, orphaned, "orphaned_before_receipt")
+    path.unlink(missing_ok=True)
+    return {"state": "dropped", "reason": "not_auto_rework_relaunch"}
 
 
 def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
@@ -1819,6 +2005,8 @@ def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
         return {"state": "gone", "reason": "marker_absent"}
     except (OSError, ValueError) as exc:
         return {"state": "kept", "reason": f"marker_unreadable:{type(exc).__name__}"}
+    if isinstance(owed, Mapping) and owed.get("schema_id") == ORPHANED_RELAUNCH_SCHEMA_ID:
+        return _drain_orphaned_relaunch(manager, repo, path, owed)
     if (
         not isinstance(owed, Mapping)
         or owed.get("schema_id") != OWED_RELAUNCH_SCHEMA_ID
@@ -1828,7 +2016,9 @@ def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
     ):
         return {"state": "kept", "reason": "marker_invalid"}
     task_id, request_id = str(owed["task_id"]), str(owed["request_id"])
-    moved = _owed_card_moved(repo, task_store.get_task(repo, task_id), task_id, request_id)
+    # NF-2026-03031: an orphan's replacement; that orphan is no newer owner.
+    orphaned = str(owed.get("orphaned_request_id") or "")
+    moved = _owed_card_moved(repo, task_store.get_task(repo, task_id), task_id, request_id, orphaned)
     if moved:
         path.unlink(missing_ok=True)
         return {"state": "dropped", "reason": moved}
@@ -1839,12 +2029,16 @@ def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
         refused = summary["error"] or (isinstance(launch, Mapping) and str(launch.get("blocked_reason") or ""))
         return {"state": "kept", "reason": f"launch_refused:{refused or 'unnamed'}"[:300]}
     path.unlink(missing_ok=True)
-    _record_event(repo, task_id, {
+    drained: dict[str, Any] = {
         "schema_id": SCHEMA_ID, "reason_code": REASON_CODE, "actor": ACTOR,
         "rework_kind": "mechanical", "request_id": request_id, "state": "relaunched",
         "owed_relaunch_drained": True, "relaunch": summary,
         "launch_gate": {"pid": os.getpid(), "launch_gates_open": True},
-    })
+    }
+    if orphaned:
+        # Bounds the orphan loop: a second orphan of this lap wakes the manager.
+        drained["orphaned_request_id"] = orphaned
+    _record_event(repo, task_id, drained)
     return {"state": "relaunched", "reason": ""}
 
 
@@ -1897,8 +2091,9 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
         receipt["state"] = DEFERRED_MANAGER_ACCEPT_IN_FLIGHT
         _record_event(repo, task_id, receipt)
         return receipt
-    reject = _reject_pinned(manager, task_id, str(record.get("reason") or ""), request_id)
-    if _reject_refused(repo, task_id, request_id, receipt, reject):
+    reason = str(record.get("reason") or "")
+    reject = _reject_pinned(manager, task_id, reason, request_id)
+    if _reject_refused(repo, task_id, request_id, receipt, reject, reason):
         return receipt
     receipt["state"] = "rejected_to_pending"
     if "auto_amend_allowed_writes" in record:
