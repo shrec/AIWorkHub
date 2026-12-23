@@ -253,7 +253,7 @@ _PATH_FDS: dict[str, int] = {}
 _DEPTH = threading.local()
 _PID = os.getpid()
 
-_STATS_GUARD = threading.Lock()
+_STATS_GUARD = threading.RLock()
 _STATS: dict[str, float] = {
     "acquired": 0.0,
     "reentrant": 0.0,
@@ -346,7 +346,10 @@ def reset_stats() -> None:
 # the holder thread's stack once per hold that outlives the budget. It never
 # releases, breaks, or waits on a lease: a watchdog that could steal a lease
 # would reintroduce the race the lease removes.
-_HOLDS_GUARD = threading.Lock()
+# Reentrant (with _STATS_GUARD): cyclic GC closes a leaked lease's generator on
+# whatever thread is running, including one already inside this critical
+# section, and that release path takes both guards again (NF-2026-03053).
+_HOLDS_GUARD = threading.RLock()
 _HOLDS: dict[str, dict[str, Any]] = {}
 _WATCHDOG: threading.Thread | None = None
 _WATCHDOG_POLL_MAX_S = 1.0
@@ -356,7 +359,7 @@ _WATCHDOG_POLL_MIN_S = 0.01
 def _reset_holds_after_fork() -> None:
     """A forked child inherits neither the holds nor the watchdog thread."""
     global _HOLDS_GUARD, _WATCHDOG
-    _HOLDS_GUARD = threading.Lock()
+    _HOLDS_GUARD = threading.RLock()
     _HOLDS.clear()
     _WATCHDOG = None
 
@@ -426,7 +429,7 @@ def _watchdog_scan_once() -> None:
     due: list[tuple[dict[str, Any], Any]] = []
     with _HOLDS_GUARD:
         pending = [
-            h for h in _HOLDS.values() if not h["dumped"] and _hold_is_over_budget(h, now)
+            h for h in list(_HOLDS.values()) if not h["dumped"] and _hold_is_over_budget(h, now)
         ]
         if pending:
             frames = sys._current_frames()
@@ -471,7 +474,7 @@ def over_budget_write_lease_holder(scope: str | Path | None = None) -> dict[str,
     with _HOLDS_GUARD:
         over = [
             dict(h)
-            for h in _HOLDS.values()
+            for h in list(_HOLDS.values())
             if _hold_is_over_budget(h, now)
             and (root is None or Path(h["db_path"]).is_relative_to(root))
         ]
