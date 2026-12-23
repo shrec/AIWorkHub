@@ -612,6 +612,8 @@ def test_vscode_launch_prefetch_accepts_parse_broken_rework_overlay(
         process_launcher, "_touch_0600", lambda path: path.write_text(""),
     )
     monkeypatch.setattr(process_launcher, "chmod_path", lambda *_a: None)
+    # The fake Thread below is process-wide, and the link step runs a real git.
+    monkeypatch.setattr("aiworkhub.dependency_trees.link", lambda *_a: None)
     monkeypatch.setattr(
         process_launcher,
         "write_json_0600",
