@@ -535,6 +535,28 @@ def watch_argv(root: str | Path, provider: str, origin_thread_id: str) -> tuple[
     return argv, dict(env)
 
 
+def mailbox_loop_text(root: str | Path, provider: str, wait_tool: str) -> str:
+    """The ``mailbox.loop`` instruction for one route.
+
+    A Claude route whose repository installs the asyncRewake ``--watch-wake``
+    Stop hook (:func:`tool_guard_hook.watch_wake_armed`) has its wake armed by
+    the harness, so the manager must not start ``watch_argv`` by hand.  Every
+    other route keeps the manual watcher loop.
+    """
+
+    if provider == CLAUDE_PROVIDER and tool_guard_hook.watch_wake_armed(root):
+        return (
+            "the Stop hook arms the wake for this repository: do not start watch_argv; end the turn, "
+            f"and when woken call {wait_tool} with the previous reply's batch_id/lease_id as "
+            "ack_batch_id/ack_lease_id"
+        )
+    return (
+        "start watch_argv (with watch_env) in the background once; when it exits a callback "
+        f"is pending: call {wait_tool} with the previous reply's batch_id/lease_id as "
+        "ack_batch_id/ack_lease_id, then start the watcher again"
+    )
+
+
 def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> dict[str, Any]:
     """The ``mailbox`` block of ``manager_bootstrap`` for the verified route."""
 
@@ -566,11 +588,7 @@ def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> 
         "watch_importable": "PYTHONPATH" in env,
         "wait_tool": wait_tool,
         "ack_tool": ack_tool,
-        "loop": (
-            "start watch_argv (with watch_env) in the background once; when it exits a callback "
-            f"is pending: call {wait_tool} with the previous reply's batch_id/lease_id as "
-            "ack_batch_id/ack_lease_id, then start the watcher again"
-        ),
+        "loop": mailbox_loop_text(root, route.provider, wait_tool),
     }
     if route.provider == CLAUDE_PROVIDER:
         block["alias_tools"] = list(waiting.CLAUDE_CALLBACK_TOOLS)
