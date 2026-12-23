@@ -68,6 +68,31 @@ Running Init Repo again on an already-initialized repository is a no-op
 that reports what already exists; it never overwrites a manifest with a
 mismatched `repo_id`.
 
+### Linked dependency directories
+
+Card trees hold tracked files only, so an installed dependency directory is
+absent from them. `node_modules` and `vendor` are linked in automatically;
+to link others (ESP-IDF `managed_components`, `vcpkg_installed`, a local SDK
+checkout), name them in the canonical repository's
+`.aiworkhub/config/project.json`:
+
+```json
+{
+  "linked_dirs": ["managed_components", "third_party/sdk"]
+}
+```
+
+At most 32 repo-relative POSIX directories: no absolute path, no `..`, no
+`.git`, no `.aiworkhub`, no glob. A directory is linked only when it is a real,
+git-ignored, untracked directory in the repository and absent from the tree;
+a bad value makes the link step skip with
+`dependency_tree_config_invalid:<reason>`. Without the setting nothing
+changes. The setting is always read from the canonical repository, never from
+a card tree.
+
+Limit: sandboxed commands can only read the directory. A command run on the
+host lane that installs into it writes into the repository's own copy.
+
 ### Toolchain registry
 
 Validation commands run inside the worker sandbox, which only reaches
@@ -106,31 +131,6 @@ This file is not the root `aiworkhub.toolchain.json`: that one is a
 toolchain *requirements* declaration, and it is the file recipe seeding's
 `declares_toolchain` reads, so `declares_toolchain` can be false while
 `.aiworkhub/config/toolchains.json` exists and is valid.
-
-### Linked dependency directories
-
-Card trees hold tracked files only, so an installed dependency directory is
-absent from them. `node_modules` and `vendor` are linked in automatically;
-to link others (ESP-IDF `managed_components`, `vcpkg_installed`, a local SDK
-checkout), name them in the canonical repository's
-`.aiworkhub/config/project.json`:
-
-```json
-{
-  "linked_dirs": ["managed_components", "third_party/sdk"]
-}
-```
-
-At most 32 repo-relative POSIX directories: no absolute path, no `..`, no
-`.git`, no `.aiworkhub`, no glob. A directory is linked only when it is a real,
-git-ignored, untracked directory in the repository and absent from the tree;
-a bad value makes the link step skip with
-`dependency_tree_config_invalid:<reason>`. Without the setting nothing
-changes. The setting is always read from the canonical repository, never from
-a card tree.
-
-Limit: sandboxed commands can only read the directory. A command run on the
-host lane that installs into it writes into the repository's own copy.
 
 ## 3. Multi-repository isolation
 
