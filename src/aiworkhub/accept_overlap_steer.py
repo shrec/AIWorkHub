@@ -58,8 +58,9 @@ def build_message(
     message = (
         f"Canonical changed under you: accept of task {accepted_task_id} (commit {sha}) "
         f"promoted {len(shared)} path(s) inside your allowed_writes: {names}. "
-        "Your worktree base predates it; re-read those files from canonical and "
-        "build on the accepted content, not on your old base."
+        "Finish on your own base: accept merges the newer content with your change "
+        "and re-runs validation. Do not look for the new bytes and do not report "
+        "this as a blocker; just keep your edits to those files small."
     )
     # A path or task id is data in a worker's steering channel: no control characters.
     return "".join(ch if ch.isprintable() else "?" for ch in message)

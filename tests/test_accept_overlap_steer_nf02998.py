@@ -65,6 +65,10 @@ def test_overlapping_running_card_gets_one_message_and_others_none(tmp_path: Pat
     assert "src/shared.py" in rows[0]["message"]
     assert "src/pkg/mod.py" in rows[0]["message"]
     assert SHA in rows[0]["message"]
+    # NF-2026-03077: a sandboxed worker cannot read canonical, so the message
+    # must not ask for it (a worker that obeyed reported a blocker instead).
+    assert "accept merges" in rows[0]["message"]
+    assert "re-read" not in rows[0]["message"]
     assert "src/a_only.py" not in rows[0]["message"]
     assert _rows(tmp_path, "req-c") == []  # no overlap: nothing
     assert _rows(tmp_path, "req-a") == []  # the accepted card is never told
