@@ -44,7 +44,9 @@ from __future__ import annotations
 import ast
 import bisect
 import hashlib
+import io
 import re
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -189,6 +191,38 @@ class FileExtraction:
     error: str = ""
 
 
+def decode_source_text(raw: bytes) -> str:
+    """Decode source bytes: strict UTF-8, else UTF-8 with replacement characters.
+
+    Newlines are ASCII in every encoding this accepts, so line numbers and the
+    declaration structure stay exact for a Windows-1251 or Latin-1 file. The
+    real encoding is never guessed. Bytes that are not text (a NUL byte in
+    content that is not valid UTF-8, e.g. UTF-16) re-raise the strict error.
+    """
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if b"\0" in raw:
+            raise
+    return raw.decode("utf-8", errors="replace")
+
+
+def _decode_python_source(raw: bytes) -> str:
+    """Strict UTF-8, else the PEP 263 cookie; no cookie or a bad one fails closed."""
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as strict_error:
+        try:
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+            if encoding in {"utf-8", "utf-8-sig"} or b"\0" in raw:
+                raise strict_error
+            return raw.decode(encoding)
+        except (SyntaxError, LookupError, UnicodeDecodeError):
+            raise strict_error from None
+
+
 def extract_file(repo_root: Path, file_path: Path, *, build_revision: str) -> FileExtraction:
     """Extract semantic or truthful file-level evidence for one known file."""
 
@@ -227,7 +261,7 @@ def extract_file_from_bytes(
     # and never reaches the C++ lexical or Tree-sitter path.
     if language == "cmake":
         try:
-            text = raw.decode("utf-8")
+            text = decode_source_text(raw)
         except UnicodeDecodeError as exc:
             return FileExtraction(
                 file_path=rel, language="cmake", status="decode_error_fail_closed",
@@ -237,7 +271,7 @@ def extract_file_from_bytes(
 
     if suffix in PHP_EXTENSIONS:
         try:
-            text = raw.decode("utf-8")
+            text = decode_source_text(raw)
         except UnicodeDecodeError as exc:
             return FileExtraction(
                 file_path=rel, language="php", status="decode_error_fail_closed",
@@ -247,7 +281,7 @@ def extract_file_from_bytes(
 
     if suffix in CPP_EXTENSIONS:
         try:
-            text = raw.decode("utf-8")
+            text = decode_source_text(raw)
         except UnicodeDecodeError as exc:
             return FileExtraction(
                 file_path=rel, language="cpp", status="decode_error_fail_closed",
@@ -257,7 +291,7 @@ def extract_file_from_bytes(
 
     if suffix in SQL_EXTENSIONS and len(raw) <= sql_ddl.MAX_SQL_BYTES:
         try:
-            text = raw.decode("utf-8")
+            text = decode_source_text(raw)
         except UnicodeDecodeError as exc:
             return FileExtraction(
                 file_path=rel, language="sql", status="decode_error_fail_closed",
@@ -311,7 +345,7 @@ def extract_file_from_bytes(
                     ) for row in semantic.edges),
                 )
         try:
-            text = raw.decode("utf-8")
+            text = decode_source_text(raw)
         except UnicodeDecodeError as exc:
             return FileExtraction(
                 file_path=rel, language=language, status="decode_error_fail_closed",
@@ -330,7 +364,7 @@ def extract_file_from_bytes(
         )
 
     try:
-        text = raw.decode("utf-8")
+        text = _decode_python_source(raw)
     except UnicodeDecodeError as exc:
         return FileExtraction(
             file_path=rel, language="python", status="decode_error_fail_closed",

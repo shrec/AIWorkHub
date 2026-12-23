@@ -6507,7 +6507,7 @@ def _bodygrep_scan_page(
             del raw
             continue
         try:
-            text = raw.decode("utf-8")
+            text = sgast.decode_source_text(raw)
         except UnicodeDecodeError:
             del raw
             continue
@@ -7564,7 +7564,7 @@ def _body_materialize(
             target = (repo_root / result["file_path"]).resolve()
             if not target.is_relative_to(repo_root.resolve()):
                 raise ValueError("path_escape")
-            lines = target.read_text(encoding="utf-8").splitlines()
+            lines = sgast.decode_source_text(target.read_bytes()).splitlines()
             snippet = "\n".join(lines[result["line_start"] - 1: result["line_end"]])
         except (OSError, ValueError, UnicodeDecodeError):
             snippet = ""
@@ -8294,7 +8294,7 @@ def _disk_extraction(
                 root, target, raw, build_revision=BUILD_REVISION,
             )
             if extraction.status in _DISK_EXTRACT_OK and extraction.source_hash:
-                found = (extraction, raw.decode("utf-8").splitlines())
+                found = (extraction, sgast.decode_source_text(raw).splitlines())
     except (OSError, UnicodeDecodeError, ValueError, RuntimeError, SyntaxError):
         found = None
     if cache is not None:
@@ -8379,7 +8379,7 @@ def _source_snippet(
         target = (repo_root / file_path).resolve()
         if not target.is_relative_to(repo_root.resolve()):
             return ""
-        lines = target.read_text(encoding="utf-8").splitlines()
+        lines = sgast.decode_source_text(target.read_bytes()).splitlines()
         start = max(0, int(row.get("line_start") or 1) - 1)
         end = max(start + 1, int(row.get("line_end") or start + 1))
         return "\n".join(lines[start:end])[:max_chars]

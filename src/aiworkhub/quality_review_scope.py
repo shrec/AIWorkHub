@@ -1105,8 +1105,8 @@ def _project_path(
     if hashlib.sha256(candidate_bytes).hexdigest() != digest:
         raise _ProjectionFallback("candidate_hash_mismatch")
     try:
-        candidate_text = candidate_bytes.decode("utf-8")
-        baseline_text = baseline_bytes.decode("utf-8")
+        candidate_text = sgast.decode_source_text(candidate_bytes)
+        baseline_text = sgast.decode_source_text(baseline_bytes)
     except UnicodeDecodeError as exc:
         raise _ProjectionFallback("source_non_utf8") from exc
     candidate_lines = candidate_text.splitlines(keepends=True)

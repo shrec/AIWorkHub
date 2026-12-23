@@ -195,9 +195,19 @@ def test_oversized_sql_keeps_file_evidence(
     })
 
 
-def test_non_utf8_sql_fails_closed(tmp_path: Path) -> None:
+def test_non_utf8_sql_is_extracted_with_replacement_characters(tmp_path: Path) -> None:
     target = tmp_path / "bad.sql"
     target.write_bytes(b"CREATE TABLE t (a int); -- \xff\xfe\n")
+
+    extraction = sgast.extract_file(tmp_path, target, build_revision="sql-test")
+
+    assert extraction.status == "ok"
+    assert _spans(extraction, "table") == {"t": (1, 1)}
+
+
+def test_undecodable_sql_with_nul_still_fails_closed(tmp_path: Path) -> None:
+    target = tmp_path / "bad.sql"
+    target.write_bytes("CREATE TABLE t (a int);\n".encode("utf-16"))
 
     extraction = sgast.extract_file(tmp_path, target, build_revision="sql-test")
 
