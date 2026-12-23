@@ -53,14 +53,14 @@ if __package__:
     from .cachedir_tag import in_tagged_cache_dir
     from .host_heavy_slots import slotted
     from .closure_probe_scope import shared_closure_probes
-    from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
+    from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, annotate_starvation, attach_starvation, bind_row_limits, clear_row_limits, row_cpu_starved, run_watched, timeout_reason_detail, wait_appcontainer_watched
     from . import validation_private_tmp as _private_tmp  # NF-2026-02672
 else:
     slotted = shared_closure_probes = lambda max_wait_seconds=0, **_options: lambda fn: fn
     try:  # script mode: the file's own dir is on sys.path unless loaded bare
-        from validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
+        from validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, annotate_starvation, attach_starvation, bind_row_limits, clear_row_limits, row_cpu_starved, run_watched, timeout_reason_detail, wait_appcontainer_watched
     except ImportError:  # bare Landlock wrapper: no validation backend runs there
-        StallWatchdog = ValidationBackstop = annotate_stalled = bind_row_limits = clear_row_limits = run_watched = timeout_reason_detail = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
+        StallWatchdog = ValidationBackstop = annotate_stalled = annotate_starvation = attach_starvation = bind_row_limits = clear_row_limits = row_cpu_starved = run_watched = timeout_reason_detail = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
 
 
 def _finalization_dispatch() -> Any:
@@ -11156,6 +11156,10 @@ def _redact_validation_secrets(text: str) -> str:
 
 
 def _validation_failure_class(record: Mapping[str, Any]) -> str:
+    if row_cpu_starved is not None and row_cpu_starved(record):  # NF-2026-02931: failed while CPU-starved
+        from . import validation_replay_policy  # NF-2026-02808: one owner
+
+        return validation_replay_policy.ENVIRONMENT_FAILURE_CLASS
     if record.get("timed_out") is True:
         return "timeout"
     returncode = record.get("returncode")
@@ -11973,12 +11977,12 @@ def _run_appcontainer_validation(
             partial_stdout = captured["stdout"].decode("utf-8", errors="replace")
             partial_stderr = captured["stderr"].decode("utf-8", errors="replace")
             if outcome.state is AppContainerLifecycleState.TIMEOUT:
-                raise ValidationBackstop(  # NF-2026-02486: the row backstop, not a stall
+                raise attach_starvation(ValidationBackstop(  # NF-2026-02486: the row backstop, not a stall
                     list(effective_argv),
                     timeout_seconds,
                     output=partial_stdout,
                     stderr=partial_stderr,
-                )
+                ), watchdog.starvation)  # NF-2026-02931
             raise OSError(
                 "windows_appcontainer_validation_not_exited:"
                 f"{outcome.state.value}:win_error={outcome.win_error}"
@@ -11995,7 +11999,7 @@ def _run_appcontainer_validation(
         completed.appcontainer_record_fields = {  # NF-2026-02930: the rung that ran
             **getattr(completed, "appcontainer_record_fields", {}), **sandbox_rung_fields(launch),
         }
-        return completed
+        return attach_starvation(completed, watchdog.starvation)  # NF-2026-02931
     finally:
         if write_ends_open:
             for fd in (stdout_write, stderr_write):
@@ -12611,6 +12615,7 @@ def run_validations(
                         "stderr_truncated": len(stderr) > 8_192,
                 }
                 annotate_stalled(timeout_record, exc, command)
+                annotate_starvation(timeout_record, exc)  # NF-2026-02931
                 timeout_record["failure_receipt"] = _validation_failure_receipt(
                     timeout_record
                 )
@@ -12670,6 +12675,7 @@ def run_validations(
                 "stderr_tail": stderr[-4_096:],
                 "stderr_truncated": len(stderr) > 8_192,
             }
+            annotate_starvation(record, result)  # NF-2026-02931: before the failure class
             from . import validation_runner, validation_skip_audit
 
             record.update(validation_runner.pytest_validation_evidence(stdout, result.returncode))

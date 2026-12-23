@@ -38,7 +38,9 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
+
+_Carrier = TypeVar("_Carrier")  # NF-2026-02931: a result or exception carrying starvation
 
 
 class _PlatformIO:
@@ -121,6 +123,335 @@ def lower_background_priority(pid: int | None) -> None:
     with contextlib.suppress(OSError):
         current = int(getpriority(which, pid))
         setpriority(which, pid, min(_MAX_NICENESS, current + BACKGROUND_NICE_INCREMENT))
+
+
+# NF-2026-02931: a BELOW_NORMAL validation row can be starved (~57x observed) by an
+# external NORMAL-priority CPU job, so rows take far longer and wall-clock tests fail
+# spuriously.  Starvation is judged from measurement only -- the row's process-tree CPU
+# time against wall time and the host's busy fraction over the same interval -- and
+# every trigger below is a ratio: no absolute duration decides.  While starved the
+# row's tree is raised to NORMAL (BELOW_NORMAL stays the default); a failed row that
+# stayed starved anyway is classified as environment-starved, never as a candidate
+# failure (and never as a pass).
+NORMAL_PRIORITY_CLASS = 0x00000020
+_PROCESS_SET_INFORMATION = 0x0200
+# The host counts as saturated when this fraction of all its CPU time was busy.
+STARVED_HOST_BUSY_FRACTION = 0.9
+# A runnable tree that got less than this share of one core on a saturated host is starved.
+STARVED_TREE_CORE_SHARE = 0.25
+# A row is starved when starved samples cover at least this fraction of its sampled time.
+STARVED_ROW_FRACTION = 0.5
+# Boosted: the load outside the tree below this fraction of the host means relief.
+STARVATION_RELIEF_FRACTION = 0.25
+STARVATION_BOOST_SAMPLES = 2
+STARVATION_RESTORE_SAMPLES = 2
+STARVATION_ATTRIBUTE = "cpu_starvation"
+STARVED_RECORD_FLAG = "environment_starved"
+STARVATION_SCHEMA_ID = "aiworkhub.validation_cpu_starvation.v1"
+
+
+def _windows_system_times() -> tuple[float, float] | None:
+    import ctypes
+    from ctypes import wintypes
+
+    idle, kernel, user = (wintypes.FILETIME() for _ in range(3))
+    if not _kernel32().GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    idle_t, kernel_t, user_t = (
+        (item.dwHighDateTime << 32) | item.dwLowDateTime for item in (idle, kernel, user)
+    )
+    total = kernel_t + user_t  # kernel time already includes idle time
+    return float(total - idle_t), float(total)
+
+
+def _linux_system_times() -> tuple[float, float] | None:
+    with Path("/proc/stat").open(encoding="ascii", errors="replace") as handle:
+        first = handle.readline(4_096).split()
+    if len(first) < 5 or first[0] != "cpu":
+        return None
+    values = [int(value) for value in first[1:9]]
+    idle = values[3] + (values[4] if len(values) > 4 else 0)  # idle + iowait
+    total = sum(values)
+    return float(total - idle), float(total)
+
+
+def host_cpu_counters() -> tuple[float, float] | None:
+    """Cumulative ``(busy, total)`` CPU time of the whole host, in one platform unit.
+
+    ``None`` when the platform exposes no reading without extra dependencies;
+    a starvation sample without a host reading is never starved.
+    """
+
+    try:
+        if platform_io.is_windows():
+            return _windows_system_times()
+        if platform_io.is_linux():
+            return _linux_system_times()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _windows_set_tree_priority(pid: int, priority_class: int) -> bool:
+    k32 = _kernel32()
+    changed = False
+    for child, _cpu, created in _windows_tree(pid):
+        handle = k32.OpenProcess(
+            _PROCESS_SET_INFORMATION | _PROCESS_QUERY_LIMITED_INFORMATION, False, int(child)
+        )
+        if not handle:
+            continue
+        try:
+            times = _handle_times(handle)
+            if times is None or times[0] != created:
+                continue  # the pid was reused since the tree was listed
+            if k32.SetPriorityClass(handle, priority_class):
+                changed = True
+        finally:
+            k32.CloseHandle(handle)
+    return changed
+
+
+def _posix_set_tree_priority(pid: int, boost: bool) -> bool:
+    setpriority = getattr(os, "setpriority", None)
+    getpriority = getattr(os, "getpriority", None)
+    which = getattr(os, "PRIO_PROCESS", None)
+    if setpriority is None or getpriority is None or which is None:
+        return False
+    pids = [child for child, _fields in _linux_tree(pid)] if platform_io.is_linux() else [pid]
+    changed = False
+    for target in pids[:_MAX_TREE_PIDS]:
+        # An unprivileged process may not lower niceness (EPERM): the row then
+        # stays where it is and starvation is classified instead.
+        with contextlib.suppress(OSError):
+            current = int(getpriority(which, target))
+            if boost:
+                wanted = max(0, current - BACKGROUND_NICE_INCREMENT)
+            else:
+                wanted = min(_MAX_NICENESS, current + BACKGROUND_NICE_INCREMENT)
+            if wanted != current:
+                setpriority(which, target, wanted)
+                changed = True
+    return changed
+
+
+def set_tree_priority(pid: int | None, *, boost: bool) -> bool:
+    """Raise ``pid``'s live process tree to NORMAL (``boost``) or return it to the
+    background priority; ``True`` when at least one process changed.
+
+    Best effort and never raises: never touches this process, fences every
+    Windows pid by its creation time, and answers ``False`` when refused.
+    """
+
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        if platform_io.is_windows():
+            target = NORMAL_PRIORITY_CLASS if boost else BELOW_NORMAL_PRIORITY_CLASS
+            return _windows_set_tree_priority(pid, target)
+        return _posix_set_tree_priority(pid, boost)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class StarvationMeter:
+    """Judges from measurement whether a validation row is CPU-starved (NF-2026-02931).
+
+    Each sample compares the tree's CPU time with the wall time since the
+    previous sample (its core share) and the host's busy fraction over the
+    same interval.  A sample is starved when the host is saturated
+    (``STARVED_HOST_BUSY_FRACTION``) and the tree is runnable (its CPU rose)
+    yet got less than ``STARVED_TREE_CORE_SHARE`` of one core.  A busy host
+    with an idle tree, or an idle host with a slow tree, is not starvation;
+    a sample missing either reading is never starved.
+
+    After ``STARVATION_BOOST_SAMPLES`` consecutive starved samples
+    ``set_priority(True)`` raises the tree to NORMAL; after
+    ``STARVATION_RESTORE_SAMPLES`` consecutive relieved samples (host no
+    longer saturated, or the load outside the tree below
+    ``STARVATION_RELIEF_FRACTION``) ``set_priority(False)`` restores it.
+    """
+
+    def __init__(
+        self,
+        *,
+        host_load_probe: Callable[[], tuple[float, float] | None] | None = None,
+        set_priority: Callable[[bool], bool] | None = None,
+        cpu_count: int | None = None,
+    ) -> None:
+        self._host_probe = host_load_probe
+        self._set_priority = set_priority
+        self._cpus = max(1, int(cpu_count or os.cpu_count() or 1))
+        self._lock = threading.Lock()
+        self._previous: tuple[float, float, float, float] | None = None
+        self._starved_streak = 0
+        self._relief_streak = 0
+        self.boosted = False
+        self.boosts = 0
+        self.boost_refused = 0
+        self.restores = 0
+        self.restore_refused = 0
+        self.samples = 0
+        self.starved_samples = 0
+        self.sampled_seconds = 0.0
+        self.starved_seconds = 0.0
+        self.min_core_share: float | None = None
+        self.max_host_busy: float | None = None
+
+    def attach(
+        self,
+        host_load_probe: Callable[[], tuple[float, float] | None],
+        set_priority: Callable[[bool], bool] | None,
+    ) -> None:
+        with self._lock:
+            self._host_probe = host_load_probe
+            self._set_priority = set_priority
+            self._previous = None
+
+    def rebase(self) -> None:
+        """Forget the previous sample: time before this call is never measured."""
+
+        with self._lock:
+            self._previous = None
+            self._starved_streak = 0
+            self._relief_streak = 0
+
+    def sample(self, now: float, cpu: float | None) -> bool:
+        """Record one sample of the tree's cumulative ``cpu`` seconds; ``True`` when starved."""
+
+        host = self._host_probe() if self._host_probe is not None and cpu is not None else None
+        with self._lock:
+            previous = self._previous
+            current = (
+                None if cpu is None or host is None
+                else (float(now), float(cpu), float(host[0]), float(host[1]))
+            )
+            self._previous = current
+            if previous is None or current is None:
+                self._starved_streak = self._relief_streak = 0
+                return False
+            wall = current[0] - previous[0]
+            cpu_delta = current[1] - previous[1]
+            busy = current[2] - previous[2]
+            total = current[3] - previous[3]
+            if wall <= 0 or total <= 0 or cpu_delta < 0 or busy < 0:
+                # A child exited (tree total dropped) or a counter is unusable.
+                self._starved_streak = self._relief_streak = 0
+                return False
+            share = cpu_delta / wall
+            host_busy = min(1.0, busy / total)
+            starved = (
+                cpu_delta > _CPU_EPSILON_SECONDS
+                and host_busy >= STARVED_HOST_BUSY_FRACTION
+                and share < STARVED_TREE_CORE_SHARE
+            )
+            self.samples += 1
+            self.sampled_seconds += wall
+            if starved:
+                self.starved_samples += 1
+                self.starved_seconds += wall
+            self.min_core_share = share if self.min_core_share is None else min(self.min_core_share, share)
+            self.max_host_busy = host_busy if self.max_host_busy is None else max(self.max_host_busy, host_busy)
+            action = self._transition(starved, share, host_busy)
+        if action is not None:
+            self._apply(action)
+        return starved
+
+    def _transition(self, starved: bool, share: float, host_busy: float) -> bool | None:
+        if self._set_priority is None:
+            return None
+        if not self.boosted:
+            self._starved_streak = self._starved_streak + 1 if starved else 0
+            if self._starved_streak >= STARVATION_BOOST_SAMPLES:
+                self._starved_streak = 0
+                return True
+            return None
+        outside = max(0.0, host_busy - share / self._cpus)
+        relieved = host_busy < STARVED_HOST_BUSY_FRACTION or outside < STARVATION_RELIEF_FRACTION
+        self._relief_streak = self._relief_streak + 1 if relieved else 0
+        if self._relief_streak >= STARVATION_RESTORE_SAMPLES:
+            self._relief_streak = 0
+            return False
+        return None
+
+    def _apply(self, boost: bool) -> None:
+        setter = self._set_priority
+        changed = False
+        if setter is not None:
+            try:
+                changed = bool(setter(boost))
+            except Exception:  # best effort: a refused change is counted, never raised
+                changed = False
+        with self._lock:
+            if boost and changed:
+                self.boosted = True
+                self.boosts += 1
+            elif boost:
+                self.boost_refused += 1
+            elif changed:
+                self.boosted = False
+                self.restores += 1
+            else:
+                self.restore_refused += 1
+
+    def summary(self) -> dict[str, Any]:
+        """The row's starvation evidence; ``cpu_starved`` only from measured samples."""
+
+        with self._lock:
+            sampled = self.sampled_seconds
+            fraction = self.starved_seconds / sampled if sampled > 0 else 0.0
+            return {
+                "schema_id": STARVATION_SCHEMA_ID,
+                "cpu_starved": sampled > 0 and fraction >= STARVED_ROW_FRACTION,
+                "starved_fraction": round(fraction, 6),
+                "samples": self.samples,
+                "starved_samples": self.starved_samples,
+                "sampled_seconds": round(sampled, 3),
+                "starved_seconds": round(self.starved_seconds, 3),
+                "min_tree_core_share": (
+                    None if self.min_core_share is None else round(self.min_core_share, 6)
+                ),
+                "max_host_busy_fraction": (
+                    None if self.max_host_busy is None else round(self.max_host_busy, 6)
+                ),
+                "host_cpus": self._cpus,
+                "priority_boosts": self.boosts,
+                "priority_boost_refused": self.boost_refused,
+                "priority_restores": self.restores,
+                "priority_restore_refused": self.restore_refused,
+                "boosted_at_exit": self.boosted,
+            }
+
+
+def attach_starvation(target: _Carrier, meter: StarvationMeter) -> _Carrier:
+    """Carry ``meter``'s summary on a result or timeout exception; returns ``target``."""
+
+    setattr(target, STARVATION_ATTRIBUTE, meter.summary())
+    return target
+
+
+def annotate_starvation(record: dict[str, Any], source: Any) -> None:
+    """Copy ``source``'s starvation summary onto a validation ``record``.
+
+    Only a FAILED row (timed out or nonzero exit) whose summary says
+    ``cpu_starved`` is flagged ``environment_starved``; a passing row stays a
+    pass and a row without a summary is left exactly as it was.
+    """
+
+    summary = getattr(source, STARVATION_ATTRIBUTE, None)
+    if not isinstance(summary, Mapping):
+        return
+    record[STARVATION_ATTRIBUTE] = dict(summary)
+    failed = record.get("timed_out") is True or record.get("returncode") != 0
+    if failed and summary.get("cpu_starved") is True:
+        record[STARVED_RECORD_FLAG] = True
+
+
+def row_cpu_starved(record: Mapping[str, Any]) -> bool:
+    """Whether a validation row failed only while CPU-starved (NF-2026-02931)."""
+
+    return record.get(STARVED_RECORD_FLAG) is True
+
 
 STALL_SECONDS = 600.0
 STALL_SECONDS_ENV = "AIWORKHUB_VALIDATION_STALL_SECONDS"
@@ -445,6 +776,11 @@ def _kernel32() -> Any:
     k32.TerminateProcess.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    # NF-2026-02931: host load and the starved row's priority.
+    k32.GetSystemTimes.argtypes = [filetime_p, filetime_p, filetime_p]
+    k32.GetSystemTimes.restype = wintypes.BOOL
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetPriorityClass.restype = wintypes.BOOL
     k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     entry_p = ctypes.POINTER(PROCESSENTRY32W)
@@ -596,6 +932,8 @@ class StallWatchdog:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         silence_cap: float | None = None,
+        host_load_probe: Callable[[], tuple[float, float] | None] | None = None,
+        set_priority: Callable[[bool], bool] | None = None,
     ) -> None:
         self.window = float(window if window is not None else stall_seconds())
         if self.window <= 0:
@@ -608,6 +946,10 @@ class StallWatchdog:
         self._cpu_probe = cpu_probe
         self._clock = clock
         self._wall_clock = wall_clock
+        # NF-2026-02931: every CPU sample also feeds the starvation meter.
+        self.starvation = StarvationMeter(
+            host_load_probe=host_load_probe, set_priority=set_priority
+        )
         # Progress is published only while :meth:`monitor` runs, so every
         # registry entry has an owner that withdraws it.
         self._monitored = False
@@ -642,9 +984,14 @@ class StallWatchdog:
                 self._bytes += count
 
     def track_pid(self, pid: int | None) -> None:
-        """Judge CPU progress by ``pid``'s process tree (set before :meth:`monitor`)."""
+        """Judge CPU progress by ``pid``'s process tree (set before :meth:`monitor`).
+
+        NF-2026-02931: the same tree is measured for starvation and is the
+        one raised to NORMAL while starved.
+        """
 
         self._cpu_probe = lambda: process_tree_cpu_seconds(pid)
+        self.starvation.attach(host_cpu_counters, lambda boost: set_tree_priority(pid, boost=boost))
 
     def restart(self) -> None:
         """Restart the stall window now: time before this call is not no-progress.
@@ -663,6 +1010,7 @@ class StallWatchdog:
             self._cpu_rose_since_output = False
             self.stall_reason = STALL_REASON_NO_PROGRESS
             self.fired = False
+        self.starvation.rebase()
 
     def check(self) -> bool:
         """Sample progress once; ``True`` when the stall window or silence cap has elapsed.
@@ -684,6 +1032,7 @@ class StallWatchdog:
             self._last_output = now
             self._cpu_rose_since_output = False
         cpu = self._cpu_probe() if self._cpu_probe is not None else None
+        self.starvation.sample(now, cpu)  # NF-2026-02931: ratio-only, never fires the watchdog
         if cpu is not None:
             # Compare with the PREVIOUS sample, never a peak: when a CPU-heavy
             # child exits the tree total drops, and a new busy child must be
@@ -1245,7 +1594,12 @@ def _run_popen(
         try:
             lower_background_priority(proc.pid)
             assert proc.stdout is not None and proc.stderr is not None
-            watchdog = StallWatchdog(cpu_probe=lambda: process_tree_cpu_seconds(proc.pid))
+            watchdog = StallWatchdog(
+                cpu_probe=lambda: process_tree_cpu_seconds(proc.pid),
+                # NF-2026-02931: raise this row's tree to NORMAL only while starved.
+                host_load_probe=host_cpu_counters,
+                set_priority=lambda boost: set_tree_priority(proc.pid, boost=boost),
+            )
             drains = [
                 threading.Thread(target=_drain, args=(proc.stdout, out, watchdog), daemon=True),
                 threading.Thread(target=_drain, args=(proc.stderr, err, watchdog), daemon=True),
@@ -1291,19 +1645,26 @@ def _run_popen(
         if cancelled:
             raise ValidationCancelled(argv, output=stdout, stderr=stderr)
         if watchdog.fired:
-            raise ValidationStalled(
-                argv,
-                watchdog.fired_seconds,
-                output=stdout,
-                stderr=_with_process_trees(stderr, trees),
-                reason=watchdog.stall_reason,
+            raise attach_starvation(
+                ValidationStalled(
+                    argv,
+                    watchdog.fired_seconds,
+                    output=stdout,
+                    stderr=_with_process_trees(stderr, trees),
+                    reason=watchdog.stall_reason,
+                ),
+                watchdog.starvation,
             )
         if timed_out:
-            raise ValidationBackstop(
-                argv, timeout, output=stdout, stderr=_with_process_trees(stderr, trees)
+            raise attach_starvation(
+                ValidationBackstop(
+                    argv, timeout, output=stdout, stderr=_with_process_trees(stderr, trees)
+                ),
+                watchdog.starvation,
             )
         returncode = proc.wait()
-    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    completed = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    return attach_starvation(completed, watchdog.starvation)  # NF-2026-02931
 
 
 def _is_timeout_outcome(outcome: Any) -> bool:
@@ -1372,7 +1733,7 @@ def wait_appcontainer_watched(
     if watchdog.fired:
         for thread in drains:
             thread.join(join_seconds)
-        raise ValidationStalled(
+        stalled = ValidationStalled(
             list(argv),
             watchdog.fired_seconds,
             output=captured["stdout"].decode("utf-8", errors="replace"),
@@ -1381,6 +1742,7 @@ def wait_appcontainer_watched(
             ),
             reason=watchdog.stall_reason,
         )
+        raise attach_starvation(stalled, watchdog.starvation)  # NF-2026-02931
     if _is_timeout_outcome(outcome):
         tree = capture_process_tree(pid, BACKSTOP_REASON_PREFIX)
         with contextlib.suppress(error_type):
