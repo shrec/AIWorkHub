@@ -151,14 +151,29 @@ def _short_option(args: Sequence[str], flag: str) -> str | None:
     return found
 
 
-def is_build_output_row(tokens: Sequence[str]) -> bool:
+def _is_cmake_build_tree(path: str | Path) -> bool:
+    """``path`` holds a ``CMakeCache.txt`` or ``CTestTestfile.cmake`` (a real file)."""
+    try:
+        return any(
+            os.path.isfile(os.path.join(str(path), name))
+            for name in (CMAKE_CACHE_NAME, "CTestTestfile.cmake")
+        )
+    except OSError:
+        return False
+
+
+def is_build_output_row(tokens: Sequence[str], *, cwd: str | Path | None = None) -> bool:
     """Whether ``tokens`` is a cmake build/configure/workflow row, ``ninja -C``,
-    or ``ctest --preset`` (a plain ctest or ``ctest --test-dir`` is not)."""
+    or a ctest row that writes ``<build>/Testing``: ``--test-dir``, ``--preset``,
+    or -- only when ``cwd`` is given and holds ``CMakeCache.txt`` or
+    ``CTestTestfile.cmake`` -- a plain ``ctest``."""
     if not tokens:
         return False
     tool, args = _tool_name(tokens[0]), [str(arg) for arg in tokens[1:]]
     if tool in _CTEST_NAMES:
-        return bool(_option_value(args, "--preset")) and not _option_value(args, "--test-dir")
+        if _option_value(args, "--test-dir") or _option_value(args, "--preset"):
+            return True
+        return cwd is not None and _is_cmake_build_tree(os.path.abspath(str(cwd)))
     if tool in _NINJA_NAMES:
         return any(arg == "-C" or (arg.startswith("-C") and len(arg) > 2) for arg in args)
     if tool not in _CMAKE_NAMES or not args:
@@ -182,7 +197,7 @@ def resolve_build_output_dir(tokens: Sequence[str], *, cwd: str | Path) -> Path 
 
 def _resolved(tokens: Sequence[str], cwd: str | Path) -> tuple[Path | None, str | None]:
     """``(dir, None)``, or ``(None, reason)`` naming why it is unresolved."""
-    if not is_build_output_row(tokens):
+    if not is_build_output_row(tokens, cwd=cwd):
         return None, REASON_UNRESOLVED
     base = Path(os.path.abspath(str(cwd)))
     tool, args = _tool_name(tokens[0]), [str(arg) for arg in tokens[1:]]
@@ -199,13 +214,14 @@ def _resolved(tokens: Sequence[str], cwd: str | Path) -> tuple[Path | None, str 
 def _ctest_dir(args: Sequence[str], base: Path) -> Path:
     """``--test-dir`` (it wins when both are given), else the binaryDir of the
     ``--preset`` test preset's configure preset, read from ``base`` -- the same
-    tables and fail-closed rules as a cmake preset row."""
+    tables and fail-closed rules as a cmake preset row.  A plain ``ctest`` (the
+    row gate already saw a CMake build tree) reads and writes ``base`` itself."""
     chosen = _option_value(args, "--test-dir")
     if chosen:
         return base / chosen
     preset = _option_value(args, "--preset")
     if not preset:
-        raise _Unresolved
+        return base
     tables = _load_presets(base)
     return _binary_dir(tables, _field(tables["testPresets"], preset, "configurePreset"), base)
 
@@ -609,15 +625,28 @@ class OutputDirDecision:
         return f"{BLOCKER_KIND}:{self.relative or self.reason}"
 
 
+def _plain_ctest_at_root(tokens: Sequence[str], root: str | Path, cwd: str | Path) -> bool:
+    """A plain ``ctest`` (no ``--test-dir``, no ``--preset``) run in the worktree root."""
+    args = [str(arg) for arg in tokens[1:]]
+    return (
+        _tool_name(str(tokens[0])) in _CTEST_NAMES
+        and not _option_value(args, "--test-dir")
+        and not _option_value(args, "--preset")
+        and os.path.normcase(os.path.abspath(str(cwd)))
+        == os.path.normcase(os.path.abspath(str(root)))
+    )
+
+
 def _source_anchor_denial(tokens: Sequence[str], root: Path, cwd: str | Path) -> str | None:
     """Why the dir a preset row reads presets from (``-S`` or ``cwd``) is not a
     plain dir of ``root``, else ``None``.  ``_load_presets`` confines includes
     to that anchor, so the anchor itself must not lead out of the worktree.
-    A ctest preset row always reads them from ``cwd`` (its ``-S`` is a script)."""
+    A ctest preset row always reads them from ``cwd`` (its ``-S`` is a script);
+    a ctest row without a preset (or with ``--test-dir``) reads none."""
     args = [str(arg) for arg in tokens[1:]]
     ctest = _tool_name(str(tokens[0])) in _CTEST_NAMES
     if ctest:
-        if not is_build_output_row(tokens):
+        if not _option_value(args, "--preset") or _option_value(args, "--test-dir"):
             return None
     elif _tool_name(str(tokens[0])) not in _CMAKE_NAMES or not (
         (args and args[0] == "--workflow") or _option_value(args, "--preset")
@@ -641,7 +670,7 @@ def validation_output_dir_decision(
     tokens: Sequence[str], *, root: Path, cwd: str | Path, allowed_writes: Iterable[str]
 ) -> OutputDirDecision | None:
     """``None`` for a row that writes no build tree; otherwise the verdict."""
-    if not is_build_output_row(tokens):
+    if not is_build_output_row(tokens, cwd=cwd) or _plain_ctest_at_root(tokens, root, cwd):
         return None
     anchor = _source_anchor_denial(tokens, Path(root), cwd)
     if anchor is not None:
@@ -766,7 +795,7 @@ def appcontainer_output_dir_lane(
     ``workspace.home`` (the request HOME) is the one place outside the worktree
     a build dir may be granted.
     """
-    if not is_build_output_row(argv):
+    if not is_build_output_row(argv, cwd=cwd):
         return AppContainerOutputDirLane()
     from .windows_appcontainer import ContainerGrant
 

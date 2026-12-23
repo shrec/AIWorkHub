@@ -1,10 +1,12 @@
-"""NF-2026-02770: ``ctest --preset <name>`` gets the build-dir grant a cmake row gets.
+"""NF-2026-02770 / NF-2026-03065: ctest rows get the build-dir grant a cmake row gets.
 
 ``row_build_dir`` resolved a ctest row's tree only from ``--test-dir`` or cwd,
 so ``ctest --preset gnu`` had no grant in the AppContainer lane (rc 8) while
 ``cmake --build --preset gnu`` did.  The test preset's ``configurePreset``
 (through ``inherits``) now leads to the same ``binaryDir``; anything that does
-not resolve grants nothing, and ``--test-dir`` / plain ctest are unchanged.
+not resolve grants nothing.  ``--test-dir <dir>`` (which wins over ``--preset``)
+is granted ``<dir>`` under the conditions ``cmake --build <dir>`` meets, and a
+plain ``ctest`` in a build tree below the worktree root is granted its cwd.
 The preset names differ on purpose (``gnu-test`` -> ``gnu``) so a path that
 confuses a test preset with a configure preset cannot pass.
 """
@@ -209,19 +211,26 @@ def test_ctest_script_option_is_not_a_preset_source_dir(tmp_path: Path) -> None:
     assert cmake_lane.row_build_dir(row, cwd=root) == root / "out" / "gnu"
 
 
+class _Workspace:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.allowed_writes = ALLOWED
+        self.home = None
+
+
 @pytest.mark.parametrize(
     "row",
     [
-        "ctest",
-        "ctest -j4",
-        "ctest --test-dir build",
-        "ctest --test-dir=build",
         "ctest --preset",  # no value: nothing to resolve
+        "ctest --test-dir",  # no value: nothing to resolve
+        "ctest",  # plain, and cwd is the worktree root with no build tree
+        "ctest -j4",
     ],
 )
-def test_plain_and_test_dir_ctest_rows_are_unchanged(tmp_path: Path, row: str) -> None:
+def test_ctest_rows_without_a_build_tree_are_unchanged(tmp_path: Path, row: str) -> None:
     root = _standard(tmp_path)
     assert not cmake_lane.is_build_output_row(_tokens(row))
+    assert not cmake_lane.is_build_output_row(_tokens(row), cwd=root)
     assert (
         cmake_lane.validation_output_dir_decision(
             _tokens(row), root=root, cwd=root, allowed_writes=ALLOWED
@@ -231,25 +240,181 @@ def test_plain_and_test_dir_ctest_rows_are_unchanged(tmp_path: Path, row: str) -
     assert cmake_lane.appcontainer_output_dir_grant(
         _tokens(row), worktree=root, cwd=root, allowed_writes=ALLOWED
     ) == (None, None)
-    expected = root / "build" if "--test-dir" in row else root
+    assert cmake_lane.row_build_dir(_tokens(row), cwd=root) == root
+
+
+@pytest.mark.parametrize("row", ["ctest --test-dir out/gnu", "ctest --test-dir=out/gnu"])
+def test_ctest_test_dir_resolves_and_is_granted_like_cmake_build(
+    tmp_path: Path, row: str
+) -> None:
+    root = _git_tree(_standard(tmp_path))
+    cmake_row = _tokens("cmake --build out/gnu")
+    expected = root / "out" / "gnu"
+    assert cmake_lane.is_build_output_row(_tokens(row))
+    assert cmake_lane.resolve_build_output_dir(_tokens(row), cwd=root) == expected
     assert cmake_lane.row_build_dir(_tokens(row), cwd=root) == expected
+    grant = cmake_lane.appcontainer_output_dir_grant(
+        _tokens(row), worktree=root, cwd=root, allowed_writes=ALLOWED
+    )
+    assert grant == cmake_lane.appcontainer_output_dir_grant(
+        cmake_row, worktree=root, cwd=root, allowed_writes=ALLOWED
+    )
+    target, receipt = grant
+    assert target is not None and Path(target) == expected
+    assert receipt is not None and receipt["granted"] is True and receipt["path"] == "out/gnu"
+
+
+@pytest.mark.parametrize(
+    ("directory", "allowed"),
+    [
+        ("build", ALLOWED),  # not covered by allowed_writes (and not ignored)
+        ("out", ["out/gnu"]),  # a bare directory entry covers nothing beneath it
+        ("tracked", ["tracked/**"]),  # covered, but not gitignored
+        ("../elsewhere", ALLOWED),  # outside the worktree
+        (".git/x", ["**"]),  # git metadata
+        (".", ["**"]),  # the worktree root
+    ],
+)
+def test_ctest_test_dir_is_refused_under_the_same_conditions_as_cmake_build(
+    tmp_path: Path, directory: str, allowed: list[str]
+) -> None:
+    root = _git_tree(_standard(tmp_path / "tree"))
+    for row in (f"ctest --test-dir {directory}", f"ctest --test-dir={directory}"):
+        ctest = cmake_lane.appcontainer_output_dir_grant(
+            _tokens(row), worktree=root, cwd=root, allowed_writes=allowed
+        )
+        cmake = cmake_lane.appcontainer_output_dir_grant(
+            ["cmake", "--build", directory], worktree=root, cwd=root, allowed_writes=allowed
+        )
+        assert ctest == cmake
+        assert ctest[0] is None
+        assert ctest[1] is not None and ctest[1]["granted"] is False
+
+
+def test_ctest_test_dir_through_a_link_is_refused_like_cmake_build(tmp_path: Path) -> None:
+    root = _git_tree(_standard(tmp_path / "tree"))
+    real = tmp_path / "real"
+    real.mkdir()
+    link = root / "out" / "linked"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("validation_unsupported_in_sandbox: cannot create a symlink here")
+    ctest = cmake_lane.appcontainer_output_dir_grant(
+        ["ctest", "--test-dir", "out/linked"], worktree=root, cwd=root, allowed_writes=ALLOWED
+    )
+    cmake = cmake_lane.appcontainer_output_dir_grant(
+        ["cmake", "--build", "out/linked"], worktree=root, cwd=root, allowed_writes=ALLOWED
+    )
+    assert ctest == cmake
+    assert ctest[0] is None and ctest[1] is not None and ctest[1]["granted"] is False
+
+
+@pytest.mark.parametrize("marker", ["CMakeCache.txt", "CTestTestfile.cmake"])
+@pytest.mark.parametrize("row", ["ctest", "ctest -j4 --output-on-failure", "ctest -N"])
+def test_plain_ctest_in_a_build_tree_below_the_root_is_granted_that_dir(
+    tmp_path: Path, marker: str, row: str
+) -> None:
+    root = _git_tree(_standard(tmp_path))
+    build = root / "out" / "gnu"
+    _write(build / marker, "")
+    assert cmake_lane.is_build_output_row(_tokens(row), cwd=build)
+    assert not cmake_lane.is_build_output_row(_tokens(row))  # no cwd: nothing to look at
+    assert cmake_lane.resolve_build_output_dir(_tokens(row), cwd=build) == build
+    assert cmake_lane.row_build_dir(_tokens(row), cwd=build) == build
+    target, receipt = cmake_lane.appcontainer_output_dir_grant(
+        _tokens(row), worktree=root, cwd=build, allowed_writes=ALLOWED
+    )
+    assert target is not None and Path(target) == build
+    assert receipt is not None and receipt["granted"] is True and receipt["path"] == "out/gnu"
+
+
+def test_plain_ctest_lane_carries_the_grant_and_receipt(tmp_path: Path) -> None:
+    pytest.importorskip("aiworkhub.windows_appcontainer")
+    root = _git_tree(_standard(tmp_path))
+    build = root / "out" / "gnu"
+    _write(build / "CMakeCache.txt", "")
+    lane = cmake_lane.appcontainer_output_dir_lane(
+        ["ctest"], workspace=_Workspace(root), cwd=build
+    )
+    assert len(lane.grants) == 1
+    assert lane.receipt is not None and lane.receipt["granted"] is True
+
+
+def test_plain_ctest_below_the_root_without_a_build_tree_is_unchanged(tmp_path: Path) -> None:
+    root = _git_tree(_standard(tmp_path))
+    plain = root / "out" / "plain"
+    plain.mkdir(parents=True)
+    assert not cmake_lane.is_build_output_row(["ctest"], cwd=plain)
+    assert cmake_lane.appcontainer_output_dir_grant(
+        ["ctest"], worktree=root, cwd=plain, allowed_writes=ALLOWED
+    ) == (None, None)
+    lane = cmake_lane.appcontainer_output_dir_lane(["ctest"], workspace=_Workspace(root), cwd=plain)
+    assert lane.grants == () and lane.receipt is None
+
+
+def test_plain_ctest_in_the_worktree_root_is_unchanged_even_with_a_build_tree(
+    tmp_path: Path,
+) -> None:
+    root = _git_tree(_standard(tmp_path))
+    _write(root / "CMakeCache.txt", "")
+    _write(root / "CTestTestfile.cmake", "")
+    assert (
+        cmake_lane.validation_output_dir_decision(
+            ["ctest"], root=root, cwd=root, allowed_writes=["**"]
+        )
+        is None
+    )
+    assert cmake_lane.appcontainer_output_dir_grant(
+        ["ctest"], worktree=root, cwd=root, allowed_writes=["**"]
+    ) == (None, None)
+    lane = cmake_lane.appcontainer_output_dir_lane(["ctest"], workspace=_Workspace(root), cwd=root)
+    assert lane.grants == () and lane.receipt is None
+
+
+def test_plain_ctest_build_tree_outside_allowed_writes_is_refused(tmp_path: Path) -> None:
+    root = _git_tree(_standard(tmp_path))
+    build = root / "build"
+    _write(build / "CMakeCache.txt", "")
+    target, receipt = cmake_lane.appcontainer_output_dir_grant(
+        ["ctest"], worktree=root, cwd=build, allowed_writes=ALLOWED
+    )
+    assert target is None
+    assert receipt is not None and receipt["granted"] is False
+    assert receipt["reason"] == f"{cmake_lane.RECEIPT_REASON_PREFIX}:{cmake_lane.REASON_NOT_ALLOWED}"
 
 
 @pytest.mark.parametrize(
     "row",
     [
-        "ctest --test-dir other --preset gnu-test",
-        "ctest --preset gnu-test --test-dir other",
-        "ctest --preset=gnu-test --test-dir=other",
+        "ctest --test-dir out/other --preset gnu-test",
+        "ctest --preset gnu-test --test-dir out/other",
+        "ctest --preset=gnu-test --test-dir=out/other",
     ],
 )
 def test_test_dir_keeps_precedence_over_preset(tmp_path: Path, row: str) -> None:
-    root = _standard(tmp_path)
-    assert cmake_lane.row_build_dir(_tokens(row), cwd=root) == root / "other"
-    assert cmake_lane.resolve_build_output_dir(_tokens(row), cwd=root) is None
-    assert cmake_lane.appcontainer_output_dir_grant(
+    root = _git_tree(_standard(tmp_path))
+    expected = root / "out" / "other"
+    assert cmake_lane.row_build_dir(_tokens(row), cwd=root) == expected
+    assert cmake_lane.resolve_build_output_dir(_tokens(row), cwd=root) == expected
+    target, receipt = cmake_lane.appcontainer_output_dir_grant(
         _tokens(row), worktree=root, cwd=root, allowed_writes=ALLOWED
-    ) == (None, None)
+    )
+    assert target is not None and Path(target) == expected
+    assert receipt is not None and receipt["granted"] is True and receipt["path"] == "out/other"
+
+
+def test_test_dir_wins_even_when_the_preset_cannot_be_resolved(tmp_path: Path) -> None:
+    root = tmp_path / "tree"
+    _write(root / "CMakePresets.json", "{ not json")
+    _git_tree(root)
+    row = _tokens("ctest --preset gnu-test --test-dir out/other")
+    target, receipt = cmake_lane.appcontainer_output_dir_grant(
+        row, worktree=root, cwd=root, allowed_writes=ALLOWED
+    )
+    assert target is not None and Path(target) == root / "out" / "other"
+    assert receipt is not None and receipt["granted"] is True
 
 
 def test_cmake_and_ninja_rows_are_unchanged(tmp_path: Path) -> None:

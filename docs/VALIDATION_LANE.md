@@ -33,8 +33,13 @@ For a validation row of the form
 - `ninja -C <dir> ...`
 - `ctest --preset <name>` (or `--preset=<name>`): the test preset's
   `configurePreset` `binaryDir` gets the same grant as `cmake --build --preset`
-  (an unresolvable test preset grants nothing, and `--test-dir` / plain `ctest`
-  are unchanged);
+  (an unresolvable test preset grants nothing);
+- `ctest --test-dir <dir>` (or `--test-dir=<dir>`): `<dir>` gets the same grant,
+  under the same conditions, as `cmake --build <dir>`; `--test-dir` wins over
+  `--preset` when both are given;
+- a plain `ctest` (neither option) whose working directory holds a
+  `CMakeCache.txt` or `CTestTestfile.cmake`: that directory, unless it is the
+  worktree root (which gets nothing and no receipt);
 
 the lane resolves that row's build output directory
 (`worker_workspace_appcontainer_cmake.resolve_build_output_dir`) and grants it
@@ -90,11 +95,11 @@ record then carries
 
 A granted dir is recorded with `"granted": true` and `"reason": null`.
 
-Commands other than these cmake/ninja/`ctest --preset` forms (`cmake -E`,
-`cmake -P`, `cmake --version`, `ninja` without `-C`, plain `ctest`,
-`ctest --test-dir <dir>`, every other command) are
-unchanged: they get no extra grant and no receipt field. `ninja` keeps only
-its **last** `-C`, relative to the command's working directory, so
+Commands other than these cmake/ninja/ctest forms (`cmake -E`,
+`cmake -P`, `cmake --version`, `ninja` without `-C`, a plain `ctest` whose
+working directory is not a CMake build tree or is the worktree root, every
+other command) are unchanged: they get no extra grant and no receipt field.
+`ninja` keeps only its **last** `-C`, relative to the command's working directory, so
 `ninja -C out -C n` builds in `n`.
 
 ## Preflight
