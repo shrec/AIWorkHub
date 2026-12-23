@@ -278,6 +278,28 @@ def test_remove_tree_deletes_a_room(canary, tmp_path):
     assert canary.remove_tree(tmp_path / "run") == ""
 
 
+@pytest.mark.parametrize(("failures", "removed"), [(2, True), (99, False)])
+def test_remove_tree_repeats_a_pass_a_busy_file_stopped(
+    canary, tmp_path, monkeypatch, failures, removed
+):
+    room = tmp_path / "run"
+    _write(room, "held.txt", "x")
+    real, calls = shutil.rmtree, []
+
+    def busy(path, **kwargs):
+        calls.append(path)
+        if len(calls) <= failures:
+            raise PermissionError(32, "in use")
+        real(path, **kwargs)
+
+    monkeypatch.setattr(canary.shutil, "rmtree", busy)
+    monkeypatch.setattr(canary.time, "sleep", lambda _seconds: None)
+    error = canary.remove_tree(room)
+    monkeypatch.undo()
+    assert room.exists() is not removed
+    assert error == ("" if removed else "PermissionError: [Errno 32] in use")
+
+
 def test_steps_after_clean_room_on_a_copied_room(canary, tmp_path, monkeypatch):
     """Steps 2-7 against a copied room; clean_room itself is covered by the git tests above."""
     source = _fake_clone(tmp_path / "src_repo")

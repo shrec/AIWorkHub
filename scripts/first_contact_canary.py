@@ -1194,22 +1194,30 @@ def _scoped_temp(directory: Path) -> Iterator[None]:
 
 
 def remove_tree(path: Path) -> str:
-    """Delete ``path``; read-only entries (git objects on Windows) are made writable and retried."""
+    """Delete ``path``; read-only entries (git objects on Windows) are made writable and retried.
+
+    A server that was just closed can hold a file for a moment on Windows (WinError 32), so a
+    failed pass is repeated a few times before it counts as a cleanup error.
+    """
 
     def _retry(function: Callable[[str], Any], target: str, _error: Any) -> None:
         os.chmod(target, stat.S_IWRITE)
         function(target)
 
-    if not path.exists():
-        return ""
-    try:
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(path, onexc=_retry)
-        else:
-            shutil.rmtree(path, onerror=_retry)
-    except OSError as exc:
-        return f"{type(exc).__name__}: {exc}"
-    return ""
+    error = ""
+    for delay in (0.0, 0.5, 1.0, 2.0, 4.0):
+        time.sleep(delay)
+        if not path.exists():
+            return ""
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_retry)
+            else:
+                shutil.rmtree(path, onerror=_retry)
+            return ""
+        except OSError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    return error
 
 
 def _scrubber(paths: list[tuple[Any, str]], user: str) -> Callable[[str], str]:
