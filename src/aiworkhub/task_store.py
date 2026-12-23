@@ -10886,11 +10886,11 @@ def recover_blocked_rework(
     # ``conn.commit()`` calls are MUTUALLY EXCLUSIVE branch exits, not four
     # sequential transactions -- every one is immediately followed by a
     # ``return`` -- so a single ``_begin_immediate`` here reproduces each
-        # branch's one-transaction semantics exactly. The only filesystem work
-        # done under it is path resolution and ``exists()`` stats, plus (replay
-        # only, NF-2026-03078) the bounded predecessor-gate read of the process
-        # ledger projection and request packet; nothing spawns
-        # a subprocess, so the hold stays on the order of the SQLite work.
+    # branch's one-transaction semantics exactly. The only filesystem work
+    # done under it is path resolution and ``exists()`` stats, plus (replay
+    # only, NF-2026-03078) the bounded predecessor-gate read of the process
+    # ledger projection and request packet; nothing spawns a subprocess, so
+    # the hold stays on the order of the SQLite work.
     with replay_rebuild as rebuild_state, _write_connection(db_path) as conn:
         _begin_immediate(conn)
         row = conn.execute(
