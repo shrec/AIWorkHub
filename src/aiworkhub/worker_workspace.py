@@ -3731,11 +3731,21 @@ def create_workspace(
         # Landlock can grant file-specific write rights without exposing the
         # worktree's .git pointer. Precreating exact new outputs makes those
         # file-specific rules possible; unchanged placeholders are filtered by
-        # workspace_baseline below.
+        # workspace_baseline below.  NF-2026-00647: a required output absent
+        # from canonical is an output to create, never a zero-byte input; only
+        # its parent is created, which ``_apply_landlock`` grants creation in.
         if pinned_base_oid is None:
+            from .task_templates import planned_output_paths
+            planned = frozenset(planned_output_paths(card, repo))
             for relative in allowed:
-                if not any(ch in relative for ch in "*?["):
-                    _touch_placeholder(path, relative)
+                if any(ch in relative for ch in "*?["):
+                    continue
+                if _relative_repo_path(relative) in planned:
+                    target = path / _relative_repo_path(relative)
+                    _require_beneath(path, target)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    continue
+                _touch_placeholder(path, relative)
         rework_rebased: dict[str, str] = {}
         rework_seeded, rework_source = (
             ([], None)

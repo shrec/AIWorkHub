@@ -1337,6 +1337,74 @@ def with_required_test_validation(
     return commands, roles, appended
 
 
+def _planned_relative(raw: Any) -> str | None:
+    """One exact, safe, repo-relative path, or ``None`` (never coerced)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if not text or "\x00" in text or text.startswith("/") or ":" in text:
+        return None
+    if any(character in text for character in "*?["):
+        return None
+    parts = text.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    return text
+
+
+def planned_output_paths(card: Mapping[str, Any], repo_root: Path) -> list[str]:
+    """Exact ``required_outputs`` absent from ``repo_root``: outputs to create.
+
+    NF-2026-00647: a card that legitimately creates a new module/test lists it
+    in ``required_outputs`` (and template expansion also lists it in
+    ``read_first``). Such a path is an output the worker must CREATE, never an
+    input it must already find: workspace provisioning must not seed it as a
+    zero-byte placeholder and the Source Graph declared-input targets must not
+    demand it indexed. Only an exact, safe relative path with nothing at all
+    (no file, directory or symlink) at ``repo_root/<path>`` qualifies. A glob,
+    unsafe or unreadable entry is never planned (fail closed: it keeps its
+    declared-input treatment). Deterministic and sorted; bounded by the card.
+    """
+    values = card.get("required_outputs")
+    if not isinstance(values, (list, tuple)):
+        return []
+    planned: set[str] = set()
+    for raw in values:
+        relative = _planned_relative(raw)
+        if relative is None or relative in planned:
+            continue
+        try:
+            (repo_root / relative).lstat()
+        except FileNotFoundError:
+            planned.add(relative)
+        except OSError:
+            continue
+    return sorted(planned)
+
+
+def split_read_first(
+    card: Mapping[str, Any], repo_root: Path
+) -> tuple[list[str], list[str]]:
+    """``(read_first inputs, outputs_to_create)`` for ``card`` at ``repo_root``.
+
+    ``read_first`` keeps every entry, in order, except a planned output (see
+    ``planned_output_paths``; a ``:N``/``:N-M`` suffix is ignored when
+    matching). The stored card is never rewritten, so a persisted template
+    card still re-authenticates against a fresh expansion.
+    """
+    planned = planned_output_paths(card, repo_root)
+    planned_set = set(planned)
+    inputs: list[str] = []
+    for entry in card.get("read_first") or []:
+        path = _planned_relative(_read_first_entry_path(entry))
+        if path is not None and path in planned_set:
+            continue
+        inputs.append(entry)
+    return inputs, planned
+
+
 def _caller_validation_commands(
     validation: Any, write_set: Sequence[str]
 ) -> list[str]:
@@ -1418,6 +1486,7 @@ def expand_template(
     validation: Sequence[Any] | None = None,
     work_kind: Any = None,
     package_root: Path | str | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Expand one template plus explicit bounded paths into card fields.
 
@@ -1446,6 +1515,11 @@ def expand_template(
     ``npm [--prefix <dir>] run <script>`` row whose manifest lacks the script.
     Omitted, expansion stays a pure function of its inputs (provenance
     re-expansion depends on that); ``create_task`` always runs the same check.
+
+    ``repo_root`` (NF-2026-00647), when given, adds ``outputs_to_create``: the
+    required outputs absent from that canonical tree, which launch treats as
+    outputs to create rather than read_first inputs (see ``split_read_first``).
+    Omitted, the payload is byte-identical to before.
     """
     spec = resolve_template(template_id)
     caller_validated = spec.name == CALLER_VALIDATION_TEMPLATE_NAME
@@ -1532,6 +1606,17 @@ def expand_template(
         **(
             {"minimality_contract": CANONICAL_MINIMALITY_CONTRACT}
             if not spec.read_only
+            else {}
+        ),
+        # NF-2026-00647: additive and outside ``expanded_contract_digest``'s
+        # whitelist, so persisted provenance keeps authenticating unchanged.
+        **(
+            {
+                "outputs_to_create": planned_output_paths(
+                    {"required_outputs": required_outputs}, repo_root
+                )
+            }
+            if repo_root is not None
             else {}
         ),
     }

@@ -20,6 +20,7 @@ from typing import Any
 from . import repository_state
 from . import untrusted_text as _untrusted
 from . import worker_ai_tools_mcp as _worker_tools
+from .task_templates import planned_output_paths
 
 
 LEGACY_SCHEMA_ID = "aiworkhub.task_mcp.project_context_bundle.v1"
@@ -232,7 +233,12 @@ def _objective_path_candidates(
 
 def _derive_targets(card: dict[str, Any], repo_root: Path | None = None) -> list[str]:
     targets: list[str] = []
-    seen: set[str] = set()
+    # NF-2026-00647: a required output absent from canonical is an output to
+    # create, not a declared input; demanding it as a Source Graph target made
+    # the card unwinnable (declared_input_unindexed), so it is never derived.
+    seen: set[str] = (
+        set() if repo_root is None else set(planned_output_paths(card, repo_root))
+    )
     # Immutable/dependency inputs are first-class worker evidence.  They must
     # be available to the task-scoped Source Graph ``file`` mode even when a
     # non-code format (JSON/JSONL/XML/etc.) has no semantic entities in the

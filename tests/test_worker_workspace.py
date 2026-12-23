@@ -581,7 +581,10 @@ def test_workspace_allows_intended_output_to_be_absent_from_inputs(
         "validation",
     )
 
-    assert (workspace.path / "generated" / "result.py").is_file()
+    # NF-2026-00647: an absent required output is an output to create, never a
+    # zero-byte placeholder; only its parent exists so the worker can create it.
+    assert not (workspace.path / "generated" / "result.py").exists()
+    assert (workspace.path / "generated").is_dir()
 
 
 def test_pinned_workspace_is_exact_base_without_live_overlay_or_placeholders(
