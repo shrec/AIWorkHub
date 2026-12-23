@@ -130,6 +130,47 @@ either
   beneath it, or
 - move the build to the host lane (below).
 
+## Ninja inside the sandbox
+
+A stock `ninja.exe` creates its subprocess pipe as `\\.\pipe\ninja_pid<pid>_sp<p>`,
+and an AppContainer may only create `\\.\pipe\LOCAL\*`, so it used to die with
+`ninja: fatal: CreateNamedPipe: Access is denied` (NF-2026-03064). Ninja rows
+now run inside the AppContainer:
+
+- For a row that builds with Ninja (`-G Ninja...`, a cached or preset Ninja
+  generator, `CMAKE_GENERATOR=Ninja`, or a `ninja` head), the lane takes the
+  ninja the row resolves on its own `PATH` (links such as WinGet `Links`
+  resolved) and makes a private copy in which that one format string is
+  replaced by the same-length, NUL-padded `\\.\pipe\LOCAL\nj%lu_%p`. Nothing
+  else in the file changes.
+- The copy lives at
+  `<repo>/.aiworkhub/runtime/ninja-local-pipe/<sha256 of the source>/ninja.exe`.
+  It is written once per source digest (temporary name in that directory,
+  then an atomic rename), reused by every later row, and the installed
+  `ninja.exe` is only ever read. Its path never changes, so the
+  `CMAKE_MAKE_PROGRAM` a configure caches stays valid for `cmake --build`.
+- That directory, which holds nothing but the copy, is put **first on the
+  row's `PATH`** and granted `read_execute` for the launch. The row's argv is
+  never edited. Rows that do not use Ninja keep exactly the `PATH`, grants and
+  argv they had.
+- A ninja that already uses a `\\.\pipe\LOCAL\` name is used as is.
+
+A Ninja row is still refused before spawn as `ninja_named_pipe_appcontainer`
+(the refusal names `ninja_from=<cause>` and the remedy) when the ninja it
+would really run is not a LOCAL-pipe one:
+
+| `ninja_from` | Cause | Remedy |
+| --- | --- | --- |
+| `path` | no ninja on `PATH`, or its format string does not occur exactly once (so no copy could be made) | put a stock ninja 1.12/1.13 first on `PATH`, or use the host lane |
+| `define` | `-DCMAKE_MAKE_PROGRAM` names another ninja | drop the `-D` |
+| `preset` | the configure preset's `cacheVariables.CMAKE_MAKE_PROGRAM` names another ninja (or the preset cannot be resolved) | drop it from the preset |
+| `cmake_cache` | an existing `CMakeCache.txt` caches another ninja | delete the build directory and configure again |
+| `argv` | the row runs a ninja by path | run bare `ninja` |
+
+The other ways out still work: a Makefiles generator (`-G "MinGW Makefiles"`
+with `mingw32-make`, or `-G "NMake Makefiles"`) built serially, or the host
+lane.
+
 ## When to use `host_commands`
 
 Use the host lane (the card's `host_commands`: argv lists run by the host

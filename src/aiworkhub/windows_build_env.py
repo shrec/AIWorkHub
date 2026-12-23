@@ -8,9 +8,11 @@ because the container inherits no ``INCLUDE``, ``LIB`` or ``LIBPATH``.
 
 ``ninja`` aborted with ``ninja: fatal: CreateNamedPipe: Access is denied``: it
 creates the global ``\\.\pipe\ninja_pid<pid>`` and an AppContainer may only
-create ``\\.\pipe\LOCAL\*``.  That one is structural and no ACL fixes it, so
-:func:`ninja_pipe_denied` names it rather than letting it read as a candidate's
-failing gate, and :func:`build_tool_env` defaults the generator away from it.
+create ``\\.\pipe\LOCAL\*``.  No ACL fixes that, so :func:`ninja_pipe_denied`
+names it rather than letting it read as a candidate's failing gate,
+:func:`build_tool_env` defaults the generator away from it, and since
+NF-2026-03064 :func:`appcontainer_ninja_lane` runs a Ninja row with a private
+copy of its ninja.exe whose pipe name is a LOCAL one (:func:`local_pipe_ninja`).
 
 ``cl.exe`` then failed its very first compiler probe with ``fatal error C1902:
 Program database manager mismatch``: CMake's Debug default ``/Zi`` hands debug
@@ -32,8 +34,11 @@ environment is the exact dependency this module exists to remove.
 
 Two rules hold throughout.  The caller always wins: ``INCLUDE``, ``LIB``,
 ``LIBPATH``, ``CMAKE_GENERATOR`` and ``_CL_`` are contributed only where the
-caller set none.  And ``PATH`` is only ever appended to, never prepended to, so
-nothing here can silently restage which compiler a declared command resolves to.
+caller set none.  And :func:`build_tool_env` only ever appends to ``PATH``,
+never prepends, so nothing it adds can silently restage which compiler a
+declared command resolves to.  The one prepended entry is the Ninja lane's
+directory holding nothing but the LOCAL-pipe ninja copy, and only for a row
+that already builds with Ninja.
 
 Off Windows every derivation answers ``{}`` or ``[]`` and none of them raises:
 a toolchain this module could not derive is absent, never half applied.
@@ -41,6 +46,7 @@ a toolchain this module could not derive is absent, never half applied.
 
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
 import re
@@ -473,7 +479,8 @@ def build_tool_env(env: Mapping[str, str], *, appcontainer: bool) -> dict[str, s
     entries appended behind them, deduped case-insensitively, and is omitted
     entirely when nothing was missing.  Two defaults belong to the AppContainer
     alone, and both yield to a caller that declared one: ``CMAKE_GENERATOR`` is
-    NMake because ninja cannot run there at all (see :func:`ninja_pipe_denied`),
+    NMake because a stock ninja cannot run there (see :func:`ninja_pipe_denied`;
+    a row that declares Ninja goes through :func:`appcontainer_ninja_lane`),
     and ``_CL_`` carries ``/Z7`` because the PDB server ``/Zi`` needs cannot be
     reached there (see :data:`_APPCONTAINER_CL_APPENDED_OPTIONS`).  The
     AppContainer also gets ``NODE_OPTIONS`` with the preserve-symlinks flags
@@ -549,9 +556,10 @@ def ninja_pipe_denied(stdout: str, stderr: str) -> bool:
 
 NINJA_NAMED_PIPE_APPCONTAINER = "ninja_named_pipe_appcontainer"
 NINJA_REFUSAL_HINT = (
-    "ninja creates a global named pipe (\\\\.\\pipe\\ninja_pid<pid>) and an "
-    "AppContainer may only create \\\\.\\pipe\\LOCAL\\*, so no grant makes it run "
-    "here: run this build in the host lane (host_commands), or select a Makefiles "
+    "a stock ninja creates a global named pipe (\\\\.\\pipe\\ninja_pid<pid>) and an "
+    "AppContainer may only create \\\\.\\pipe\\LOCAL\\*; the validation lane runs a "
+    "LOCAL-pipe copy of the row's PATH ninja instead, and where that copy cannot be "
+    "used: run this build in the host lane (host_commands), or select a Makefiles "
     'generator (-G "MinGW Makefiles" with mingw32-make, or -G "NMake Makefiles") '
     "and build serially"
 )
@@ -565,19 +573,245 @@ _NATIVE_TOOLS = (
 _CMAKE_FAMILY_STEMS = ("cmake", "ctest")
 
 
-def appcontainer_ninja_refusal(
-    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
-) -> str | None:
-    """``ninja_named_pipe_appcontainer: selected_by=...`` when ``argv`` builds with Ninja.
+# ---------------------------------------------------------------------------
+# NF-2026-03064: Ninja inside the container, through a LOCAL-pipe copy
+# ---------------------------------------------------------------------------
 
-    ``argv`` is the command itself (a launcher's trampoline already peeled
-    off).  The selection is read the way CMake reads it -- ``-G``, the build
-    tree's cached generator, the configure preset, ``CMAKE_GENERATOR`` -- or a
-    ``ninja`` head that runs a build.  A refusal before spawn is the whole
-    point: inside the container ninja dies on ``CreateNamedPipe`` (see
-    :func:`ninja_pipe_denied`), which no grant can fix, so the caller is told
-    the two ways that do work instead of reading a raw ``Access is denied``.
+# ninja.exe formats its subprocess pipe name from this one string.  The copy
+# replaces it with a same-length, NUL-padded name an AppContainer may create
+# (measured: ninja 1.12.1 bundled with Visual Studio and 1.13.2 from WinGet
+# each hold it exactly once; with the copy, configure, build and a bare
+# ``ninja`` all exit 0 inside the container).
+NINJA_GLOBAL_PIPE_FORMAT = rb"\\.\pipe\ninja_pid%lu_sp%p"
+NINJA_LOCAL_PIPE_FORMAT = rb"\\.\pipe\LOCAL\nj%lu_%p"
+_NINJA_LOCAL_PIPE_PREFIX = NINJA_LOCAL_PIPE_FORMAT[: len(rb"\\.\pipe\LOCAL") + 1]
+NINJA_PIPE_LOCAL = "local"
+NINJA_PIPE_PATCHABLE = "patchable"
+NINJA_PIPE_GLOBAL = "global"
+NINJA_LOCAL_COPY_DIRNAME = "ninja-local-pipe"
+_NINJA_COPY_NAME = "ninja.exe"
+_MAX_NINJA_BYTES = 64 << 20
+_CMAKE_MAKE_PROGRAM = "CMAKE_MAKE_PROGRAM"
+_UNRESOLVED_PRESET = "<unresolved preset>"
+# What to do when the effective CMAKE_MAKE_PROGRAM / ninja head is another ninja.
+_NINJA_ORIGIN_REMEDY = {
+    "define": "-DCMAKE_MAKE_PROGRAM names it: drop the -D so CMake finds the copy on PATH",
+    "preset": (
+        "the configure preset's cacheVariables.CMAKE_MAKE_PROGRAM names it: drop it "
+        "from the preset so CMake finds the copy on PATH"
+    ),
+    "cmake_cache": (
+        "the build tree's CMakeCache.txt caches it as CMAKE_MAKE_PROGRAM: delete the "
+        "build directory and configure again so the copy is cached instead"
+    ),
+    "argv": "the row runs it by path: run bare 'ninja' so the copy on PATH is used",
+}
+
+
+def ninja_local_copy_root(repo: str | Path) -> Path:
+    """Where the LOCAL-pipe ninja copies of ``repo`` live, one dir per source digest.
+
+    Beside ``runtime/worktrees`` (like the grammar mirror), never beneath a
+    request-scoped grant path: only the host writes here; a row reads it.
     """
+    return Path(repo).resolve() / ".aiworkhub" / "runtime" / NINJA_LOCAL_COPY_DIRNAME
+
+
+def _bounded_bytes(path: str | Path) -> bytes | None:
+    """``path``'s bytes, or ``None`` when unreadable or over ``_MAX_NINJA_BYTES``."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(_MAX_NINJA_BYTES + 1)
+    except OSError:
+        return None
+    return None if len(data) > _MAX_NINJA_BYTES else data
+
+
+def _sha256_of(path: str | Path) -> bytes | None:
+    data = _bounded_bytes(path)
+    return None if data is None else hashlib.sha256(data).digest()
+
+
+def ninja_pipe_state(data: bytes) -> tuple[str, int]:
+    """``(state, occurrences of the global pipe format)`` for ninja.exe bytes.
+
+    :data:`NINJA_PIPE_LOCAL` when the global format is absent and a
+    ``\\\\.\\pipe\\LOCAL\\`` name is present (the copy, or a ninja built that
+    way: accepted as is); :data:`NINJA_PIPE_PATCHABLE` when the global format
+    occurs exactly once; :data:`NINJA_PIPE_GLOBAL` otherwise.
+    """
+    count = data.count(NINJA_GLOBAL_PIPE_FORMAT)
+    if count == 0 and _NINJA_LOCAL_PIPE_PREFIX in data:
+        return NINJA_PIPE_LOCAL, 0
+    return (NINJA_PIPE_PATCHABLE if count == 1 else NINJA_PIPE_GLOBAL), count
+
+
+def local_pipe_ninja(ninja: str | Path, repo: str | Path) -> Path | None:
+    """The ninja an AppContainer row may run for ``ninja``, else ``None``.
+
+    ``ninja`` is resolved first (a WinGet ``Links`` entry is a symlink).  A
+    ninja that already uses a LOCAL pipe is returned as is.  One whose global
+    pipe format occurs exactly once yields its patched copy at
+    ``<repo>/.aiworkhub/runtime/ninja-local-pipe/<sha256 of the source>/ninja.exe``
+    -- the same path for every row, so the ``CMAKE_MAKE_PROGRAM`` a configure
+    caches stays valid for every later ``cmake --build``.  An existing copy
+    with the expected bytes is reused untouched; otherwise the copy is written
+    under a temporary name in that directory and ``os.replace``-d into place.
+    The source is only ever read.  Unreadable, oversized, a format found zero
+    or several times, or a copy that cannot be placed: ``None``.
+    """
+    source = Path(os.path.realpath(str(ninja)))
+    data = _bounded_bytes(source)
+    if data is None:
+        return None
+    state, _count = ninja_pipe_state(data)
+    if state == NINJA_PIPE_LOCAL:
+        return source
+    if state != NINJA_PIPE_PATCHABLE:
+        return None
+    patched = data.replace(
+        NINJA_GLOBAL_PIPE_FORMAT,
+        NINJA_LOCAL_PIPE_FORMAT.ljust(len(NINJA_GLOBAL_PIPE_FORMAT), b"\0"),
+    )
+    expected = hashlib.sha256(patched).digest()
+    directory = ninja_local_copy_root(repo) / hashlib.sha256(data).hexdigest()
+    target = directory / _NINJA_COPY_NAME
+    if _sha256_of(target) == expected:
+        return target
+    temp = directory / f".{_NINJA_COPY_NAME}.{os.getpid()}.{os.urandom(6).hex()}.partial"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o755
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(patched)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except OSError:
+        pass  # a concurrent row may have placed -- and be running -- the same copy
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+    return target if _sha256_of(target) == expected else None
+
+
+def _first_on_path(names: Sequence[str], path: str) -> str | None:
+    """The first ``<dir>/<name>.exe`` or ``<dir>/<name>`` file in ``PATH`` order."""
+    for directory in _split_path(path):
+        for name in names:
+            for candidate in (f"{name}.exe", name):
+                full = os.path.join(directory, candidate)
+                if os.path.isfile(full):
+                    return full
+    return None
+
+
+def _path_ninja(env: Mapping[str, str]) -> str | None:
+    """The real path of the first ``ninja`` on the row's own ``PATH``."""
+    found = _first_on_path(("ninja",), _env_text(env, "PATH"))
+    return os.path.realpath(found) if found else None
+
+
+def _resolve_named_tool(value: str, path: str, cwd: str | Path) -> str | None:
+    """The real file ``value`` names for the row, else ``None``.
+
+    Never expanded, never a UNC/device path (no remote host is contacted), and
+    never read: only its location is compared.
+    """
+    if not value or "$" in value or "\0" in value or value.startswith(("\\\\", "//")):
+        return None
+    anchored = _row_anchored(value, cwd)
+    if os.path.isabs(anchored) or "/" in anchored or "\\" in anchored:
+        for candidate in (anchored, f"{anchored}.exe"):
+            if os.path.isfile(candidate):
+                return os.path.realpath(candidate)
+        return None
+    found = _first_on_path((anchored,), path)
+    return os.path.realpath(found) if found else None
+
+
+def _preset_make_program(tokens: Sequence[str], cwd: str | Path) -> str | None:
+    """The active configure preset's ``CMAKE_MAKE_PROGRAM``; ``None`` when it sets none.
+
+    A preset row whose presets cannot be pinned down answers
+    ``_UNRESOLVED_PRESET``: what it would name is unknown, never assumed absent.
+    """
+    try:
+        from .worker_workspace_appcontainer_cmake import _configure_preset, _field, _Unresolved
+    except ImportError:  # direct-script entrypoint
+        from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+            _configure_preset,
+            _field,
+            _Unresolved,
+        )
+
+    try:
+        chosen = _configure_preset(list(tokens[1:]), Path(os.path.abspath(str(cwd))))
+    except _Unresolved:
+        return _UNRESOLVED_PRESET
+    if chosen is None:
+        return None
+    tables, configure, _source_dir = chosen
+    presets = {
+        name: _preset_cache_variable(preset, _CMAKE_MAKE_PROGRAM)
+        for name, preset in tables["configurePresets"].items()
+    }
+    try:
+        return str(_field(presets, configure, _CMAKE_MAKE_PROGRAM))
+    except _Unresolved:  # not set, unset by null, or not a string
+        return None
+
+
+def _named_ninja(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> tuple[str, str, str | None] | None:
+    """``(origin, value, real path or None)`` of the ninja a row names, else ``None``.
+
+    In CMake's own precedence: ``-DCMAKE_MAKE_PROGRAM``, then the configure
+    preset's (both only where a configure runs), then the build tree's
+    ``CMakeCache.txt``; or a ``ninja`` head given by path.  ``None`` means the
+    row runs the first ninja on its ``PATH``.
+    """
+    try:
+        from .worker_workspace_appcontainer_cmake import cmake_cache_entries, row_build_dir
+    except ImportError:  # direct-script entrypoint
+        from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+            cmake_cache_entries,
+            row_build_dir,
+        )
+
+    if not tokens:
+        return None
+    head, args, path = tokens[0], list(tokens[1:]), _env_text(env, "PATH")
+    stem = PureWindowsPath(head).stem.casefold()
+    if stem == "ninja":
+        if "/" in head or "\\" in head:
+            return "argv", head, _resolve_named_tool(head, path, cwd)
+        return None
+    if stem != "cmake":
+        return None
+    if args[:1] != ["--build"]:
+        defined = _defined(args, _CMAKE_MAKE_PROGRAM)
+        if defined:
+            return "define", defined, _resolve_named_tool(defined, path, cwd)
+        preset = _preset_make_program(tokens, cwd)
+        if preset is not None:
+            return "preset", preset, _resolve_named_tool(preset, path, cwd)
+    cached = cmake_cache_entries(row_build_dir(tokens, cwd=cwd), (_CMAKE_MAKE_PROGRAM,))
+    value = cached.get(_CMAKE_MAKE_PROGRAM, "")
+    if value:
+        return "cmake_cache", value, _resolve_named_tool(value, path, cwd)
+    return None
+
+
+def _ninja_selection(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> tuple[str, str] | None:
+    """``(generator, selected_by)`` when the row builds with Ninja, else ``None``."""
     try:
         from .worker_workspace_appcontainer_cmake import selected_generator
     except ImportError:  # direct-script entrypoint
@@ -585,13 +819,119 @@ def appcontainer_ninja_refusal(
             selected_generator,
         )
 
-    selected = selected_generator([str(arg) for arg in argv], cwd=cwd, env=env)
+    selected = selected_generator(list(tokens), cwd=cwd, env=env)
     if selected is None or not selected[0].strip().casefold().startswith("ninja"):
+        return None
+    return selected
+
+
+def _under(path: str | Path, root: str | Path) -> bool:
+    return _path_key(str(path)).startswith(_path_key(str(root)) + "\\")
+
+
+def _with_path_first(env: Mapping[str, str], directory: str) -> Mapping[str, str]:
+    """``env`` with ``directory`` first on its ``PATH`` (whatever the key's case)."""
+    key = next((name for name in env if name.upper() == "PATH"), "PATH")
+    current = str(env.get(key) or "")
+    entries = _split_path(current)
+    if entries and _path_key(entries[0]) == _path_key(directory):
+        return env
+    return {**env, key: os.pathsep.join(part for part in (directory, current) if part)}
+
+
+def appcontainer_ninja_lane(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path, *, repo: str | Path
+) -> tuple[Mapping[str, str], str | None]:
+    """``(row env, copy dir to grant read_execute)`` for one AppContainer row.
+
+    For a row that builds with Ninja, the LOCAL-pipe copy of the ninja its
+    ``PATH`` resolves (:func:`local_pipe_ninja`) goes first on that ``PATH``;
+    argv is never edited.  Everything else gets ``env`` back as given and
+    ``None``: a row that does not use Ninja, a ninja already LOCAL as
+    installed, a ninja that cannot be patched, or a row whose ``-D``, preset,
+    cache or head names another ninja -- no copy is made for a row that would
+    not run it, and :func:`appcontainer_ninja_refusal` names that cause.
+    """
+    tokens = [str(arg) for arg in argv]
+    if _ninja_selection(tokens, env, cwd) is None:
+        return env, None
+    root = ninja_local_copy_root(repo)
+    named = _named_ninja(tokens, env, cwd)
+    if named is not None and (named[2] is None or not _under(named[2], root)):
+        return env, None
+    source = _path_ninja(env)
+    copy = local_pipe_ninja(source, repo) if source else None
+    if copy is None or not _under(copy, root):
+        return env, None
+    directory = str(copy.parent)
+    return _with_path_first(env, directory), directory
+
+
+def _ninja_refusal_cause(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> str | None:
+    """Why the ninja this row really runs is not a LOCAL-pipe one, else ``None``.
+
+    A ``-D``, preset, cache or path head that names a ninja is the cause
+    whenever it is not the LOCAL-pipe ninja first on ``PATH``: the lane makes
+    no copy for such a row, so its PATH ninja says nothing about the remedy.
+    """
+    path_ninja = _path_ninja(env)
+    data = _bounded_bytes(path_ninja) if path_ninja is not None else None
+    state, count = ninja_pipe_state(data) if data is not None else ("unreadable", 0)
+    named = _named_ninja(tokens, env, cwd)
+    if named is None:
+        if path_ninja is None:
+            return "ninja_from=path ninja=None: no ninja resolves on the row's PATH"
+        if state != NINJA_PIPE_LOCAL:
+            return (
+                f"ninja_from=path ninja={path_ninja!r}: the first ninja on PATH is not a "
+                f"LOCAL-pipe ninja ({state}, global pipe format found {count} time(s)); "
+                "the lane copies only a readable ninja.exe holding that format exactly "
+                "once (ninja 1.12/1.13): put such a ninja first on PATH"
+            )
+        return None
+    origin, value, resolved = named
+    if (
+        state == NINJA_PIPE_LOCAL
+        and resolved is not None
+        and path_ninja is not None
+        and _path_key(resolved) == _path_key(path_ninja)
+    ):
+        return None
+    return (
+        f"ninja_from={origin} ninja={value!r}: not the LOCAL-pipe ninja first on PATH "
+        f"({path_ninja!r}); {_NINJA_ORIGIN_REMEDY[origin]}"
+    )
+
+
+def appcontainer_ninja_refusal(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> str | None:
+    """``ninja_named_pipe_appcontainer: selected_by=... ninja_from=...`` or ``None``.
+
+    ``argv`` is the command itself (a launcher's trampoline already peeled
+    off).  The selection is read the way CMake reads it -- ``-G``, the build
+    tree's cached generator, the configure preset, ``CMAKE_GENERATOR`` -- or a
+    ``ninja`` head that runs a build.  Such a row passes only when the ninja it
+    really runs uses a LOCAL pipe: the first ninja on its ``PATH`` is the
+    lane's copy (or LOCAL as installed), and no ``-DCMAKE_MAKE_PROGRAM``,
+    preset, existing ``CMakeCache.txt`` or path head names another.  Otherwise
+    ninja would die on ``CreateNamedPipe`` (see :func:`ninja_pipe_denied`), so
+    the refusal comes before spawn and names which source chose the other
+    ninja (``ninja_from``) and the remedy.
+    """
+    tokens = [str(arg) for arg in argv]
+    selected = _ninja_selection(tokens, env, cwd)
+    if selected is None:
+        return None
+    cause = _ninja_refusal_cause(tokens, env, cwd)
+    if cause is None:
         return None
     generator, source = selected
     return (
         f"{NINJA_NAMED_PIPE_APPCONTAINER}: selected_by={source} "
-        f"generator={generator!r}; {NINJA_REFUSAL_HINT}"
+        f"generator={generator!r} {cause}; {NINJA_REFUSAL_HINT}"
     )
 
 

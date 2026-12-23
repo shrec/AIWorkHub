@@ -11831,7 +11831,7 @@ def _run_appcontainer_validation(
             effective_argv, workspace=workspace, cwd=cwd, env=env
         )
     output_dir = appcontainer_output_dir_lane(effective_argv, workspace=workspace, cwd=cwd)
-    from .windows_build_env import build_tool_env
+    from .windows_build_env import appcontainer_ninja_lane, build_tool_env
     if is_windows():
         # NF-2026-01337: every command, python scripts included -- a downstream
         # validation script spawns cmake from one, so gating on argv[0] never fires.
@@ -11840,6 +11840,9 @@ def _run_appcontainer_validation(
     if toolchain is not None:
         # NF-2026-02811: launch_env plus every registered root ahead of the ambient PATH.
         env = toolchain_row_env(toolchain, env)
+    # NF-2026-03064: a Ninja row gets the LOCAL-pipe copy of its PATH ninja first
+    # on PATH (granted read_execute below); argv is untouched, other rows unchanged.
+    env, ninja_dir = appcontainer_ninja_lane(effective_argv, env, cwd, repo=workspace.repo)
     launch_argv = effective_argv
     if (
         env.get("TMPDIR")
@@ -11885,6 +11888,8 @@ def _run_appcontainer_validation(
         *output_dir.grants, ContainerGrant(str(request_root), "read_execute"),
         # NF-2026-01042: the host-owned grammar mirror, read-only, if forwarded.
         *mirror_read_grants(workspace.repo, env),
+        # NF-2026-03064: the host-written ninja copy dir, shared by rows, like the mirror.
+        *([ContainerGrant(ninja_dir, "read_execute", persistent=True)] if ninja_dir else []),
     ]
     covered = [grant.path for grant in request_grants if grant.access != "traverse"]
     try:
