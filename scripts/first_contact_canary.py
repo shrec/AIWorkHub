@@ -204,7 +204,8 @@ def _clean_room(ctx: dict[str, Any]) -> StepResult:
         if ctx["corpus_id"]:
             raise Refused("source_lacks_corpus_revision", ctx["corpus_id"])
         raise Refused("source_lacks_revision", revision)
-    _git(["checkout", "--quiet", "--detach", revision], cwd=room)
+    # On a branch, not detached: the accept lane refuses to commit on a detached HEAD.
+    _git(["checkout", "--quiet", "-B", "first-contact", revision], cwd=room)
     exact = _git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=room).stdout.strip()
     if (room / repository_state.HUB_DIRNAME).exists():
         raise Refused("revision_carries_aiworkhub", exact)
