@@ -5718,6 +5718,37 @@ def _promotion_marker_verdict(marker: Path) -> str:
     return "dead"
 
 
+def promotion_preflight(
+    workspace: WorkerWorkspace, changed: Iterable[str]
+) -> tuple[list[str], dict[str, str | None]]:
+    """``promote``'s pre-write scope and parent-drift decision; writes nothing.
+
+    Returns the sorted unique paths and each path's desired (candidate) hash, or
+    raises ``promotion_scope_violation`` / ``parent_changed_since_launch`` with
+    the NF-2026-01960 conflict tail.  The single definition of that decision:
+    ``promote`` calls it first, and the accept path runs it (through
+    ``promotion_merge.refuse_promotion_conflicts``) before any validation so a
+    certain refusal costs no validation time (NF-2026-03020).
+    """
+    from .promotion_conflict_detail import conflict_detail  # NF-2026-01960
+
+    paths = sorted(set(changed))
+    desired: dict[str, str | None] = {}
+    for relative in paths:
+        if not _matches(relative, workspace.allowed_writes):
+            raise WorkspaceError(f"promotion_scope_violation:{relative}")
+        parent = workspace.repo / relative
+        _require_beneath(workspace.repo, parent)
+        expected = workspace.parent_baseline.get(relative)
+        current = _hash_path(parent)
+        source_hash = _hash_path(workspace.path / relative)
+        desired[relative] = source_hash
+        if current not in {expected, source_hash}:
+            raise WorkspaceError(f"parent_changed_since_launch:{relative}"
+                                 + conflict_detail(expected, current, source_hash))
+    return paths, desired
+
+
 def promote(workspace: WorkerWorkspace, changed: Iterable[str]) -> list[str]:
     """Copy each declared-changed path from the isolated worktree into the
     parent repo, hash-guarded against concurrent parent edits.
@@ -5759,20 +5790,7 @@ def promote(workspace: WorkerWorkspace, changed: Iterable[str]) -> list[str]:
         run_promotion_write,
     )
 
-    paths = sorted(set(changed))
-    desired: dict[str, str | None] = {}
-    for relative in paths:
-        if not _matches(relative, workspace.allowed_writes):
-            raise WorkspaceError(f"promotion_scope_violation:{relative}")
-        parent = workspace.repo / relative
-        _require_beneath(workspace.repo, parent)
-        expected = workspace.parent_baseline.get(relative)
-        current = _hash_path(parent)
-        source_hash = _hash_path(workspace.path / relative)
-        desired[relative] = source_hash
-        if current not in {expected, source_hash}:
-            raise WorkspaceError(f"parent_changed_since_launch:{relative}"
-                                 + conflict_detail(expected, current, source_hash))
+    paths, desired = promotion_preflight(workspace, changed)
     from .dirty_canonical_seed import refuse_dirty_at_seed  # NF-2026-01997
     refuse_dirty_at_seed(workspace, paths)
 

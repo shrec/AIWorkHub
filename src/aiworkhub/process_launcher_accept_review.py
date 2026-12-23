@@ -3058,6 +3058,36 @@ def _dirty_at_seed_refusal(
     return None
 
 
+def _promotion_conflict_refusal(
+    workspace: _WorkerWorkspaceT, changed: Any
+) -> dict[str, Any] | None:
+    """The promote-time parent-drift and merge-conflict refusal, before validation.
+
+    NF-2026-03020: ``promotion_merge.refuse_promotion_conflicts`` runs the same
+    pre-write decision promotion makes (``promote``'s preflight, behind the
+    three-way merge dry run for a workspace with recorded parent blobs) and its
+    ``WorkspaceError`` maps to the same ``promotion_conflict_reply`` the
+    promote-time refusal returns.  Any other error propagates, exactly as it
+    does from promotion.  Only a real ``WorkerWorkspace`` carries the recorded
+    baselines that decision reads; any other object leaves the decision to
+    promotion, which still runs it under the lock.  ``None`` means no refusal.
+    """
+    from .promotion_conflict_detail import promotion_conflict_reply
+    from .promotion_merge import refuse_promotion_conflicts
+    from .worker_workspace import WorkerWorkspace, WorkspaceError
+
+    if not isinstance(workspace, WorkerWorkspace):
+        return None
+    try:
+        refuse_promotion_conflicts(workspace, changed)
+    except WorkspaceError as exc:
+        reply = promotion_conflict_reply(str(exc))
+        if reply is None:
+            raise
+        return dict(reply)
+    return None
+
+
 def _union_validations_once(
     workspace: _WorkerWorkspaceT,
     card: Mapping[str, Any],
@@ -5216,6 +5246,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_canonical_drift_paths",
     "_canonical_head_oid",
     "_dirty_at_seed_refusal",
+    # NF-2026-03020: promotion's conflict decision, before any validation.
+    "_promotion_conflict_refusal",
     "_finalizer_validation_reuse",
     # NF-2026-02717: the corrected-path set and the finalizer record handed to the
     # neighbour stage's partial reuse across a manager correction.
@@ -7036,6 +7068,24 @@ def accept_review(
                     **stored_hashes,
                     **correction_record["corrected_path_hashes"],
                 }
+            # NF-2026-03020: promotion's parent-drift and three-way merge decision
+            # runs HERE, on the (corrected) candidate, before the combined tree and
+            # the declared validations spend minutes, with the exact error and
+            # conflict reply promotion returns; promote re-decides under the
+            # promotion lock, the final authority once canonical has moved.
+            early_conflict = _promotion_conflict_refusal(workspace, changed)
+            if early_conflict is not None:
+                return _reply_with_correction_restored(
+                    workspace,
+                    correction_originals,
+                    {
+                        "ok": False,
+                        **early_conflict,
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "promoted_paths": [],
+                    },
+                )
             combined_tree: dict[str, Any] | None = None
             combined_tree_checks: list[dict[str, Any]] = []
             # One identity decision per accept: the finalizer receipt (never

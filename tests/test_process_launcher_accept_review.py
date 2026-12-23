@@ -1734,3 +1734,58 @@ def test_accept_passes_the_gate_for_a_literal_entry_and_floors_high(
     assert {
         quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY
     } <= set(profile["required_reviewer_lenses"])
+
+
+def test_a_certain_promotion_conflict_refuses_before_any_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """NF-2026-03020, through the real body: no validation runs, nothing promotes."""
+    from aiworkhub.promotion_conflict_detail import promotion_conflict_reply
+
+    manager, _packet = _supplemental_env(
+        tmp_path, monkeypatch,
+        [
+            {"task_id": "QR-C", "request_id": "rq-c", "lens": "correctness",
+             "findings": _BLIND_FINDINGS, "packet": "sealed"},
+            {"task_id": "QR-C-SUPPLEMENTAL-1", "request_id": "rq-c-s1",
+             "lens": "correctness", "findings": [], "packet": "sealed"},
+        ],
+    )
+    conflict = promotion_conflict_reply(
+        "parent_changed_since_launch:src/alpha.py"
+        ":expected_sha256=none:observed_sha256=none:candidate_sha256=none"
+    )
+    assert conflict is not None
+    decided: list[list[str]] = []
+    monkeypatch.setattr(
+        process_launcher_accept_review, "_promotion_conflict_refusal",
+        lambda workspace, changed: decided.append(list(changed)) or dict(conflict),
+    )
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("validation ran before the promotion conflict refusal")
+
+    for name in (
+        "_run_full_snapshot_validations",
+        "_run_declared_validations",
+        "create_combined_validation_workspace",
+    ):
+        monkeypatch.setattr(process_launcher, name, never)
+    promoted: list[list[str]] = []
+    monkeypatch.setattr(
+        manager, "_promote_accepted_candidate",
+        lambda workspace, changed, merged_hashes=None: promoted.append(list(changed))
+        or list(changed),
+    )
+
+    result = _accept(manager)
+
+    assert result == {
+        "ok": False,
+        **conflict,
+        "request_id": "R-1",
+        "task_id": "T-1",
+        "promoted_paths": [],
+    }
+    assert decided == [sorted(_SUPPLEMENTAL_CHANGED)]
+    assert promoted == []

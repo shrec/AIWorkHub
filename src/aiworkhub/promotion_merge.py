@@ -48,6 +48,7 @@ from .worker_workspace import (
     _run,
     configured_runtime_root,
     promote,
+    promotion_preflight,
 )
 
 # The one Git object-name shape every recorded blob and base OID is checked by.
@@ -452,6 +453,34 @@ def promote_merged(
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def refuse_promotion_conflicts(
+    workspace: WorkerWorkspace, changed: Iterable[str]
+) -> None:
+    """Promotion's pre-write conflict decision, as a dry run (NF-2026-03020).
+
+    Follows the route ``process_launcher._promote_accepted_candidate`` takes and
+    raises the identical ``WorkspaceError`` before any validation: a workspace
+    without recorded parent blobs faces ``promotion_preflight`` (``promote``'s
+    own check) directly; otherwise ``promote_merged``'s noop drop and the
+    ``plan_merges`` dry run (``promotion_merge_conflict``) come first, and the
+    remaining paths face ``promotion_preflight`` with each merged path's
+    baseline moved to the canonical hash it merged against, exactly what
+    ``promote_merged`` hands ``promote``.  Nothing is written anywhere;
+    promotion re-runs every check as the final authority.
+    """
+    if not getattr(workspace, "parent_baseline_blob", None):
+        promotion_preflight(workspace, changed)
+        return
+    observed: dict[str, str] = {}
+    changed_rel = drop_noop_candidate_paths(workspace, changed)
+    plan_merges(workspace, changed_rel, observed)
+    if observed:
+        workspace = replace(
+            workspace, parent_baseline={**workspace.parent_baseline, **observed}
+        )
+    promotion_preflight(workspace, changed_rel)
 
 
 ReworkRebase = Callable[[list[tuple[str, bytes | None]]], dict[str, bytes | None]]
