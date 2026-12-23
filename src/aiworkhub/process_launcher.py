@@ -5164,13 +5164,13 @@ class ProcessManager:
                 process_dir=self.process_dir, request_events=self._request_events,
                 terminal_states=TERMINAL_PROCESS_STATES,
             )
+        if predecessor_gate is None and validation_auto_rework.replay_base_red_commands(
+            self.repo, task_id, predecessor_request_id
+        ):
+            return None  # NF-2026-03000: every failed row is base-red; no gate to inherit
         if predecessor_gate is None:
             # A provider-free replay can fail before its finalizer projects the
-            # inherited gate onto the terminal event.  Its coordinator-owned
-            # request packet still carries that gate, bound to the exact replay
-            # request, claim epoch, repository and retained path hashes.  Follow
-            # that single authenticated hop so a mechanical validation failure
-            # cannot sever an otherwise valid replay chain.
+            # inherited gate; follow the replay request packet's single hop.
             metadata_path = self.process_dir / f"{predecessor_request_id}.request.json"
             try:
                 predecessor_metadata = json.loads(

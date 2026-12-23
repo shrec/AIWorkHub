@@ -1502,6 +1502,66 @@ def _triage_summary(triage: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_BASE_RED_RECEIPT_SCAN = 64  # newest receipt rows read per replay admission
+
+
+def _failing_commands(packet: Mapping[str, Any]) -> list[str]:
+    """Every failing packet command, bounded like ``_triage_summary``'s commands."""
+    if packet.get("failing_omitted"):  # rows dropped by the packet bound: unknown, not base-red
+        return []
+    return [
+        str(entry.get("command") or "")[:512]
+        for entry in packet.get("failing") or []
+        if isinstance(entry, Mapping)
+    ]
+
+
+def replay_base_red_commands(repo: Path, task_id: str, request_id: str) -> list[str]:
+    """NF-2026-03000: the failed commands of ``request_id`` when ALL are base-red, else ``[]``.
+
+    Reads the newest durable receipt this module recorded for that request. It
+    counts only when its triage outcome is ``base_failed`` and every failing
+    command (host-stage and gate rows included, which are never base-run) is a
+    ``base_failed`` triaged command. A missing, unreadable, older-shape or
+    unknown receipt is not base-red: the caller keeps its refusal.
+    """
+    if not task_id or not request_id:
+        return []
+    try:
+        _readiness, db_path = task_store._require_ready(repo)
+        conn = task_store._connect(db_path, readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT payload_json FROM task_events WHERE task_id=? AND event=? "
+                "ORDER BY event_id DESC LIMIT ?",
+                (task_id, EVENT, _BASE_RED_RECEIPT_SCAN),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            payload = json.loads(row["payload_json"] or "{}")
+            triage = payload.get("base_triage") if isinstance(payload, dict) else None
+            if payload.get("request_id") != request_id or not isinstance(triage, Mapping):
+                continue
+            if triage.get("outcome") != validation_base_triage.BASE_FAILED:
+                return []
+            red = {
+                str(entry.get("command") or "")
+                for entry in triage.get("commands") or []
+                if isinstance(entry, Mapping)
+                and entry.get("outcome") == validation_base_triage.BASE_FAILED
+            }
+            failing = payload.get("failing_commands")
+            if not isinstance(failing, list) or not failing:
+                return []
+            if not all(isinstance(c, str) and c and c in red for c in failing):
+                return []
+            return list(dict.fromkeys(failing))
+    except Exception:  # noqa: BLE001 - unreadable evidence is not base-red
+        return []
+    return []
+
+
 def _bounded_normalized_tail(tail: Any) -> str:
     return validation_failed_packet._last_bytes(normalize_tail(str(tail or "")), _TAIL_MAX_BYTES)
 
@@ -2080,6 +2140,7 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     # environment, never the worker's to fix: no reject, no relaunch.
     triage, packet = _base_triage(repo, card, record)
     receipt["base_triage"] = _triage_summary(triage)
+    receipt["failing_commands"] = _failing_commands(packet)  # NF-2026-03000: every red row, not just triaged
     if triage["outcome"] == validation_base_triage.BASE_FAILED:
         return _environment_blocked(repo, task_id, request_id, receipt, triage, packet)
     if triage["outcome"] == validation_base_triage.BASE_UNRUNNABLE:

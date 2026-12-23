@@ -6674,7 +6674,12 @@ def _validation_replay_predecessor_gate_missing(
         # The launcher refuses validation_only_replay_predecessor_terminal_event_missing
         # before any other hop, so no amended or packet gate can admit this replay.
         return True
-    from . import process_launcher_ext7
+    from . import process_launcher_ext7, validation_auto_rework
+
+    # NF-2026-03000: a predecessor whose every failed row is base-red needs no
+    # gate (the launcher mirrors this; unknown base status keeps the refusal).
+    if validation_auto_rework.replay_base_red_commands(repo_root(), task_id, request_id):
+        return False
 
     process_dir = process_launcher_ext7.default_process_dir(repo_root())
     # NF-2026-02812: after a validation amend, the rejected request that pinned
