@@ -1099,9 +1099,12 @@ def create_request(
         if candidate.is_file() and not candidate.is_symlink():
             data = candidate.read_bytes()
             current_sha256 = hashlib.sha256(data).hexdigest()
-            # Match semantic_edit.apply_line_ranges(), which addresses
-            # ``splitlines(keepends=True)`` using one-based line numbers.
-            line_count = len(data.splitlines(keepends=True))
+            # Same line model as semantic_edit._split_lines: a line ends on
+            # ``\n`` only, and a non-empty tail without ``\n`` is one more.
+            # bytes.splitlines also breaks on a bare CR, so it must not be used.
+            line_count = data.count(b"\n") + (
+                1 if data and not data.endswith(b"\n") else 0
+            )
         parent_missing = declared_missing and not is_existing_nonempty_file
         if parent_missing:
             create_paths.append(relative)
@@ -1116,11 +1119,16 @@ def create_request(
     if source_graph_request:
         mode = str(source_graph_request.get("mode") or "focus")
         query = str(source_graph_request.get("query") or "").strip()
-        if (
-            mode not in set(SOURCE_GRAPH_MODES)
-            or not query
-            or len(query) > 512
-        ):
+        if mode not in set(SOURCE_GRAPH_MODES):
+            # The bridge serves only the modes below; the MCP worker tool
+            # layer also accepts "lines", which needs ranged-read plumbing
+            # the bridge does not have.  Name the mode and the served set.
+            raise BridgeError(
+                "bridge_source_graph_mode_unsupported: "
+                f"mode={mode!r} is not served by the bridge; "
+                f"served modes: {', '.join(sorted(SOURCE_GRAPH_MODES))}"
+            )
+        if not query or len(query) > 512:
             raise BridgeError("bridge_source_graph_request_invalid")
         workflow_stage = str(
             source_graph_request.get("workflow_stage") or "orientation"
