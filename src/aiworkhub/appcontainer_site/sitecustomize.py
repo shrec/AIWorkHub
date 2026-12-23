@@ -172,6 +172,20 @@ def _brokered(real, facts):
     return call
 
 
+# NF-2026-03050: tempfile retries a PermissionError from mkdir/open up to
+# ``TMP_MAX`` (2**31) times when ``os.access`` calls the directory writable,
+# which is what an AppContainer reports for a directory it may not write.  A
+# real name collision needs a handful of retries at most (8 random characters),
+# so a bound this size keeps those working and a denied directory raises
+# (``FileExistsError``: "No usable temporary directory name found") in moments.
+_TMP_MAX_ATTEMPTS = 100
+
+
+def _bound_tempfile_retries(tempfile_module):
+    if tempfile_module.TMP_MAX > _TMP_MAX_ATTEMPTS:
+        tempfile_module.TMP_MAX = _TMP_MAX_ATTEMPTS
+
+
 if __name__ == "sitecustomize":
     os.mkdir = _mkdir_inheriting
     ntpath._getfinalpathname = _getfinalpathname
@@ -182,6 +196,8 @@ if __name__ == "sitecustomize":
         os.environ["TEMP"] = os.environ["TMP"] = os.environ["TMPDIR"]
 
     import tempfile
+
+    _bound_tempfile_retries(tempfile)
 
     # NF-2026-01689: an AppContainer may create named pipes only under the pipe
     # LOCAL namespace; asyncio and multiprocessing build theirs with mktemp.

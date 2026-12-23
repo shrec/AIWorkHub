@@ -12190,6 +12190,9 @@ def run_validations(
                     _normalize_pytest_validation_argv(tokens, *xdist_row),
                     scratch_dir if selected_backend == WINDOWS_APPCONTAINER_BACKEND else None,
                 )
+                if selected_backend == WINDOWS_APPCONTAINER_BACKEND:
+                    # NF-2026-03050: no cache plugin where the tree is not writable.
+                    tokens = runtime_temp.pytest_no_cacheprovider_argv(tokens)
             if _is_python_validation_command(tokens):
                 effective_components = _candidate_pythonpath_components(
                     workspace, effective_components

@@ -302,6 +302,35 @@ def pytest_basetemp_argv(argv: list[str], scratch: Path | None) -> list[str]:
     return list(argv)
 
 
+PYTEST_NO_CACHEPROVIDER = "no:cacheprovider"
+# Options the cache plugin registers; pytest refuses them when it is disabled.
+PYTEST_CACHE_PLUGIN_OPTIONS = frozenset({
+    "--lf", "--last-failed", "--lfnf", "--last-failed-no-failures", "--ff", "--failed-first", "--nf",
+    "--new-first", "--cache-clear", "--cache-show", "--sw", "--stepwise", "--sw-skip", "--stepwise-skip",
+})
+
+
+def pytest_no_cacheprovider_argv(argv: list[str]) -> list[str]:
+    """``argv`` plus ``-p no:cacheprovider`` unless it already disables the plugin.
+
+    The AppContainer lane runs pytest in a tree whose root the container may
+    not write; the cache plugin's session-finish ``mkdtemp`` there retried a
+    denied directory until ``tempfile.TMP_MAX``.  Only the sandbox lane calls
+    this: host argv stays as the card declared it.  The option goes before the
+    first ``--`` (after it, it would be a positional) and exactly once.
+    """
+    split = argv.index("--") if "--" in argv else len(argv)
+    head = argv[:split]
+    for index, token in enumerate(head):
+        if token.split("=", 1)[0] in PYTEST_CACHE_PLUGIN_OPTIONS:
+            return list(argv)
+        if token == "-p" and index + 1 < len(head) and head[index + 1] == PYTEST_NO_CACHEPROVIDER:
+            return list(argv)
+        if token == "-p" + PYTEST_NO_CACHEPROVIDER:
+            return list(argv)
+    return [*head, "-p", PYTEST_NO_CACHEPROVIDER, *argv[split:]]
+
+
 # NF-2026-02577: pytest reads ``@file`` (one argument per line) since 8.2.
 PYTEST_ARGFILE_MIN_VERSION = (8, 2)
 PYTEST_ARGFILE_PREFIX = "a"  # distinct from PYTEST_BASETEMP_PREFIX: pytest wipes basetemp
