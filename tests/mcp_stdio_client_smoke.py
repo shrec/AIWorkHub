@@ -191,10 +191,14 @@ WRITE_GATED_TOOLS: tuple[str, ...] = (
 # gained the optional ``immutable_inputs_amendment`` and ``host_commands_amendment``
 # (both default None) -- additive, every earlier call shape still valid; pinned
 # in-process by tests/test_reject_review_input_host_amendment_nf02528.py.
+#
+# RE-FROZEN 2026-12-23, one tool: ``aiworkhub_agent_launch_task`` gained the
+# optional ``parallel_overlap`` (default False) -- additive; dropping it from the
+# live schema reproduces the previous pin exactly.
 FROZEN_SCHEMA_FINGERPRINTS: dict[str, str] = {
     "aiworkhub_agent_cancel_task": "f1d9792f94307639105434caa381c54857d7c292dab122b4cd4e9333dd0552f3",
     "aiworkhub_agent_collect_result": "c291cac06bc81689a1b0df1357facb97c5806fefd0a447ef3245e38976077a3f",
-    "aiworkhub_agent_launch_task": "02f5d9a9625474dca12ffb80a5afbc8415aa971561799e2041a1557fe0c1d59b",
+    "aiworkhub_agent_launch_task": "ed2ec4b2c9cfa1703b4af426f54920235c60bcbf29ec81fbc41666864059c29d",
     "aiworkhub_agent_list_processes": "706c69e343e2b322d11e57bd76279459c4e7296f3906d620fa9c2d643931db28",
     "aiworkhub_agent_task_status": "55bb6cbcc03f31ced1d789b935406a0565fc008479781e5b06a8f307c5853f66",
     "aiworkhub_cli_adapter_audit_summary_readonly": "6ab96b247924a28d5d793064a61e50c59f46a771c53459ec1197e3acca973fee",
