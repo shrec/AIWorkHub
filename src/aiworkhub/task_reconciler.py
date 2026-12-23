@@ -50,6 +50,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import claude_auth
 from . import core
 from . import dependency_autolaunch
 from . import process_launcher
@@ -1360,6 +1361,12 @@ OPERATIONAL_RETRY_RELAUNCH_CAPACITY = TRANSIENT_RETRY_RELAUNCH_CAPACITY
 OPERATIONAL_RETRY_CLASSIFY_LIMIT = 16 * OPERATIONAL_RETRY_RELAUNCH_CAPACITY
 # Informational task event; never a callback-outbox wake, so no manager acts on it.
 OPERATIONAL_RETRY_EVENT = "operational_auto_retry"
+# A launch refused with ``claude_auth.RUNTIME_AUTH_FAILURE_REASON`` (the Claude
+# session is renewing itself) leaves the already-retried card pending and is
+# tried again on a later pass: at most this many refusals, inside this window
+# measured from the first one, before the card ends blocked with that reason.
+OPERATIONAL_LAUNCH_DEFER_BOUND = 20
+OPERATIONAL_LAUNCH_DEFER_WINDOW_SECONDS = 10 * 60
 _QUALITY_REVIEW_TASK_PREFIX = "QUALITY_REVIEW_"
 
 
@@ -1452,6 +1459,194 @@ def _reblock_unlaunched(
     return "reblocked" if failed.get("ok") else "reblock_mark_failed"
 
 
+def _launch_deferral_open(deferrals: int, first_deferred_at: str) -> bool:
+    """True while one more session-refresh deferral is still inside both bounds.
+
+    ``deferrals`` is how many were already recorded; an unreadable first
+    timestamp closes the window rather than extending it.
+    """
+    if deferrals + 1 >= OPERATIONAL_LAUNCH_DEFER_BOUND:
+        return False
+    if not first_deferred_at:
+        return True
+    try:
+        first = datetime.fromisoformat(first_deferred_at)
+    except ValueError:
+        return False
+    if first.tzinfo is None:
+        first = first.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - first).total_seconds() <= OPERATIONAL_LAUNCH_DEFER_WINDOW_SECONDS
+
+
+def _pending_unclaimed(mgr: process_launcher.ProcessManager, task_id: str) -> bool:
+    card = task_store.get_task(Path(mgr.repo).resolve(), task_id) or {}
+    return (
+        bool(card)
+        and task_store.canonical_status(card) == "pending"
+        and str(card.get("worker_status") or "") == "unclaimed"
+    )
+
+
+def _settle_failed_launch(
+    mgr: process_launcher.ProcessManager,
+    task_id: str,
+    runner: str,
+    topic: str,
+    error: str,
+    *,
+    prior_deferrals: int = 0,
+    first_deferred_at: str = "",
+) -> dict[str, Any]:
+    """Defer a launch the Claude session-refresh circuit refused, else re-block it.
+
+    ``claude_auth.RUNTIME_AUTH_FAILURE_REASON`` is a transient provider
+    credential: the session renews itself shortly after.  While the card is
+    still pending/unclaimed and the deferral bounds are open it stays that way
+    for ``_resume_deferred_launches``; past them, or for any other launch error,
+    it is re-blocked with the error exactly as before.
+    """
+    if (
+        claude_auth.RUNTIME_AUTH_FAILURE_REASON in error
+        and _launch_deferral_open(prior_deferrals, first_deferred_at)
+        and _pending_unclaimed(mgr, task_id)
+    ):
+        return {"state": "launch_deferred", "error": error, "deferrals": prior_deferrals + 1}
+    try:
+        reblock = _reblock_unlaunched(mgr, task_id, runner, topic, error)
+    except Exception as exc:  # noqa: BLE001 -- report, never raise
+        reblock = f"reblock_raised:{type(exc).__name__}"
+    return {"state": "launch_failed", "error": error, "reblock": reblock}
+
+
+def _record_launch_outcome(mgr: process_launcher.ProcessManager, outcome: Mapping[str, Any], retry_of: str) -> bool:
+    return _record_operational_retry(
+        Path(mgr.repo).resolve(),
+        str(outcome.get("task_id") or ""),
+        {
+            "schema_id": "aiworkhub.operational_auto_retry.v1",
+            "actor": OPERATIONAL_RETRY_ACTOR,
+            "retry_of": retry_of,
+            "terminal_substatus": outcome.get("terminal_substatus"),
+            "failure_class": outcome.get("failure_class"),
+            "state": outcome["state"],
+            "request_id": outcome.get("request_id") or "",
+            "error": outcome.get("error") or "",
+            "informational": True,
+        },
+    )
+
+
+def _deferred_launch_history(repo: Path, task_id: str) -> dict[str, Any]:
+    """The unbroken run of ``launch_deferred`` events that ends this task's history.
+
+    Walks the newest ``retry_terminal``/operational events back to the retry
+    that began the episode; empty (``count`` 0) when the newest one is anything
+    but a deferral, so a card another path owns is never resumed.
+    """
+    _readiness, db_path = task_store._require_ready(repo)
+    conn = task_store._connect(db_path, readonly=True)
+    try:
+        rows = conn.execute(
+            "SELECT event, payload_json, created_at FROM task_events "
+            "WHERE task_id=? AND event IN (?,?) ORDER BY event_id DESC LIMIT ?",
+            (task_id, "retry_terminal", OPERATIONAL_RETRY_EVENT, OPERATIONAL_LAUNCH_DEFER_BOUND + 2),
+        ).fetchall()
+    finally:
+        conn.close()
+    history: dict[str, Any] = {"count": 0, "first_at": "", "retry_of": "", "payload": {}}
+    for row in rows:
+        if row[0] != OPERATIONAL_RETRY_EVENT:
+            break
+        try:
+            payload = json.loads(row[1] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            break
+        if not isinstance(payload, dict) or payload.get("state") != "launch_deferred":
+            break
+        if not history["count"]:
+            history["payload"] = payload
+        history["count"] += 1
+        history["first_at"] = str(row[2] or "")
+        history["retry_of"] = str(payload.get("retry_of") or "")
+    return history
+
+
+def _deferred_launch_task_ids(repo: Path) -> list[str]:
+    """Tasks with a recorded ``launch_deferred`` event, most recent first, bounded."""
+    _readiness, db_path = task_store._require_ready(repo)
+    conn = task_store._connect(db_path, readonly=True)
+    try:
+        rows = conn.execute(
+            "SELECT task_id FROM task_events WHERE event=? AND payload_json LIKE ? "
+            "GROUP BY task_id ORDER BY MAX(event_id) DESC LIMIT ?",
+            (OPERATIONAL_RETRY_EVENT, '%"launch_deferred"%', OPERATIONAL_RETRY_CLASSIFY_LIMIT * 4),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [str(row[0]) for row in rows if row[0]]
+
+
+def _resume_deferred_launches(
+    mgr: process_launcher.ProcessManager, *, capacity: int, skip: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
+    """Relaunch pending/unclaimed cards whose last operational launch was deferred.
+
+    The card was already retried (its budget spent) and only its launch was
+    refused by the session-refresh circuit, so no second retry is recorded.  A
+    launch that succeeds ends the episode; one refused again for the same reason
+    defers again until a bound closes, then the card ends blocked with that
+    reason; any other error re-blocks it at once.  ``skip`` holds cards this
+    pass already launched.  Never raises.
+    """
+    repo = Path(mgr.repo).resolve()
+    outcomes: list[dict[str, Any]] = []
+    try:
+        task_ids = _deferred_launch_task_ids(repo)
+    except Exception:  # noqa: BLE001 -- never block worker reconcile
+        return outcomes
+    for task_id in task_ids:
+        if len(outcomes) >= capacity:
+            break
+        if task_id in skip:
+            continue
+        try:
+            if not _pending_unclaimed(mgr, task_id):
+                continue
+        except Exception:  # noqa: BLE001 -- isolate one card
+            continue
+        try:
+            history = _deferred_launch_history(repo, task_id)
+            if not history["count"] or not history["retry_of"]:
+                continue
+            card = task_store.get_task(repo, task_id) or {}
+            runner, topic = str(card.get("runner") or ""), str(card.get("topic") or "")
+            if not runner or not topic or _is_quality_reviewer_card(card):
+                continue
+            payload = history["payload"]
+            outcome: dict[str, Any] = {
+                "task_id": task_id,
+                "terminal_substatus": payload.get("terminal_substatus"),
+                "failure_class": payload.get("failure_class"),
+                "attempted": True,
+                "resumed": True,
+            }
+            launch = _operational_launch(mgr, task_id, runner, topic, history["retry_of"])
+            if launch["ok"]:
+                outcome.update(state="relaunched", request_id=launch["request_id"])
+            else:
+                outcome.update(
+                    _settle_failed_launch(
+                        mgr, task_id, runner, topic, launch["error"],
+                        prior_deferrals=history["count"], first_deferred_at=history["first_at"],
+                    )
+                )
+            outcome["event_recorded"] = _record_launch_outcome(mgr, outcome, history["retry_of"])
+        except Exception as exc:  # noqa: BLE001 -- isolate one card
+            outcome = {"task_id": task_id, "state": "error", "error": type(exc).__name__[:80], "attempted": True}
+        outcomes.append(outcome)
+    return outcomes
+
+
 def _record_operational_retry(repo: Path, task_id: str, payload: Mapping[str, Any]) -> bool:
     """Append the one informational event an automatic retry emits."""
     try:
@@ -1534,26 +1729,8 @@ def _operational_retry_one(
     if launch["ok"]:
         outcome.update(state="relaunched", request_id=launch["request_id"])
     else:
-        try:
-            reblock = _reblock_unlaunched(mgr, task_id, runner, topic, launch["error"])
-        except Exception as exc:  # noqa: BLE001 -- report, never raise
-            reblock = f"reblock_raised:{type(exc).__name__}"
-        outcome.update(state="launch_failed", error=launch["error"], reblock=reblock)
-    outcome["event_recorded"] = _record_operational_retry(
-        Path(mgr.repo).resolve(),
-        task_id,
-        {
-            "schema_id": "aiworkhub.operational_auto_retry.v1",
-            "actor": OPERATIONAL_RETRY_ACTOR,
-            "retry_of": request_id,
-            "terminal_substatus": substatus,
-            "failure_class": failure_class,
-            "state": outcome["state"],
-            "request_id": outcome.get("request_id") or "",
-            "error": outcome.get("error") or "",
-            "informational": True,
-        },
-    )
+        outcome.update(_settle_failed_launch(mgr, task_id, runner, topic, launch["error"]))
+    outcome["event_recorded"] = _record_launch_outcome(mgr, outcome, request_id)
     return outcome
 
 
@@ -1594,6 +1771,15 @@ def _scan_operational_retry_relaunch(mgr: process_launcher.ProcessManager) -> di
                        "error": type(exc).__name__[:80]}
         if outcome.get("attempted"):
             attempted += 1
+        results.append(outcome)
+    # A card whose launch the session-refresh circuit refused is pending and
+    # unclaimed, so the candidate scan above no longer sees it: resume it here.
+    for outcome in _resume_deferred_launches(
+        mgr,
+        capacity=max(0, OPERATIONAL_RETRY_RELAUNCH_CAPACITY - attempted),
+        skip=frozenset(str(o.get("task_id") or "") for o in results),
+    ):
+        attempted += 1
         results.append(outcome)
     by_state: dict[str, int] = {}
     for outcome in results:
