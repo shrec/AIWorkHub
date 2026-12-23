@@ -15,6 +15,7 @@ miners only -- never a real provider, never a manager loop:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -29,7 +30,7 @@ from aiworkhub import core, evidence_levels, manager_ai_tools, task_store
 SESSION_ID = "019f5097-6dbe-7172-870a-945afc5f3bfb"
 TASK_ID = "TASK-NF02366-1"
 REQUEST_ID = "request-nf02366-0001"
-KINDS = ("skill_mining", "recipe_mining")
+KINDS = ("recipe_mining",)
 
 
 def _route(root: Path) -> dict:
@@ -131,8 +132,8 @@ def _wait(repo: Path) -> dict:
 
 
 def test_a_reply_returns_before_a_slow_mine_finishes(repo, fakes):
-    skill = fakes["skill_mining"]
-    skill.release = threading.Event()
+    recipe = fakes["recipe_mining"]
+    recipe.release = threading.Event()
 
     result = _accept()
 
@@ -140,23 +141,22 @@ def test_a_reply_returns_before_a_slow_mine_finishes(repo, fakes):
     for kind in KINDS:
         assert result[kind]["state"] == "scheduled"
         assert result[kind]["coalesced"] is False
-    assert skill.started.wait(10)
+    assert recipe.started.wait(10)
     # The reply is already in hand while the mine is still blocked.
     assert manager_ai_tools.wait_for_learning_mining(repo, timeout=0.05)["idle"] is False
-    skill.release.set()
+    recipe.release.set()
     waited = _wait(repo)
-    assert waited["skill_mining"]["state"] == "completed"
     assert waited["recipe_mining"]["state"] == "completed"
 
 
 def test_b_unchanged_digest_skips_the_mine(repo, fakes):
     _accept()
     first = _wait(repo)
-    assert first["skill_mining"]["state"] == "completed"
+    assert first["recipe_mining"]["state"] == "completed"
     assert (repo / ".aiworkhub" / "runtime" / "learning_mining_state.json").is_file()
 
     second_reply = _accept()
-    assert second_reply["skill_mining"]["previous_state"] == "completed"
+    assert second_reply["recipe_mining"]["previous_state"] == "completed"
     second = _wait(repo)
 
     for kind in KINDS:
@@ -168,37 +168,41 @@ def test_b_unchanged_digest_skips_the_mine(repo, fakes):
 def test_c_changed_input_reruns_the_mine(repo, fakes):
     _accept()
     _wait(repo)
-    fakes["skill_mining"].input = "input-2"
-    fakes["recipe_mining"].state = "state-2"
+    fakes["recipe_mining"].input = "input-2"
 
     _accept()
     second = _wait(repo)
 
-    assert fakes["skill_mining"].calls == 2
     assert fakes["recipe_mining"].calls == 2
-    assert second["skill_mining"]["state"] == "completed"
     assert second["recipe_mining"]["state"] == "completed"
+
+    fakes["recipe_mining"].state = "state-2"
+    _accept()
+    third = _wait(repo)
+
+    assert fakes["recipe_mining"].calls == 3
+    assert third["recipe_mining"]["state"] == "completed"
 
 
 def test_d_accepts_during_a_running_mine_coalesce_into_one_follow_up(repo, fakes):
-    skill = fakes["skill_mining"]
-    skill.release = threading.Event()
+    recipe = fakes["recipe_mining"]
+    recipe.release = threading.Event()
     # A different digest on every read, so the follow-up never skips and the
     # call count measures runs exactly.
     reads = iter(range(1000))
-    skill.module.mining_input_digest = lambda _repo: f"input-{next(reads)}"
+    recipe.module.mining_input_digest = lambda _repo: f"input-{next(reads)}"
 
     _accept()
-    assert skill.started.wait(10)
+    assert recipe.started.wait(10)
     second = _accept()
     third = _accept()
-    assert second["skill_mining"]["coalesced"] is True
-    assert third["skill_mining"]["coalesced"] is True
-    skill.release.set()
+    assert second["recipe_mining"]["coalesced"] is True
+    assert third["recipe_mining"]["coalesced"] is True
+    recipe.release.set()
 
     waited = _wait(repo)
     assert waited["runs"] == 2
-    assert skill.calls == 2
+    assert recipe.calls == 2
 
 
 def test_e_mining_exception_never_changes_commit_ok(repo, fakes):
@@ -226,10 +230,40 @@ def test_unknown_digest_never_skips(repo, fakes):
     def _boom(_repo):
         raise OSError("store unreadable")
 
-    fakes["skill_mining"].module.mining_input_digest = _boom
+    fakes["recipe_mining"].module.mining_input_digest = _boom
     _accept()
     _wait(repo)
     _accept()
     waited = _wait(repo)
-    assert fakes["skill_mining"].calls == 2
-    assert waited["skill_mining"]["digest_error"] == "digest_failed:OSError"
+    assert fakes["recipe_mining"].calls == 2
+    assert waited["recipe_mining"]["digest_error"] == "digest_failed:OSError"
+
+
+def test_accept_reply_carries_no_skill_mining_and_stale_state_entry_is_ignored(repo, fakes):
+    """NF-2026-03099: the automatic skill lane is gone. A state file written by
+    an older version still holds a ``skill_mining`` entry; it is read without
+    error, never starts a skill mine, and the reply has no ``skill_mining`` key.
+    """
+    state_path = repo / ".aiworkhub" / "runtime" / "learning_mining_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps({
+            "schema_id": "aiworkhub.learning_mining_state.v1",
+            "kinds": {"skill_mining": {
+                "input_digest": "old", "state_digest": "old",
+                "result": {"candidates": 0, "proposed": []},
+                "completed_at": "2026-01-01T00:00:00+00:00",
+            }},
+        }),
+        encoding="utf-8",
+    )
+
+    result = _accept()
+
+    assert result["ok"] is True
+    assert "skill_mining" not in result
+    assert result["recipe_mining"]["state"] == "scheduled"
+    waited = _wait(repo)
+    assert "skill_mining" not in waited
+    assert waited["recipe_mining"]["state"] == "completed"
+    assert fakes["recipe_mining"].calls == 1

@@ -528,9 +528,8 @@ def _member_resolution(
     """Classify one already-read member card: ``(cause, context)``.
 
     ``cause`` is ``""`` when the card resolves; ``context`` is then its
-    runtime selection context. The single classifier both the draft and
-    :func:`mining_input_digest` use, so the digest covers exactly what the
-    draft reads from a card.
+    runtime selection context. The single classifier the draft uses for
+    every member card it reads.
     """
     from . import project_context
 
@@ -964,70 +963,6 @@ def mine(
             "activation": "manager_gated_two_distinct_actor_identities",
         },
     }
-
-
-def _canonical_digest(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    ).hexdigest()
-
-
-def _module_source_digest() -> str:
-    """This miner's own code, so an upgraded miner never reuses an old result."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-
-
-def mining_input_digest(repo: str | Path) -> str:
-    """Digest of everything :func:`mine` (``include_sensitivity=False``) reads.
-
-    NF-2026-02366: the correction record exactly as :func:`load_correction_record`
-    reads it, plus, for every card that record names, the member
-    classification and the card fields :func:`_proposal_draft` derives from
-    (``allowed_writes``, first-launch stage, selection context). The gate
-    constants and this module's source bytes are folded in, so neither a
-    re-tuned gate nor an upgraded miner can be served a stale result. A read
-    failure raises: an unknown digest must never skip a mine.
-    """
-    from . import task_store
-
-    rows = learning_commit_store.read_correction_record(repo, limit=MAX_CORPUS_DOCUMENTS)
-    task_ids = sorted({str(row.get("task_id") or "") for row in rows} - {""})
-    cards = task_store.get_tasks(Path(repo), task_ids) if task_ids else {}
-    members: list[list[Any]] = []
-    for task_id in task_ids:
-        card = cards.get(task_id)
-        cause, context = _member_resolution(card)
-        if cause or not isinstance(card, dict):
-            members.append([task_id, cause or MEMBER_ABSENT])
-            continue
-        members.append([
-            task_id,
-            "",
-            sorted(str(item) for item in (card.get("allowed_writes") or []) if isinstance(item, str)),
-            _member_stage(card),
-            context,
-        ])
-    return _canonical_digest({
-        "schema_id": SCHEMA_ID,
-        "source": _module_source_digest(),
-        "gate": [DEFAULT_THRESHOLD, MIN_DISTINCT_CARDS, MIN_DISTINCT_FILES, MAX_CANDIDATES],
-        "rows": sorted(_canonical_digest(row) for row in rows),
-        "members": members,
-    })
-
-
-def mining_state_digest(repo: str | Path) -> str:
-    """Digest of the skill registry state a mined candidate is compared against.
-
-    Identity, version and lifecycle only: evidence counters are not what
-    ``propose`` compares a draft with. ``strict=True`` so an unreadable store
-    raises instead of digesting as empty.
-    """
-    records = skill_registry_store.list_records(repo, strict=True)
-    return _canonical_digest(sorted(
-        [str(r.identity), str(r.version), str(getattr(r.lifecycle_state, "value", r.lifecycle_state))]
-        for r in records
-    ))
 
 
 def injectability(record: Any) -> tuple[bool, str]:

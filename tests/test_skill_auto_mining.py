@@ -1,20 +1,17 @@
-"""Tests for NF-2026-01412: mechanically complete mined skill drafts, and the
-``aiworkhub_manager_learning_commit`` auto-mining/auto-propose hook.
+"""Tests for NF-2026-01412: mechanically complete mined skill drafts.
 
 ``skill_miner``'s draft used to leave every closed-vocabulary judgement
 dimension empty (task_family, triggers, applicability, confidence) and fixed
 ``stage`` to ``"rework"``, so no mined candidate was ever proposable without a
 human retyping it by hand -- and in this repository's real ledger, none ever
-was. This module proves two things changed, and nothing else did:
+was. This module proves that, given at least two of a cluster's member cards
+are readable through the exact derivation runtime selection uses, the draft is
+COMPLETE (every dimension mechanically derived, ``draft_incomplete`` empty)
+and passes ``manager_skill_tools.propose`` unmodified, landing PROPOSED.
 
-* given at least two of a cluster's member cards are readable through the
-  exact derivation runtime selection uses, the draft is COMPLETE (every
-  dimension mechanically derived, ``draft_incomplete`` empty) and passes
-  ``manager_skill_tools.propose`` unmodified, landing PROPOSED;
-* ``manager_ai_tools.learning_commit`` runs that mining+proposing pass,
-  bounded and advisory, after every ACCEPTED commit, and a cluster that
-  gains members (or a commit replayed idempotently) is reported
-  ``already_proposed`` rather than minted as a second record.
+NF-2026-03099: the automatic mining/proposing hook after every accepted
+``learning_commit`` was removed; skill mining is now the manual
+``aiworkhub_manager_skill_mine`` tool (``skill_miner.mine``) only.
 """
 
 from __future__ import annotations
@@ -24,13 +21,9 @@ import sqlite3
 
 import pytest
 
-from _taskdb_compat import upsert_card
-
 import aiworkhub.core as core
 import aiworkhub.skill_registry as sr
 from aiworkhub import (
-    evidence_levels,
-    manager_ai_tools,
     manager_skill_tools as mst,
     skill_miner,
     skill_registry_store as store,
@@ -143,30 +136,6 @@ def seed_commit(root, task_id, request_id, *, invariant="", outcome="rejected",
         conn.close()
 
 
-def _seed_accepted_card(root, *, task_id, request_id):
-    """A finished, manager-accepted card -- the shape ``learning_commit``
-    requires for an ``outcome="accepted"`` commit to be durable.
-    """
-    record = evidence_levels.EvidenceRecord(
-        evidence_level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
-        severity="NONE", confidence="HIGH",
-        reference=f"file:test-fixture/{request_id}",
-        verified_by="codex", message="fixture manager acceptance",
-    ).to_dict()
-    card = {
-        "task_id": task_id, "runner": "worker", "topic": "learning", "mode": "edit",
-        "status": "finished", "worker_status": "done",
-        "accepted_request_id": request_id,
-        "accept_evidence": {"acceptance_evidence_record": record},
-    }
-    con = sqlite3.connect(str(task_store.canonical_db_path(root)))
-    con.row_factory = sqlite3.Row
-    try:
-        upsert_card(con, card)
-    finally:
-        con.close()
-
-
 @pytest.fixture
 def manager(tmp_path, monkeypatch):
     route = {
@@ -177,15 +146,6 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "writes_allowed", lambda: True)
     monkeypatch.setattr(core, "repo_root", lambda: tmp_path)
     return tmp_path
-
-
-@pytest.fixture(autouse=True)
-def _drain_learning_mining(monkeypatch):
-    """NF-2026-02366: accepted commits schedule background mining. Depending on
-    ``monkeypatch`` makes this teardown run BEFORE the manager route is undone,
-    so no mining thread outlives the test's fixtures."""
-    yield
-    assert manager_ai_tools.wait_for_learning_mining(timeout=60)["idle"]
 
 
 def _seed_cluster(manager, *, count=3):
@@ -199,15 +159,6 @@ def _seed_cluster(manager, *, count=3):
             paths=[f"src/aiworkhub/shared_{index}.py"],
             instruction=f"{RULE} seen in round {index}",
         )
-
-
-def _accept(manager, *, task_id, request_id, idempotency_key):
-    _seed_accepted_card(manager, task_id=task_id, request_id=request_id)
-    return manager_ai_tools.learning_commit(
-        task_id=task_id, request_id=request_id, repo_area="src/aiworkhub",
-        outcome="accepted", evidence_ids=["file:tests/test_skill_auto_mining.py"],
-        idempotency_key=idempotency_key, provenance="auto-mining regression test",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -281,95 +232,8 @@ def test_confidence_is_deterministic_and_bounded():
 
 
 # ---------------------------------------------------------------------------
-# The learning_commit auto-mining/auto-propose hook
+# Member-resolution causes, pinned directly
 # ---------------------------------------------------------------------------
-
-
-def _mined(manager) -> dict:
-    """NF-2026-02366: the accept reply only schedules mining; this waits for
-    the background run and returns its skill-mining outcome."""
-    waited = manager_ai_tools.wait_for_learning_mining(manager, timeout=60)
-    assert waited["idle"] is True
-    return waited["skill_mining"]
-
-
-def test_hook_proposes_new_complete_candidates_after_accepted_commit(manager):
-    _seed_cluster(manager, count=3)
-
-    result = _accept(manager, task_id="TRIGGER-1", request_id="req-trigger-1",
-                      idempotency_key="trigger-key-1")
-
-    assert result["ok"] is True
-    assert result["skill_mining"]["state"] == "scheduled"
-    outcome = _mined(manager)
-    assert outcome["state"] == "completed"
-    mining = outcome["result"]
-    assert set(mining) == {
-        "candidates", "proposed", "already_proposed", "refused_by_reason", "elapsed_ms",
-    }
-    assert mining["candidates"] == 1
-    assert len(mining["proposed"]) == 1
-    identity = mining["proposed"][0]
-
-    record = store.load_registry(manager).get(identity, "0.1.0")
-    assert record is not None
-    assert record.lifecycle_state is sr.LifecycleState.PROPOSED
-
-
-def test_remining_after_a_new_member_reports_already_proposed(manager):
-    _seed_cluster(manager, count=3)
-    _accept(manager, task_id="TRIGGER-A", request_id="req-a",
-            idempotency_key="trigger-key-a")
-    first = _mined(manager)["result"]
-    assert len(first["proposed"]) == 1
-    identity = first["proposed"][0]
-
-    # A 4th member joins the same rule family after the first proposal.
-    seed_card(
-        manager, "auto3", runner="worker1", paths=["src/aiworkhub/shared_3.py"],
-        instruction=f"{RULE} seen in round 3",
-    )
-    second_report = skill_miner.mine(manager)
-    assert len(second_report["candidates"]) == 1
-    assert second_report["candidates"][0]["candidate_id"] == identity
-
-    _accept(manager, task_id="TRIGGER-B", request_id="req-b",
-            idempotency_key="trigger-key-b")
-    second = _mined(manager)
-    # The new member changed the mining input digest, so the family re-mines.
-    assert second["state"] == "completed"
-    assert second["result"]["proposed"] == []
-    assert identity in second["result"]["already_proposed"]
-
-    matching = [r for r in store.load_registry(manager).records() if r.identity == identity]
-    assert len(matching) == 1
-
-
-def test_hook_run_twice_for_the_same_commit_skips_the_unchanged_mine(manager, monkeypatch):
-    _seed_cluster(manager, count=3)
-
-    def _run():
-        return _accept(manager, task_id="TRIGGER-C", request_id="req-c",
-                        idempotency_key="trigger-key-c")
-
-    _run()
-    first = _mined(manager)
-    assert len(first["result"]["proposed"]) == 1
-    identity = first["result"]["proposed"][0]
-
-    def _forbidden(*_args, **_kwargs):
-        pytest.fail("an unchanged mining input digest must not re-mine")
-
-    monkeypatch.setattr(skill_miner, "mine", _forbidden)
-    second = _run()
-    assert second["idempotent"] is True
-    assert second["skill_mining"]["previous_state"] == "completed"
-    outcome = _mined(manager)
-    assert outcome["state"] == "skipped_unchanged"
-    assert outcome["result"]["proposed"] == [identity]
-
-    matching = [r for r in store.load_registry(manager).records() if r.identity == identity]
-    assert len(matching) == 1
 
 
 def test_stored_member_without_selection_context_is_named_not_blamed_on_the_store(
@@ -405,19 +269,5 @@ def test_absent_members_are_counted_by_cause(manager, monkeypatch):
     }
 
 
-def test_mining_input_digest_tracks_members_and_ignores_unrelated_accepts(manager):
-    _seed_cluster(manager, count=3)
-    before = skill_miner.mining_input_digest(manager)
-    assert skill_miner.mining_input_digest(manager) == before
-
-    # An accepted card outside the correction record is not a mining input.
-    _seed_accepted_card(manager, task_id="UNRELATED-1", request_id="req-unrelated-1")
-    assert skill_miner.mining_input_digest(manager) == before
-
-    seed_card(
-        manager, "auto3", runner="worker1", paths=["src/aiworkhub/shared_3.py"],
-        instruction=f"{RULE} seen in round 3",
-    )
-    assert skill_miner.mining_input_digest(manager) != before
 
 

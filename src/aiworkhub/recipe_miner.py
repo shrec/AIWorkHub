@@ -5,9 +5,9 @@ Tool recipes grew only through the static seed catalogue
 (``manager_recipe_tools.UNIVERSAL_RECIPES`` / ``CONDITIONAL_RECIPES``):
 nothing observed that accepted cards keep repeating the same validation
 command, card after card, and turned that recurrence into a proposal. This
-module mirrors the skill-mining pipeline added for NF-2026-01412
-(``skill_miner.mine`` + ``manager_ai_tools._auto_mine_and_propose_skills``),
-applied to validation commands instead of correction statements.
+module mirrors the manual skill-mining pipeline added for NF-2026-01412
+(``skill_miner.mine``), applied to validation commands instead of
+correction statements.
 
 Read-only end to end. :func:`mine` opens nothing for writing: it loads
 bounded task cards (:func:`aiworkhub.task_store.list_task_cards`) and the
@@ -399,7 +399,7 @@ def auto_mine_and_propose(repo: str | Path) -> dict[str, Any]:
 
     Bounded and advisory: every failure here is caught and reported, never
     raised, so a mining or proposal defect can never flip the commit's own
-    ``ok``/``failures`` -- the same contract ``skill_mining`` already holds.
+    ``ok``/``failures`` -- the same contract ``skill_evidence`` already holds.
     A cluster whose proposal already exists is not a failure: ``put_proposal``
     updates its provenance and reports ``already_proposed``.
     """

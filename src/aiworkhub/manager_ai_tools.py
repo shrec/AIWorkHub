@@ -1399,79 +1399,26 @@ def kb_write(
     )
 
 
-_ALREADY_PROPOSED_REASON_CODES = frozenset(
-    {"skill_registry.immutable_identity", "skill_registry.immutable_digest"}
-)
-
-
-def _auto_mine_and_propose_skills(repo: Path) -> dict[str, Any]:
-    """Best-effort skill mining after one accepted learning commit.
-
-    Bounded and advisory: every failure here is caught and reported, never
-    raised, so a mining or proposal defect can never flip the commit's own
-    ``ok``/``failures`` -- the same contract ``skill_evidence`` above already
-    keeps. ``manager_skill_tools.propose`` (full form, unchanged) is the only
-    path to a stored record, and only a candidate whose ``draft_incomplete``
-    is empty ever reaches it; partial judgement is reported, never guessed.
-    A candidate whose identity or content digest the registry already holds
-    is not a failure -- ``propose`` refuses the duplicate with reason_code
-    ``immutable_identity``/``immutable_digest``, and that refusal is reported
-    as ``already_proposed``, never as ``refused_by_reason``. This is what
-    makes re-mining a cluster that gained members since its last proposal
-    safe: the newer draft's content differs, but its identity (bound to the
-    family's stable representative, never its growing membership) does not.
-    """
-    from . import manager_skill_tools, skill_miner
-
-    started = time.monotonic()
-    proposed: list[str] = []
-    already_proposed: list[str] = []
-    refused: dict[str, str] = {}
-    candidate_count = 0
-    try:
-        report = skill_miner.mine(repo, include_sensitivity=False)
-        candidates = report.get("candidates", [])
-        candidate_count = len(candidates)
-        for candidate in candidates:
-            identity = str(candidate.get("candidate_id") or "")
-            incomplete = candidate.get("draft_incomplete") or []
-            if incomplete:
-                refused[identity] = "draft_incomplete:" + ",".join(incomplete)
-                continue
-            draft = skill_miner.candidate_proposal_payload(candidate)
-            propose_result = manager_skill_tools.propose(**draft)
-            if propose_result.get("ok") is True:
-                proposed.append(identity)
-            elif propose_result.get("reason_code") in _ALREADY_PROPOSED_REASON_CODES:
-                already_proposed.append(identity)
-            else:
-                refused[identity] = str(propose_result.get("error") or "propose_refused")[:200]
-    except Exception as exc:  # noqa: BLE001 -- mining is advisory, never fatal to the commit
-        refused["mining"] = f"skill_mining_failed:{type(exc).__name__}"
-    return {
-        "candidates": candidate_count,
-        "proposed": proposed,
-        "already_proposed": already_proposed,
-        "refused_by_reason": refused,
-        "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
-    }
-
-
 # ---------------------------------------------------------------------------
 # NF-2026-02366: learning mining runs OFF the accept reply path.
 #
-# Field 0.13.9 measured skill mining at 12-120 s and recipe mining at 11-22 s
-# inside every accepted ``learning_commit``, with an identical result each
-# time. ``learning_commit`` now only schedules: one single-flight daemon thread
-# per repository runs both miners; an accept arriving while a run is in flight
-# coalesces into exactly one follow-up run. Before mining, each miner's input
-# digest (what ``mine`` reads) and state digest (the registry/proposals it is
-# compared against) are checked against the last COMPLETED run persisted under
-# ``.aiworkhub/runtime``; unchanged -> ``skipped_unchanged`` with the last
-# result, and the mine is not called. A digest that cannot be computed never
-# skips (unknown is never "unchanged"), and a failed mine is never persisted,
-# so it is retried on the next accept. Every outcome stays advisory: nothing
-# here can touch the commit's own ``ok``/``failures``.
+# Field 0.13.9 measured mining at 11-120 s inside every accepted
+# ``learning_commit``, with an identical result each time.
+# ``learning_commit`` now only schedules: one single-flight daemon thread per
+# repository runs the recipe miner; an accept arriving while a run is in
+# flight coalesces into exactly one follow-up run. Before mining, the miner's
+# input digest (what ``mine`` reads) and state digest (the registry/proposals
+# it is compared against) are checked against the last COMPLETED run persisted
+# under ``.aiworkhub/runtime``; unchanged -> ``skipped_unchanged`` with the
+# last result, and the mine is not called. A digest that cannot be computed
+# never skips (unknown is never "unchanged"), and a failed mine is never
+# persisted, so it is retried on the next accept. Every outcome stays
+# advisory: nothing here can touch the commit's own ``ok``/``failures``.
+#
+# NF-2026-03099: the automatic skill lane is gone (manual skill mining stays
+# available as ``aiworkhub_manager_skill_mine``). A state file written by an
+# older version may still hold a ``skill_mining`` entry; only kinds returned
+# by ``_mining_kinds`` are ever read from it, so that entry is ignored.
 # ---------------------------------------------------------------------------
 
 _MINING_STATE_RELATIVE = Path(".aiworkhub") / "runtime" / "learning_mining_state.json"
@@ -1494,12 +1441,11 @@ _MINING_SLOTS: dict[str, _MiningSlot] = {}
 
 
 def _mining_kinds() -> tuple[tuple[str, Any, Callable[[Path], dict[str, Any]]], ...]:
-    from . import recipe_miner, skill_miner
+    from . import recipe_miner
 
-    # Resolved per run, never bound at import, so the advisory wrappers stay
-    # the single owners of mining+proposing.
+    # Resolved per run, never bound at import, so the advisory wrapper stays
+    # the single owner of mining+proposing.
     return (
-        ("skill_mining", skill_miner, _auto_mine_and_propose_skills),
         ("recipe_mining", recipe_miner, recipe_miner.auto_mine_and_propose),
     )
 
@@ -1662,7 +1608,7 @@ def _prune_idle_mining_slots_locked(keep: str) -> None:
 
 
 def schedule_learning_mining(repo: Path | str) -> dict[str, Any]:
-    """Schedule skill+recipe mining for ``repo`` and return immediately.
+    """Schedule recipe mining for ``repo`` and return immediately.
 
     Single-flight per repository: when a run is already in flight this only
     marks one follow-up run (``coalesced: True``). The reply never waits for a
@@ -1692,7 +1638,7 @@ def schedule_learning_mining(repo: Path | str) -> dict[str, Any]:
                 slot.running = False
                 error = f"mining_schedule_failed:{type(exc).__name__}"
     replies: dict[str, Any] = {}
-    for kind in ("skill_mining", "recipe_mining"):
+    for kind in ("recipe_mining",):
         last = previous.get(kind)
         reply: dict[str, Any] = {
             "state": "failed" if error else "scheduled",
@@ -1811,11 +1757,9 @@ def learning_commit(
         except Exception as exc:  # noqa: BLE001 - mining is advisory, never fatal
             error = f"mining_schedule_failed:{type(exc).__name__}"
             mining = {
-                kind: {"state": "failed", "coalesced": False, "previous_state": None,
-                       "error": error}
-                for kind in ("skill_mining", "recipe_mining")
+                "recipe_mining": {"state": "failed", "coalesced": False,
+                                  "previous_state": None, "error": error},
             }
-        result["skill_mining"] = mining["skill_mining"]
         result["recipe_mining"] = mining["recipe_mining"]
     return result
 
