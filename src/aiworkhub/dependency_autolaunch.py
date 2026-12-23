@@ -2094,7 +2094,7 @@ def reconcile_transient_due(
             outcome["delayed"].append({"task_id": child.task_id, "reason": "capacity"})
             continue
         if release:
-            released_child = _release_serialization(db, child, release)
+            released_child, _dropped = _release_serialization(db, child.task_id, release)
             if released_child is None:
                 outcome["skipped"].append(
                     {"task_id": child.task_id, "reason": SERIALIZATION_RELEASE_RACE}
