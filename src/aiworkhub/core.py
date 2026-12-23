@@ -6265,6 +6265,8 @@ def reject_review(
         elif disposition == "pending" and normalized_residuals:
             return residual_error("residual_contract_requires_review_predecessor")
     if disposition == "pending":
+        from . import rework_feedback_findings
+
         # Rework prompts carry one compact delta, never the previous terminal
         # envelope or raw worker transcript.  The retained workspace is the
         # content authority; this object only tells the successor what failed
@@ -6282,6 +6284,11 @@ def reject_review(
             # count, so a reset to HEAD is never reported as an empty diff.
             "predecessor_workspace_reused": predecessor_workspace_reused,
             "rework_delta_reuse_error": rework_delta_reuse_error,
+            # NF-2026-00338: the non-dismissed reviewer findings that blocked
+            # this request, bounded; absent when there are none.
+            **rework_feedback_findings.rework_findings_feedback(
+                repo_root(), task_id, pred_request_id
+            ),
         }
         # The review feedback is now the latest instruction.
         card.pop("recovery_feedback", None)

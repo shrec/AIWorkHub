@@ -182,7 +182,13 @@ def _last_reject_reason(card: Mapping[str, Any]) -> str:
     return str(feedback.get("instruction") or "")
 
 
-def _feedback(predecessor: dict[str, Any], reason: str, prior_reject_reason: str = "") -> dict[str, Any]:
+def _feedback(
+    predecessor: dict[str, Any],
+    reason: str,
+    prior_reject_reason: str = "",
+    *,
+    findings: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     changed = predecessor.get("changed_path_hashes")
     supersede = _bounded_reason(reason)
     prior = _bounded_reason(prior_reject_reason)
@@ -204,7 +210,22 @@ def _feedback(predecessor: dict[str, Any], reason: str, prior_reject_reason: str
             str(path) for path in (changed if isinstance(changed, dict) else {})
         )[:MAX_CHANGED_PATHS],
         "residual_identities": [],
+        # NF-2026-00338: the same reviewer findings the capped card was handed.
+        **dict(findings or {}),
     }
+
+
+def _successor_findings(card: Mapping[str, Any], predecessor: Mapping[str, Any], root: Any) -> dict[str, Any]:
+    """The predecessor card's findings keys, or a fresh read when they are about another request."""
+    from . import rework_feedback_findings
+
+    request_id = str(predecessor.get("request_id") or "")
+    carried = rework_feedback_findings.carried_findings(card.get("review_feedback"), request_id)
+    if carried is not None:
+        return carried
+    return rework_feedback_findings.rework_findings_feedback(
+        root, str(predecessor.get("task_id") or card.get("task_id") or ""), request_id
+    )
 
 
 def continue_capped(task_id: str, *, reason: str = "", by: str = "") -> dict[str, Any]:
@@ -245,7 +266,10 @@ def continue_capped(task_id: str, *, reason: str = "", by: str = "") -> dict[str
         root,
         successor,
         rework_predecessor=copy.deepcopy(predecessor),
-        review_feedback=_feedback(predecessor, reason, _last_reject_reason(card)),
+        review_feedback=_feedback(
+            predecessor, reason, _last_reject_reason(card),
+            findings=_successor_findings(card, predecessor, root),
+        ),
         actor=core._verified_manager_actor(),
     )
     if not ok:
