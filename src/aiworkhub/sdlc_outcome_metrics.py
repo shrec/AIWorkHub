@@ -12,7 +12,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,6 +110,38 @@ def advisor_partition(status: Any) -> str:
         if alias in ADVISOR_PARTITIONS:
             return alias
     return ADVISOR_PARTITION_UNKNOWN
+
+
+LESSONS_SCHEMA_ID = "aiworkhub.lessons_outcome_partition.v1"
+LESSONS_STATE_DELIVERED = "delivered"
+LESSONS_STATE_HELD_OUT = "held_out"
+# The states the launch's ``prompt_budget.lessons`` records, in the precedence one task takes.
+LESSONS_STATES: tuple[str, ...] = (
+    LESSONS_STATE_DELIVERED, LESSONS_STATE_HELD_OUT, "none", "unavailable",
+)
+# A task none of whose launches recorded a state (launched before the feature existed).
+LESSONS_PARTITION_UNKNOWN = "unknown"
+LESSONS_PARTITIONS: tuple[str, ...] = (*LESSONS_STATES, LESSONS_PARTITION_UNKNOWN)
+# Accepted tasks each of delivered and held_out needs before a comparison is MEASURED.
+LESSONS_MIN_ACCEPTED = 20
+LESSONS_CLAIM_BOUNDARY = (
+    "Observational comparison of accepted tasks by the lessons state their launches recorded. "
+    "Only held_out is a control group: those cards had matching lessons withheld or were "
+    "never checked. 'none' is not a control group: no matching lesson existed for those "
+    "cards, so they differ from delivered cards in more than the lessons. A task launched "
+    "before the state was recorded is 'unknown', never 'none' or 'held_out'. The comparison "
+    "is MEASURED only with at least 20 accepted tasks in both delivered and held_out, and "
+    "no causal claim follows beyond that."
+)
+
+
+def lessons_state_of(row: Mapping[str, Any]) -> str | None:
+    """The lessons state a launch event recorded under ``prompt_budget.lessons``, else None."""
+
+    budget = row.get("prompt_budget")
+    lessons = budget.get("lessons") if isinstance(budget, Mapping) else None
+    state = lessons.get("state") if isinstance(lessons, Mapping) else None
+    return state if isinstance(state, str) and state in LESSONS_STATES else None
 _ROW_FIELDS = (
     "request_id", "task_id", "adapter_id", "model", "timestamp", "failure_kind", "diagnostic",
 )
@@ -1119,13 +1151,6 @@ def _advisor_outcomes(
     for partition, members in grouped.items():
         count = len(members)
         attempt_usage = [usage.get(task.request_id) for _, task in members]
-        cost = _observed_metric([_observed_cost(item) for item in attempt_usage], truncated, 6)
-        if count == 0:
-            state, per_accepted = "UNMEASURED", None
-        elif cost["unknown"]:
-            state, per_accepted = "UNKNOWN", None
-        else:
-            state, per_accepted = "MEASURED", round(cost["numerator"] / count, 6)
         calls = _observed_metric(
             [provider_usage.observed_advisor_call_count(item) for item in attempt_usage],
             truncated,
@@ -1136,16 +1161,7 @@ def _advisor_outcomes(
         # Wall clock is deliberately absent: it needs event created_at, which only the
         # store read carries, so the store and pure aggregate would disagree on it.
         partitions[partition] = {
-            "accepted": count,
-            "reject_or_rework": _metric(
-                sum(not task.first_pass for _, task in members), count, count, count, truncated
-            ),
-            "review_rounds_per_accepted_task": _metric(
-                sum(task.rejections + 1 for _, task in members), count, count, count, truncated
-            ),
-            "accepted_attempt_cost_usd": cost,
-            "cost_per_accepted_outcome_usd": per_accepted,
-            "cost_state": state,
+            **_outcome_core(members, attempt_usage, truncated),
             # NF-2026-01095: what the advisor actually did on the accepted attempt.
             "advisor_calls_total": calls,
             "advisor_calls_per_attempt": _per_accepted(calls, count, 6),
@@ -1164,6 +1180,140 @@ def _advisor_outcomes(
         "evidence": "read" if attempts.available else "UNKNOWN",
         "truncated": truncated,
         "partitions": partitions,
+    }
+
+
+def _outcome_core(
+    members: Sequence[tuple[str, _Acceptance]],
+    attempt_usage: Sequence[Any],
+    truncated: bool,
+) -> dict[str, Any]:
+    """What every partition of accepted tasks reports: counts, rework, rounds and observed cost.
+
+    ``attempt_usage`` is the accepted attempt's usage of each member, in member order. An
+    unobserved cost makes the cost per accepted outcome UNKNOWN, never zero.
+    """
+
+    count = len(members)
+    cost = _observed_metric([_observed_cost(item) for item in attempt_usage], truncated, 6)
+    if count == 0:
+        state, per_accepted = "UNMEASURED", None
+    elif cost["unknown"]:
+        state, per_accepted = "UNKNOWN", None
+    else:
+        state, per_accepted = "MEASURED", round(cost["numerator"] / count, 6)
+    return {
+        "accepted": count,
+        "reject_or_rework": _metric(
+            sum(not task.first_pass for _, task in members), count, count, count, truncated
+        ),
+        "review_rounds_per_accepted_task": _metric(
+            sum(task.rejections + 1 for _, task in members), count, count, count, truncated
+        ),
+        "accepted_attempt_cost_usd": cost,
+        "cost_per_accepted_outcome_usd": per_accepted,
+        "cost_state": state,
+    }
+
+
+def _lessons_index(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Lessons states recorded per task id and per request id; unrecorded rows add nothing."""
+
+    by_task: dict[str, set[str]] = {}
+    by_request: dict[str, set[str]] = {}
+    for row in rows:
+        state = row.get("lessons_state")
+        if not isinstance(state, str) or state not in LESSONS_STATES:
+            continue
+        request_id, task_id = row.get("request_id"), row.get("task_id")
+        if isinstance(request_id, str) and request_id:
+            by_request.setdefault(request_id, set()).add(state)
+        if isinstance(task_id, str) and task_id:
+            by_task.setdefault(task_id, set()).add(state)
+    return by_task, by_request
+
+
+def lessons_partition(states: Collection[str]) -> str:
+    """One task's partition from the states of its launches; none recorded is ``unknown``.
+
+    Precedence: delivered, held_out, none, unavailable. A task launched before the lessons
+    state was recorded is ``unknown``, never ``none`` or ``held_out``.
+    """
+
+    for state in LESSONS_STATES:
+        if state in states:
+            return state
+    return LESSONS_PARTITION_UNKNOWN
+
+
+def _lessons_comparison(
+    grouped: Mapping[str, Sequence[tuple[str, _Acceptance]]],
+) -> dict[str, Any]:
+    """First-pass share of delivered against held_out; MEASURED only with enough of both."""
+
+    groups: dict[str, dict[str, Any]] = {}
+    for name in (LESSONS_STATE_DELIVERED, LESSONS_STATE_HELD_OUT):
+        members = grouped[name]
+        first_pass = sum(1 for _, task in members if task.first_pass)
+        groups[name] = {
+            "accepted": len(members),
+            "first_pass": first_pass,
+            "first_pass_share": round(first_pass / len(members), 6) if members else None,
+        }
+    measured = all(group["accepted"] >= LESSONS_MIN_ACCEPTED for group in groups.values())
+    delivered, held_out = groups[LESSONS_STATE_DELIVERED], groups[LESSONS_STATE_HELD_OUT]
+    if not measured:
+        # Below the minimum the counts are reported, never a share that invites a reading.
+        for group in groups.values():
+            group["first_pass_share"] = None
+    return {
+        "state": "MEASURED" if measured else "INSUFFICIENT",
+        "minimum_accepted_per_group": LESSONS_MIN_ACCEPTED,
+        **groups,
+        "first_pass_share_difference": (
+            round(delivered["first_pass_share"] - held_out["first_pass_share"], 6)
+            if measured else None
+        ),
+    }
+
+
+def _lessons_outcomes(
+    accepted: Mapping[str, _Acceptance],
+    attempts: AttemptEvidence,
+    *,
+    population_cut: bool,
+) -> dict[str, Any]:
+    """Accepted outcomes split by the lessons state of each accepted task's launches.
+
+    Same population, helpers and rows as ``_advisor_outcomes``. The holdout is decided per task
+    id and a rework relaunch has its own request id, so a task is keyed by the states of all its
+    launches when the rows carry its id, else by its accepted request's own rows.
+    """
+
+    by_task, by_request = _lessons_index(attempts.advisor_rows)
+    usage = _accepted_attempt_usage(attempts)
+    truncated = population_cut or attempts.truncated or attempts.advisor_rows_truncated
+    grouped: dict[str, list[tuple[str, _Acceptance]]] = {
+        partition: [] for partition in LESSONS_PARTITIONS
+    }
+    for task_id, acceptance in accepted.items():
+        states = by_task.get(task_id) or by_request.get(acceptance.request_id) or ()
+        grouped[lessons_partition(states)].append((task_id, acceptance))
+    return {
+        "schema_id": LESSONS_SCHEMA_ID,
+        "claim_boundary": LESSONS_CLAIM_BOUNDARY,
+        "denominator": len(accepted),
+        "evidence": "read" if attempts.available else "UNKNOWN",
+        "truncated": truncated,
+        "partitions": {
+            partition: _outcome_core(
+                members, [usage.get(task.request_id) for _, task in members], truncated
+            )
+            for partition, members in grouped.items()
+        },
+        "comparison": _lessons_comparison(grouped),
     }
 
 
@@ -1331,6 +1481,12 @@ def aggregate(
             attempts if attempts is not None else AttemptEvidence(),
             population_cut=events_truncated,
             cards=card_evidence,
+        ),
+        # NF-2026-03102: the same population split by the lessons state of the task's launches.
+        "by_lessons": _lessons_outcomes(
+            accepted,
+            attempts if attempts is not None else AttemptEvidence(),
+            population_cut=events_truncated,
         ),
         "escaped_defect_attribution": {
             "numerator": attributed,
@@ -1526,10 +1682,19 @@ def _collect_ledger_row(
         review_ready.append(_project_review_ready_row(row))
     if advisor is not None and "advisor_status" in row:
         status = row["advisor_status"]
-        advisor.append({
+        projected: dict[str, Any] = {
             "request_id": row["request_id"],
             "advisor_status": status if isinstance(status, str) else None,
-        })
+        }
+        # The running event carries the lessons state beside the advisor decision: it rides on
+        # the same row, so no second marker or scan is needed. An event that recorded none adds
+        # nothing, so the row stays what it was.
+        lessons = lessons_state_of(row)
+        if lessons is not None:
+            projected["lessons_state"] = lessons
+            if isinstance(row.get("task_id"), str) and row["task_id"]:
+                projected["task_id"] = row["task_id"]
+        advisor.append(projected)
     # A native CLI launch's running event is the only place its applied effort is written.
     if (
         launch is not None
@@ -1615,7 +1780,8 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
 # 4: review_ready rows carry the terminal event's usage, so an older cache is rescanned.
 # 5: that usage keeps the advisor call count and cost share.
 # 6: segments also keep the launch rows that carry a reasoning_effort receipt.
-_SEGMENT_CACHE_VERSION = 6
+# 7: advisor rows also keep the launch's recorded lessons state (and its task id).
+_SEGMENT_CACHE_VERSION = 7
 _SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _SEGMENT_CACHE_INT_FIELDS = ("size", "mtime_ns", "ino", "row_limit", "committed",
                              "committed_oversized", "oversized")
