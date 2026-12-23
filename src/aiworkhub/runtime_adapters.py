@@ -1638,12 +1638,19 @@ CLAUDE_WRITE_TOOLS: tuple[str, ...] = (
     f"{_WORKER}semantic_edit_exception_declare",
     # NF-2026-02972: contained delete inside allowed_writes; a writer-only tool.
     f"{_WORKER}delete_file",
-    # NF-2026-02655: a writer's "this card cannot be completed" report; ends the run blocked.
-    f"{_WORKER}blocker_report",
     f"{_WORKER}session_write_intent",
     f"{_WORKER}ai_memory_write_intent",
     f"{_WORKER}kb_write_intent",
 )
+
+# NF-2026-03048: "this card cannot be completed" is a report, not a repository
+# write.  It records one authenticated row in the worker receipt ledger and
+# touches no file, so EVERY worker role holds it -- a read-only worker that
+# cannot read its input must be able to say so (measured 2026-12-23: 16
+# read-only verification cards ended review_ready with an empty answer because
+# the tool was denied).  It is deliberately not in CLAUDE_WRITE_TOOLS: that
+# tuple is exactly what a read-only role must not hold.
+CLAUDE_BLOCKER_TOOLS: tuple[str, ...] = (f"{_WORKER}blocker_report",)
 
 # The reviewer's own submission channel. A build worker has nothing to submit
 # through it, and holding it invites a worker to file a review of itself.
@@ -1822,9 +1829,14 @@ def claude_allowed_tools(
 
     _check_claude_shell(shell)
     if read_only:
-        tools = (*CLAUDE_READ_TOOLS, *CLAUDE_REVIEWER_SEARCH_TOOLS, *CLAUDE_REVIEW_TOOLS)
+        tools = (
+            *CLAUDE_READ_TOOLS,
+            *CLAUDE_REVIEWER_SEARCH_TOOLS,
+            *CLAUDE_REVIEW_TOOLS,
+            *CLAUDE_BLOCKER_TOOLS,
+        )
     else:
-        tools = (*CLAUDE_READ_TOOLS, *CLAUDE_WRITE_TOOLS)
+        tools = (*CLAUDE_READ_TOOLS, *CLAUDE_WRITE_TOOLS, *CLAUDE_BLOCKER_TOOLS)
     if shell == CLAUDE_SHELL_BASH:
         return tools
     return tuple(shell if tool == CLAUDE_SHELL_BASH else tool for tool in tools)

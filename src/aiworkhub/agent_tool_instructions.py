@@ -858,9 +858,8 @@ def render_worker_runtime_policy(
         policy = policy.replace(_WORKER_VALIDATION_RULE, _READ_ONLY_VALIDATION_RULE)
         policy = policy.replace(_EXIT_PREFLIGHT_AUTO_ATTACH, "")
         policy = policy.replace(_VALIDATION_TOOL_SCHEMA_SELECT, "")
-        # NF-2026-02655: a read-only seat holds no blocker-report tool either.
-        policy = policy.replace(f"{_WORKER_BLOCKER_RULE}\n", "")
-        policy = policy.replace(_BLOCKER_TOOL_SCHEMA_SELECT, "")
+        # NF-2026-03048: the blocker rule and its schema preload are KEPT -- a
+        # read-only seat that cannot read its input must be able to file it.
     if adapter_id is None:
         return policy
     enforcement = raw_discovery_enforcement(adapter_id)

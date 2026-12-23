@@ -10569,7 +10569,7 @@ class ProcessManager:
                         ):
                             raise WorkspaceError(terminal_failure_classification.PROVIDER_NO_EFFECT)
                         # NF-2026-02655: an authenticated worker blocker report ends the run blocked.
-                        blocker = None if validation_only_replay or _metadata_is_readonly_research(metadata, workspace) else _worker_blocker_report(metadata, request_id)
+                        blocker = None if validation_only_replay else _worker_blocker_report(metadata, request_id)
                         if blocker is not None:
                             raise _WorkerBlockerReported(blocker)
                         # NF-2026-02812: measured before any output/validation raise, so their terminals keep the gate.

@@ -245,11 +245,9 @@ def test_the_check_sits_after_the_no_change_gate_and_before_required_outputs() -
 
     # A run that changed nothing still ends in blocked_with_finding first.
     assert no_change < report < outputs
-    # A validation-only replay and a read-only seat are never affected.
-    assert (
-        "None if validation_only_replay or _metadata_is_readonly_research(metadata, workspace)"
-        " else _worker_blocker_report" in source
-    )
+    # Only a validation-only replay is never affected; NF-2026-03048 removed
+    # the read-only exemption (see test_read_only_blocker_report_nf03048).
+    assert "None if validation_only_replay else _worker_blocker_report" in source
     # The report text rides the existing worker_final_text evidence field.
     assert "getattr(exc, 'worker_final_text'" in source
     assert "'worker_final_text': worker_final_text" in source
@@ -264,10 +262,13 @@ def test_process_launcher_stays_within_its_own_limit() -> None:
 # --- who holds the tool ---------------------------------------------------------
 
 
-def test_the_write_worker_holds_the_tool_and_the_reviewer_does_not() -> None:
-    assert f"{ra._WORKER}blocker_report" in ra.CLAUDE_WRITE_TOOLS
+def test_every_worker_role_holds_the_tool_and_only_the_write_role_holds_write_tools() -> None:
+    # NF-2026-03048: the report writes no repository file, so a read-only
+    # worker holds it too; the write tools stay with the write role.
+    assert f"{ra._WORKER}blocker_report" in ra.CLAUDE_BLOCKER_TOOLS
+    assert f"{ra._WORKER}blocker_report" not in ra.CLAUDE_WRITE_TOOLS
     assert f"{ra._WORKER}blocker_report" in ra.claude_allowed_tools(read_only=False)
-    assert f"{ra._WORKER}blocker_report" not in ra.claude_allowed_tools(read_only=True)
+    assert f"{ra._WORKER}blocker_report" in ra.claude_allowed_tools(read_only=True)
     assert TOOL in ra.OPENCODE_WORKER_MCP_TOOLS
 
 
@@ -287,13 +288,14 @@ def test_the_tool_is_registered_on_the_worker_surface(tmp_path: Path) -> None:
     assert TOOL in registered
 
 
-def test_the_instruction_reaches_the_write_seat_only() -> None:
+def test_the_instruction_reaches_the_write_seat_and_the_read_only_seat() -> None:
+    # NF-2026-03048 widened this from the write seat only.
     write_seat = instr.render_worker_runtime_policy("claude_cli")
     read_only_seat = instr.render_worker_runtime_policy("claude_cli", read_only=True)
 
     assert TOOL in write_seat
     assert "run ends blocked and the manager reads your report" in write_seat
-    assert TOOL not in read_only_seat
+    assert TOOL in read_only_seat
 
 
 def test_the_last_of_many_reports_is_the_one_returned(tmp_path: Path) -> None:

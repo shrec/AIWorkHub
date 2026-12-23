@@ -96,9 +96,9 @@ def test_the_read_only_render_differs_only_by_the_validation_units() -> None:
     expected = default.replace(
         instr._WORKER_VALIDATION_RULE, instr._READ_ONLY_VALIDATION_RULE
     ).replace(instr._EXIT_PREFLIGHT_AUTO_ATTACH, "")
-    # NF-2026-02655: the blocker-report rule names a write-seat tool the
-    # read-only seat does not hold, so it is the one other unit dropped.
+    # NF-2026-03048: the blocker-report rule names a tool the read-only seat
+    # now holds too, so it is KEPT in the read-only render (once, not dropped).
     assert default.count(instr._WORKER_BLOCKER_RULE) == 1
-    expected = expected.replace(f"{instr._WORKER_BLOCKER_RULE}\n", "")
+    assert read_only.count(instr._WORKER_BLOCKER_RULE) == 1
     assert read_only == expected
     assert "validation_run" not in read_only
