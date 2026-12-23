@@ -43,6 +43,10 @@ Rules, first match wins:
   one (``.scratch/<session_id>/<dir>/...``) is readable without a limit. Edit,
   Write over an existing file, any other unbounded Read, a symlink loop and a
   Read of a non-excluded file stay denied.
+* R9 kill by name pattern (pkill, killall, taskkill /IM, Stop-Process -Name, a
+  by-name Get-Process piped into Stop-Process) in any shell segment: it can stop
+  processes the seat did not start. Kill by pid (kill, taskkill /PID,
+  Stop-Process -Id) stays allowed (NF-2026-02675). Not a redirect: denies always.
 
 "Indexed" is Source Graph's own membership when its canonical database
 (``.aiworkhub/source_graph/source_graph.sqlite``) holds a readable generation:
@@ -349,6 +353,11 @@ _REASONS = {
         " is denied; Write may only create one. Read: " + _SOURCE_GRAPH
         + ' mode="body"/"file"/"bodygrep". Edit: aiworkhub_worker_semantic_edit_prepare/_apply'
         " or aiworkhub_manager_semantic_edit_prepare/_apply{script}."
+    ),
+    "R9": (
+        "AIWorkHub tool guard R9: kill by name pattern ({target}) is denied; it can stop"
+        " processes you did not start. Stop only the process you started, by its pid or"
+        " task id: kill <pid>, taskkill /PID <pid>, Stop-Process -Id <pid>."
     ),
 }
 REMINDER = (
@@ -1887,22 +1896,91 @@ def _piped_search(
     return verdict if terms is None else ("R1", verdict[1], terms[0])
 
 
+_PATTERN_KILLERS = frozenset({"pkill", "killall"})
+_STOP_PROCESS = frozenset({"stop-process", "spps"})
+_LIST_PROCESS = frozenset({"get-process", "gps"})
+_STOP_PARAMS = ("id", "name", "inputobject") + _PS_COMMON
+_STOP_SWITCHES = ("passthru", "force", "confirm", "whatif")
+_GPS_PARAMS = ("name", "id", "inputobject", "computername") + _PS_COMMON
+_GPS_SWITCHES = ("includeusername", "module", "fileversioninfo")
+
+
+def _taskkill_by_image(args: list[str]) -> bool:
+    """True when a taskkill selects by image name (``/IM``) or by any filter but ``PID eq``."""
+
+    for at, arg in enumerate(args):
+        if arg[:1] not in ("-", "/"):
+            continue
+        key = arg.lstrip("-/").lower()
+        if key == "im" or key.startswith("im:"):
+            return True
+        if key == "fi":
+            words = args[at + 1].strip().lower().split() if at + 1 < len(args) else []
+            if words[:2] != ["pid", "eq"]:
+                return True
+    return False
+
+
+def _lists_processes(name: str, args: list[str], dialect: str) -> bool:
+    """True for a ``Get-Process`` that picks processes by name (or all of them)."""
+
+    if name not in _LIST_PROCESS and not (name == "ps" and dialect == "pwsh"):
+        return False
+    named, positionals = _ps_bind(args, _GPS_PARAMS, _GPS_SWITCHES, _PS_ALIASES)
+    return "name" in named or bool(positionals) or not ("id" in named or "inputobject" in named)
+
+
+def _pattern_kill(ctx: _Context, name: str, args: list[str], listed_by_name: bool) -> str | None:
+    """The by-name kill form this command is (pkill, taskkill /IM, ...), else None.
+
+    ``listed_by_name``: an earlier segment of this pipeline is a by-name
+    ``Get-Process`` whose output this command receives (NF-2026-02675).
+    """
+
+    if name in _PATTERN_KILLERS:
+        return name
+    if name == "taskkill":
+        return "taskkill /IM" if _taskkill_by_image(args) else None
+    if name in _STOP_PROCESS or (name == "kill" and ctx.dialect == "pwsh"):
+        named, _ = _ps_bind(args, _STOP_PARAMS, _STOP_SWITCHES, _PS_ALIASES)
+        if "name" in named:
+            return "Stop-Process -Name"
+        if listed_by_name and "id" not in named:
+            return "Get-Process by name | Stop-Process"
+    return None
+
+
 def _shell_verdict(ctx: _Context, command: str, depth: int = 0) -> tuple[str, str, str] | None:
     if depth > _NESTING_MAX or len(command) > _COMMAND_MAX_CHARS:
         return None
     segments, nested = _Lexer(command, ctx.dialect).run()
     previous: _Segment | None = None
+    listing = awaiting_input = False
     for index, segment in enumerate(segments):
         words = _command_words(segment.words, ctx.dialect)
         wrappers = segment.words[: len(segment.words) - len(words)]
+        name = _command_name(words[0]) if words else ""
+        # A by-name process listing taints every later segment of its pipeline.
+        inherited = listing and segment.piped
+        by_name = _lists_processes(name, words[1:], ctx.dialect)
+        # ``Stop-Process -InputObject (Get-Process x)``: the lexer splits the
+        # parenthesised listing into the next segment.
+        if by_name and awaiting_input:
+            return "R9", "Stop-Process -InputObject by name", ""
+        awaiting_input = name in _STOP_PROCESS and _ps_bind(
+            words[1:], _STOP_PARAMS, _STOP_SWITCHES, _PS_ALIASES
+        )[0].get("inputobject") == [""]
+        listing = inherited or by_name
         if previous is not None and segment.piped and "xargs" in map(_command_name, wrappers):
             # xargs turns the producer's output into operands: they are files, not text.
             segment.inputs.extend(_xargs_operands(ctx, previous))
             segment.piped = False
-        name = _command_name(words[0]) if words else ""
         if name in _DIRECTORY_CHANGERS:
             ctx.change_directory(words[1:])
         elif name:
+            kill = _pattern_kill(ctx, name, words[1:], inherited)
+            if kill is not None:
+                return "R9", kill, ""
             verdict = _command_verdict(ctx, name, words[1:], segment, previous, depth)
             if verdict is not None:
                 if verdict[0] == "R2" and index + 1 < len(segments):
@@ -2114,8 +2192,9 @@ def _reason(rule: str, target: str, detail: str, manager_script: bool = False) -
         rest, worktree = mirror
         return _mirror_reason(rule, "/".join(rest) or ".", worktree)
     # R8 offers no unindexed fallback: a scratch file Source Graph can answer is
-    # read through it, and one it excludes never reaches R8 for a Read.
-    template = _REASONS[rule] + ("" if rule == "R8" else _UNINDEXED)
+    # read through it, and one it excludes never reaches R8 for a Read. R9 is
+    # about processes, not files, so it has no unindexed fallback either.
+    template = _REASONS[rule] + ("" if rule in ("R8", "R9") else _UNINDEXED)
     template = template.replace(
         "{script}", " or " + "/".join(_MANAGER_SCRIPT_PARTS) if manager_script else ""
     )
