@@ -8130,6 +8130,14 @@ def accept_review(
             # NF-2026-01518: the paths promotion three-way merged, exactly as the
             # combined tree validated them; canonical now holds their MERGED bytes.
             merged_paths = combined_tree.get("merged_paths") or {}
+            # NF-2026-03052: promotion dropped no-op paths (created then deleted,
+            # or restored by a correction), so ``promoted`` omits them; the receipt
+            # carries the same set through the same predicate. Real paths are kept.
+            from .promotion_merge import drop_noop_candidate_hashes
+
+            receipt_path_hashes = drop_noop_candidate_hashes(
+                workspace, accepted_path_hashes
+            )
             try:
                 with accept_phase("accepted_outcome_receipt"):
                     accepted_outcome_receipt = _accepted_outcome_receipt(
@@ -8139,7 +8147,7 @@ def accept_review(
                         claim_epoch=int(card.get("claim_epoch") or 0),
                         base_oid=str(workspace_meta.get("base_oid") or ""),
                         promoted_paths=promoted,
-                        changed_path_hashes=accepted_path_hashes,
+                        changed_path_hashes=receipt_path_hashes,
                         attempt_artifact_manifest=attempt_artifact_receipt,
                         # Named only when a correction landed, so an accept without one
                         # calls exactly the receipt builder it always called. A

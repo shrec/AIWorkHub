@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable, Iterable
 
 from .promotion_conflict_detail import conflict_detail
@@ -180,6 +181,24 @@ def _merge_attribute_is_union(home: Path, repo: Path, rel: str) -> bool:
     return line.rsplit(": ", 1)[-1].strip() == "union"
 
 
+def _is_noop_against_baseline(
+    rel: str, digest: str | None, parent_baseline: Mapping[str, str | None]
+) -> bool:
+    """True when ``digest`` equals ``rel``'s recorded parent baseline digest.
+
+    The ONE no-op predicate (NF-2026-02452, NF-2026-03052): a path absent from
+    the baseline is never a no-op; an absent candidate (``None``) against an
+    absent baseline (``None``) is, and so is any identical digest.
+    """
+
+    if rel not in parent_baseline:
+        return False
+    baseline = parent_baseline[rel]
+    if digest is None or baseline is None:
+        return digest is None and baseline is None
+    return digest.removeprefix("sha256:") == baseline.removeprefix("sha256:")
+
+
 def drop_noop_candidate_paths(
     workspace: WorkerWorkspace, paths: Iterable[str]
 ) -> list[str]:
@@ -195,9 +214,49 @@ def drop_noop_candidate_paths(
     return [
         rel
         for rel in sorted(set(paths))
-        if rel not in workspace.parent_baseline
-        or _hash_path(worktree / rel) != workspace.parent_baseline[rel]
+        if not _is_noop_against_baseline(
+            rel, _hash_path(worktree / rel), workspace.parent_baseline
+        )
     ]
+
+
+def drop_noop_sealed_hashes(
+    parent_baseline: Mapping[str, str | None] | None,
+    path_hashes: Mapping[str, str | None],
+) -> dict[str, str | None]:
+    """``path_hashes`` (sealed evidence) minus the paths promotion drops as no-ops.
+
+    Accept validation has no worktree, only the sealed digests and the sealed
+    ``workspace.parent_baseline``; it applies the same predicate promotion
+    uses (NF-2026-03052). A path whose sealed bytes really differ is kept.
+    """
+
+    baseline = parent_baseline if isinstance(parent_baseline, Mapping) else {}
+    return {
+        rel: digest
+        for rel, digest in path_hashes.items()
+        if not _is_noop_against_baseline(rel, digest, baseline)
+    }
+
+
+def drop_noop_candidate_hashes(
+    workspace: WorkerWorkspace, path_hashes: dict[str, str | None]
+) -> dict[str, str | None]:
+    """``path_hashes`` restricted to the paths promotion actually promotes.
+
+    Promotion drops no-op paths with ``drop_noop_candidate_paths`` (a path the
+    worker created and deleted again, or a correction restored), so
+    ``promoted_paths`` never names them. The accepted-outcome receipt must
+    carry the same set (NF-2026-03052); this reuses that one predicate so the
+    two cannot drift. Real paths are returned untouched.
+    """
+
+    if not getattr(workspace, "parent_baseline", None):
+        # No recorded baseline: no path can equal it, so none is a no-op (the
+        # predicate keeps every path without a baseline entry).
+        return dict(path_hashes)
+    kept = set(drop_noop_candidate_paths(workspace, path_hashes))
+    return {rel: digest for rel, digest in path_hashes.items() if rel in kept}
 
 
 def _merge_file(

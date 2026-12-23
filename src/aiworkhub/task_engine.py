@@ -1180,6 +1180,18 @@ def _validate_accepted_outcome_receipt(
         amended_paths = receipt["manager_correction"].get("amended_paths") or []
         if amended_paths:
             promoted_expected = sorted(set(paths) | set(amended_paths))
+    # NF-2026-03052: promotion drops no-op paths (created then deleted, or
+    # restored by a correction), so the receipt omits them. Apply the SAME
+    # predicate (one definition, in promotion_merge) to the sealed-or-corrected
+    # digests; a path that really differs from its baseline is kept.
+    from .promotion_merge import drop_noop_sealed_hashes
+
+    kept_hashes = drop_noop_sealed_hashes(
+        workspace.get("parent_baseline"), expected_hashes
+    )
+    dropped = set(expected_hashes) - set(kept_hashes)
+    promoted_expected = [path for path in promoted_expected if path not in dropped]
+    expected_hashes = kept_hashes
     if "promotion_merge" in optional:
         # Each merge consumed the sealed-or-corrected bytes and canonical holds
         # what it wrote: sealed + corrected + merged (NF-2026-01518).
