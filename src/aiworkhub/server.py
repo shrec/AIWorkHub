@@ -3964,30 +3964,56 @@ def aiworkhub_manager_workforce_rank(
     return folded
 
 
-@mcp.tool()
-def aiworkhub_manager_task_decomposition_preview(
-    parent_task_id: str,
-    objective: str,
-    source_graph_receipt: dict[str, Any],
-    children: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """MANAGER READ: validate a Source Graph-grounded child-DAG proposal.
+_TASK_CREATE_VALIDATE_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aiworkhub_task_create_validate_only", default=False
+)
 
-    This operation never creates or launches tasks. The returned digest is an
-    advisory proposal that requires a separate explicit manager decision.
+
+@mcp.tool()
+def aiworkhub_task_create_plan(
+    cards: list[dict[str, Any]],
+    launch: bool = False,
+    launch_adapter_id: str = "",
+) -> dict[str, Any]:
+    """MANAGER WRITE: create a whole plan of task cards in one call and optionally launch the ready ones.
+
+    Every card is checked (the same checks as aiworkhub_task_create, nothing
+    written) before any card is created; one failing card refuses the plan and
+    nothing exists afterwards. Cards are then created in dependency order, a
+    card after the sibling cards it depends on. Sending the same plan again is
+    safe: cards that already exist come back as existing_identical. A create
+    refused after others were created stops the plan and names created,
+    failed and not_created; correct that card and send the plan again.
 
     Args:
-        parent_task_id: Id of the task being decomposed: letters, digits and _ . : -, starting with a letter or digit, at most 256 characters.
-        objective: What the decomposition should achieve, non-blank, at most 4000 characters.
-        source_graph_receipt: A successful aiworkhub_manager_source_graph_query result in impact or deps mode for this repository, passed back unchanged; the children's evidence_refs must come from it.
-        children: 2 to 16 objects, each with task_id, title, objective, allowed_writes, required_outputs, evidence_refs and optional depends_on; write scopes must not overlap.
+        cards: 1 to 32 objects. Each takes exactly the fields of aiworkhub_task_create (except echo_card); an unknown field, a missing required field, a duplicate task_id, a self dependency or a dependency cycle among the cards refuses the whole call.
+        launch: Also launch, through aiworkhub_agent_launch_task, each created card that depends on no other card of this plan; default false. Cards that wait on a sibling are listed under waiting and start through the existing dependency autolaunch. A launch refusal is reported for its card and never undoes a create.
+        launch_adapter_id: Adapter passed through to each launch; omit to let aiworkhub_agent_launch_task derive it. Refused with launch_adapter_requires_launch unless launch is true.
     """
+    from . import task_decomposition
 
-    return manager_ai_tools.task_decomposition_preview(
-        parent_task_id=parent_task_id,
-        objective=objective,
-        source_graph_receipt=source_graph_receipt,
-        children=children,
+    if launch_adapter_id and not launch:
+        return {"ok": False, "error": "launch_adapter_requires_launch", "created": []}
+
+    def validate(card: dict[str, Any]) -> Any:
+        token = _TASK_CREATE_VALIDATE_ONLY.set(True)
+        try:
+            return aiworkhub_task_create(**card)
+        finally:
+            _TASK_CREATE_VALIDATE_ONLY.reset(token)
+
+    adapter_kwargs = {"adapter_id": launch_adapter_id} if launch_adapter_id else {}
+    allowed, required = task_decomposition.plan_fields(aiworkhub_task_create)
+    return task_decomposition.run_plan(
+        cards,
+        allowed=allowed,
+        required=required,
+        validate=validate,
+        create=lambda card: aiworkhub_task_create(**card),
+        launch=(
+            (lambda task_id: aiworkhub_agent_launch_task(task_id=task_id, **adapter_kwargs))
+            if launch else None
+        ),
     )
 
 
@@ -6057,6 +6083,8 @@ def aiworkhub_task_create(
         skill_path_scope=skill_path_scope,
         custom_template_escape=custom_template_escape,
         apply_contract_patch=apply_contract_patch,
+        # Set only by aiworkhub_task_create_plan's check stage: the same checks, no write.
+        **({"validate_only": True} if _TASK_CREATE_VALIDATE_ONLY.get() else {}),
         # Forwarded only when declared, so every existing caller reaches core
         # with exactly the call it made before this field existed.
         **(

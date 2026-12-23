@@ -246,6 +246,7 @@ def create_task(
     resource_class: str | None = None,
     blind: bool | None = None,
     windows_host: bool | None = None,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Create one new canonical task card for the verified manager chat.
 
@@ -1556,6 +1557,18 @@ def create_task(
             "conflict_fields": differing_fields,
         })
         return result
+
+    if validate_only:
+        # Every check above has run and passed. Nothing below is decided here:
+        # existence of the id, sibling/external dependencies and a wave binding
+        # that moves after a first create are all judged against the store, so
+        # an identical resend of an existing card must not be refused by them.
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "created": False,
+            "receipt_state": "validated",
+        }
 
     # Read-only and before any write: a binding that cannot apply refuses the
     # create instead of persisting a card whose goal pointer never moves.

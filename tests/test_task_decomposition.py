@@ -1,88 +1,33 @@
-from __future__ import annotations
+"""The pure plan contract: card keys, creation order, cycles and the run."""
 
-import hashlib
-import json
+from __future__ import annotations
 
 import pytest
 
-from aiworkhub import task_decomposition
+from aiworkhub import task_decomposition as td
 
 
-def _receipt(root, *, mode="impact", content=None):
-    payload = content or {
-        "affected_files": ["src/a.py", "src/b.py"],
-        "symbols": [{"qualname": "pkg.a.run"}],
-    }
-    serialized = json.dumps(payload, sort_keys=True)
-    return {
-        "ok": True,
-        "tool": "source_graph",
-        "mode": mode,
-        "authority_repo": str(root.resolve()),
-        "authority_source": "canonical",
-        "content": serialized,
-        "content_sha256": hashlib.sha256(serialized.encode()).hexdigest(),
-        "index_revision": "revision-1",
-        "hit_count": 2,
-    }
+def _tool(task_id, title, *, priority="normal", depends_on=None, echo_card=False):
+    return None
 
 
-def _children():
-    return [
-        {
-            "task_id": "child-a",
-            "title": "Change A",
-            "objective": "Change the exact A boundary.",
-            "allowed_writes": ["src/a.py"],
-            "required_outputs": ["src/a.py"],
-            "depends_on": [],
-            "evidence_refs": ["src/a.py"],
-        },
-        {
-            "task_id": "child-b",
-            "title": "Change B",
-            "objective": "Change the exact B boundary after A.",
-            "allowed_writes": ["src/b.py"],
-            "required_outputs": ["src/b.py"],
-            "depends_on": ["child-a"],
-            "evidence_refs": ["src/b.py"],
-        },
-    ]
+ALLOWED, REQUIRED = td.plan_fields(_tool)
 
 
-def test_build_proposal_is_grounded_deterministic_and_non_mutating(tmp_path):
-    first = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=_children(),
-    )
-    second = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=_children(),
-    )
+def _card(task_id, depends_on=None):
+    card = {"task_id": task_id, "title": f"title {task_id}"}
+    if depends_on is not None:
+        card["depends_on"] = depends_on
+    return card
 
-    assert first["proposal_digest"] == second["proposal_digest"]
-    assert first["manager_approval_required"] is True
-    assert first["approval_boundary"] == {
-        "boundary_id": "aiworkhub_rm17_decomposition_approval_boundary",
-        "action_class": "low_confidence_large_decomposition",
-    }
-    assert first["task_creation_performed"] is False
-    assert first["task_launch_performed"] is False
-    assert first["parallel_child_count"] == 1
-    assert first["layers"] == [
-        {"index": 0, "task_ids": ["child-a"]},
-        {"index": 1, "task_ids": ["child-b"]},
-    ]
+
+def test_plan_fields_come_from_the_signature_without_echo_card():
+    assert ALLOWED == ("task_id", "title", "priority", "depends_on")
+    assert REQUIRED == ("task_id", "title")
 
 
 def test_approval_action_class_registry_is_exact_and_stable():
-    assert task_decomposition.APPROVAL_ACTION_CLASSES == (
+    assert td.APPROVAL_ACTION_CLASSES == (
         "architecture_broad_refactor",
         "dependency_toolchain_change",
         "destructive_storage",
@@ -92,173 +37,152 @@ def test_approval_action_class_registry_is_exact_and_stable():
     )
 
 
-@pytest.mark.parametrize("action_class", [None, "", "release", "unknown"])
-def test_approval_boundary_fails_closed_for_omitted_or_unknown_class(action_class):
-    reason = (
-        "approval_action_class_required"
-        if action_class is None
-        else "unknown_approval_action_class"
-    )
-    with pytest.raises(task_decomposition.TaskDecompositionError, match=f"^{reason}$"):
-        task_decomposition.approval_boundary(action_class)
+def test_order_puts_a_card_after_its_siblings_and_keeps_the_given_order_otherwise():
+    cards = [_card("B", ["A"]), _card("C"), _card("A")]
+
+    refusals, order = td.check_plan(cards, ALLOWED, REQUIRED)
+
+    assert refusals == []
+    assert order == ["A", "B", "C"]
 
 
-def test_approval_boundary_identity_participates_in_digest(tmp_path, monkeypatch):
-    original = task_decomposition.APPROVAL_BOUNDARY_ID
-    first = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=_children(),
-    )
-    monkeypatch.setattr(
-        task_decomposition, "APPROVAL_BOUNDARY_ID", f"{original}.changed"
-    )
-    second = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=_children(),
-    )
+def test_external_dependencies_are_not_edges_of_the_plan():
+    cards = [_card("B", ["outside"]), _card("A")]
 
-    assert first["approval_boundary"] != second["approval_boundary"]
-    assert first["proposal_digest"] != second["proposal_digest"]
+    assert td.sibling_dependencies(cards) == {"B": [], "A": []}
+    assert td.plan_order(cards) == ["B", "A"]
 
 
-def test_build_proposal_rejects_tampered_source_graph_receipt(tmp_path):
-    receipt = _receipt(tmp_path)
-    receipt["content"] += " "
+@pytest.mark.parametrize(
+    ("cards", "error"),
+    [
+        ([{"task_id": "A", "title": "t", "bogus": 1}], "plan_card_invalid:0:unknown_field:bogus"),
+        ([{"task_id": "A"}], "plan_card_invalid:0:missing_field:title"),
+        ([_card("A"), _card("A")], "plan_duplicate_task_id:A"),
+        ([_card("A", ["A"])], "plan_dependency_cycle:A,A"),
+        ([_card("A", ["B"]), _card("B", ["A"])], "plan_dependency_cycle:A,B"),
+        (
+            [_card("A", ["C"]), _card("B", ["A"]), _card("C", ["B"]), _card("D", ["A"])],
+            "plan_dependency_cycle:A,B,C",
+        ),
+        (["not a card"], "plan_card_invalid:0:not_an_object"),
+    ],
+)
+def test_check_plan_refuses_with_the_stated_code(cards, error):
+    refusals, order = td.check_plan(cards, ALLOWED, REQUIRED)
 
-    with pytest.raises(
-        task_decomposition.TaskDecompositionError,
-        match="source_graph_content_hash_mismatch",
-    ):
-        task_decomposition.build_proposal(
-            tmp_path,
-            parent_task_id="parent",
-            objective="Split one verified change.",
-            source_graph_receipt=receipt,
-            children=_children(),
-        )
-
-
-def test_build_proposal_rejects_unverified_child_evidence(tmp_path):
-    children = _children()
-    children[0]["evidence_refs"] = ["src/not-in-receipt.py"]
-
-    with pytest.raises(
-        task_decomposition.TaskDecompositionError,
-        match="child_source_graph_evidence_unverified",
-    ):
-        task_decomposition.build_proposal(
-            tmp_path,
-            parent_task_id="parent",
-            objective="Split one verified change.",
-            source_graph_receipt=_receipt(tmp_path),
-            children=children,
-        )
+    assert order == []
+    assert [item["error"] for item in refusals] == [error]
 
 
-def test_build_proposal_reports_write_overlap_as_advisory_merge_risk(tmp_path):
-    """NF-2026-01126: two children sharing a write path no longer raise; the
-    proposal carries one advisory merge_risks entry naming both children and
-    the shared path, and that entry is covered by the proposal digest."""
-    children = _children()
-    children[1]["allowed_writes"] = ["src/a.py"]
-    children[1]["required_outputs"] = ["src/a.py"]
+@pytest.mark.parametrize("cards", [[], None, "x", [_card(str(n)) for n in range(33)]])
+def test_check_plan_bounds_the_card_count(cards):
+    refusals, order = td.check_plan(cards, ALLOWED, REQUIRED)
 
-    proposal = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=children,
+    assert order == []
+    assert refusals[0]["error"].startswith("plan_cards_invalid:expected_1_to_32")
+
+
+def _runner(failing=(), launch_reply=None):
+    calls = {"validate": [], "create": [], "launch": []}
+
+    def validate(card):
+        calls["validate"].append(card["task_id"])
+        return {"ok": card["task_id"] not in failing, "stderr": "bad card"}
+
+    def create(card):
+        calls["create"].append(card["task_id"])
+        if card["task_id"] == "stop":
+            return {"ok": False, "stderr": "task_already_exists:stop"}
+        return {
+            "ok": True,
+            "receipt_state": "created",
+            "scope_warnings": ["w"] if card["task_id"] == "A" else [],
+        }
+
+    def launch(task_id):
+        calls["launch"].append(task_id)
+        if task_id == "boom":
+            raise RuntimeError("down")
+        return launch_reply or {"ok": True, "request_id": f"req-{task_id}"}
+
+    return calls, validate, create, launch
+
+
+def test_run_plan_checks_every_card_and_creates_nothing_when_one_fails():
+    calls, validate, create, _launch = _runner(failing={"A", "C"})
+    cards = [_card("A"), _card("B"), _card("C")]
+
+    reply = td.run_plan(
+        cards, allowed=ALLOWED, required=REQUIRED, validate=validate, create=create
     )
 
-    assert proposal["ok"] is True
-    assert proposal["merge_risks"] == [
-        {"task_ids": ["child-a", "child-b"], "paths": ["src/a.py"], "advisory": True}
+    assert reply["ok"] is False and reply["error"] == "plan_refused"
+    assert reply["created"] == []
+    assert [(r["index"], r["task_id"], r["error"]) for r in reply["refusals"]] == [
+        (0, "A", "bad card"),
+        (2, "C", "bad card"),
     ]
-    canonical = {
-        key: proposal[key]
-        for key in (
-            "schema_id", "approval_boundary", "parent_task_id", "objective",
-            "source_graph", "children", "layers", "merge_risks",
-        )
+    assert calls["validate"] == ["A", "B", "C"] and calls["create"] == []
+
+
+def test_run_plan_stops_at_a_refused_create_and_names_the_rest():
+    calls, validate, create, _launch = _runner()
+    cards = [_card("A"), _card("stop"), _card("C")]
+
+    reply = td.run_plan(
+        cards, allowed=ALLOWED, required=REQUIRED, validate=validate, create=create
+    )
+
+    assert reply["ok"] is False and reply["error"] == "plan_create_stopped"
+    assert reply["created"] == ["A"]
+    assert reply["failed"] == {"task_id": "stop", "error": "task_already_exists:stop"}
+    assert reply["not_created"] == ["C"]
+    assert "send the same plan again" in reply["next_action"]
+    assert calls["create"] == ["A", "stop"]
+
+
+def test_run_plan_reply_is_small_and_launches_only_cards_without_sibling_dependencies():
+    calls, validate, create, launch = _runner()
+    cards = [_card("B", ["A"]), _card("A"), _card("boom")]
+
+    reply = td.run_plan(
+        cards, allowed=ALLOWED, required=REQUIRED, validate=validate, create=create,
+        launch=launch,
+    )
+
+    assert reply["ok"] is True
+    assert reply["order"] == ["A", "B", "boom"]
+    assert reply["created"][0] == {
+        "task_id": "A", "receipt_state": "created", "warnings": {"scope_warnings": ["w"]},
     }
-    digest = hashlib.sha256(
-        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    assert proposal["proposal_digest"] == digest
+    assert reply["created"][1]["warnings"] == {}
+    assert calls["launch"] == ["A", "boom"]
+    assert reply["launched"][0] == {"task_id": "A", "ok": True, "request_id": "req-A"}
+    assert reply["launched"][1]["ok"] is False
+    assert "RuntimeError" in reply["launched"][1]["error"]
+    assert reply["waiting"] == ["B"]
 
 
-def test_build_proposal_merge_risks_are_input_order_independent(tmp_path):
-    children = _children()
-    children[1]["allowed_writes"] = ["src/a.py", "src/b.py"]
-    children[1]["depends_on"] = []
+def test_run_plan_without_launch_never_launches():
+    calls, validate, create, _launch = _runner()
 
-    forward = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=children,
-    )
-    reverse = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=list(reversed(children)),
+    reply = td.run_plan(
+        [_card("A")], allowed=ALLOWED, required=REQUIRED, validate=validate, create=create
     )
 
-    assert forward["merge_risks"] == reverse["merge_risks"] == [
-        {"task_ids": ["child-a", "child-b"], "paths": ["src/a.py"], "advisory": True}
-    ]
-    assert forward["proposal_digest"] == reverse["proposal_digest"]
-    # Overlap is advisory: both children stay ready in the same layer.
-    assert forward["parallel_child_count"] == 2
+    assert reply["launched"] == [] and reply["waiting"] == [] and calls["launch"] == []
 
 
-def test_build_proposal_without_overlap_has_empty_merge_risks(tmp_path):
-    proposal = task_decomposition.build_proposal(
-        tmp_path,
-        parent_task_id="parent",
-        objective="Split one verified change.",
-        source_graph_receipt=_receipt(tmp_path),
-        children=_children(),
+def test_a_refused_launch_is_reported_for_its_card():
+    _calls, validate, create, launch = _runner(
+        launch_reply={"ok": False, "error": "launch_gate_closed"}
     )
 
-    assert proposal["merge_risks"] == []
+    reply = td.run_plan(
+        [_card("A")], allowed=ALLOWED, required=REQUIRED, validate=validate, create=create,
+        launch=launch,
+    )
 
-
-def test_build_proposal_rejects_cycle_and_external_dependency(tmp_path):
-    cyclic = _children()
-    cyclic[0]["depends_on"] = ["child-b"]
-    with pytest.raises(
-        task_decomposition.TaskDecompositionError,
-        match="child_dag_invalid:dependency_cycle_detected",
-    ):
-        task_decomposition.build_proposal(
-            tmp_path,
-            parent_task_id="parent",
-            objective="Split one verified change.",
-            source_graph_receipt=_receipt(tmp_path),
-            children=cyclic,
-        )
-
-    external = _children()
-    external[1]["depends_on"] = ["outside"]
-    with pytest.raises(
-        task_decomposition.TaskDecompositionError,
-        match="child_dependency_outside_proposal",
-    ):
-        task_decomposition.build_proposal(
-            tmp_path,
-            parent_task_id="parent",
-            objective="Split one verified change.",
-            source_graph_receipt=_receipt(tmp_path),
-            children=external,
-        )
+    assert reply["ok"] is True
+    assert reply["launched"] == [{"task_id": "A", "ok": False, "error": "launch_gate_closed"}]

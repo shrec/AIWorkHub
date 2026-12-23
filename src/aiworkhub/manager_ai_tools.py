@@ -34,7 +34,6 @@ from . import repository_state
 from . import manager_operator_recipes
 from . import semantic_edit
 from . import storage_registry
-from . import task_decomposition
 from . import workforce_catalog
 from . import workforce_router
 from . import worker_ai_tools_mcp as worker_tools
@@ -1328,30 +1327,6 @@ def workforce_rank(
         )
 
     return _invoke(call)
-
-
-def task_decomposition_preview(
-    *,
-    parent_task_id: str,
-    objective: str,
-    source_graph_receipt: dict[str, Any],
-    children: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build a pure Source Graph-grounded child-DAG proposal."""
-
-    def call(ctx: worker_tools.WorkerToolContext) -> dict[str, Any]:
-        try:
-            return task_decomposition.build_proposal(
-                ctx.authority_repo,
-                parent_task_id=parent_task_id,
-                objective=objective,
-                source_graph_receipt=source_graph_receipt,
-                children=children,
-            )
-        except task_decomposition.TaskDecompositionError as exc:
-            return {"ok": False, "error": str(exc)[:500]}
-
-    return _invoke(call, topic="task_decomposition")
 
 
 def workforce_upsert(*, worker: dict[str, Any]) -> dict[str, Any]:

@@ -2510,7 +2510,6 @@ MANAGER_SEAT_MCP_TOOLS: tuple[str, ...] = (
     # Routing and planning reads.
     "aiworkhub_manager_workforce_catalog",
     "aiworkhub_manager_workforce_rank",
-    "aiworkhub_manager_task_decomposition_preview",
     # Own-loop observation only (never start/send/rotate/close/ensure).
     "aiworkhub_manager_loop_status",
     "aiworkhub_manager_loop_events",
@@ -2518,6 +2517,7 @@ MANAGER_SEAT_MCP_TOOLS: tuple[str, ...] = (
     "aiworkhub_manager_topic_close",
     # Opening task cards (pending only; launch/finalize stay out).
     "aiworkhub_task_create",
+    "aiworkhub_task_create_plan",
     "aiworkhub_task_create_from_template",
     # Task-plane reads.
     "aiworkhub_task_plan_snapshot",

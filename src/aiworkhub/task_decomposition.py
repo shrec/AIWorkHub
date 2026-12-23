@@ -1,24 +1,24 @@
-"""Pure manager-approved task-decomposition proposal contract.
+"""Plan contract for ``aiworkhub_task_create_plan``: shape, order, and the run.
 
-This module never creates, claims, or launches a task.  It validates a bounded
-child DAG against one exact canonical Source Graph ``impact``/``deps`` receipt
-and returns a content-addressed proposal for explicit manager approval.
+The shape check, cycle check and creation order are pure.  ``run_plan`` drives
+the three stages (check every card, create in dependency order, launch the
+ready ones) through callables the server supplies, so this module never
+imports the server and never touches the task store itself.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
+import concurrent.futures
+import contextvars
+import inspect
 from enum import Enum
-from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import task_plan
 
-SCHEMA_ID = "aiworkhub.task_decomposition_proposal.v1"
-MAX_CHILDREN = 16
-MAX_EVIDENCE_REFS = 16
-APPROVAL_BOUNDARY_ID = "aiworkhub_rm17_decomposition_approval_boundary"
+MAX_PLAN_CARDS = 32
+# Parameters of the single-card tool that are reply shaping, not card fields.
+_NOT_CARD_FIELDS = frozenset({"echo_card"})
 
 
 class ApprovalActionClass(str, Enum):
@@ -37,240 +37,241 @@ class TaskDecompositionError(ValueError):
     pass
 
 
-def approval_boundary(action_class: ApprovalActionClass | str | None) -> dict[str, str]:
-    if action_class is None:
-        raise TaskDecompositionError("approval_action_class_required")
-    try:
-        resolved = ApprovalActionClass(action_class)
-    except (TypeError, ValueError) as exc:
-        raise TaskDecompositionError("unknown_approval_action_class") from exc
-    return {
-        "boundary_id": APPROVAL_BOUNDARY_ID,
-        "action_class": resolved.value,
-    }
+def plan_fields(tool: Callable[..., Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(allowed, required)`` card keys, read from the single-card tool's signature."""
 
-
-def _bounded_text(value: Any, field: str, limit: int) -> str:
-    text = str(value or "").strip()
-    if not text or len(text) > limit:
-        raise TaskDecompositionError(f"invalid_{field}")
-    return text
-
-
-def _bounded_paths(value: Any, field: str, *, required: bool) -> list[str]:
-    if not isinstance(value, list) or len(value) > 128 or (required and not value):
-        raise TaskDecompositionError(f"invalid_{field}")
-    result: list[str] = []
-    for raw in value:
-        path = _bounded_text(raw, field, 500).replace("\\", "/")
-        parsed = Path(path)
-        if parsed.is_absolute() or ".." in parsed.parts:
-            raise TaskDecompositionError(f"invalid_{field}_path:{path}")
-        if path not in result:
-            result.append(path)
-    return result
-
-
-def _receipt_evidence_refs(receipt: Mapping[str, Any]) -> set[str]:
-    content = str(receipt.get("content") or "")
-    try:
-        payload = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise TaskDecompositionError("source_graph_content_invalid") from exc
-    found: set[str] = set()
-
-    def visit(value: Any, key: str = "") -> None:
-        if isinstance(value, Mapping):
-            for child_key, child in value.items():
-                visit(child, str(child_key))
-            return
-        if isinstance(value, list):
-            for child in value:
-                visit(child, key)
-            return
-        if key in {
-            "file_path", "callee_file", "caller_file", "target",
-            "affected_files", "impacted_files", "qualname", "symbol",
-        }:
-            text = str(value or "").strip()
-            if text:
-                found.add(text)
-
-    visit(payload)
-    return found
-
-
-def _validated_source_graph_receipt(
-    repo_root: Path, receipt: Mapping[str, Any]
-) -> dict[str, Any]:
-    if receipt.get("ok") is not True or receipt.get("tool") != "source_graph":
-        raise TaskDecompositionError("source_graph_receipt_invalid")
-    mode = str(receipt.get("mode") or "")
-    if mode not in {"impact", "deps"}:
-        raise TaskDecompositionError("source_graph_impact_or_deps_required")
-    authority_repo = Path(str(receipt.get("authority_repo") or "")).resolve()
-    if authority_repo != repo_root.resolve():
-        raise TaskDecompositionError("source_graph_authority_repo_mismatch")
-    if receipt.get("authority_source") != "canonical":
-        raise TaskDecompositionError("source_graph_authority_not_canonical")
-    content = str(receipt.get("content") or "")
-    content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    if content_sha256 != str(receipt.get("content_sha256") or ""):
-        raise TaskDecompositionError("source_graph_content_hash_mismatch")
-    index_revision = _bounded_text(
-        receipt.get("index_revision"), "source_graph_index_revision", 200
+    parameters = inspect.signature(tool).parameters
+    allowed = tuple(name for name in parameters if name not in _NOT_CARD_FIELDS)
+    required = tuple(
+        name for name in allowed if parameters[name].default is inspect.Parameter.empty
     )
-    evidence_refs = _receipt_evidence_refs(receipt)
-    if int(receipt.get("hit_count") or 0) < 1 or not evidence_refs:
-        raise TaskDecompositionError("source_graph_evidence_empty")
-    return {
-        "mode": mode,
-        "content_sha256": content_sha256,
-        "index_revision": index_revision,
-        "evidence_refs": sorted(evidence_refs),
-    }
+    return allowed, required
 
 
-def build_proposal(
-    repo_root: Path | str,
-    *,
-    parent_task_id: str,
-    objective: str,
-    source_graph_receipt: Mapping[str, Any],
-    children: list[Mapping[str, Any]],
-) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
-    parent = _bounded_text(parent_task_id, "parent_task_id", 256)
-    if not task_plan._TASK_ID_RE.fullmatch(parent):
-        raise TaskDecompositionError("invalid_parent_task_id")
-    objective_text = _bounded_text(objective, "objective", 4000)
-    if not isinstance(children, list) or not 2 <= len(children) <= MAX_CHILDREN:
-        raise TaskDecompositionError("children_must_be_bounded_multi_task_list")
-    graph = _validated_source_graph_receipt(root, source_graph_receipt)
-    graph_refs = set(graph["evidence_refs"])
+def _refusal(index: int | None, task_id: str, error: str) -> dict[str, Any]:
+    return {"index": index, "task_id": task_id, "error": error}
 
-    normalized: list[dict[str, Any]] = []
-    ids: set[str] = set()
-    for raw in children:
-        if not isinstance(raw, Mapping):
-            raise TaskDecompositionError("child_must_be_object")
-        task_id = _bounded_text(raw.get("task_id"), "child_task_id", 256)
-        if not task_plan._TASK_ID_RE.fullmatch(task_id) or task_id == parent:
-            raise TaskDecompositionError(f"invalid_child_task_id:{task_id}")
-        if task_id in ids:
-            raise TaskDecompositionError(f"duplicate_child_task_id:{task_id}")
-        ids.add(task_id)
-        writes = _bounded_paths(raw.get("allowed_writes"), "allowed_writes", required=True)
-        outputs = _bounded_paths(raw.get("required_outputs"), "required_outputs", required=True)
-        for output in outputs:
-            if not any(task_plan.paths_conflict(output, allowed) for allowed in writes):
-                raise TaskDecompositionError(
-                    f"required_output_not_in_child_write_scope:{task_id}:{output}"
-                )
-        refs = _bounded_paths(raw.get("evidence_refs"), "evidence_refs", required=True)
-        if len(refs) > MAX_EVIDENCE_REFS or any(ref not in graph_refs for ref in refs):
-            raise TaskDecompositionError(
-                f"child_source_graph_evidence_unverified:{task_id}"
-            )
-        normalized.append({
-            "task_id": task_id,
-            "title": _bounded_text(raw.get("title"), "child_title", 300),
-            "objective": _bounded_text(raw.get("objective"), "child_objective", 4000),
-            "allowed_writes": writes,
-            "required_outputs": outputs,
-            "depends_on": task_plan.normalize_depends_on(raw.get("depends_on")),
-            "evidence_refs": refs,
-        })
 
-    by_id = {child["task_id"]: child for child in normalized}
-    for child in normalized:
-        for dependency in child["depends_on"]:
-            if dependency not in by_id:
-                raise TaskDecompositionError(
-                    f"child_dependency_outside_proposal:{child['task_id']}:{dependency}"
-                )
-    edges = {task_id: list(child["depends_on"]) for task_id, child in by_id.items()}
-    for task_id, dependencies in edges.items():
+def _card_id(card: Any) -> str:
+    value = card.get("task_id") if isinstance(card, Mapping) else None
+    return value if isinstance(value, str) else ""
+
+
+def sibling_dependencies(cards: list[Any]) -> dict[str, list[str]]:
+    """Each card id -> the ids of other cards of this plan it depends on, in its own order."""
+
+    ids = {_card_id(card) for card in cards} - {""}
+    edges: dict[str, list[str]] = {}
+    for card in cards:
+        task_id = _card_id(card)
+        if not task_id or task_id in edges:
+            continue
         try:
-            task_plan.validate_new_dependency_edge(task_id, dependencies, edges)
-        except task_plan.TaskPlanError as exc:
-            raise TaskDecompositionError(f"child_dag_invalid:{exc}") from exc
+            declared = task_plan.normalize_depends_on(card.get("depends_on"))
+        except task_plan.TaskPlanError:
+            declared = []  # the card's own create check refuses a malformed depends_on
+        edges[task_id] = [dependency for dependency in declared if dependency in ids]
+    return edges
 
-    # NF-2026-01126: every launched child runs in its own worktree and accept
-    # three-way merges and revalidates the combined tree (NF-2026-01381), so an
-    # overlapping write scope is an advisory merge risk for the manager, not a
-    # refusal; a real hunk conflict fails closed at accept. Pairs and paths are
-    # sorted so the proposal digest does not depend on input order.
-    merge_risks: list[dict[str, Any]] = []
-    ordered = sorted(normalized, key=lambda child: child["task_id"])
-    for index, left in enumerate(ordered):
-        for right in ordered[index + 1:]:
-            shared = sorted({
-                path
-                for a in left["allowed_writes"]
-                for b in right["allowed_writes"]
-                if task_plan.paths_conflict(a, b)
-                for path in (a, b)
-            })
-            if shared:
-                merge_risks.append({
-                    "task_ids": [left["task_id"], right["task_id"]],
-                    "paths": shared,
-                    "advisory": True,
-                })
 
-    snapshot = task_plan.build_snapshot([
-        {
-            **child,
-            "status": "pending",
-            "worker_status": "unclaimed",
-            "created_at": "",
+def plan_order(cards: list[Any]) -> list[str]:
+    """Task ids with every card after the siblings it depends on, else in the given order."""
+
+    edges = sibling_dependencies(cards)
+    state: dict[str, int] = {}
+    placed: list[str] = []
+
+    def visit(task_id: str, path: list[str]) -> None:
+        if state.get(task_id) == 2:
+            return
+        if state.get(task_id) == 1:
+            cycle = path[path.index(task_id):]
+            members = sorted(cycle) if len(cycle) > 1 else cycle * 2
+            raise TaskDecompositionError("plan_dependency_cycle:" + ",".join(members))
+        state[task_id] = 1
+        for dependency in edges[task_id]:
+            visit(dependency, [*path, task_id])
+        state[task_id] = 2
+        placed.append(task_id)
+
+    for task_id in edges:
+        visit(task_id, [])
+    return placed
+
+
+def check_plan(
+    cards: Any, allowed: tuple[str, ...], required: tuple[str, ...]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(refusals, order)``: every shape, duplicate, self-dependency and cycle refusal."""
+
+    if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_PLAN_CARDS:
+        return [_refusal(
+            None, "", f"plan_cards_invalid:expected_1_to_{MAX_PLAN_CARDS}_objects"
+        )], []
+    refusals: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, card in enumerate(cards):
+        if not isinstance(card, Mapping):
+            refusals.append(_refusal(index, "", f"plan_card_invalid:{index}:not_an_object"))
+            continue
+        task_id = _card_id(card)
+        for name in sorted(str(key) for key in card if key not in allowed):
+            refusals.append(_refusal(index, task_id, f"plan_card_invalid:{index}:unknown_field:{name}"))
+        for name in required:
+            if name not in card:
+                refusals.append(_refusal(index, task_id, f"plan_card_invalid:{index}:missing_field:{name}"))
+        if task_id and task_id in seen:
+            refusals.append(_refusal(index, task_id, f"plan_duplicate_task_id:{task_id}"))
+        seen.add(task_id)
+    if refusals:
+        return refusals, []
+    try:
+        return [], plan_order(cards)
+    except TaskDecompositionError as exc:
+        members = str(exc).split(":", 1)[1].split(",")
+        index = next(i for i, card in enumerate(cards) if _card_id(card) in members)
+        return [_refusal(index, _card_id(cards[index]), str(exc))], []
+
+
+def _reply_error(reply: Mapping[str, Any]) -> str:
+    return str(reply.get("error") or reply.get("stderr") or "task_create_refused")
+
+
+def _call(step: Callable[[Any], Any], argument: Any) -> Mapping[str, Any]:
+    """One callable step; an exception or a non-object reply becomes a refusal reply."""
+
+    try:
+        reply = step(argument)
+    except Exception as exc:  # reported against the card, never raised out of the plan
+        return {"ok": False, "error": f"plan_step_exception:{type(exc).__name__}: {exc}"}
+    if not isinstance(reply, Mapping):
+        return {"ok": False, "error": "plan_step_reply_invalid"}
+    return reply
+
+
+MAX_PARALLEL_LAUNCHES = 8
+
+
+def _launch_outcome(task_id: str, future: concurrent.futures.Future[Any]) -> dict[str, Any]:
+    try:
+        reply = future.result()
+    except Exception as exc:  # the creates stand; the failure is reported per card
+        return {
+            "task_id": task_id,
+            "ok": False,
+            "error": f"launch_exception:{type(exc).__name__}: {exc}",
         }
-        for child in normalized
-    ])
-    if not snapshot["dag_valid"]:
-        raise TaskDecompositionError("child_dag_invalid")
-    boundary = approval_boundary(
-        ApprovalActionClass.LOW_CONFIDENCE_LARGE_DECOMPOSITION
+    reply = reply if isinstance(reply, Mapping) else {}
+    if reply.get("ok") is True:
+        return {"task_id": task_id, "ok": True, "request_id": reply.get("request_id")}
+    if reply.get("ok") is None and reply.get("state") == "dispatching":
+        # The launch goes on in the background; this is not a refusal.
+        return {
+            "task_id": task_id,
+            "ok": None,
+            "state": "dispatching",
+            "request_id": reply.get("request_id"),
+        }
+    error = (
+        reply.get("error") or reply.get("blocked_reason")
+        or reply.get("stderr") or "launch_refused"
     )
-    canonical = {
-        "schema_id": SCHEMA_ID,
-        "approval_boundary": boundary,
-        "parent_task_id": parent,
-        "objective": objective_text,
-        "source_graph": {
-            key: graph[key] for key in ("mode", "content_sha256", "index_revision")
-        },
-        "children": sorted(normalized, key=lambda child: child["task_id"]),
-        "layers": snapshot["layers"],
-        "merge_risks": merge_risks,
-    }
-    digest = hashlib.sha256(
-        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    return {"task_id": task_id, "ok": False, "error": str(error)}
+
+
+def _launch_all(
+    order: list[str], edges: Mapping[str, list[str]], launch: Callable[[str], Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    waiting = [task_id for task_id in order if edges.get(task_id)]
+    ready = [task_id for task_id in order if not edges.get(task_id)]
+    if not ready:
+        return [], waiting
+    # Each launch may take about 20 s, so the ready cards launch at the same
+    # time; results stay in plan order and one raising launch affects no other.
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(MAX_PARALLEL_LAUNCHES, len(ready))
+    ) as pool:
+        futures = [
+            (task_id, pool.submit(contextvars.copy_context().run, launch, task_id))
+            for task_id in ready
+        ]
+        launched = [_launch_outcome(task_id, future) for task_id, future in futures]
+    return launched, waiting
+
+
+def run_plan(
+    cards: Any,
+    *,
+    allowed: tuple[str, ...],
+    required: tuple[str, ...],
+    validate: Callable[[Any], Any],
+    create: Callable[[Any], Any],
+    launch: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Check every card, create in dependency order, then launch the ready cards.
+
+    ``validate`` and ``create`` take one card and return the single-card tool's
+    reply; ``validate`` must write nothing.  ``launch`` is None when the caller
+    did not ask for launches.
+    """
+
+    refusals, order = check_plan(cards, allowed, required)
+    if not refusals:
+        for index, card in enumerate(cards):
+            reply = _call(validate, card)
+            if reply.get("ok") is not True:
+                refusal = _refusal(index, _card_id(card), _reply_error(reply))
+                if reply.get("violations"):
+                    refusal["violations"] = reply["violations"]
+                refusals.append(refusal)
+    if refusals:
+        return {"ok": False, "error": "plan_refused", "refusals": refusals, "created": []}
+
+    by_id = {_card_id(card): card for card in cards}
+    created: list[dict[str, Any]] = []
+    for position, task_id in enumerate(order):
+        reply = _call(create, by_id[task_id])
+        if reply.get("ok") is not True:
+            return {
+                "ok": False,
+                "error": "plan_create_stopped",
+                "created": [entry["task_id"] for entry in created],
+                "failed": {"task_id": task_id, "error": _reply_error(reply)},
+                "not_created": order[position + 1:],
+                "next_action": (
+                    f"Correct card {task_id} (or the card it conflicts with) and send "
+                    "the same plan again: cards already created come back as "
+                    "existing_identical and the rest are created."
+                ),
+            }
+        created.append({
+            "task_id": task_id,
+            "receipt_state": reply.get("receipt_state"),
+            "warnings": {
+                key: value for key, value in reply.items() if "warning" in str(key) and value
+            },
+        })
+    launched: list[dict[str, Any]] = []
+    waiting: list[str] = []
+    if launch is not None:
+        launched, waiting = _launch_all(order, sibling_dependencies(cards), launch)
     return {
         "ok": True,
-        **canonical,
-        "proposal_digest": digest,
-        "status": "proposal",
-        "manager_approval_required": True,
-        "task_creation_performed": False,
-        "task_launch_performed": False,
-        "parallel_child_count": len(snapshot["ready"]),
-        "claim_boundary": (
-            "Source Graph-grounded decomposition proposal only. No throughput, "
-            "quality, token, or cost improvement is claimed before matched evidence."
-        ),
+        "created": created,
+        "order": order,
+        "launched": launched,
+        "waiting": waiting,
     }
 
 
 __all__ = [
     "APPROVAL_ACTION_CLASSES",
-    "APPROVAL_BOUNDARY_ID",
     "ApprovalActionClass",
-    "MAX_CHILDREN",
-    "SCHEMA_ID",
+    "MAX_PLAN_CARDS",
     "TaskDecompositionError",
-    "approval_boundary",
-    "build_proposal",
+    "check_plan",
+    "plan_fields",
+    "plan_order",
+    "run_plan",
+    "sibling_dependencies",
 ]

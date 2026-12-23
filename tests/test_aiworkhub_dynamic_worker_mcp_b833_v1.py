@@ -457,9 +457,9 @@ def test_source_graph_query_runs_bounded_and_second_call_is_cached(monkeypatch: 
         "authority_state", "budget", "bundle_type", "cache_receipt",
     } & set(first)
     # What the reply DOES keep is everything a consumer reads off it:
-    # ``task_decomposition._validated_source_graph_receipt`` verifies ok/tool/
-    # mode/authority_repo/authority_source/content/content_sha256/
-    # index_revision/hit_count, and every one of those is still here.
+    # A receipt consumer verifies ok/tool/mode/authority_repo/authority_source/
+    # content/content_sha256/index_revision/hit_count, and every one of those
+    # is still here.
     assert {
         "ok", "tool", "mode", "authority_repo", "authority_source",
         "content", "content_sha256", "index_revision", "hit_count",
@@ -1013,8 +1013,7 @@ def test_source_graph_cache_is_invalidated_by_index_generation(
     # Deliberate (source_graph-3): the generation timestamp that decides cache
     # validity is a server fact about the index, not something the model acts
     # on, so ``index_finished_at`` left the envelope for the HMAC ledger row.
-    # ``index_revision`` stays on the reply because
-    # ``task_decomposition._validated_source_graph_receipt`` reads it there.
+    # ``index_revision`` stays on the reply because a receipt consumer reads it there.
     assert "index_finished_at" not in third
     assert third["index_revision"] == source_graph_mod.BUILD_REVISION
     verification = w.verify_audit_ledger(

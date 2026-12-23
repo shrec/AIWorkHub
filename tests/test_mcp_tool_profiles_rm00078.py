@@ -89,7 +89,7 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 269
 # NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is a listed _MANAGER row.
 # NF-2026-02841: aiworkhub_manager_exchange_push/_pull/_confirm are manager-callable (unlisted),
 # so 122 stays.
-_LISTED_COUNTS = {"manager": 122, "worker": 22, "dashboard": 67}
+_LISTED_COUNTS = {"manager": 123, "worker": 22, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard
