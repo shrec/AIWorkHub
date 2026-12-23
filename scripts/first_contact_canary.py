@@ -377,7 +377,8 @@ def _card(ctx: dict[str, Any]) -> StepResult:
 OUTCOME_TOPIC = "first_contact_outcome"
 DEFAULT_DEADLINE_SECONDS = 5400
 POLL_SECONDS = 15.0
-# A card left in review with a failure substatus this long, with no relaunch, is failed.
+# A card left in review with a failure substatus this long, with no relaunch, is failed;
+# a finished card whose lane recorded no accept this long is judged without that event.
 FAILED_SETTLE_SECONDS = 120.0
 # The server's own response deadline: the measurement deadline plus room to cancel.
 CANCEL_MARGIN_SECONDS = 300.0
@@ -946,10 +947,9 @@ def _lane_events(ctx: dict[str, Any], request_id: str) -> dict[str, dict[str, An
     return found
 
 
-def _accepted(ctx: dict[str, Any], event: dict[str, Any] | None) -> StepResult:
+def _accepted(ctx: dict[str, Any], event: dict[str, Any] | None, started: float) -> StepResult:
     out = ctx["outcome"]
     room: Path = ctx["room"]
-    started = time.monotonic()
     sha = str((event or {}).get("commit_sha") or "")
     if not sha:
         proc = _git(["log", "-n", "1", "--format=%H", "-F", f"--grep={out['task_id']}"], cwd=room, check=False)
@@ -972,12 +972,18 @@ def _decide(ctx: dict[str, Any]) -> StepResult:
     out = ctx["outcome"]
     started = time.monotonic()
     failed_since: float | None = None
+    finished_since: float | None = None
     while True:
         view = _poll(ctx)
         events = _lane_events(ctx, view["request_id"])
         if view["ok"] and (view["status"] == "finished" or "accepted" in events):
-            out["elapsed"]["review"] = time.monotonic() - started
-            return _accepted(ctx, events.get("accepted"))
+            # The lane stores the card finished first, then commits and records its event;
+            # closing the room in between would kill the commit and report it absent.
+            finished_since = time.monotonic() if finished_since is None else finished_since
+            settled = time.monotonic() - finished_since >= FAILED_SETTLE_SECONDS or _remaining(ctx) <= 0
+            if "accepted" in events or settled:
+                out["elapsed"]["review"] = finished_since - started
+                return _accepted(ctx, events.get("accepted"), finished_since)
         if "declined" in events:
             out["elapsed"]["review"] = time.monotonic() - started
             reasons = [str(r) for r in events["declined"].get("reasons") or []][:MAX_LISTED]

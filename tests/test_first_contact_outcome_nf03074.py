@@ -90,7 +90,9 @@ def lifecycle(n):
         if scenario == "worker_failed":
             return "r1", "review", "worker_failed"
         if scenario == "accepted" and n >= 3:
-            accept("r1")
+            # Like the real lane: the card is stored finished before the commit exists.
+            if n >= 5:
+                accept("r1")
             return "r1", "finished", "accepted"
         if scenario == "declined" and n >= 3:
             event("auto_accept_declined", {"request_id": "r1", "reasons": ["risk_tier_high", "neighbour_tests_failed"]})
