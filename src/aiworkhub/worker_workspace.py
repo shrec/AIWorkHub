@@ -1305,6 +1305,8 @@ def _manifest_changed_paths(workspace: WorkerWorkspace, *, git_phase: str) -> li
         # Shell residue (NF-2026-01345) and undeclared tool-cache files under a CACHEDIR.TAG dir (NF-2026-02631) absent at creation are not candidate delta.
         and not (relative not in baseline and (_is_shell_residue(workspace, relative) or (in_tagged_cache_dir(workspace.path, relative, tag_memo) and _relative_repo_path(relative) not in {_relative_repo_path(raw) for raw in workspace.allowed_writes})))
     }
+    from .dependency_trees import drop_links  # NF-2026-03088: never walk a link into delta
+    rows = drop_links(workspace.path, rows)
     _reconcile_workspace_baseline(workspace, rows)
     return sorted(rows)
 
@@ -1856,36 +1858,17 @@ def _regular_support_files(root: Path, relative_root: str) -> set[str]:
 def _npm_validation_support(repo: Path, commands: Iterable[str]) -> tuple[str, ...]:
     """Resolve immutable files needed by exact sparse ``npm --prefix`` gates.
 
-    The dependency tree is deliberately not copied.  Projects with external
-    dependencies must provide a separately verified read-only tree; silently
-    hydrating or downloading ``node_modules`` during validation would make the
-    candidate non-reproducible and reintroduce the large-copy bottleneck.
+    The dependency tree is never copied or downloaded (NF-2026-03088): a
+    package with dependencies needs its installed canonical ``node_modules``,
+    which every card tree links read-only (``dependency_trees.link``); without
+    it the refusal names the remedy.
     """
+    from .dependency_trees import npm_package_support
+
     rows: set[str] = set()
     for prefix in _npm_validation_prefixes(commands):
-        package_path = repo / prefix / "package.json"
-        lock_path = repo / prefix / "package-lock.json"
-        for required in (package_path, lock_path):
-            _require_beneath(repo, required)
-            if required.is_symlink() or not required.is_file():
-                raise WorkspaceError(
-                    f"validation_npm_support_missing:"
-                    f"{required.relative_to(repo).as_posix()}"
-                )
-        try:
-            package = json.loads(package_path.read_text(encoding="utf-8"))
-            lock = json.loads(lock_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise WorkspaceError(f"validation_npm_manifest_invalid:{prefix}") from exc
-        packages = lock.get("packages")
-        if not isinstance(package, dict) or not isinstance(packages, dict):
-            raise WorkspaceError(f"validation_npm_manifest_invalid:{prefix}")
-        dependency_rows = [key for key in packages if str(key).startswith("node_modules/")]
-        if dependency_rows:
-            raise WorkspaceError(
-                f"validation_npm_dependency_tree_unbound:{prefix}:"
-                f"{len(dependency_rows)}"
-            )
+        _require_beneath(repo, repo / prefix / "package.json")
+        package = npm_package_support(repo, prefix, error=WorkspaceError)
         rows.update(_regular_support_files(repo, prefix))
         # AIWorkHub's extension suite has explicit static/package assertions
         # against these repository-owned roots.  Seed their committed bytes as
@@ -4042,6 +4025,11 @@ def _rmtree_workspace_owned(root: Path) -> None:
         return
     if root.is_symlink() or not root.is_dir():
         raise WorkspaceError("workspace_cleanup_root_invalid")
+    from .dependency_trees import unlink as unlink_dependency_trees
+
+    # NF-2026-03088: recorded dependency links go first, one by one; one that
+    # cannot be removed refuses the deletion, so the canonical tree is never reached.
+    unlink_dependency_trees(root, error=WorkspaceError)
 
     def repair_and_retry(function: Any, target: str, _exc: BaseException) -> None:
         _repair_removal_permissions(target)
@@ -4557,9 +4545,11 @@ def create_combined_validation_workspace(
             raise WorkspaceError(
                 "combined_tree_candidate_not_materialized:" + ",".join(missing[:20])
             )
+        from .dependency_trees import card_commands
         # NF-2026-02410 hook + NF-2026-02448 index parity, one shared step.
         combined, prepared = prepare_validation_tree(
-            combined, candidate, prefix="combined_tree_"
+            combined, candidate, prefix="combined_tree_",
+            commands=card_commands(card),  # NF-2026-03088 link guard
         )
         from .workspace_prepare import commit_validation_tree  # NF-2026-02501
         # NF-2026-02501: one throwaway detached commit; scope still diffs vs base_oid.
@@ -4662,6 +4652,7 @@ def prepare_validation_tree(
     *,
     prefix: str,
     failure: Callable[[str], Exception] = WorkspaceError,
+    commands: Iterable[str] | None = None,
 ) -> tuple[WorkerWorkspace, dict[str, Any]]:
     """The one post-materialization step of every validating tree (NF-2026-02448).
 
@@ -4673,35 +4664,45 @@ def prepare_validation_tree(
     ``changed_paths`` still reports only the candidate delta.  A failing hook
     is ``failure(prefix + "workspace_prepare_<status>:exit=<rc>:...")`` chained
     to the typed ``WorkspacePrepareError`` whose ``receipt`` keeps the rc.
+    ``commands`` (``None``: unknown, so no link) gate the NF-2026-03088
+    dependency links made after the hook.
     """
     from . import workspace_prepare
+    from .dependency_trees import link as link_dependency_trees
 
     paths = sorted({_relative_repo_path(value) for value in candidate_paths})
     sync_candidate_index(tree, paths, prefix=prefix, failure=failure)
-    return workspace_prepare.prepare_combined_tree(
+    prepared = workspace_prepare.prepare_combined_tree(
         tree.repo, tree, paths, changed=changed_paths, hash_path=_hash_path,
         failure=failure, prefix=prefix,
     )
+    link_dependency_trees(tree.repo, tree.path, commands)  # after the hook: its own install wins
+    return prepared
 
 
 def prepare_worker_tree(
     tree: WorkerWorkspace,
     state_dir: Path,
     failure: Callable[[str], Exception] = WorkspaceError,
+    commands: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Worker-shaped tree: run the repo hook once (NF-2026-02448).
 
     Same as the worker launch, process_launcher_launch_isolated.py ~851-856.
 
     A failing hook is ``failure(str(exc))`` chained to the typed
-    ``WorkspacePrepareError`` whose ``receipt`` keeps the rc.
+    ``WorkspacePrepareError`` whose ``receipt`` keeps the rc.  ``commands``
+    (``None``: unknown, so no link) gate the NF-2026-03088 dependency links.
     """
     from . import workspace_prepare
+    from .dependency_trees import link as link_dependency_trees
 
     try:
-        return workspace_prepare.prepare_once(tree.repo, tree.path, state_dir=state_dir)
+        receipt = workspace_prepare.prepare_once(tree.repo, tree.path, state_dir=state_dir)
     except workspace_prepare.WorkspacePrepareError as exc:
         raise failure(str(exc)) from exc
+    link_dependency_trees(tree.repo, tree.path, commands)  # after the hook: its own install wins
+    return receipt
 
 
 def _quality_review_read_only_input_paths(
@@ -5122,6 +5123,8 @@ def changed_paths(
         ).returncode
         != 0
     }
+    from .dependency_trees import drop_links  # NF-2026-03088: a dependency link is never delta
+    rows = drop_links(workspace.path, rows)
     _reconcile_workspace_baseline(workspace, rows)
     rows -= _drop_net_noop_absent(
         workspace, rows, diff_ref=diff_ref, git_timeout=git_timeout, git_phase=git_phase
@@ -7984,11 +7987,13 @@ def sandbox_argv(
         ]
     from .validation_interpreter_binds import (
         coordinator_runtime_binds as _coordinator_binds,
+        dependency_tree_binds as _dependency_binds,
         identity_runtime_binds as _identity_binds,
     )
     validation_binds.extend(
         _identity_binds(adapter_id, adapter_argv[0], validation_python_runtime_identity_root)
     )
+    validation_binds.extend(_dependency_binds(workspace.repo, workspace.path, validation_binds))  # NF-2026-03088
     if package_import_root is not None:
         # NF-2026-02332: the worker MCP server the provider CLI spawns runs on
         # the coordinator ``sys.executable`` (never adapter_argv[0], the CLI),
@@ -11798,6 +11803,7 @@ def _run_appcontainer_validation(
     # <module>``: only the first form is a seedable edge for the declared
     # validation closure, so this shape is what guarantees both siblings
     # actually land in a sparse worker worktree that has to run this helper.
+    from .dependency_trees import appcontainer_grants as dependency_appcontainer_grants
     from .repository_state import inspect_repository
     from .tree_sitter_cache import mirror_read_grants
     from .windows_appcontainer import (
@@ -11915,6 +11921,8 @@ def _run_appcontainer_validation(
         # NF-2026-03064: the host-written ninja copy dir, shared by rows, like the mirror.
         *([ContainerGrant(ninja_dir, "read_execute", persistent=True)] if ninja_dir else []),
         *([ContainerGrant(node_dir, "read_execute", persistent=True)] if node_dir else []),
+        # NF-2026-03088: the canonical node_modules/vendor the tree links to, never the link.
+        *dependency_appcontainer_grants(workspace.repo, workspace.path, ContainerGrant),
     ]
     covered = [grant.path for grant in request_grants if grant.access != "traverse"]
     try:

@@ -242,7 +242,7 @@ def run_base(
         from . import worker_workspace
 
         workspace, _prepared = worker_workspace.prepare_validation_tree(
-            workspace, (), prefix="vbase_tree_"
+            workspace, (), prefix="vbase_tree_", commands=list(commands)
         )
         try:
             rows = _pl._run_validations_with_toolchain_receipt(

@@ -2335,6 +2335,10 @@ def _purge_batch(
         # keeps its full window.
         if current < deadline and not _batch_reapable_empty(manifest, batch):
             raise StorageRetentionError("retention_undo_window_active")
+    from .dependency_trees import unlink as unlink_dependency_trees
+
+    # NF-2026-03088: a quarantined worktree's dependency links go first, never followed.
+    unlink_dependency_trees(batch)
     shutil.rmtree(batch)
     # The worktree registrations deliberately remain intact during the undo
     # window so restore is lossless. Only after permanent purge do we prune

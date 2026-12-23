@@ -554,7 +554,8 @@ def compare_schema_mypy_baseline(
         # assets too, or the base run is red where canonical is green.  It has
         # no candidate delta, so the index already equals the base commit's.
         baseline_workspace, _prepared = _worker_workspace.prepare_validation_tree(
-            baseline_workspace, (), prefix="baseline_tree_"
+            baseline_workspace, (), prefix="baseline_tree_",
+            commands=[str(row.get("declared_command") or row.get("command") or "") for row in failed],
         )
         for row in failed:
             is_pytest = _is_suite_vs_base_row(row)
@@ -1148,6 +1149,7 @@ def combined_tree_identity(
     """
 
     try:
+        from .dependency_trees import install_identity
         from .promotion_merge import plan_merges
 
         repo = workspace.repo
@@ -1193,6 +1195,9 @@ def combined_tree_identity(
             "python_executable": sys.executable,
             "python_version": sys.version,
         }
+        installs = install_identity(repo)
+        if installs:  # NF-2026-03088: the tree links these installs
+            payload["dependency_installs"] = installs
         blob = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), default=str
         )

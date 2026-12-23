@@ -25,7 +25,11 @@ from test_validation_amendment_nf01151 import (  # noqa: E402
 _RUNNER = "claude_task_mcp_runtime_wiring"
 _TOPIC = "task_mcp"
 _NPM_AMENDMENT = ["npm --prefix ext test"]
-_UNWINNABLE = "validation_amendment_unwinnable:validation_npm_dependency_tree_unbound:ext:1"
+# NF-2026-03088: the refusal names its remedy; an installed node_modules is accepted.
+_UNWINNABLE = (
+    "validation_amendment_unwinnable:validation_npm_dependency_tree_unbound:ext:1:"
+    "install the dependencies in the repository (npm ci in ext)"
+)
 
 
 @pytest.fixture

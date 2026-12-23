@@ -5515,7 +5515,9 @@ class ProcessManager:
 
                 workspace = create_workspace(
                     self.repo, request_id, process_launcher_ext19.workspace_card(card, authorization), adapter_id)
-                _worker_workspace.prepare_worker_tree(workspace, self.process_dir, LaunchRejected)
+                from .dependency_trees import card_commands
+                _worker_workspace.prepare_worker_tree(
+                    workspace, self.process_dir, LaunchRejected, card_commands(card))
                 residual_contract_manifest = build_residual_contract_manifest(
                     workspace, card
                 )

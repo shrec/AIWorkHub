@@ -3846,3 +3846,51 @@ def test_a_plain_container_failure_is_still_the_candidates_failing_gate(
 
     assert str(excinfo.value).startswith("validation_failed:cmake --build build")
     assert worker_workspace.VALIDATION_UNSUPPORTED_IN_SANDBOX not in str(excinfo.value)
+
+
+def test_appcontainer_validation_grants_the_canonical_dependency_tree_never_the_link(
+    tmp_path: Path, monkeypatch, identity_osfhandle
+) -> None:
+    """NF-2026-03088: _validate_grants refuses reparse points, so the canonical
+    node_modules a tree links to is granted read_execute and persistent, never
+    the link path inside the tree."""
+    from aiworkhub import dependency_trees
+
+    launches: list[_FakeValidationLaunch] = []
+    _stub_repo_id(monkeypatch)
+    _install_fake_launch(
+        monkeypatch, stdout=b"", stderr=b"",
+        outcome=windows_appcontainer.AppContainerLifecycleResult(
+            windows_appcontainer.AppContainerLifecycleState.EXITED, exit_code=0
+        ),
+        sink=launches,
+    )
+    workspace, _request_root, scratch = _request_layout(tmp_path)
+    canonical = (tmp_path / "web" / "node_modules").resolve()
+    (canonical / "left-pad").mkdir(parents=True)
+    link_path = workspace.path / "web" / "node_modules"
+    dependency_trees._write_record(
+        dependency_trees.record_path(workspace.path),
+        {
+            "schema_id": dependency_trees.RECORD_SCHEMA_ID,
+            "repo": str(tmp_path.resolve()),
+            "tree": str(workspace.path.resolve()),
+            "links": [{"path": "web/node_modules", "target": str(canonical)}],
+            "dirs": [],
+            "grants": [str(canonical)],
+        },
+    )
+
+    worker_workspace._run_appcontainer_validation(
+        ["node", "--version"], workspace=workspace, adapter_id="claude_cli",
+        cwd=workspace.path,
+        env={"HOME": str(workspace.home), "TMPDIR": str(scratch), "TMP": str(scratch)},
+        timeout_seconds=30,
+    )
+
+    grants = list(launches[0].request.filesystem_grants)
+    expected = windows_appcontainer.ContainerGrant(str(canonical), "read_execute", persistent=True)
+    assert expected in grants
+    assert all(
+        os.path.normcase(grant.path) != os.path.normcase(str(link_path)) for grant in grants
+    )

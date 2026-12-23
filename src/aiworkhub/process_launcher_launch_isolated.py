@@ -1428,6 +1428,10 @@ def launch_isolated(
                     )
                 except workspace_prepare.WorkspacePrepareError as exc:
                     raise LaunchRejected(str(exc)) from exc
+                from .dependency_trees import card_commands, link as link_dependency_trees
+
+                # NF-2026-03088: after the hook, so a hook that installs its own wins.
+                link_dependency_trees(self.repo, workspace.path, card_commands(card))
                 residual_contract_manifest = build_residual_contract_manifest(
                     workspace, card
                 )

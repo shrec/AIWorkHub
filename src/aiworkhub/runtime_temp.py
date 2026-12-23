@@ -1429,6 +1429,11 @@ def _rmtree_repair_and_retry(function: Callable[[str], Any], target: str, exc: A
 
 
 def _rmtree_clearing_readonly(target: Path) -> None:
+    from .dependency_trees import unlink as unlink_dependency_trees
+
+    # NF-2026-03088: recorded dependency links first, never followed; one that
+    # cannot be removed raises (an OSError), so the tree stays.
+    unlink_dependency_trees(target)
     try:
         shutil.rmtree(target, onexc=_rmtree_repair_and_retry)
     except TypeError:  # pragma: no cover - Python <3.12 compatibility

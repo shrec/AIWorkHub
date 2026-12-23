@@ -160,3 +160,28 @@ def coordinator_runtime_binds(prior_binds: Sequence[str] = ()) -> list[str]:
         publish_coordinator=True,
         prior_binds=prior_binds,
     )
+
+
+def dependency_tree_binds(
+    repo: Path, tree: Path, prior_binds: Sequence[str] = ()
+) -> list[str]:
+    """Read-only identity binds of the canonical dependency directories ``tree`` links to.
+
+    NF-2026-03088: a link's absolute target must resolve inside the sandbox, so
+    the canonical ``node_modules``/``vendor`` (never the link) is bound
+    read-only at its own path, with any parent ``--dir`` not yet emitted.
+    """
+    from .dependency_trees import grant_targets
+
+    _roots, seen_dirs = _prior_identity(prior_binds)
+    binds: list[str] = []
+    for target in grant_targets(repo, tree):
+        root = Path(target)
+        for parent in reversed(root.parents):
+            text = str(parent)
+            if _is_anchor(parent) or text in seen_dirs:
+                continue
+            binds.extend(("--dir", text))
+            seen_dirs.add(text)
+        binds.extend(("--ro-bind", str(root), str(root)))
+    return binds

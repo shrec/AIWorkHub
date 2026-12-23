@@ -1185,6 +1185,9 @@ def _scratch_dir(row: Row) -> Iterator[Path]:
         deadline = time.monotonic() + SCRATCH_CLEANUP_SECONDS
         while True:
             try:
+                from .dependency_trees import unlink as unlink_dependency_trees
+
+                unlink_dependency_trees(path)  # NF-2026-03088: an unremovable link keeps the tree
                 shutil.rmtree(path)
                 break
             except FileNotFoundError:
@@ -3566,9 +3569,11 @@ def _run_host_stage_claimed(
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
     # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
     # layout for this same request id (``legacy_scratch_root``).
-    shutil.rmtree(scratch_root, ignore_errors=True)
+    from .dependency_trees import rmtree_after_unlink  # NF-2026-03088 data-loss guard
+
+    rmtree_after_unlink(scratch_root)
     if legacy_scratch is not None:
-        shutil.rmtree(legacy_scratch, ignore_errors=True)
+        rmtree_after_unlink(legacy_scratch)
     _write_json(directory / RESULT_FILE, result)
     return result
 
@@ -3577,12 +3582,14 @@ def workspace_tree_ops(
     workspace: Any, card: Mapping[str, Any], candidate_paths: Iterable[str], *, state_dir: Path
 ) -> TreeOps:
     """Real trees: the combined full candidate tree and a full pinned-base tree."""
-    from . import worker_materialize, worker_workspace as ww, workspace_prepare
+    from . import dependency_trees, worker_materialize, worker_workspace as ww, workspace_prepare
 
     paths = sorted(candidate_paths)
 
     def _prepare(tree_path: Path) -> Any:
         receipt = workspace_prepare.prepare_once(workspace.repo, tree_path, state_dir=state_dir)
+        # NF-2026-03088: after the hook; a host command that may reinstall makes no link.
+        dependency_trees.link(workspace.repo, tree_path, dependency_trees.card_commands(card))
         return dict(receipt) if isinstance(receipt, Mapping) else str(receipt)
 
     def _handle(tree: Any, record: dict[str, Any]) -> TreeHandle:
