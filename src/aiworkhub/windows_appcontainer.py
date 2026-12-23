@@ -115,6 +115,9 @@ class AppContainerReason(str, enum.Enum):
     # NF-2026-02670: a validation row that starts an LLVM driver whose own path
     # needs a directory listing the container is denied; refused before spawn.
     LLVM_LONG_PATH_APPCONTAINER = "llvm_long_path_appcontainer"
+    # NF-2026-03067: a validation row headed by flutter/dart (see
+    # flutter_dart_head); Dart cannot canonicalise paths in any AppContainer.
+    FLUTTER_DART_APPCONTAINER_UNSUPPORTED = "flutter_dart_appcontainer_unsupported"
     # NF-2026-02828: a launcher-set HOME/USERPROFILE/TMP/TEMP/CODEX_HOME no
     # modify grant covers (require_launcher_paths_reachable); refused before spawn.
     PATH_UNREACHABLE = "appcontainer_path_unreachable"
@@ -2090,6 +2093,44 @@ def sandbox_unavailable_shell_head(argv: Sequence[str]) -> str | None:
     return None
 
 
+# NF-2026-03067: flutter/dart launcher forms refused in the validation lane.
+FLUTTER_DART_HEAD_SUFFIXES = frozenset({"", ".bat", ".cmd", ".exe"})
+FLUTTER_DART_APPCONTAINER_HINT = (
+    "Dart canonicalises every path through GetFinalPathNameByHandle and "
+    "GetLongPathName, which fail with Win32 error 5 inside any AppContainer, so "
+    "no grant can make it work; put this row in the card's host_commands"
+)
+
+
+def flutter_dart_head(argv: Sequence[str]) -> str | None:
+    """The ``flutter``/``dart`` command head of ``argv``, else ``None``.
+
+    NF-2026-03067: the heads are the ones :func:`toolchain_grants.command_heads`
+    sees (``argv[0]`` plus what a ``cmd /c`` or ``python -c`` trampoline
+    runs), matched by basename case-insensitively: stem ``flutter`` or
+    ``dart`` (:data:`toolchain_grants.TOOLCHAIN_HEAD_STEMS`) with no suffix or
+    ``.bat``/``.cmd``/``.exe``, bare or absolute.  A path or argument that
+    merely contains the word (``tools/dart_check.py``) is not a head.  Pure:
+    no filesystem access.
+    """
+    try:
+        from .toolchain_grants import TOOLCHAIN_HEAD_STEMS, command_heads
+    except ImportError:  # direct-script entrypoint
+        from toolchain_grants import (  # type: ignore[no-redef]
+            TOOLCHAIN_HEAD_STEMS,
+            command_heads,
+        )
+
+    for head in command_heads([str(arg) for arg in argv]):
+        name = PureWindowsPath(head)
+        if (
+            name.stem.casefold() in TOOLCHAIN_HEAD_STEMS
+            and name.suffix.casefold() in FLUTTER_DART_HEAD_SUFFIXES
+        ):
+            return head
+    return None
+
+
 
 def derive_container_identity(
     repo_id: str, worker_kind: str, launch_scope: str = ""
@@ -2609,6 +2650,18 @@ def _launch_prepared_appcontainer(
                     f"Windows AppContainer sandbox: {SANDBOX_SHELL_HINT}"
                 ),
             )
+        # NF-2026-03067: a flutter/dart row cannot work in any AppContainer
+        # (Dart's path canonicalisation is denied) and otherwise hangs on the
+        # SDK lockfile until the row backstop; refuse it by name, pre-spawn.
+        flutter_dart = flutter_dart_head(request.argv)
+        if flutter_dart is not None:
+            raise AppContainerError(
+                AppContainerReason.FLUTTER_DART_APPCONTAINER_UNSUPPORTED,
+                detail=(
+                    f"validation command head {flutter_dart!r} cannot run in the "
+                    f"Windows AppContainer sandbox: {FLUTTER_DART_APPCONTAINER_HINT}"
+                ),
+            )
         # NF-2026-02670: a Ninja build dies on CreateNamedPipe in here; refuse
         # it by name, with the two ways that work, before anything is granted.
         ninja = _ninja_refusal(request)
@@ -2623,7 +2676,7 @@ def _launch_prepared_appcontainer(
             raise AppContainerError(
                 AppContainerReason.LLVM_LONG_PATH_APPCONTAINER, detail=llvm
             )
-    # NF-2026-02249: a flutter/dart command head's SDK root, read/execute.
+    # NF-2026-02670: a native build's toolchain roots, read/execute.
     request, toolchain_grants = _with_toolchain_grants(request)
     # Every AppContainer launch -- worker supervisor, validation lane, anything
     # later -- passes through here, so the LOCALAPPDATA requirement is met once
@@ -2963,72 +3016,25 @@ def _validate_request(request: AppContainerRequest) -> None:
 def _with_toolchain_grants(
     request: AppContainerRequest,
 ) -> tuple[AppContainerRequest, dict[str, Callable[[object], str]]]:
-    """``request`` plus read/execute on the SDK root its command head runs from.
+    """``request`` plus read/execute on the native toolchain roots it runs.
 
-    NF-2026-02249: ``flutter analyze`` runs ``<sdk>\\bin\\flutter.bat`` through
-    cmd.exe and then the SDK's cached ``dart.exe``; with the SDK outside the
-    request the container could open neither and the launch failed with a bare
-    WinError 5.  The plan is :func:`toolchain_grants.plan_toolchain_grants`
-    (persistent read_execute, like :func:`python_read_grants`).  Each planned
-    grant is validated against the request here, so a root that cannot be
-    granted refuses the launch naming that root and the cause.  Returns the
-    request and its toolchain roots keyed by normcased grant path, which
-    :func:`_raise_for_toolchain_grant` names if applying one fails.
+    NF-2026-02670: a native build's compiler/make install roots are planned by
+    :func:`_native_toolchain_plan` (persistent read_execute, like
+    :func:`python_read_grants`).  Each planned grant is validated against the
+    request here, so a root that cannot be granted refuses the launch naming
+    that root and the cause.  Returns the request and its toolchain roots
+    keyed by normcased grant path, which :func:`_raise_for_toolchain_grant`
+    names if applying one fails.  No flutter/dart SDK grant or environment is
+    planned: such a validation row is refused by name before this point
+    (NF-2026-03067, :func:`flutter_dart_head`).
     """
     try:
-        from .toolchain_grants import (
-            grant_failure_detail,
-            plan_toolchain_grants,
-            toolchain_launch_environment,
-        )
+        from .toolchain_grants import grant_failure_detail
     except ImportError:  # direct-script entrypoint
-        from toolchain_grants import (  # type: ignore[no-redef]
-            grant_failure_detail,
-            plan_toolchain_grants,
-            toolchain_launch_environment,
-        )
-
-    # NF-2026-02268: a flutter/dart head gets FLUTTER_ALREADY_LOCKED and a
-    # PUB_CACHE inside a directory this request already grants modify on (its
-    # temp first, else its working directory), so it never waits on the SDK's
-    # read-only bin\cache\lockfile.  No write grant is ever planned on the SDK.
-    writable = [
-        os.path.normcase(os.path.normpath(grant.path))
-        for grant in request.filesystem_grants
-        if grant.access == "modify"
-    ]
-    source_env = os.environ if request.environment is None else request.environment
-    pub_cache_dir = next(
-        (
-            os.path.join(candidate, "pub-cache")
-            for candidate in (
-                source_env.get("TEMP", ""),
-                source_env.get("TMP", ""),
-                request.working_directory or "",
-            )
-            if candidate
-            and os.path.isabs(candidate)
-            and any(
-                _within(os.path.normcase(os.path.normpath(candidate)), root)
-                for root in writable
-            )
-        ),
-        None,
-    )
-    additions = toolchain_launch_environment(
-        request.argv, request.environment, pub_cache_dir
-    )
-    # environment=None means "inherit the caller's environment"; keep it None
-    # rather than snapshotting os.environ into an explicit, unvalidated mapping.
-    if additions and request.environment is not None:
-        request = replace(request, environment={**source_env, **additions})
+        from toolchain_grants import grant_failure_detail  # type: ignore[no-redef]
 
     covered = [grant.path for grant in request.filesystem_grants if grant.access != "traverse"]
-    planned = [
-        *plan_toolchain_grants(request.argv, request.environment, covered=covered),
-        # NF-2026-02670: a native build's compiler/make install roots.
-        *_native_toolchain_plan(request, covered),
-    ]
+    planned = _native_toolchain_plan(request, covered)
     if not planned:
         return request, {}
     toolchains: dict[str, Callable[[object], str]] = {}

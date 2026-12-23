@@ -140,3 +140,20 @@ covers. Also use it whenever the build writes somewhere other than one
 gitignored build dir: the source tree, an in-source configure, a
 `$env{}`-based `binaryDir`. Keep the sandboxed `validation` rows for checks
 that only read the tree and write to `HOME`/temp.
+
+## Flutter and Dart rows are refused
+
+A sandboxed `validation` row whose command head is `flutter` or `dart` is
+refused before anything is granted or spawned, with reason
+`flutter_dart_appcontainer_unsupported` (NF-2026-03067). The head is
+`argv[0]`, or what a `cmd /c` or the lane's `python -c` TEMP trampoline runs.
+It matches bare, with `.bat`/`.cmd`/`.exe`, or as an absolute path,
+case-insensitively. A path or argument that merely contains the word (e.g.
+`python tools/dart_check.py`) is not refused.
+
+Why: inside any AppContainer, `GetFinalPathNameByHandle` and `GetLongPathName`
+fail with error 5 for every path, and Dart canonicalises paths through them.
+No file grant can fix that, so the lane plans no SDK grant, no `PUB_CACHE` and
+no `FLUTTER_ALREADY_LOCKED`. Before this refusal, such a row hung on the SDK
+lockfile until the row backstop. Put `flutter analyze`, `flutter test`,
+`dart analyze` and similar rows in the card's `host_commands` instead.
