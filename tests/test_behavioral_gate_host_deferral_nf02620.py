@@ -132,12 +132,11 @@ def _without_host_command(row: dict[str, Any]) -> dict[str, Any]:
             lambda: _lane_row(
                 _REPRO,
                 "reproduction",
-                "SKIPPED [2] tests/test_repro_nf.py:12: " + _ENV_REASON + "\n"
-                "SKIPPED [1] tests/test_repro_nf.py:30: needs os.name posix\n"
-                "===== 3 skipped in 0.20s =====\n",
-                skipped=3,
+                "SKIPPED [1] tests/test_other_nf.py:30: needs os.name posix\n"
+                "===== 1 skipped in 0.20s =====\n",
+                skipped=1,
             ),
-            id="one_non_environment_skip",
+            id="only_non_environment_skips",
         ),
         pytest.param(lambda: _forged_unreadable(_measured_rows()[0]), id="unreadable_reasons"),
         pytest.param(lambda: _without_host_command(_measured_rows()[0]), id="no_host_command"),
@@ -358,3 +357,92 @@ def test_fold_is_a_no_op_without_pending_roles(tmp_path) -> None:
         )
         == ""
     )
+
+
+# --------------------------------------- NF-2026-03056: platform skip beside env-skips
+
+
+def _platform_skip_rows() -> list[dict[str, Any]]:
+    """Reproduction row: 2 routed env-skips plus 1 platform skip, 0 passed."""
+    repro = _lane_row(
+        _REPRO,
+        "reproduction",
+        "SKIPPED [2] tests/test_repro_nf.py:12: " + _ENV_REASON + "\n"
+        "SKIPPED [1] tests/test_repro_nf.py:30: needs os.name posix\n"
+        "===== 3 skipped in 0.20s =====\n",
+        skipped=3,
+    )
+    return [repro, _measured_rows()[1]]
+
+
+def test_platform_skip_beside_routed_env_skips_waits_for_the_host() -> None:
+    rows = _platform_skip_rows()
+    assert rows[0][validation_skip_audit.HOST_STAGE_COMMAND] == _REPRO
+
+    gate = quality_evidence.evaluate_behavioral_gate(_AUTHORITY, rows)
+
+    assert gate["reason"] == (
+        "behavioral_evidence_pending_host_measurement:regression,reproduction"
+    )
+    assert "unmeasured" not in gate["checks"][0]
+    assert gate["checks"][0]["pending_host_measurement"]["host_stage_command"] == _REPRO
+    assert quality_evidence.behavioral_gate_awaits_host(gate) is True
+
+
+def test_host_stage_refuses_a_platform_skip_row_that_passes_nothing_there() -> None:
+    card, evidence, _gate = _routed(_platform_skip_rows())
+    result = _host_result(
+        card,
+        ["===== 3 skipped in 0.40s =====\n", "===== 5 passed in 0.50s =====\n"],
+    )
+
+    assert hvs.behavioral_host_refusal(card, evidence, result) == (
+        "behavioral_gate_failed:behavioral_evidence_host_failed:"
+        "reproduction:host_no_tests_passed"
+    )
+
+
+def test_host_stage_accepts_a_platform_skip_row_that_passes_a_test_there() -> None:
+    card, evidence, _gate = _routed(_platform_skip_rows())
+    result = _host_result(
+        card,
+        ["===== 2 passed, 1 skipped in 0.40s =====\n", "===== 5 passed in 0.50s =====\n"],
+    )
+
+    assert hvs.behavioral_host_refusal(card, evidence, result) == ""
+
+
+def _predicate(row: dict[str, Any], **tally: int) -> bool:
+    return validation_skip_audit.routed_env_skip_explains(
+        row, {"passed": 0, "skipped": 0, **tally}
+    )
+
+
+def test_routed_env_skip_explains_allows_extra_skips_but_not_fewer() -> None:
+    row = _measured_rows()[0]  # one routed entry, count 3
+
+    assert _predicate(row, skipped=3) is True
+    assert _predicate(row, skipped=4) is True  # a platform skip beside the env-skips
+    assert _predicate(row, skipped=2) is False  # entries claim more than pytest skipped
+
+
+@pytest.mark.parametrize("outcome", ["passed", "failed", "error", "xfailed"])
+def test_routed_env_skip_explains_still_refuses_any_other_outcome(outcome: str) -> None:
+    assert _predicate(_measured_rows()[0], skipped=4, **{outcome: 1}) is False
+
+
+def test_routed_env_skip_explains_refuses_a_capped_entry_list() -> None:
+    row = _measured_rows()[0]
+    entry = dict(row["env_skipped_tests"][0], count=1)
+    capped = {
+        **row,
+        "env_skipped_tests": [dict(entry) for _ in range(validation_skip_audit.MAX_REPORTED_SKIPS)],
+    }
+
+    assert _predicate(capped, skipped=500) is False
+
+
+def test_routed_env_skip_explains_refuses_an_unreadable_entry_beside_a_platform_skip() -> None:
+    row = _forged_unreadable(_measured_rows()[0])
+
+    assert _predicate(row, skipped=10) is False

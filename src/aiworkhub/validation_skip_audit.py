@@ -684,7 +684,7 @@ _UNEXPLAINED_OUTCOMES: tuple[str, ...] = ("failed", "error", "xfailed")
 
 
 def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -> bool:
-    """True when a green row's 0-passed *tally* is fully explained by its routed env-skips.
+    """True when a green row's 0-passed *tally* is explained by its routed env-skips.
 
     NF-2026-02620: the one predicate deciding whether a behavioural role row
     that passed no test waits for the host stage instead of failing as
@@ -692,11 +692,15 @@ def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -
     :data:`ENV_SKIP_ROUTED_KEYS` path list and a ``host_stage_command`` equal
     to its declared command), every ``env_skipped_tests`` entry names a
     readable environment reason, a parseable location inside the routed paths
-    and a positive count, those counts add up to the tally's ``skipped``, and
-    the tally holds no failed/error/xfailed outcome.  Anything else -- a
-    non-environment skip, an unreadable reason, a capped entry list -- is
-    False, so the row stays unmeasured (fail closed).  *tally* is the
-    runner-neutral outcome count map the caller parsed.
+    and a positive count, and the tally holds no failed/error/xfailed outcome
+    and no passed test.  NF-2026-03056: those counts need only be at most the
+    tally's ``skipped``; the remainder is non-environment skips (a platform
+    ``skipif`` beside the env-skips), which the host stage still measures: it
+    fails closed unless the routed command passes at least one test there.
+    Anything else -- an unreadable reason, an unroutable location, a capped
+    entry list (:data:`MAX_REPORTED_SKIPS` or more entries) -- is False, so the
+    row stays unmeasured (fail closed).  *tally* is the runner-neutral outcome
+    count map the caller parsed.
     """
     command = row.get("declared_command") or row.get("command")
     host_command = row.get(HOST_STAGE_COMMAND)
@@ -706,7 +710,8 @@ def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -
     if not isinstance(routed, list) or not all(isinstance(path, str) and path for path in routed):
         return False
     entries = row.get("env_skipped_tests")
-    if not isinstance(entries, list) or not entries:
+    # A list at the stored cap may have dropped entries: never trust it to explain the skips.
+    if not isinstance(entries, list) or not entries or len(entries) >= MAX_REPORTED_SKIPS:
         return False
     authored = row.get(ENV_SKIP_CANDIDATE_AUTHORED)
     hint_scope = authored if isinstance(authored, list) else []
@@ -730,4 +735,11 @@ def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -
         total += count
     if any(tally.get(outcome) for outcome in _UNEXPLAINED_OUTCOMES):
         return False
-    return tally.get("passed") == 0 and tally.get("skipped") == total
+    skipped = tally.get("skipped")
+    # NF-2026-03056: non-environment skips (a platform skipif) may sit beside the routed ones.
+    return (
+        tally.get("passed") == 0
+        and isinstance(skipped, int)
+        and not isinstance(skipped, bool)
+        and total <= skipped
+    )
