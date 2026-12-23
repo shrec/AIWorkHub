@@ -3,7 +3,7 @@
 ``reject_review``'s ``read_first_amendment`` accepts read_first entries with a
 line-range suffix, so a docs_change card declaring ``docs/x.md:270-290`` must
 classify (and re-authenticate) exactly as its bare-path twin does. Only the
-valid suffix grammar is stripped; anything else still fails closed.
+valid suffix grammar is stripped; anything else never matches docs_change.
 """
 
 from __future__ import annotations
@@ -74,9 +74,10 @@ def test_line_range_suffix_classifies_as_docs_change(entry: str) -> None:
 def test_invalid_suffix_is_not_stripped(entry: str) -> None:
     if not entry.startswith("docs/other.md"):
         assert task_templates._read_first_entry_path(entry) == entry
-    with pytest.raises(TaskTemplateError) as excinfo:
-        _classify(_docs_card([entry]))
-    assert "template_unclassified" in str(excinfo.value)
+    # Not docs_change's own list, so only the hint-tolerant template takes it.
+    result = _classify(_docs_card([entry]))
+    assert result["template_name"] == "custom_validation"
+    assert result["expanded_contract"]["read_first"] == [entry]
 
 
 @pytest.mark.parametrize(
@@ -105,7 +106,5 @@ def test_other_fields_are_not_loosened() -> None:
 
 
 def test_read_first_count_must_still_match() -> None:
-    with pytest.raises(TaskTemplateError):
-        _classify(_docs_card([f"{DOC}:1-2", f"{DOC}:3-4"]))
-    with pytest.raises(TaskTemplateError):
-        _classify(_docs_card([]))
+    for read_first in ([f"{DOC}:1-2", f"{DOC}:3-4"], []):
+        assert _classify(_docs_card(read_first))["template_name"] == "custom_validation"

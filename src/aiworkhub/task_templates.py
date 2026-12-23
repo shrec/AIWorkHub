@@ -1951,33 +1951,6 @@ def _read_first_matches(declared: Any, expected: Any) -> bool:
     )
 
 
-def _read_first_is_advisory(name: str, card: Mapping[str, Any]) -> bool:
-    """Whether ``read_first`` is a reading hint rather than part of the template.
-
-    NF-2026-03091: ``read_first`` widens no write scope and no gate. For
-    ``custom_validation`` on an ordinary Python card -- a Python file in
-    ``allowed_writes`` and only Python validation commands -- it is therefore
-    kept as declared (an omitted one takes the template's own list) instead of
-    having to equal ``allowed_writes``. Every other card keeps the exact match:
-    the seven built-ins, and the non-Python cards that
-    ``_auto_select_caller_validation`` classifies, which still require an
-    omitted ``read_first``. The predicate reads only digest-bound card fields,
-    so classification and launch authentication always agree on it.
-    """
-    if name != CALLER_VALIDATION_TEMPLATE_NAME:
-        return False
-    writes = card.get("allowed_writes") or []
-    commands = card.get("validation") or []
-    return (
-        bool(commands)
-        and any(_is_python_path(path) for path in writes)
-        and all(
-            isinstance(command, str) and _is_python_validation_command(command)
-            for command in commands
-        )
-    )
-
-
 _EXPECTED_LIST_MAX_CHARS = 240
 
 
@@ -2181,7 +2154,7 @@ def _authenticated_current_provenance(
     for field in fields:
         if field == "validation_roles" and _template_roles_match(card.get(field), expected):
             continue
-        # NF-2026-03091: an advisory read_first is not re-derived from the
+        # A custom_validation read_first is a hint and not re-derived from the
         # expansion. It stays bound by the embedded expanded_contract equality
         # and the expanded_contract_digest checked above and below, so editing
         # it after creation (outside the audited amendment path, which re-binds
@@ -2189,7 +2162,7 @@ def _authenticated_current_provenance(
         if (
             field == "read_first"
             and isinstance(card.get(field), (list, tuple))
-            and _read_first_is_advisory(name, card)
+            and name == CALLER_VALIDATION_TEMPLATE_NAME
         ):
             continue
         if not _expansion_field_matches(field, card.get(field), expected.get(field)):
@@ -2951,10 +2924,10 @@ def _classify_task_card_unbound(
                 closest_template, closest_field, closest_rank = name, "work_kind", rank
                 closest_expected = expanded["work_kind"]
             continue
-        # NF-2026-03091: read_first is a reading hint for custom_validation (see
-        # _read_first_is_advisory), so a declared list is kept as declared and
-        # an omitted one takes the template's own.
-        read_first_advisory = _read_first_is_advisory(name, card_view)
+        # read_first is a reading hint for custom_validation: it widens no write
+        # scope and no gate, so a declared list is kept as declared and an
+        # omitted one takes the template's own.
+        read_first_advisory = name == CALLER_VALIDATION_TEMPLATE_NAME
         if not read_first_advisory and not _read_first_matches(
             first, list(expanded["read_first"])
         ):

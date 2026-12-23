@@ -1222,7 +1222,7 @@ def test_builtin_provenance_cannot_self_authenticate_embedded_contract():
 
 def test_custom_provenance_requires_audited_escape_and_exact_expanded_card():
     card = {
-        "allowed_writes": ["src/odd.txt"],
+        "allowed_writes": ["src/*.txt"],
         "required_outputs": ["src/odd.txt"],
         "validation": ["python -m pytest -q tests/test_missing.py"],
         "validation_roles": ["generic"],
@@ -2531,8 +2531,9 @@ def test_caller_validated_card_still_fails_closed_without_its_contract():
         classify_task_card(**{**card, "required_outputs": []})
     with pytest.raises(TaskTemplateError, match="template_unclassified"):
         classify_task_card(**{**card, "validation": [], "validation_roles": []})
-    with pytest.raises(TaskTemplateError, match="template_unclassified"):
-        classify_task_card(**{**card, "read_first": []})
+    # An omitted reading hint is not part of the contract: the template fills it.
+    filled = classify_task_card(**{**card, "read_first": []})
+    assert filled["expanded_contract"]["read_first"] == ["src/app.php"]
     with pytest.raises(TaskTemplateError, match="template_unclassified"):
         classify_task_card(**{**card, "work_kind": "implementation"})
     with pytest.raises(

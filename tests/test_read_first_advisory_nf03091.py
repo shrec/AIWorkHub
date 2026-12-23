@@ -1,4 +1,4 @@
-"""NF-2026-03091: ``read_first`` is a reading hint for ordinary Python cards.
+"""NF-2026-03091: ``read_first`` is a reading hint for ``custom_validation`` cards.
 
 ``custom_validation`` keeps a declared ``read_first`` as declared and stores the
 template's own list when it is omitted. The stored card must still authenticate
@@ -129,16 +129,21 @@ def test_other_fields_stay_strict() -> None:
         (["pkg/mod.py", "tests/test_mod.py"], ["cmake --build build"]),
     ],
 )
-def test_non_python_cards_keep_exact_read_first(
+def test_non_python_cards_keep_their_declared_read_first(
     writes: list[str], validation: list[str]
 ) -> None:
-    with pytest.raises(TaskTemplateError, match="^template_unclassified"):
-        classify_task_card(
-            allowed_writes=writes,
-            required_outputs=writes[:1],
-            validation=validation,
-            read_first=["docs/unrelated.md"],
-        )
+    provenance = classify_task_card(
+        allowed_writes=writes,
+        required_outputs=writes[:1],
+        validation=validation,
+        validation_roles=["generic"],
+        read_first=["docs/unrelated.md"],
+    )
+    assert provenance["template_name"] == CALLER_VALIDATION_TEMPLATE_NAME
+    assert provenance["expanded_contract"]["read_first"] == ["docs/unrelated.md"]
+    card = dict(provenance["expanded_contract"])
+    card["template_provenance"] = dict(provenance)
+    assert task_templates._authenticated_current_provenance(card) is not None
 
 
 def test_refusal_names_expected_list_within_cap() -> None:
@@ -159,8 +164,8 @@ def test_refusal_names_expected_list_within_cap() -> None:
         message,
     )
     assert match is not None, message
-    assert match.group("field") == "read_first"
-    assert match.group("expected") == '["src/odd.txt"]'
+    assert match.group("field") == "validation_roles"
+    assert match.group("expected") == '["generic"]'
     assert len(message.encode("utf-8")) <= 512
 
 

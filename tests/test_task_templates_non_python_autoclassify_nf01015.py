@@ -173,9 +173,11 @@ def test_mixed_validation_with_one_python_command_stays_unclassified() -> None:
         _classify_cpp(validation=["cmake --build build", "python3 -m pytest -q"])
 
 
-def test_card_declaring_validation_roles_is_not_auto_selected() -> None:
-    with pytest.raises(TaskTemplateError, match=r"^template_unclassified"):
-        _classify_cpp(validation_roles=["generic", "generic"])
+def test_card_declaring_validation_roles_matches_the_template_itself() -> None:
+    provenance = _classify_cpp(validation_roles=["generic", "generic"])
+    assert provenance["template_name"] == CALLER_VALIDATION_TEMPLATE_NAME
+    assert provenance["classification_reason"] == "compatible_caller_supplied_validation"
+    assert provenance["expanded_contract"]["read_first"] == CPP_WRITES
 
 
 def test_failed_custom_validation_roles_check_falls_back_to_unclassified(
