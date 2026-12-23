@@ -771,7 +771,7 @@ def create_task(
     # can never reach execution only burns a provider run before ending in
     # validation_failed.  Import lazily to keep core's startup dependency
     # surface unchanged.
-    from . import worker_workspace
+    from . import launch_preflight, worker_workspace
 
     for output_index, output_pattern in enumerate(outputs2):
         try:
@@ -785,6 +785,21 @@ def create_task(
             result.update({
                 "required_output_index": output_index,
                 "required_output": output_pattern[:240],
+            })
+            return result
+        # NF-2026-00432: a directory entry can only end in the finalizer's
+        # non_file_promotion_target after a full provider run.
+        directory_refusal = launch_preflight.required_output_directory_refusal(
+            repo_root(), output_pattern
+        )
+        if directory_refusal is not None:
+            result = _lifecycle_error(directory_refusal, 2)
+            result.update({
+                "required_output_index": output_index,
+                "required_output": output_pattern[:240],
+                "contract_hint": launch_preflight.required_output_directory_hint(
+                    directory_refusal
+                ),
             })
             return result
         if not output_allowed:

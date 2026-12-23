@@ -257,3 +257,29 @@ def test_mcp_tool_exposes_and_passes_contract_fields(monkeypatch: pytest.MonkeyP
     assert result == {"ok": False, "error": "captured"}
     assert captured["objective"] == "new"
     assert captured["required_outputs"] == ["src/widget.py"]
+
+
+@pytest.mark.parametrize(
+    ("outputs", "path"),
+    [(["tests"], "tests"), (["src/widget.py", "tests/"], "tests"), (["src/pkg/"], "src/pkg")],
+)
+def test_required_outputs_naming_a_directory_refuses(
+    manager_repo: Path, outputs: list[str], path: str
+) -> None:
+    """NF-2026-00432: refused by name, with the ``<path>/**`` hint, before scope."""
+    _insert_card(manager_repo, "T_DIR", allowed_writes=["src/widget.py", "tests", "src/pkg/"])
+    before = _stored(manager_repo, "T_DIR")
+    result = manager_card_amend.amend_pending("T_DIR", required_outputs=outputs)
+    assert result["ok"] is False
+    assert result["error"] == f"task_amend_pending_refused:required_output_is_directory:{path}"
+    assert f"{path}/**" in result["contract_hint"]
+    assert _stored(manager_repo, "T_DIR") == before
+
+
+def test_required_outputs_store_gate_refuses_directory(manager_repo: Path) -> None:
+    _insert_card(manager_repo, "T_STORE_DIR", allowed_writes=["src/widget.py", "tests"])
+    ok, reason, _detail = manager_card_amend._amend_pending_contract(
+        manager_repo, "T_STORE_DIR", actor="manager", objective=None,
+        required_outputs=["tests"],
+    )
+    assert (ok, reason) == (False, "required_output_is_directory:tests")

@@ -16,7 +16,12 @@ Checks whose inputs are fixed at launch and are covered here:
 * a required output that ``allowed_writes`` can never cover -- the per-pattern
   scope check below, which ``worker_workspace.validate_required_outputs``
   itself calls, so the refusal is the finalizer's ``required_output_mismatch``
-  code with the same ``required_output_not_allowed:<pattern>`` legacy code.
+  code with the same ``required_output_not_allowed:<pattern>`` legacy code;
+* a required output that names a directory (``required_output_is_directory``,
+  NF-2026-00432) -- ``required_output_directory_refusal``, the same helper
+  task creation and pending-card amend refuse with, so an already-stored card
+  carrying one never spawns a worker that could only end in the finalizer's
+  ``non_file_promotion_target``.
 
 ``depends_on`` acceptance is refused earlier, by ``launch_dependency_gate`` in
 ``ProcessManager._preflight_card`` (``dependency_not_done:<id>``).
@@ -56,6 +61,38 @@ def required_output_scope_violation(
     return (
         {"path": pattern, "reason": "required_output_not_allowed"},
         f"required_output_not_allowed:{pattern}",
+    )
+
+
+REQUIRED_OUTPUT_IS_DIRECTORY = "required_output_is_directory"
+
+
+def required_output_directory_refusal(repo: Path | str, raw: str) -> str | None:
+    """``required_output_is_directory:<path>`` for a directory entry, else ``None``.
+
+    The single definition used by task creation, pending-card amend and the
+    launch preflight (NF-2026-00432).  A required output must be a file: an
+    entry ending in ``/`` or naming an existing directory under ``repo`` can
+    only end in the finalizer's ``non_file_promotion_target`` after a full
+    provider run.  Glob entries and not-yet-existing paths are not judged here.
+    """
+    value = str(raw).strip().replace("\\", "/")
+    path = value.rstrip("/")
+    if value.endswith("/"):
+        return f"{REQUIRED_OUTPUT_IS_DIRECTORY}:{path}"
+    if not path or any(ch in path for ch in "*?["):
+        return None
+    if (Path(repo) / path).is_dir():
+        return f"{REQUIRED_OUTPUT_IS_DIRECTORY}:{path}"
+    return None
+
+
+def required_output_directory_hint(code: str) -> str:
+    """The contract hint for a ``required_output_directory_refusal`` code."""
+    path = code.partition(":")[2]
+    return (
+        f"required_outputs names files, not directories; write {path}/** "
+        "to require the files under it"
     )
 
 
@@ -159,6 +196,9 @@ def _finalizer_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
         legacy_error_codes: list[str] = []
         for raw in card.get("required_outputs") or []:
             pattern = worker_workspace._relative_repo_path(raw)
+            directory = required_output_directory_refusal(root, raw)
+            if directory is not None:
+                raise worker_workspace.WorkspaceError(directory)
             violation = required_output_scope_violation(pattern, allowed)
             if violation is not None:
                 scope_violations.append(violation[0])

@@ -396,6 +396,21 @@ def required_output_outside_scope(allowed_writes: Any, outputs: list[str]) -> st
     return ""
 
 
+def required_output_directory(root: str | Path, outputs: list[str]) -> str:
+    """The first ``required_output_is_directory:<path>`` code for ``outputs``, else ``""``.
+
+    NF-2026-00432: delegates to ``launch_preflight``'s single definition, the
+    one task creation and the launch preflight apply.
+    """
+    from .launch_preflight import required_output_directory_refusal
+
+    for path in outputs:
+        refusal = required_output_directory_refusal(root, path)
+        if refusal is not None:
+            return refusal
+    return ""
+
+
 def _amend_pending_contract(
     root: str | Path,
     task_id: str,
@@ -434,6 +449,9 @@ def _amend_pending_contract(
                 fields.append("objective")
                 change.update(objective_before=before, objective_after=objective)
         if required_outputs is not None:
+            directory = required_output_directory(root, required_outputs)
+            if directory:
+                return False, directory, {}
             outside = required_output_outside_scope(card.get("allowed_writes"), required_outputs)
             if outside:
                 return False, f"required_output_outside_allowed_writes:{outside[:240]}", {}
@@ -651,6 +669,15 @@ def amend_pending(
         if path_error is not None:
             return path_error
     if new_outputs is not None:
+        directory = required_output_directory(root, new_outputs)
+        if directory:
+            from .launch_preflight import required_output_directory_hint
+
+            return _refusal(
+                f"task_amend_pending_refused:{directory}",
+                task_id=task_id,
+                contract_hint=required_output_directory_hint(directory),
+            )
         scope = list(card.get("allowed_writes") or []) + writes
         outside = required_output_outside_scope(scope, new_outputs)
         if outside:

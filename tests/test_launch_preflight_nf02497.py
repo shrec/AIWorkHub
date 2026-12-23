@@ -303,3 +303,16 @@ def test_absent_allowed_writes_is_left_to_create_workspaces_own_refusal(
     # ... which still refuses the card before any claim or provider.
     with pytest.raises(worker_workspace.WorkspaceError, match="^allowed_writes_missing$"):
         worker_workspace.create_workspace(tmp_path, "a" * 32, card, "adapter_x")
+
+
+@pytest.mark.parametrize(("entry", "path"), [("out/", "out"), ("out", "out")])
+def test_directory_required_output_is_refused_before_any_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, path: str
+) -> None:
+    """NF-2026-00432: an already-stored card naming a directory never spawns a worker."""
+    (tmp_path / "out").mkdir()
+    card = _card(required_outputs=[entry], allowed_writes=["out/**"])
+    result, spend = _launch(tmp_path, monkeypatch, {"B": card})
+
+    assert result["blocked_reason"] == f"required_output_is_directory:{path}"
+    _assert_refused_before_spend(result, spend, card)
