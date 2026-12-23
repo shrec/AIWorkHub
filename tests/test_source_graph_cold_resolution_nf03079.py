@@ -17,6 +17,8 @@ cost 0.08 s and is gone.
 
 from __future__ import annotations
 
+import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -412,3 +414,45 @@ def test_suffix_index_module_is_standalone() -> None:
     index_source = Path(str(sgsi.__file__)).read_text(encoding="utf-8")
     assert "import source_graph" not in index_source
     assert "from . import" not in index_source
+
+
+def test_per_file_queries_do_not_walk_a_whole_repository_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The index has no planner statistics, so for ``file_path=? AND kind=?``
+    SQLite takes the ``kind`` index and reads every import of the repository
+    (63.3 ms per file at 9,637 files, 0.145 ms through ``file_path``); the same
+    for ``dst_qualname IS NULL``. A unary ``+`` on the weak term prevents it.
+    """
+
+    statements: set[str] = set()
+
+    class Traced(sqlite3.Connection):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.set_trace_callback(statements.add)
+
+    real_connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3, "connect", lambda *a, **k: real_connect(*a, **{"factory": Traced, **k}),
+        )
+        repo = _generated_repo(tmp_path, "plans", 6)
+        sg.build_index(repo, incremental=False)
+        _mutate(repo)
+        sg.build_index(repo, incremental=True)
+
+    narrow = re.compile(r"(?:file_path|dst_name)\s*(?:=\s*['?]|IN \((?:SELECT value|'))")
+    weak = re.compile(r"idx_entities_kind|idx_edges_dst_qualname \(dst_qualname=\?\)")
+    checked = 0
+    with sqlite3.connect(sg.resolve_db_path(repo)) as conn:
+        for sql in sorted(statements):
+            if not narrow.search(sql) or not re.search(r"\bkind\b|dst_qualname IS NULL", sql):
+                continue
+            try:
+                plan = [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+            except sqlite3.OperationalError:  # another database, or a dropped temp table
+                continue
+            checked += 1
+            assert not any(weak.search(step) for step in plan), (sql[:400], plan)
+    assert checked >= 8

@@ -2415,7 +2415,7 @@ def _index_quality_scorecard(
     # comparable and the floor keeps guarding the same series.
     builtin_names = sorted(sganalytics._PYTHON_BUILTIN_NAMES)
     unresolvable_edges = int(conn.execute(
-        "SELECT COUNT(*) FROM edges WHERE kind='calls' AND dst_qualname IS NULL "
+        "SELECT COUNT(*) FROM edges WHERE kind='calls' AND +dst_qualname IS NULL "
         f"AND dst_name IN ({','.join('?' * len(builtin_names))})",
         builtin_names,
     ).fetchone()[0]) if builtin_names else 0
@@ -2768,7 +2768,7 @@ def _lexical_target_identities(
         (str(row[0]), str(row[1]), str(row[2]), str(row[3]))
         for row in conn.execute(
             "SELECT file_path, name, qualname, kind FROM entities "
-            f"WHERE kind IN ({kinds}) "
+            f"WHERE +kind IN ({kinds}) "
             "AND file_path IN (SELECT value FROM json_each(?))",
             (*_LEXICAL_TARGET_KINDS, json.dumps(sorted(set(file_paths)))),
         )
@@ -3511,7 +3511,7 @@ def _resolve_javascript_same_file_calls(
     rows = conn.execute(
         "SELECT e.id, e.file_path, e.line, e.dst_name, e.source_col FROM edges e "
         "JOIN files f ON f.file_path=e.file_path "
-        "WHERE e.kind='calls' AND e.dst_qualname IS NULL "
+        "WHERE e.kind='calls' AND +e.dst_qualname IS NULL "
         "AND e.evidence_label=? "
         "AND (e.receiver_name IS NULL OR e.receiver_name='') "
         "AND f.language IN ('javascript', 'typescript') "
@@ -3600,7 +3600,7 @@ def _resolve_javascript_imported_calls(
     rows = conn.execute(
         "SELECT e.id, e.file_path, e.line, e.dst_name, e.source_col FROM edges e "
         "JOIN files f ON f.file_path=e.file_path "
-        "WHERE e.kind='calls' AND e.dst_qualname IS NULL "
+        "WHERE e.kind='calls' AND +e.dst_qualname IS NULL "
         "AND (e.receiver_name IS NULL OR e.receiver_name='') "
         "AND f.language IN ('javascript', 'typescript') "
         f"{scope_sql}ORDER BY e.file_path, e.id",
@@ -4283,7 +4283,7 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
                 for row in conn.execute(
                     "SELECT e.file_path, e.name, e.qualname FROM entities e "
                     "JOIN files f ON f.file_path=e.file_path "
-                    "WHERE f.language='python' AND e.kind='function' "
+                    "WHERE f.language='python' AND +e.kind='function' "
                     "AND e.file_path IN (SELECT value FROM json_each(?))",
                     (json.dumps(sorted(python_changed_paths)),),
                 )
@@ -7464,7 +7464,7 @@ def _cpp_qualified_body_row(
         written = qualname[len(prefix):]
         spellings = [written]
         namespaces = conn.execute(
-            "SELECT name FROM entities WHERE kind = 'namespace' AND file_path = ? "
+            "SELECT name FROM entities WHERE +kind = 'namespace' AND file_path = ? "
             "AND line_start <= ? AND line_end >= ? ORDER BY line_start, line_end DESC",
             (file_path, row["line_start"], row["line_end"]),
         ).fetchall()
@@ -12611,7 +12611,7 @@ def index_file(
                         (str(row["name"]), str(row["qualname"]))
                         for row in conn.execute(
                             "SELECT name, qualname FROM entities "
-                            "WHERE file_path=? AND kind='function'",
+                            "WHERE file_path=? AND +kind='function'",
                             (rel,),
                         )
                     }

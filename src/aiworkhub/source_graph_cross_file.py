@@ -204,11 +204,14 @@ def _resolve_cpp_cross_file_edges(
         stall_seconds=stall_seconds,
         clock=clock,
     )
+    # Unary ``+``, here and on every query narrowed to files or names: the index
+    # has no planner statistics, so SQLite would take ``dst_qualname IS NULL``
+    # (or ``kind=``), which matches most of the repository, over the narrow term.
     unresolved_with_language = conn.execute(
         f"SELECT e.id, e.file_path, e.dst_name, f.language FROM edges e "
         "JOIN files f ON f.file_path=e.file_path "
         f"WHERE e.extractor IN ({placeholders}) "
-        "AND e.kind IN ('calls','inherits') AND e.dst_qualname IS NULL "
+        "AND e.kind IN ('calls','inherits') AND +e.dst_qualname IS NULL "
         "AND NOT (e.kind='calls' AND f.language IN ('javascript', 'typescript')) "
         f"{scope_sql}ORDER BY e.id",
         resolvable_extractors,
@@ -252,7 +255,7 @@ def _resolve_cpp_cross_file_edges(
         f"SELECT e.id, e.file_path, e.dst_name, f.language FROM edges e "
         "JOIN files f ON f.file_path=e.file_path "
         f"WHERE e.extractor IN ({placeholders}) "
-        "AND e.kind IN ('calls','inherits') AND e.dst_qualname IS NULL "
+        "AND e.kind IN ('calls','inherits') AND +e.dst_qualname IS NULL "
         "AND NOT (e.kind='calls' AND f.language IN ('javascript', 'typescript')) "
         f"{scope_sql}ORDER BY e.id",
         resolvable_extractors,
@@ -773,7 +776,7 @@ def _resolve_python_imported_references(
         "e.dst_name FROM edges e "
         "JOIN files f ON f.file_path=e.file_path "
         "WHERE e.extractor=? AND f.language='python' AND e.kind='references' "
-        "AND e.dst_qualname IS NULL "
+        "AND +e.dst_qualname IS NULL "
     )
     unresolved_params: list[Any] = [sgast.EXTRACTOR_ID]
     if changed_files is not None and affected_names is not None:
@@ -915,7 +918,7 @@ def _resolve_python_imported_calls(
         "e.dst_name, e.evidence_label "
         "FROM edges e JOIN files f ON f.file_path=e.file_path "
         "WHERE e.extractor=? AND f.language='python' AND e.kind='calls' "
-        "AND e.dst_qualname IS NULL AND e.evidence_label IN (?, ?, ?) "
+        "AND +e.dst_qualname IS NULL AND e.evidence_label IN (?, ?, ?) "
     )
     unresolved_params: list[Any] = [
         sgast.EXTRACTOR_ID,
@@ -945,7 +948,7 @@ def _resolve_python_imported_calls(
         if imports is None:
             imports = conn.execute(
                 "SELECT name, signature FROM entities WHERE file_path=? "
-                "AND kind='import' AND extractor=? ORDER BY id",
+                "AND +kind='import' AND extractor=? ORDER BY id",
                 (file_path, sgast.EXTRACTOR_ID),
             ).fetchall()
             imports_by_file[file_path] = imports
