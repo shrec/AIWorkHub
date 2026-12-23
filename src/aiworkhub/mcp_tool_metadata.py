@@ -449,7 +449,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_skill_activate": _MANAGER_CALLABLE,
     "aiworkhub_manager_skill_mine": _MANAGER,
     "aiworkhub_manager_skill_retirement_report": _MANAGER,
-    "aiworkhub_manager_skill_evidence_sweep": _MANAGER,
+    # NF-2026-03096: unlisted (0 calls in a week of transcripts) to make room for aiworkhub_task_create_plan.
+    "aiworkhub_manager_skill_evidence_sweep": _MANAGER_CALLABLE,
     "aiworkhub_manager_loop_start": _MANAGER_CALLABLE_DASHBOARD,
     "aiworkhub_manager_loop_ensure": _MANAGER_CALLABLE_DASHBOARD,
     "aiworkhub_manager_loop_restore": _MANAGER_CALLABLE_DASHBOARD,
