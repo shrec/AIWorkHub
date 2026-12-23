@@ -110,13 +110,11 @@ markers = [
 # same file, which loadfile keeps together, not across files.
 # Pass `-n 0` to run serially: for a single test the worker startup costs more
 # than it saves, and it is the switch to reach for when isolating a failure.
-# One file is measured to misbehave distributed -- tests/test_app_server_mux.py,
-# whose sideband `ok: true` means delivered, not applied (2 failures in 8
-# whole-file runs at -n auto, 0 in 10 serial runs including 5 under 14 CPU
-# burners). CI runs it as its own serial pass. For a deterministic full run
-# locally, do the same:
-#   pytest tests/ --deselect tests/test_app_server_mux.py
-#   pytest tests/test_app_server_mux.py -n 0
+# No file is exempt from the distributed run, in CI or locally: `pytest tests/`
+# is the whole suite. tests/test_app_server_mux.py used to be deselected and run
+# serially (its sideband `ok: true` means delivered, not applied); it then ran
+# 8 of 8 green at -n 8 (2026-12-23), so NF-2026-00952 folded it back in. If a
+# file flakes distributed again, measure it before giving it a special case.
 addopts = "-n auto --dist loadfile"
 # NF-2026-03043: dump every thread's stack -- dump only, the run goes on -- when
 # one test runs past 300 s, counting setup, call and teardown (which on a

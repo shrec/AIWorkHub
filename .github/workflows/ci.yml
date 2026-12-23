@@ -280,16 +280,88 @@ jobs:
       - name: Run Python tests
         run: |
           . .venv-ci/bin/activate
-          # NF-2026-00639: distributed by default (addopts). tests/test_app_server_mux.py
-          # is the one file measured to misbehave under xdist -- its sideband
-          # `ok: true` means delivered, not applied, so a turn/steer written from
-          # an xdist worker can reach the App Server child before the preceding
-          # thread/resume has been applied. Reproduced 2 of 8 whole-file runs at
-          # -n auto and 0 of 10 serially (5 idle, 5 under 14 CPU burners). It is
-          # deselected from the distributed pass and run serially straight after,
-          # so coverage is unchanged and the job is deterministic.
-          python -m pytest tests/ -v --tb=short -x --deselect tests/test_app_server_mux.py
-          python -m pytest tests/test_app_server_mux.py -n 0 -v --tb=short -x
+          # NF-2026-00639: distributed by default (addopts: -n auto --dist loadfile).
+          # NF-2026-00952: no file is exempt. tests/test_app_server_mux.py used to
+          # be deselected from this pass and re-run serially because its sideband
+          # `ok: true` means delivered, not applied (2 of 8 whole-file runs failed
+          # at -n auto, 0 of 10 serially). Eight whole-file runs at -n 8 were then
+          # all green (2026-12-23), so it runs here like every other file. If a
+          # file flakes distributed again, measure it before special-casing it.
+          python -m pytest tests/ -v --tb=short -x
+
+  # NF-2026-00952: the TS/JS LSP enrichment tests get a lane of their own, with
+  # Node and the TypeScript language server provisioned and with a skipped test
+  # treated as a failure: a skip means those tests did not run, which a green
+  # python-ci job cannot tell you. The guard reads the JUnit report, not the
+  # console, so neither -v/-q nor a test whose name contains "skipped" can hide
+  # or fake a skip.
+  lsp-integration:
+    name: LSP integration (TS/JS enrichment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      # Majors are pinned, so a new major cannot change the lane without a commit;
+      # minor and patch releases still float. The probes make a missing or
+      # unrunnable binary fail by name now, not as a skip or a wire error later.
+      - name: Install TypeScript language server
+        run: |
+          npm install --global typescript-language-server@4 typescript@5
+          typescript-language-server --version
+          tsc --version
+
+      - name: Install package
+        run: |
+          python -m venv .venv-ci
+          . .venv-ci/bin/activate
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -e ".[source-graph-semantic]"
+          python -m pip install "pytest>=8,<10" "pytest-xdist>=3.5,<4"
+
+      - name: Run LSP integration tests
+        run: |
+          . .venv-ci/bin/activate
+          # -n 0: --dist loadfile keeps a file on one worker, so distributing a
+          # single file only adds worker startup.
+          python -m pytest tests/test_source_graph_lsp_integration.py -n 0 -v --tb=short -rs --junitxml=lsp-lane.xml
+
+      - name: Fail the lane if any LSP test skipped
+        shell: bash
+        run: |
+          python - lsp-lane.xml <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          if not cases:
+              raise SystemExit("LSP lane ran zero tests; refusing to pass silently")
+          skipped = [
+              f"{case.get('classname')}::{case.get('name')}: "
+              f"{case.find('skipped').get('message')}"
+              for case in cases
+              if case.find("skipped") is not None
+          ]
+          if skipped:
+              raise SystemExit(
+                  f"{len(skipped)} of {len(cases)} LSP lane tests skipped:\n"
+                  + "\n".join(skipped)
+              )
+          print(f"LSP lane: {len(cases)} tests, none skipped")
+          PY
 
   python-package:
     name: Python package
