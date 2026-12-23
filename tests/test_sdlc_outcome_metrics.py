@@ -710,9 +710,11 @@ def test_cohort_statement_uses_the_existing_event_indexes_without_a_table_scan(t
     ]))
     conn = sqlite3.connect(str(db_path))
     try:
+        prefix = sdlc_outcome_metrics.sdlc_phase_timeline.REVIEWER_TASK_ID_PREFIX
         plan = [
             row[3] for row in conn.execute(
-                "EXPLAIN QUERY PLAN " + sdlc_outcome_metrics._DECIDED_COHORT_SQL, (50,)
+                "EXPLAIN QUERY PLAN " + sdlc_outcome_metrics._DECIDED_COHORT_SQL,
+                (len(prefix), prefix, 50),
             )
         ]
     finally:

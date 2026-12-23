@@ -129,7 +129,9 @@ _CARD_SQL = (
 
 # CROSS JOIN keeps the newest-first accept scan outermost, so LIMIT can only cut the last history.
 # Only acceptance and lane-refusal payloads (both bounded) are loaded; claim and review_ready
-# payloads stay unread.
+# payloads stay unread. NF-2026-00985: a quality-reviewer child task is not a card, so it is
+# excluded before LIMIT and can never take a cohort slot (``substr``, not ``LIKE``: the
+# prefix's ``_`` is a LIKE wildcard); parameters are (prefix length, prefix, row limit).
 _DECIDED_COHORT_SQL = """
 SELECT e.event_id AS event_id, e.task_id AS task_id, e.event AS event,
        CASE WHEN e.event IN ('accept_review', 'auto_accept_declined')
@@ -137,6 +139,7 @@ SELECT e.event_id AS event_id, e.task_id AS task_id, e.event AS event,
        e.created_at AS created_at
 FROM task_events AS a CROSS JOIN task_events AS e ON e.task_id = a.task_id
 WHERE a.event = 'accept_review' AND a.task_id <> ''
+  AND substr(a.task_id, 1, ?) <> ?
   AND NOT EXISTS (
     SELECT 1 FROM task_events AS later
     WHERE later.task_id = a.task_id AND later.event = 'accept_review'
@@ -198,6 +201,40 @@ def _payload(event: Mapping[str, Any]) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+# The writer (``task_engine._validate_accepted_outcome_receipt``) also admits these optional
+# objects; ``needfix_store``'s strict field set predates them (NF-2026-00985).
+_RECEIPT_OPTIONAL_FIELDS = frozenset({"manager_correction", "promotion_merge", "hand_promotion"})
+
+
+def _receipt_verifies(receipt: Any, *, task_id: str, request_id: str) -> bool:
+    """True for an accepted-outcome receipt the accept transaction itself would have sealed.
+
+    A receipt of exactly the base fields keeps ``needfix_store``'s check. A recent accept that a
+    manager corrected, merged or promoted by hand carries one optional object, which that check
+    refuses, so such an accept read as ``accepted_outcome_unverified``. It is verified instead
+    by the writer's own post-accept predicate (shape, task and request binding, and both
+    digests); anything that cannot be checked is refused.
+    """
+
+    if needfix_store.accepted_outcome_receipt_is_well_formed(
+        receipt, task_id=task_id, request_id=request_id
+    ):
+        return True
+    extra = _RECEIPT_OPTIONAL_FIELDS & set(receipt) if isinstance(receipt, Mapping) else set()
+    if not extra or not all(isinstance(receipt[name], Mapping) for name in extra):
+        return False
+    try:
+        from . import task_engine
+
+        validated, _reason = task_engine._validate_accepted_outcome_receipt(
+            Path("."), {}, task_id, request_id, dict(receipt),
+            require_canonical_bytes=False, sealed_evidence=False,
+        )
+    except ImportError:
+        return False
+    return validated is not None
+
+
 def accepted_outcome_identity(
     event: Mapping[str, Any], repository_id: str
 ) -> dict[str, Any] | None:
@@ -209,9 +246,7 @@ def accepted_outcome_identity(
     receipt = payload.get("accepted_outcome_receipt")
     task_id = str(event.get("task_id") or "")
     request_id = str(payload.get("request_id") or "")
-    if not needfix_store.accepted_outcome_receipt_is_well_formed(
-        receipt, task_id=task_id, request_id=request_id
-    ):
+    if not _receipt_verifies(receipt, task_id=task_id, request_id=request_id):
         return None
     identity = {
         "schema_id": needfix_store.CAUSED_BY_SCHEMA_ID,
@@ -241,7 +276,7 @@ def _verified_identity_key(
         or identity.get("repository_id") != repository_id
         or not isinstance(identity.get("task_id"), str)
         or not isinstance(identity.get("request_id"), str)
-        or not needfix_store.accepted_outcome_receipt_is_well_formed(
+        or not _receipt_verifies(
             identity.get("accepted_outcome_receipt"),
             task_id=identity.get("task_id", ""),
             request_id=identity.get("request_id", ""),
@@ -549,6 +584,7 @@ def _task_verdict(
     attempts: AttemptEvidence,
     cards: TaskCardEvidence,
     repository_id: str,
+    ready_requests: frozenset[str] = frozenset(),
 ) -> _Verdict:
     """Type one decided task: joined to its exact attempt and matchable, or excluded."""
 
@@ -556,6 +592,11 @@ def _task_verdict(
         return _Verdict("attempt_ledger_unavailable")
     row = indexed.get(acceptance.request_id)
     if row is None:
+        # NF-2026-00985: a request whose terminal ``review_ready`` line was read but carries no
+        # receipt ran on a route that writes none (only VS Code LM launches do); it was not
+        # missed by the scan, so it is neither ``missing`` nor ``outside_scan_bound``.
+        if acceptance.request_id in ready_requests:
+            return _Verdict("attempt_receipt_not_written_by_route")
         # Only a complete scan can call an absent row missing; a cut scan can only say UNKNOWN.
         return _Verdict(
             "attempt_receipt_outside_scan_bound" if attempts.truncated else "attempt_receipt_missing"
@@ -589,6 +630,15 @@ def _card_evidence(
         if isinstance(card, Mapping) and card.get("rework_predecessor")
     )
     return TaskCardEvidence(task_cards, available=True, rework_successors=successors)
+
+
+def _is_reviewer_card(task_id: str, cards: TaskCardEvidence) -> bool:
+    """True for a quality-reviewer child task: its minted id, or a card with that topic."""
+
+    if sdlc_phase_timeline.is_reviewer_task(task_id):
+        return True
+    card = cards.cards.get(task_id)
+    return isinstance(card, Mapping) and str(card.get("topic") or "").strip() == "quality_review"
 
 
 def _index_attempts(
@@ -789,10 +839,15 @@ def _compare_matched_outcomes(
     statuses: Counter[str] = Counter()
     listed: list[dict[str, str]] = []
     cells: dict[tuple[str, ...], dict[tuple[str | None, ...], list[_Task]]] = {}
+    ready_requests = frozenset(
+        row["request_id"] for row in attempts.review_ready_rows
+        if isinstance(row.get("request_id"), str) and row["request_id"]
+    )
     for task_id in selected:
         if task_id in accepted:
             verdict = _task_verdict(
-                task_id, accepted[task_id], indexed, attempts, cards, repository_id
+                task_id, accepted[task_id], indexed, attempts, cards, repository_id,
+                ready_requests,
             )
         else:
             verdict = _Verdict(unjoined[task_id])
@@ -1084,6 +1139,13 @@ def aggregate(
                 identities.add(key)
 
     # Only decided tasks whose whole history was read enter the outcome metrics.
+    card_evidence = _card_evidence(task_cards)
+    # NF-2026-00985: a quality-reviewer child task is not a card in any cohort; its cost belongs
+    # to the reviewed card's review phase.
+    per_task = {
+        task_id: history for task_id, history in per_task.items()
+        if not _is_reviewer_card(task_id, card_evidence)
+    }
     if cohort is None:
         decided = sorted(
             task_id for task_id, history in per_task.items()
@@ -1092,11 +1154,11 @@ def aggregate(
         cohort = DecidedTaskCohort(
             tuple(decided), frozenset() if events_truncated else frozenset(decided)
         )
-    selected = cohort.selected
+    selected = tuple(
+        task_id for task_id in cohort.selected if not _is_reviewer_card(task_id, card_evidence)
+    )
     # A selected task with no events in hand can never be vouched for.
     complete = cohort.complete.intersection(per_task)
-
-    card_evidence = _card_evidence(task_cards)
     accepted_tasks = 0
     first_pass = 0
     review_rounds = 0
@@ -1189,10 +1251,10 @@ def aggregate(
         "auto_accepted": {
             "numerator": auto_accepted_count(per_task, tuple(accepted)),
             "denominator": accepted_tasks,
-            # QUALITY_REVIEW_* reviewer cards are never handled by the lane, so the
-            # rate the lane can actually reach is measured without them.
+            # Reviewer cards are no longer in ``accepted`` (NF-2026-00985), so this equals the
+            # denominator; the key stays because other tests pin the exact shape.
             "lane_denominator": sum(
-                1 for task_id in accepted if not str(task_id).startswith("QUALITY_REVIEW_")
+                1 for task_id in accepted if not sdlc_phase_timeline.is_reviewer_task(task_id)
             ),
             "event": EVENT_AUTO_ACCEPTED,
         },
@@ -1245,7 +1307,8 @@ def read_decided_task_cohort(
 
     cap = max(1, min(int(limit), MAX_LIMIT))
     # The extra row past ``cap`` only proves truncation.
-    cursor = conn.execute(_DECIDED_COHORT_SQL, (cap + 1,))
+    prefix = sdlc_phase_timeline.REVIEWER_TASK_ID_PREFIX
+    cursor = conn.execute(_DECIDED_COHORT_SQL, (len(prefix), prefix, cap + 1))
     names = [column[0] for column in cursor.description]
     rows = [dict(zip(names, row)) for row in cursor.fetchall()]
     selected: list[str] = []
@@ -1534,6 +1597,50 @@ def _cache_identity(entry: Mapping[str, Any] | None, info: os.stat_result) -> bo
     )
 
 
+def _bound_cache_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """``entries`` (oldest segment first) without the oldest ones until the file stays loadable.
+
+    ``_load_segment_cache`` rejects a file past ``_SEGMENT_CACHE_MAX_BYTES``, so an unbounded
+    save would be written and then never reused (NF-2026-00985).
+    """
+
+    sizes = {
+        key: len(json.dumps(key)) + len(json.dumps(entry, separators=(",", ":"))) + 2
+        for key, entry in entries.items()
+    }
+    total = 64 + sum(sizes.values())
+    kept = dict(entries)
+    for key in entries:
+        if total <= _SEGMENT_CACHE_MAX_BYTES:
+            break
+        total -= sizes[key]
+        del kept[key]
+    return kept
+
+
+def _tail_start(path: Path, offset: int, size: int) -> int:
+    """First line start at or after ``offset`` of one ledger file; ``size`` when none begins.
+
+    No read passes ``size`` (the lstat snapshot), so a live append cannot extend the search.
+    """
+
+    if offset <= 0:
+        return 0
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        position = offset - 1
+        handle.seek(position)
+        while position < size:
+            chunk = handle.read(min(1 << 20, size - position))
+            if not chunk:
+                break
+            found = chunk.find(b"\n")
+            if found >= 0:
+                return position + found + 1
+            position += len(chunk)
+    return size
+
+
 def read_attempt_evidence(
     process_log: str | Path, *, byte_bound: int = MAX_LEDGER_BYTES
 ) -> AttemptEvidence:
@@ -1560,6 +1667,7 @@ def read_attempt_evidence(
         segment = segments[index]
         key = os.path.abspath(segment)
         entry = cached.get(key)
+        partial = False
         try:
             info = segment.lstat()
             size = info.st_size
@@ -1586,9 +1694,21 @@ def read_attempt_evidence(
                     else None
                 )
                 start = resume["committed"] if resume else 0
-                if bytes_scanned + size - start > byte_bound:
+                raw_start = start
+                budget = byte_bound - bytes_scanned
+                if size - start > budget:
+                    # NF-2026-00985: the segment does not fit the remaining budget. Its newest
+                    # tail is still read (every older row is the cut) instead of dropping the
+                    # newest rows together with the whole segment.
                     causes.add("byte_bound")
-                    break
+                    if budget <= 0:
+                        break
+                    partial = True
+                    resume = None
+                    raw_start = size - budget
+                    start = _tail_start(segment, raw_start, size)
+                    if start >= size:
+                        break
                 segment_rows = list(resume["rows"]) if resume else []
                 scan = _scan_range(segment, start, size, segment_rows)
                 segment_ready = [*(resume["review_ready"] if resume else ()), *scan.review_ready]
@@ -1596,8 +1716,10 @@ def read_attempt_evidence(
                 consumed = scan.end - start
                 skipped = (resume["committed_oversized"] if resume else 0) + scan.oversized
                 changed = scan.discarded_tail or scan.end != size or scan.grew
-                bytes_scanned += consumed
-                if scan.end == size:
+                # The bytes skipped to reach a line start were read too.
+                bytes_scanned += consumed + (start - raw_start)
+                # A tail read is never cached: it is not the segment's whole content.
+                if scan.end == size and not partial:
                     entries[key] = {
                         "size": size, "mtime_ns": info.st_mtime_ns, "ino": info.st_ino,
                         "row_limit": MAX_LEDGER_ROW_BYTES, "committed": scan.committed,
@@ -1629,19 +1751,26 @@ def read_attempt_evidence(
             causes.add("segment_incomplete")
         if skipped:
             causes.add("oversized_row")
+        if partial:
+            # Only the segment's newest tail was read: older rows are the cut, and nothing older
+            # may be joined across that gap.
+            break
         # A segment is read whole, so the newest rows are never the ones a row bound drops.
         if len(rows) > MAX_LEDGER_ROWS or len(review_ready) > MAX_LEDGER_ROWS:
             causes.add("row_bound")
             break
     if cache_path is not None:
-        kept = {
-            key: cached[key]
+        union = {**cached, **entries}
+        # Oldest segment first, so a size bound evicts the entries a newest-first scan needs last.
+        ordered = {
+            key: union[key]
             for key in (os.path.abspath(segment) for segment in segments)
-            if key in cached and key not in entries
+            if key in union
         }
-        merged = {**kept, **entries}
-        if merged != cached:
-            _save_segment_cache(cache_path, merged)
+        if ordered != cached:
+            merged = _bound_cache_entries(ordered)
+            if merged != cached:
+                _save_segment_cache(cache_path, merged)
     return AttemptEvidence(
         rows=tuple(rows),
         available=bool(segments),
