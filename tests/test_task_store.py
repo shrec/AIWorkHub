@@ -1738,14 +1738,21 @@ def test_mark_terminal_review_runs_inside_an_explicit_write_transaction(
     assert card.get("terminal_substatus") == "review_ready"
 
 
-def _child_mark_review(repo: str, task_id: str, out) -> None:  # pragma: no cover
+def _child_mark_review(
+    repo: str, task_id: str, out, lease_timeout_s: float
+) -> None:  # pragma: no cover
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from pathlib import Path as _Path
 
+    from aiworkhub import db_writer as _db_writer
     from aiworkhub import task_store as _task_store
 
+    # NF-2026-02609: a waiter queues behind every sibling's hold, so its wait is
+    # bounded by the queue length times the per-hold budget, not by one absolute
+    # 30 s that a saturated host spends on scheduling alone.
+    _db_writer.DEFAULT_LEASE_TIMEOUT_S = float(lease_timeout_s)
     try:
         ok, state, _enq = _task_store.mark_terminal_review_with_callback(
             _Path(repo),
@@ -1768,8 +1775,19 @@ def test_concurrent_processes_do_not_surface_database_is_locked(tmp_path: Path) 
     Every one of the 452 measured failures reached process_launcher as
     'review_transition_failed:database is locked'. Concurrent supervisor
     PROCESSES must now queue on the lease instead.
+
+    NF-2026-02609: the bounds are progress-based. A child may wait behind every
+    sibling (queue length x the per-hold budget), and the parent waits per
+    result -- each arriving result is progress and restarts the window -- so a
+    saturated host that slows every hold still passes, while a wedged queue
+    (no result inside one window) or a surfaced lock still fails.
     """
     import multiprocessing as mp
+    import queue as _queue
+
+    from conftest import wall_clock_scale
+
+    from aiworkhub import db_writer
 
     ctx = mp.get_context("spawn")
     repo = tmp_path / "repo"
@@ -1778,16 +1796,33 @@ def test_concurrent_processes_do_not_surface_database_is_locked(tmp_path: Path) 
     for task_id in task_ids:
         _insert_task(repo, task_id, status="processing")
 
+    scale = wall_clock_scale()
+    lease_timeout_s = db_writer.DEFAULT_LEASE_TIMEOUT_S * len(task_ids) * scale
+    result_window_s = 120 * scale
+
     out: "mp.Queue[tuple[str, str]]" = ctx.Queue()
     children = [
-        ctx.Process(target=_child_mark_review, args=(str(repo), task_id, out))
+        ctx.Process(
+            target=_child_mark_review,
+            args=(str(repo), task_id, out, lease_timeout_s),
+        )
         for task_id in task_ids
     ]
     for child in children:
         child.start()
-    results = [out.get(timeout=120) for _ in task_ids]
-    for child in children:
-        child.join(timeout=120)
+    results = []
+    try:
+        for _ in task_ids:
+            try:
+                results.append(out.get(timeout=result_window_s))
+            except _queue.Empty:
+                pytest.fail(
+                    f"no child finished within {result_window_s:.0f}s of the last "
+                    f"result; {len(results)}/{len(task_ids)} done: {results}"
+                )
+    finally:
+        for child in children:
+            child.join(timeout=result_window_s)
 
     locked = [r for r in results if "locked" in r[1].lower()]
     assert not locked, f"database is locked resurfaced: {locked}"

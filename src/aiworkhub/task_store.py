@@ -4473,6 +4473,18 @@ def _deterministic_verification_for_evidence(
     )
 
 
+def _load_terminal_review_dependencies() -> None:
+    """Import the terminal-review helper module BEFORE the write lease is taken.
+
+    NF-2026-02609: the first call in a fresh process imported it inside the
+    lease, so under host saturation the module load was part of the write hold
+    that every queued sibling waited on. Idempotent: a loaded module is a
+    ``sys.modules`` lookup.
+    """
+
+    from . import task_store_compaction  # noqa: F401 -- cycle-safe local import
+
+
 def _mark_terminal_review_transaction(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4664,6 +4676,7 @@ def mark_terminal_review(
     """Route a terminal outcome to review without a callback route."""
 
     _readiness, db_path = _require_ready(root)
+    _load_terminal_review_dependencies()
     with _write_connection(db_path) as conn:
         ok, state, _callback_enqueued = _mark_terminal_review_transaction(
             conn,
@@ -4698,6 +4711,7 @@ def mark_terminal_review_with_callback(
     """
 
     _readiness, db_path = _require_ready(root)
+    _load_terminal_review_dependencies()
     with _write_connection(db_path) as conn:
         return _mark_terminal_review_transaction(
             conn,

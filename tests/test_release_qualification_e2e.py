@@ -224,6 +224,49 @@ def source_graph_writers():
     writers.stop()
 
 
+def _build_progress_signature(daemon) -> tuple:
+    health = daemon.health()
+    return (
+        health.get("status"),
+        health.get("last_run_at"),
+        health.get("last_error"),
+        (health.get("recovery") or {}).get("phase"),
+        health.get("files_seen"),
+        health.get("refresh_job_id"),
+    )
+
+
+def _wait_for_first_build_progressing(
+    daemon, *, quiet_seconds: float = 10.0, slice_seconds: float = 1.0
+) -> bool:
+    """Wait for the first build while the daemon keeps making progress (NF-2026-02609).
+
+    An absolute 10 s bound measured validation-lane load as much as the build.
+    The wait ends True when the build completes; False when the daemon thread
+    is gone without completing, or when its published state (status, last run,
+    error, recovery phase, files seen, refresh job) has not changed for
+    ``quiet_seconds`` scaled by the host-load factor.  Every observed change
+    restarts that quiet window.
+    """
+
+    from conftest import wall_clock_scale
+
+    quiet = quiet_seconds * wall_clock_scale()
+    last = _build_progress_signature(daemon)
+    quiet_since = time.monotonic()
+    while True:
+        if daemon.wait_for_first_build(timeout=slice_seconds):
+            return True
+        if not daemon.is_running():
+            return daemon.wait_for_first_build(timeout=0)
+        current = _build_progress_signature(daemon)
+        now = time.monotonic()
+        if current != last:
+            last, quiet_since = current, now
+        elif now - quiet_since >= quiet:
+            return False
+
+
 def test_fresh_install_task_context_callback_reload_and_repo_isolation(
     tmp_path, monkeypatch, source_graph_writers
 ):
@@ -255,7 +298,9 @@ def test_fresh_install_task_context_callback_reload_and_repo_isolation(
     # release invariant is a ready, queryable graph containing both surfaces.
     daemon = source_graph_daemon.get_daemon(repo_a)
     assert daemon is not None
-    assert daemon.wait_for_first_build(timeout=10), "initial Source Graph build never completed"
+    assert _wait_for_first_build_progressing(daemon), (
+        "initial Source Graph build never completed"
+    )
     refreshed = daemon.refresh_now()
     assert refreshed["ok"] is True, refreshed
     assert refreshed["status"] == source_graph_daemon.STATUS_READY, refreshed

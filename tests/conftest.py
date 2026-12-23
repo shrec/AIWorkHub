@@ -871,21 +871,22 @@ def native_git_cwd_blocked_by(stderr: str) -> bool:
     return NATIVE_GIT_CWD_BLOCKED_MARKER in (stderr or "").casefold()
 
 
-def probe_native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
-    """Run ``git rev-parse --git-dir`` in a fresh short-named basetemp dir.
+# NF-2026-02609: pytest names a test's ``tmp_path`` ``<test name cut to 30
+# chars><n>`` under the basetemp, and most git fixtures work in a ``repo``
+# directory below it. The condition is path-shaped (git's getcwd fallback chokes
+# on certain components), so the probe must run in the SAME shape: a short
+# ``gcwd0`` directory answered "not blocked" while the tests' own git calls
+# failed with the fatal cwd text in the same lane.
+NATIVE_GIT_CWD_PROBE_DIR_NAME = "test_native_git_cwd_probe_dir_"  # 30 chars, as tmp_path's
+NATIVE_GIT_CWD_PROBE_NESTED = "repo"
 
-    Blocked only when stderr carries the measured cwd error.  Every other
-    outcome -- git missing, a launch error, a timeout, "not a git repository"
-    -- is NOT blocked: the probe fails open to running the test, so an unknown
-    result never turns into a skip.
+
+def _git_cwd_blocked_in(git: str, cwd: Path) -> bool:
+    """Whether ``git rev-parse --git-dir`` in ``cwd`` names the measured cwd failure.
+
+    Any other outcome (launch error, timeout, "not a git repository") is False.
     """
 
-    import shutil
-
-    git = shutil.which("git")
-    if not git:
-        return False
-    cwd = tmp_path_factory.mktemp("gcwd", numbered=True)
     try:
         result = subprocess.run(
             [git, "rev-parse", "--git-dir"],
@@ -901,6 +902,32 @@ def probe_native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bo
     except (OSError, subprocess.SubprocessError):
         return False
     return native_git_cwd_blocked_by(result.stderr)
+
+
+def probe_native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
+    """Run ``git rev-parse --git-dir`` in the directory shapes the tests use.
+
+    The probe directories sit under the same basetemp and carry the same name
+    shape as a test's ``tmp_path`` (a 30-character name plus a number), one at
+    that level and one in a nested ``repo`` directory.  Blocked when stderr
+    carries the measured cwd error for ANY of them.  Every other outcome --
+    git missing, a launch error, a timeout, "not a git repository" -- is NOT
+    blocked: the probe fails open to running the test, so an unknown result
+    never turns into a skip.
+    """
+
+    import shutil
+
+    git = shutil.which("git")
+    if not git:
+        return False
+    try:
+        top = tmp_path_factory.mktemp(NATIVE_GIT_CWD_PROBE_DIR_NAME, numbered=True)
+        nested = top / NATIVE_GIT_CWD_PROBE_NESTED
+        nested.mkdir()
+    except OSError:
+        return False
+    return any(_git_cwd_blocked_in(git, cwd) for cwd in (top, nested))
 
 
 _NATIVE_GIT_CWD_BLOCKED_KEY = pytest.StashKey[bool]()

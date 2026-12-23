@@ -11,8 +11,14 @@ from aiworkhub import claude_auth, deepseek_credentials, platform_io, runtime_ad
 def test_subscription_status_is_bounded_cached_and_secret_free(monkeypatch) -> None:
     claude_auth.invalidate()
     calls: list[list[str]] = []
+    real_run = subprocess.run
 
-    def fake_run(argv, **_kwargs):
+    def fake_run(argv, **kwargs):
+        # NF-2026-02609: subprocess.run is process-global, so a background
+        # finalizer leaked by an earlier test can issue a git call here. Only
+        # the claude auth invocations are this test's subject.
+        if list(argv)[1:] != ["auth", "status", "--json"]:
+            return real_run(argv, **kwargs)
         calls.append(list(argv))
         return SimpleNamespace(
             returncode=0,

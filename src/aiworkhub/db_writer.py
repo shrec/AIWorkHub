@@ -578,6 +578,15 @@ def write_lease(
             depths[key] -= 1
         return
 
+    # NF-2026-02609: start the watchdog thread BEFORE the lease is taken.
+    # ``Thread.start`` blocks until the new thread is scheduled, so a first
+    # holder on a saturated host spent seconds of its hold inside it while
+    # every sibling waited. ``_register_hold`` below then finds it alive.
+    try:
+        _ensure_watchdog()
+    except Exception:  # noqa: BLE001 -- observation must never break a writer
+        _LOG.exception("write_lease_watchdog_start_failed")
+
     started = time.monotonic()
     in_process = _path_lock(key)
     deadline = started + bounded_timeout
