@@ -81,6 +81,7 @@
         "vscode-extension",
         "test"
       ],
+      "timeout_seconds": 900,
       "paths": [
         "vscode-extension/**",
         "!vscode-extension/**/*.md",
