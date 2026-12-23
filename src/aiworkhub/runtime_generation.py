@@ -13,12 +13,14 @@ generation, and an unreadable or invalid ``current.json`` names none.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import runpy
 import stat
 import sys
+import threading
 from pathlib import Path
 
 CURRENT_SCHEMA_ID = "aiworkhub.stable_runtime.v1"
@@ -131,7 +133,119 @@ def _stale_reason() -> str:
     return "reregister_required"
 
 
-def status(own_path: Path | str | None = None) -> dict[str, object]:
+SOURCE_LAG_MAX_PATHS = 5
+SOURCE_LAG_MAX_FILES = 4096
+SOURCE_LAG_MAX_FILE_BYTES = 8 * 1024 * 1024
+_DIGEST_CACHE_MAX = 2 * SOURCE_LAG_MAX_FILES
+_digest_cache: dict[tuple[str, int, int], str] = {}
+_digest_lock = threading.Lock()
+
+
+def _source_digest(path: Path) -> str | None:
+    """sha256 of ``path`` with CRLF folded to LF; None when unreadable or oversized.
+
+    Cached by (path, mtime_ns, size) so an unchanged file is never re-read; the
+    cache is bounded and dropped whole when full (an entry is cheap to rebuild).
+    """
+
+    try:
+        metadata = os.stat(path)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > SOURCE_LAG_MAX_FILE_BYTES:
+            return None
+        key = (str(path), metadata.st_mtime_ns, metadata.st_size)
+        with _digest_lock:
+            cached = _digest_cache.get(key)
+        if cached is not None:
+            return cached
+        with open(path, "rb") as stream:
+            raw = stream.read(SOURCE_LAG_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > SOURCE_LAG_MAX_FILE_BYTES:
+        return None
+    digest = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    with _digest_lock:
+        if len(_digest_cache) >= _DIGEST_CACHE_MAX:
+            _digest_cache.clear()
+        _digest_cache[key] = digest
+    return digest
+
+
+def _canonical_sources(package: Path) -> list[Path]:
+    """Sorted ``*.py`` files under a canonical package, bounded, no bytecode caches."""
+
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(package):
+        dirnames[:] = sorted(name for name in dirnames if name != "__pycache__")
+        found.extend(Path(dirpath, name) for name in sorted(filenames) if name.endswith(".py"))
+        if len(found) > SOURCE_LAG_MAX_FILES:
+            break
+    return sorted(found)[:SOURCE_LAG_MAX_FILES]
+
+
+def _served_repo_root(repo_root: Path | str | None) -> Path | None:
+    if repo_root is not None:
+        return Path(repo_root)
+    try:  # imported lazily: core imports this module, and the entry copy has no package
+        from . import core
+
+        return Path(core.repo_root())
+    except Exception:  # noqa: BLE001 -- an unresolved repository reports nothing
+        return None
+
+
+def source_lag(
+    own_path: Path | str | None = None, repo_root: Path | str | None = None
+) -> dict[str, object] | None:
+    """Canonical sources the serving package lacks or differs on (NF-2026-03015).
+
+    Only for the self-hosting repository (it has ``src/aiworkhub``) served from an
+    installed generation; any other repository, a dev checkout, or no lag returns
+    None.  Informational: it never blocks a launch.
+    """
+
+    located = _generation_root(own_path)
+    if located is None:
+        return None
+    serving = Path(own_path if own_path is not None else __file__).resolve().parent
+    root = _served_repo_root(repo_root)
+    if root is None:
+        return None
+    canonical = root / "src" / "aiworkhub"
+    if not (canonical / "__init__.py").is_file():
+        return None
+    try:
+        if canonical.resolve() == serving:
+            return None
+    except OSError:
+        return None
+    lagging: list[str] = []
+    for source in _canonical_sources(canonical):
+        relative = source.relative_to(canonical)
+        wanted = _source_digest(source)
+        if wanted is None:
+            continue
+        if _source_digest(serving / relative) != wanted:
+            lagging.append(relative.as_posix())
+    if not lagging:
+        return None
+    shown = lagging[:SOURCE_LAG_MAX_PATHS]
+    more = len(lagging) - len(shown)
+    return {
+        "count": len(lagging),
+        "paths": shown,
+        "warning": (
+            f"runtime_source_lag: the installed runtime serves {len(lagging)} aiworkhub "
+            f"source file(s) that differ from canonical src/aiworkhub "
+            f"({', '.join(shown)}{f', +{more} more' if more else ''}); "
+            f"tools added since the install may be missing, publish and restart the runtime"
+        ),
+    }
+
+
+def status(
+    own_path: Path | str | None = None, repo_root: Path | str | None = None
+) -> dict[str, object]:
     """``{serving, current, stale}`` for bootstrap/repo_current (NF-2026-01357).
 
     A client entry pinned to one generation's path keeps serving that code
@@ -139,6 +253,8 @@ def status(own_path: Path | str | None = None) -> dict[str, object]:
     When stale, ``reason`` is ``hot_swap_pending`` (the supervising launcher
     swaps on the next request), ``restart_required`` (a pre-supervisor
     launcher: restart the client once) or ``reregister_required``.
+    ``source_lag`` (NF-2026-03015) is present only when the self-hosting
+    repository's canonical sources differ from the serving package.
     """
 
     own, current = generation_pair(own_path)
@@ -166,6 +282,9 @@ def status(own_path: Path | str | None = None) -> dict[str, object]:
                 f"runtime/current.json names {current}; re-register the MCP entry to the "
                 f"stable launcher: python {launcher}"
             )
+    lag = source_lag(own_path, repo_root)
+    if lag:
+        report["source_lag"] = lag
     return report
 
 

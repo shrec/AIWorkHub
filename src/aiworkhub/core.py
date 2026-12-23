@@ -3564,7 +3564,7 @@ def manager_bootstrap(
             },
         },
         "server_version": str(server_version),
-        "runtime_generation": runtime_generation.status(),
+        "runtime_generation": runtime_generation.status(repo_root=root),
         # NF-2026-01359: the cap that admits this server's launches, with its source.
         "workforce_cap": workforce_cap,
         "task_hygiene": hygiene,
@@ -3716,7 +3716,7 @@ def repository_current() -> dict[str, Any]:
         "binding_source": _repository_binding_source(),
         "manager_verified": bool(identity),
         "manager_route": identity or {},
-        "runtime_generation": runtime_generation.status(),
+        "runtime_generation": runtime_generation.status(repo_root=root),
     }
 
 

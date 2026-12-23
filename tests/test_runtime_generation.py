@@ -214,6 +214,9 @@ def test_status_reports_serving_current_and_stale(tmp_path, monkeypatch):
     """NF-2026-01357: a pinned old generation is reported, never silently served."""
     monkeypatch.delenv("AIWORKHUB_MCP_SUPERVISED", raising=False)
     monkeypatch.setattr(sys, "argv", ["pytest"])
+    # NF-2026-03015: this test is about generations; the checkout running it is
+    # the self-hosting repo, so keep source-lag out of the compared shape.
+    monkeypatch.setattr(runtime_generation, "_served_repo_root", lambda _root: None)
     storage = tmp_path / "gs"
     module = _install(storage, "0.9.69-old")
     dev = tmp_path / "checkout" / "src" / "aiworkhub" / "runtime_generation.py"
