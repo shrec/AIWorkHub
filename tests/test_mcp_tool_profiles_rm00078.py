@@ -66,8 +66,8 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # registration-gated (it writes only its own dry-run copy under runtime): 270 / 266.
 # NF-2026-02841: + aiworkhub_manager_exchange_push/_pull/_confirm, manager-callable (unlisted) and
 # not registration-gated (OFF until client.json names a server url): 273 / 269.
-_PRE_TABLE_ALL_COUNT = 273
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 269
+_PRE_TABLE_ALL_COUNT = 274
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 270
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -116,6 +116,8 @@ _NF02139_MANAGER_CALLABLE = (
     "aiworkhub_task_mark_review",
     "aiworkhub_task_mark_done",
 )
+# NF-2026-03101: the manager retirement write; callable by exact name, never listed.
+_NF03101_SKILL_RETIRE = "aiworkhub_manager_skill_retire"
 _ARG_PROBE_ERROR_PREFIX = "unexpected_arguments:['__rm00078_probe__']"
 # The 45 webview-only dashboard tools the pre-table manager surface hid, plus the two it kept
 # (snapshot, needfix_transition) until the dashboard moved to its own process: all 47 now.
@@ -225,7 +227,7 @@ _RUNS = {
         "args": {
             "probes": [_HIDDEN_PROBE, _NEVER_EXISTED, _WORKER_ONLY, *_RENAME_PROBES],
             "callable_only": _CALLABLE_ONLY,
-            "arg_probes": [*_NF02139_MANAGER_CALLABLE, *_NF00977_FOLDED],
+            "arg_probes": [*_NF02139_MANAGER_CALLABLE, *_NF00977_FOLDED, _NF03101_SKILL_RETIRE],
         },
     },
     "unknown": {"surface": "Bogus-Profile", "writes": True},
@@ -767,3 +769,14 @@ def test_nf00977_folded_tools_are_manager_callable_but_unlisted_and_owners_stay_
                  "aiworkhub_task_show", "aiworkhub_completion_inbox"):
         assert mcp_tool_metadata.MCP_FOLD_KEPT_REASONS[kept], kept
         assert kept in manager["listed"], kept
+
+
+def test_nf03101_skill_retire_is_manager_callable_but_unlisted(runs: dict) -> None:
+    manager = runs["manager"]
+    name = _NF03101_SKILL_RETIRE
+    assert dict(mcp_tool_metadata.MCP_TOOL_PROFILES[name]) == {"manager": "callable"}
+    assert server.mcp_tool_callable(name, "manager") is True
+    assert server.mcp_tool_listed(name, "manager") is False
+    assert name in manager["registered"] and name not in manager["listed"]
+    # Dispatched by exact name: the call reaches the tool's argument check, not the unknown-tool refusal.
+    assert _error(manager["arg_probes"][name])["message"].startswith(_ARG_PROBE_ERROR_PREFIX)

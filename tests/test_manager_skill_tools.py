@@ -1698,3 +1698,206 @@ def test_usage_lists_the_unresolved_negative_rows_for_adjudication(manager):
         {"source": "req-block", "actor_id": row.actor_id, "note": row.note[:240]}
     ]
     assert row.actor_id
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-03101: the retirement write path, the same shape as activation.
+# ---------------------------------------------------------------------------
+
+RETIRE_CONTEXT = {
+    "task_family": BASE["task_family"],
+    "path_or_symbol": BASE["path_or_symbol"],
+    "risk": BASE["risk"],
+    "stage": BASE["stage"],
+    "triggers": ["commit"],
+}
+RETIRE_REASON = "no longer reflects the commit message rule"
+
+
+def _active_skill(manager):
+    """Propose and activate BASE through two distinct accepted actors."""
+    assert _propose()["ok"] is True
+    assert _accept("actor-a", source="first")["ok"] is True
+    assert _accept("actor-b", source="second")["ok"] is True
+    assert mst.activate(identity=BASE["identity"], version=BASE["version"])["ok"] is True
+
+
+def _selected_identities(manager):
+    receipt = store.load_registry(manager).select(RETIRE_CONTEXT)
+    return [item.identity for item in receipt.selected]
+
+
+def _stored_snapshot(manager, identity=None, version=None):
+    identity = identity or BASE["identity"]
+    version = version or BASE["version"]
+    return (
+        store.stored_state_digest(manager, identity, version),
+        store.get_record(manager, identity, version),
+    )
+
+
+def _retire(**overrides):
+    args = {"identity": BASE["identity"], "version": BASE["version"], "reason": RETIRE_REASON}
+    args.update(overrides)
+    return mst.retire(**args)
+
+
+def test_retire_turns_an_active_skill_into_retired_and_selection_drops_it(manager):
+    _active_skill(manager)
+    assert _selected_identities(manager) == [BASE["identity"]]
+
+    result = _retire()
+
+    assert result["ok"] is True
+    assert result["lifecycle_state"] == "retired"
+    assert result["reason"] == RETIRE_REASON
+    # A fresh load reads the persisted state, so this was not an in-memory change.
+    stored = store.get_record(manager, BASE["identity"], BASE["version"])
+    assert stored.lifecycle_state is sr.LifecycleState.RETIRED
+    assert _loaded(manager).lifecycle_state is sr.LifecycleState.RETIRED
+    assert _selected_identities(manager) == []
+
+
+def test_retire_strips_the_reason_it_reports(manager):
+    _active_skill(manager)
+    result = _retire(reason=f"  {RETIRE_REASON}\n")
+    assert result["ok"] is True
+    assert result["reason"] == RETIRE_REASON
+
+
+def test_retire_retires_an_active_record_the_demoted_view_shows_as_proposed(manager):
+    _active_skill(manager)
+    # One adjudicated reject leaves the stored row ACTIVE while its own evidence no longer
+    # supports activation, so the default (demoting) load serves it as PROPOSED.
+    _seed_card(manager, "T_RET_REJ", runner="claude_sonnet-5")
+    _record_selection(manager, "T_RET_REJ", "req-ret")
+    assert _decide(manager, "T_RET_REJ", "req-ret", "rejected")["ok"] is True
+    assert _loaded(manager).lifecycle_state is sr.LifecycleState.PROPOSED
+    stored = store.load_registry(manager, demote_unverified_active=False).get(
+        BASE["identity"], BASE["version"]
+    )
+    assert stored.lifecycle_state is sr.LifecycleState.ACTIVE
+
+    result = _retire()
+
+    assert result["ok"] is True
+    assert result["lifecycle_state"] == "retired"
+    after = store.load_registry(manager, demote_unverified_active=False).get(
+        BASE["identity"], BASE["version"]
+    )
+    assert after.lifecycle_state is sr.LifecycleState.RETIRED
+    assert after.evidence == stored.evidence
+
+
+@pytest.mark.parametrize(
+    "reason,error",
+    [
+        ("", "skill_retire_reason_required"),
+        ("   \n\t ", "skill_retire_reason_required"),
+        ("x" * 501, "skill_retire_reason_too_long"),
+    ],
+)
+def test_retire_refuses_a_bad_reason_before_any_store_access(manager, monkeypatch, reason, error):
+    _active_skill(manager)
+    before = _stored_snapshot(manager)
+
+    def _no_store_access(*_args, **_kwargs):
+        raise AssertionError("the store must not be touched for a refused reason")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, "load_registry", _no_store_access)
+        scoped.setattr(store, "advance_record", _no_store_access)
+        result = _retire(reason=reason)
+
+    assert result["ok"] is False
+    assert result["error"] == error
+    assert _stored_snapshot(manager) == before
+
+
+def test_retire_accepts_a_reason_of_exactly_the_limit(manager):
+    _active_skill(manager)
+    result = _retire(reason="x" * 500)
+    assert result["ok"] is True
+    assert result["reason"] == "x" * 500
+
+
+def test_retire_refuses_an_unknown_identity_or_version_and_leaves_the_row(manager):
+    _active_skill(manager)
+    before = _stored_snapshot(manager)
+
+    unknown_identity = _retire(identity="no-such-skill")
+    unknown_version = _retire(version="9.9.9")
+
+    for result in (unknown_identity, unknown_version):
+        assert result["ok"] is False
+        assert result["reason_code"] == "skill_registry.not_found"
+    assert _stored_snapshot(manager) == before
+    assert _stored_snapshot(manager, identity="no-such-skill") == (None, None)
+
+
+def test_retire_refuses_a_proposed_record_and_leaves_the_row(manager):
+    assert _propose()["ok"] is True
+    before = _stored_snapshot(manager)
+
+    result = _retire()
+
+    assert result["ok"] is False
+    assert result["reason_code"] == "skill_registry.invalid_transition"
+    assert _stored_snapshot(manager) == before
+    assert before[1].lifecycle_state is sr.LifecycleState.PROPOSED
+
+
+def test_retire_refuses_an_already_retired_record_and_leaves_the_row(manager):
+    _active_skill(manager)
+    assert _retire()["ok"] is True
+    before = _stored_snapshot(manager)
+
+    result = _retire(reason="a second, different reason")
+
+    assert result["ok"] is False
+    assert result["reason_code"] == "skill_registry.invalid_transition"
+    assert _stored_snapshot(manager) == before
+    assert before[1].lifecycle_state is sr.LifecycleState.RETIRED
+
+
+def test_retire_writes_nothing_without_a_verified_manager_session(manager, monkeypatch):
+    _active_skill(manager)
+    before = _stored_snapshot(manager)
+    monkeypatch.setattr(core, "manager_bootstrap", lambda: {"role": "worker_or_unverified_client"})
+
+    result = _retire()
+
+    assert result["ok"] is False
+    assert result["error"] == "verified_manager_identity_required"
+    assert _stored_snapshot(manager) == before
+    assert before[1].lifecycle_state is sr.LifecycleState.ACTIVE
+
+
+def test_retire_writes_nothing_while_the_write_gate_is_closed(manager, monkeypatch):
+    _active_skill(manager)
+    before = _stored_snapshot(manager)
+    monkeypatch.setattr(core, "writes_allowed", lambda: False)
+
+    result = _retire()
+
+    assert result["ok"] is False
+    assert result["error"] == "write_gate_closed"
+    assert _stored_snapshot(manager) == before
+    assert before[1].lifecycle_state is sr.LifecycleState.ACTIVE
+
+
+def test_the_retire_server_tool_only_delegates_to_the_manager_write_path(manager):
+    _active_skill(manager)
+
+    result = server.aiworkhub_manager_skill_retire(
+        identity=BASE["identity"], version=BASE["version"], reason=RETIRE_REASON
+    )
+
+    assert result["ok"] is True
+    assert result["reason"] == RETIRE_REASON
+    assert _loaded(manager).lifecycle_state is sr.LifecycleState.RETIRED
+    doc = inspect.getdoc(server.aiworkhub_manager_skill_retire)
+    assert doc.startswith("MANAGER WRITE:")
+    for parameter in ("identity", "version", "reason"):
+        assert f"{parameter}:" in doc.split("Args:", 1)[1]
+    assert "manager_skill_retire" in inspect.getdoc(server.aiworkhub_manager_skill_retirement_report)

@@ -878,6 +878,41 @@ def activate(*, identity: str, version: str) -> dict[str, Any]:
     return _invoke_write(operation)
 
 
+_RETIRE_REASON_MAX = 500
+
+
+def retire(*, identity: str, version: str, reason: str) -> dict[str, Any]:
+    """MANAGER WRITE: retire an ACTIVE stored skill, with a required reason.
+
+    The registry's own retirement gate is enforced unchanged: only an ACTIVE
+    record retires, so an unknown identity/version, a PROPOSED record and an
+    already RETIRED record are refused with the registry's stable reason and the
+    stored row is left byte-identical. The record is loaded WITHOUT the
+    unverified-active demotion: that view shows an ACTIVE record whose evidence
+    no longer supports activation as proposed, which would make exactly the
+    record a manager most wants to retire un-retirable. ``reason`` is echoed in
+    the reply; the record schema has no field for it and gains none.
+    """
+    bounded = str(reason or "").strip()
+    if not bounded:
+        return {"ok": False, "error": "skill_retire_reason_required", "surface": "manager_mcp"}
+    if len(bounded) > _RETIRE_REASON_MAX:
+        return {"ok": False, "error": "skill_retire_reason_too_long", "surface": "manager_mcp"}
+
+    def operation(root: Path, token: str) -> sr.SkillRecord:
+        authority = sr.Authority(sr.AuthorityRole.MANAGER, actor_id=_MANAGER_ACTOR, token=token)
+        registry = store.load_registry(root, demote_unverified_active=False)
+        expected = store.stored_state_digest(root, identity, version)
+        updated = registry.retire(identity, version, authority)
+        store.advance_record(root, updated, expected_state_digest=expected)
+        return updated
+
+    result = _invoke_write(operation)
+    if result.get("ok") is True:
+        result["reason"] = bounded
+    return result
+
+
 def mine(
     *,
     threshold: float = skill_miner.DEFAULT_THRESHOLD,

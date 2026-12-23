@@ -4759,6 +4759,24 @@ def aiworkhub_manager_skill_activate(identity: str, version: str) -> dict[str, A
 
 
 @mcp.tool()
+def aiworkhub_manager_skill_retire(identity: str, version: str, reason: str) -> dict[str, Any]:
+    """MANAGER WRITE: retire an active skill, with a recorded reason.
+
+    Only an ACTIVE stored skill retires; an unknown identity/version, a proposed
+    record and an already retired record are refused with the registry's own
+    reason and the stored record is left as it was. An active record whose
+    evidence no longer supports activation retires as well.
+
+    Args:
+        identity: Identity of the skill to retire, as shown by aiworkhub_manager_skill_usage.
+        version: Version of that skill identity to retire; it must be in the active state.
+        reason: Required non-blank explanation of why the skill is retired, at most 500 characters; it is echoed back in the reply.
+    """
+
+    return manager_skill_tools.retire(identity=identity, version=version, reason=reason)
+
+
+@mcp.tool()
 def aiworkhub_manager_skill_mine(
     threshold: float = skill_miner.DEFAULT_THRESHOLD,
     min_cards: int = skill_miner.MIN_DISTINCT_CARDS,
@@ -4807,7 +4825,8 @@ def aiworkhub_manager_skill_retirement_report(
     whether the injection denominator exists in this repository -- and when it
     does not, says so with both counts instead of computing a rate against a
     zero denominator. Verdicts are recommendations; retirement stays
-    manager-gated and this never writes.
+    manager-gated through manager_skill_retire (reached by aiworkhub_manager_call)
+    and this never writes.
 
     Summary mode (default) folds each skill's ``evidence_anchors`` list to
     ``{count, sha256}`` (digest of its canonical JSON); ``full=true`` returns
