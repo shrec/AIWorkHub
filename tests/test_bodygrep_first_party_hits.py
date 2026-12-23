@@ -13,7 +13,9 @@ still indexed and still reachable on later pages through the cursor.
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,9 @@ def repo_with_vendored_noise(tmp_path_factory) -> Path:
         "".join(f"int v{i} = 0; /* {_TERM} */\n" for i in range(400)),
     )
     _write(repo / _FIRST_PARTY, f"VALUE = {_TERM!r}\n")
+    settled = time.time() - 60  # a file younger than the racy-stat window is never cached
+    for name in (_VENDORED, _FIRST_PARTY):
+        os.utime(repo / name, (settled, settled))
     sg.build_index(repo, incremental=False)
     return repo
 

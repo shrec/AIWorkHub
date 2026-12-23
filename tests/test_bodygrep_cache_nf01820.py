@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -35,8 +37,10 @@ def _build_repo(tmp_path: Path, files: dict[str, str]) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     bootstrap_repository(repo, repo_name="bodygrep")
+    settled = time.time() - 60  # a file younger than the racy-stat window is never cached
     for name, text in files.items():
         _write(repo / name, text)
+        os.utime(repo / name, (settled, settled))
     sg.build_index(repo, incremental=False)
     return repo
 

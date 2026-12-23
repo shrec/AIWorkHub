@@ -4332,12 +4332,12 @@ def test_bodygrep_match_output_byte_for_byte_parity(tmp_path):
 
 
 def test_bodygrep_invalid_utf8_file_is_skipped_but_counted(tmp_path, monkeypatch):
-    """Invalid UTF-8 still decodes-then-skips and is counted in files_scanned."""
+    """Undecodable (NUL plus invalid UTF-8) bytes skip but count in files_scanned."""
     # NF-2026-00863: pin the full scan; the literal index would prune bad.md.
     monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
     repo = _new_repo(tmp_path, "bodygrep_invalid_utf8")
     _write(repo / "good.md", "needle present\n")
-    (repo / "bad.md").write_bytes(b"needle here\nbad \xff\xfe bytes\n")
+    (repo / "bad.md").write_bytes(b"needle here\nbad \xff\x00 bytes\n")
     sg.build_index(repo, incremental=False)
 
     result = sg.bodygrep_query(repo, "needle", budget=16)
