@@ -57,6 +57,14 @@ PINNED_BOOTSTRAP_NAMES = (
     "__init__.py", "conftest.py", ".gitignore", "pyproject.toml", "setup.cfg", "setup.py",
     "pytest.ini", "tox.ini", "package.json", "tsconfig.json", "CMakeLists.txt",
 )
+# NF-2026-02988: the import resolver judges an absolute import by probing the
+# disk, so a module only the pinned commit has must be visible before it can be
+# resolved.  Each bootstrap round therefore also shows the pinned ``.py``/``.pyi``
+# files the visible closure NAMES by import (``git ls-tree`` paths, never a
+# repo-wide glob: the bootstrap scales with the closure, not the repository).
+PINNED_IMPORT_SUFFIXES = (".py", ".pyi")
+MAX_PINNED_IMPORT_SOURCE_BYTES = 4 * 1024 * 1024
+PINNED_FULL_FALLBACK_REASON = "pinned_closure_unknown"
 # Root manifests whose quality gate needs the whole tree (NF-2026-02553) ...
 NON_PYTHON_BUILD_MANIFESTS = (
     "CMakeLists.txt", "CMakePresets.json", "meson.build", "Cargo.toml", "go.mod",
@@ -733,6 +741,94 @@ def _set_sparse(
         _git_step(path, argv, run=run, timeout=timeout, failure=failure, input_text=text)
 
 
+def _pinned_python_index(
+    path: Path, *, run: RunGit, timeout: float, failure: Failure
+) -> tuple[frozenset[str], dict[str, list[str]]]:
+    """The pinned ``.py``/``.pyi`` paths, and each one under every path suffix it ends in.
+
+    ``src/pkg/mod.py`` is indexed as ``src/pkg/mod.py``, ``pkg/mod.py`` and
+    ``mod.py``, so an absolute import is matched against whatever import root
+    the resolver may use, without knowing that root.  Read from the object
+    database (``git ls-tree``): nothing is checked out.
+    """
+    listed = _git_step(path, ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"],
+                       run=run, timeout=timeout, failure=failure)
+    names = frozenset(
+        name for name in str(listed.stdout or "").split("\0")
+        if name.endswith(PINNED_IMPORT_SUFFIXES)
+    )
+    by_tail: dict[str, list[str]] = {}
+    for name in sorted(names):
+        parts = name.split("/")
+        for start in range(len(parts)):
+            by_tail.setdefault("/".join(parts[start:]), []).append(name)
+    return names, by_tail
+
+
+def _pinned_import_paths(
+    path: Path,
+    closure: Sequence[str],
+    names: frozenset[str],
+    by_tail: Mapping[str, list[str]],
+    parsed: set[str],
+) -> set[str]:
+    """Pinned Python files the visible ``closure`` names by import (visibility only).
+
+    Over-inclusive by design: a path only becomes visible to the resolver,
+    which alone decides the closure; a full checkout would have shown it too.
+    A file that is unreadable, oversized or not Python syntax adds nothing
+    here -- the resolver judges that file on its own.
+    """
+    import ast
+
+    from .python_import_closure import _import_spec  # the owner of the import vocabulary
+
+    def module_paths(parts: Sequence[str]) -> list[str]:
+        stem = "/".join(parts)
+        return [f"{stem}{suffix}" for suffix in PINNED_IMPORT_SUFFIXES] + [
+            f"{stem}/__init__{suffix}" for suffix in PINNED_IMPORT_SUFFIXES
+        ]
+
+    found: set[str] = set()
+    for relative in closure:
+        if relative in parsed or not relative.endswith(PINNED_IMPORT_SUFFIXES):
+            continue
+        parsed.add(relative)
+        source = path / relative
+        try:
+            if source.is_symlink() or source.stat().st_size > MAX_PINNED_IMPORT_SOURCE_BYTES:
+                continue
+            tree = ast.parse(source.read_bytes(), filename=relative)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            spec = _import_spec(node)
+            if spec[0] == "i":
+                dotted = [str(name).split(".") for name in spec[1]]
+                base: PurePosixPath | None = None
+            else:
+                module = str(spec[1]).split(".") if spec[1] else []
+                leaves = [str(name) for name in spec[3] if name != "*"]
+                dotted = [module + [leaf] for leaf in leaves] + ([module] if module else [])
+                base = None
+                if int(spec[2]) > 0:
+                    base = PurePosixPath(relative).parent
+                    for _up in range(int(spec[2]) - 1):
+                        base = base.parent
+            for parts in dotted:
+                for end in range(1, len(parts) + 1):
+                    for tail in module_paths(parts[:end]):
+                        if base is None:
+                            found.update(by_tail.get(tail, ()))
+                        else:
+                            exact = (base / tail).as_posix()
+                            if exact in names:
+                                found.add(exact)
+    return found
+
+
 def pinned_seed_closure(
     path: Path,
     repo: Path,
@@ -744,19 +840,31 @@ def pinned_seed_closure(
     run: RunGit,
     timeout: float,
     failure: Failure,
+    full_fallback: list[str] | None = None,
 ) -> Any:
     """A pinned commit's declared closure without its full checkout (NF-2026-02952).
 
     ``path`` is a ``--no-checkout`` worktree at the pinned commit.  The
     resolvers read bytes, so a bootstrap sparse set is checked out first: the
     root blobs, ``.aiworkhub/config/``, the allowed patterns, every
-    ``PINNED_BOOTSTRAP_NAMES`` file at any depth (package markers, conftest
-    chains, manifests, ignore files) and the live closure as a guess at which
-    pinned files the imports reach.  The closure is then resolved from the
-    pinned bytes on disk and added until it adds nothing; no fixed point
-    within ``MAX_PINNED_BOOTSTRAP_ROUNDS`` refuses.  The guess only decides
-    what is visible: the returned ``resolve`` result comes from pinned bytes
-    alone, and the caller's final sparse set prunes everything else.
+    ``PINNED_BOOTSTRAP_NAMES`` file at any depth and the live closure as a
+    guess.  The closure is then resolved from the pinned bytes on disk; each
+    round adds it, plus the pinned Python files it names by import
+    (NF-2026-02988: a module only the pinned commit has becomes visible, so
+    the next round resolves it), until a round adds nothing.  JS requires and
+    quoted includes get no such name widening: a pinned-only target they reach
+    is visible only through the live guess or a card-named input, and a
+    resolver refusal over it takes the full fallback below.  The visible set
+    only decides what a resolver can see: the returned ``resolve`` result comes
+    from pinned bytes alone, and the caller's final sparse set prunes
+    everything else.
+
+    An unknown closure -- a resolver refusal on the bootstrap view, or no fixed
+    point within ``MAX_PINNED_BOOTSTRAP_ROUNDS`` -- fails closed.  Given a
+    ``full_fallback`` list, the tree is expanded to the full pinned commit, the
+    ``validation_tree_expanded_full:`` note is appended to it, and the closure is
+    resolved again from the full tree (a refusal there stands); the caller must
+    then keep the tree full.  Without the list the refusal propagates.
     """
     try:
         guess = list(resolve(repo, card, allowed)[2])
@@ -764,8 +872,8 @@ def pinned_seed_closure(
         guess = []
     current = {pattern(relative) for relative in (*guess, *_root_files(
         path, run=run, timeout=timeout, failure=failure))}
-    current |= set(PINNED_BOOTSTRAP_NAMES) | {"/.aiworkhub/config/"}
-    current |= {f"/{relative}" for relative in allowed}
+    current |= set(PINNED_BOOTSTRAP_NAMES)
+    current |= {"/.aiworkhub/config/"} | {f"/{relative}" for relative in allowed}
     # Card-named inputs as raw non-cone patterns, so a glob or directory one sees
     # every pinned file a full checkout would have shown it.
     from .worker_workspace import _READ_FIRST_RANGE  # function-local: no import cycle
@@ -780,14 +888,44 @@ def pinned_seed_closure(
             current.add("/" + _check_glob("bootstrap", entry))
         except CardCheckoutError:
             continue  # unsafe as a pattern: the pinned resolution still judges it
+    python_names, python_tails = _pinned_python_index(
+        path, run=run, timeout=timeout, failure=failure
+    )
+    parsed: set[str] = set()
+    from .closure_probe_scope import CLOSURE_PROBE_SCOPE  # the owner of shared probe memos
+
+    def resolve_fresh() -> Any:
+        # Each round changes the tree, so a shared preflight scope's memos (a
+        # miss recorded before this round's checkout) must never replay here.
+        token = CLOSURE_PROBE_SCOPE.set(None)
+        try:
+            return resolve(path, card, allowed)
+        finally:
+            CLOSURE_PROBE_SCOPE.reset(token)
+
+    cause = f"pinned_closure_not_converged:{MAX_PINNED_BOOTSTRAP_ROUNDS}"
     for _round in range(MAX_PINNED_BOOTSTRAP_ROUNDS):
         _set_sparse(path, sorted(current), run=run, timeout=timeout, failure=failure)
-        resolved = resolve(path, card, allowed)
-        wanted = {pattern(relative) for relative in resolved[2]} - current
+        try:
+            resolved = resolve_fresh()
+        except Exception as exc:
+            if full_fallback is None:
+                raise
+            cause = f"resolve_refused:{type(exc).__name__}:{str(exc)[:_DETAIL_CHARS]}"
+            break
+        closure = list(resolved[2])
+        imported = _pinned_import_paths(path, closure, python_names, python_tails, parsed)
+        wanted = {pattern(relative) for relative in (*closure, *imported)} - current
         if not wanted:
             return resolved
         current |= wanted
-    raise failure(f"pinned_closure_not_converged:{MAX_PINNED_BOOTSTRAP_ROUNDS}")
+    if full_fallback is None:
+        raise failure(cause)
+    full_fallback.append(expand_validation_tree_full(
+        path, f"{PINNED_FULL_FALLBACK_REASON}:{cause}", run=run, timeout=timeout,
+        failure=failure,
+    ))
+    return resolve_fresh()
 
 
 def mount_artifacts(

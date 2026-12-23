@@ -313,6 +313,108 @@ def test_pinned_closure_equals_the_full_checkout_closure(tmp_path: Path) -> None
             _git(repo, "worktree", "remove", "--force", str(path))
 
 
+def test_pinned_only_dependency_joins_the_pinned_closure(tmp_path: Path) -> None:
+    """NF-2026-02988: a module only the pinned commit has is resolved, not dropped."""
+    repo = _repo(tmp_path, SPARSE)
+    (repo / "src/app.py").write_text("from base_dep import VALUE\n", encoding="utf-8")
+    # A pinned-only chain (one bootstrap round per hop) and an unrelated module.
+    (repo / "src/base_dep.py").write_text(
+        "from base_helper import HELP\nVALUE = 'base'\n", encoding="utf-8"
+    )
+    (repo / "src/base_helper.py").write_text("HELP = 1\n", encoding="utf-8")
+    (repo / "src/unrelated.py").write_text("UNRELATED = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "pinned dependency")
+    oid = _git(repo, "rev-parse", "HEAD").strip()
+    # The live successor imports something else and no longer has the pinned one.
+    (repo / "src/app.py").write_text("from live_dep import VALUE\n", encoding="utf-8")
+    (repo / "src/live_dep.py").write_text("VALUE = 'live'\n", encoding="utf-8")
+    _git(repo, "rm", "-q", "src/base_dep.py", "src/base_helper.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "live successor")
+    card = _card(validation=["python -m mypy src/app.py"])
+    allowed = ("src/app.py",)
+    full = tmp_path / "full"
+    sparse = tmp_path / "sparse"
+    _git(repo, "worktree", "add", "--detach", str(full), oid)
+    _git(repo, "worktree", "add", "--detach", "--no-checkout", str(sparse), oid)
+    try:
+        expected = worker_workspace._declared_workspace_seed_closure(full, card, allowed)
+        fallback: list[str] = []
+        got = worker_materialize.pinned_seed_closure(
+            sparse, repo, card, allowed,
+            resolve=worker_workspace._declared_workspace_seed_closure,
+            pattern=worker_workspace._sparse_checkout_pattern, full_fallback=fallback,
+            **_git_kwargs(),
+        )
+        assert "src/base_dep.py" in got[2]
+        assert "src/base_helper.py" in got[2]
+        assert "src/live_dep.py" not in got[2]
+        assert list(got[2]) == list(expected[2])
+        assert fallback == []
+        assert not (sparse / BIG).exists()
+        # The bootstrap shows what the closure names, never every pinned source.
+        assert not (sparse / "src/unrelated.py").exists()
+    finally:
+        for path in (full, sparse):
+            _git(repo, "worktree", "remove", "--force", str(path))
+
+
+@pytest.mark.parametrize("mode", ["refuses", "never_converges"])
+def test_unknown_pinned_closure_falls_back_to_the_full_pinned_tree(
+    tmp_path: Path, mode: str
+) -> None:
+    """NF-2026-02988: an unknown closure fails closed to the full pinned commit."""
+    repo = _repo(tmp_path, SPARSE)
+    oid = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "src/app.py").write_text("VALUE = 'live'\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "live successor")
+
+    def resolver_for(tree: Path):
+        rounds = [0]
+
+        def resolve(root, card, allowed):
+            if Path(root).resolve() == tree.resolve() and not (tree / BIG).exists():
+                if mode == "refuses":
+                    raise RuntimeError("closure unknown on the bootstrap view")
+                rounds[0] += 1
+                return [], (), [f"gen/round_{rounds[0]}.py"]
+            return ["src/app.py"], (), ["src/app.py"]
+
+        return resolve
+
+    fallen = tmp_path / "fallen"
+    strict = tmp_path / "strict"
+    for tree in (fallen, strict):
+        _git(repo, "worktree", "add", "--detach", "--no-checkout", str(tree), oid)
+    try:
+        fallback: list[str] = []
+        got = worker_materialize.pinned_seed_closure(
+            fallen, repo, _card(), ("src/app.py",), resolve=resolver_for(fallen),
+            pattern=worker_workspace._sparse_checkout_pattern, full_fallback=fallback,
+            **_git_kwargs(),
+        )
+        assert list(got[2]) == ["src/app.py"]
+        assert len(fallback) == 1
+        assert fallback[0].startswith(
+            worker_materialize.EXPANDED_FULL_PREFIX
+            + worker_materialize.PINNED_FULL_FALLBACK_REASON
+        )
+        assert not _sparse_enabled(fallen)
+        assert (fallen / BIG).stat().st_size == BIG_BYTES
+        assert _git(fallen, "rev-parse", "HEAD").strip() == oid
+        assert (fallen / "src/app.py").read_text(encoding="utf-8") == FILES["src/app.py"]
+        # Without a fallback list the unknown closure still refuses.
+        with pytest.raises(RuntimeError):
+            worker_materialize.pinned_seed_closure(
+                strict, repo, _card(), ("src/app.py",), resolve=resolver_for(strict),
+                pattern=worker_workspace._sparse_checkout_pattern, **_git_kwargs(),
+            )
+    finally:
+        for tree in (fallen, strict):
+            _git(repo, "worktree", "remove", "--force", str(tree))
+
+
 # --- tests chosen later, and the missing-input fallback ---------------------------
 
 

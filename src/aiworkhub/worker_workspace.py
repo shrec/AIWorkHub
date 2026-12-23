@@ -874,15 +874,20 @@ def _prepare_sparse_worktree(
     *,
     timeout: float,
     policy: Any,
+    full: bool = False,
 ) -> None:
-    """Materialize only declared tracked files while preserving Git truth."""
+    """Materialize only declared tracked files while preserving Git truth.
+
+    ``full`` (NF-2026-02988: a pinned closure that stayed unknown) keeps the
+    whole ``HEAD`` tree instead of pruning it to ``seeded``.
+    """
     patterns = sorted({_sparse_checkout_pattern(relative) for relative in seeded})
     # Allowed patterns must also be present in the sparse definition so a new
     # output can be staged without ``git add --sparse``. Unlike seeded paths,
     # their glob metacharacters are intentional and retain card semantics.
     patterns.extend(f"/{relative}" for relative in allowed)
     patterns = policy.sparse_patterns(sorted(set(patterns)))  # NF-2026-02237
-    commands: tuple[tuple[list[str], str | None], ...] = (
+    commands: tuple[tuple[list[str], str | None], ...] = () if full else (
         (["git", "sparse-checkout", "init", "--no-cone"], None),
         (
             ["git", "sparse-checkout", "set", "--no-cone", "--stdin"],
@@ -3632,6 +3637,7 @@ def create_workspace(
         )
         if result.returncode == 0:
             phase_started = time.monotonic()
+            pinned_full: list[str] = []  # NF-2026-02988: unknown closure -> full pinned tree
             if pinned_base_oid is not None:
                 # The exact historical import/JS/npm closure, resolved from pinned
                 # bytes on a bootstrap sparse set (never the full tree), then pruned
@@ -3641,12 +3647,16 @@ def create_workspace(
                     pattern=_sparse_checkout_pattern, run=_run,
                     timeout=WORKTREE_CREATE_TIMEOUT_SECONDS,
                     failure=lambda d: WorkspaceError(f"workspace_sparse_checkout_failed:pinned:{d}"),
+                    full_fallback=pinned_full,
                 )
+            if pinned_full:
+                # Named, never silent: the fallback is visible in the workspace metadata.
+                provisioning_timings_ms[worker_materialize.EXPANDED_FULL_KEY] = 1.0
             _prepare_sparse_worktree(
                 path,
                 seeded,
                 allowed,
-                timeout=WORKTREE_CREATE_TIMEOUT_SECONDS, policy=policy,
+                timeout=WORKTREE_CREATE_TIMEOUT_SECONDS, policy=policy, full=bool(pinned_full),
             )
             provisioning_timings_ms["sparse_checkout"] = round(
                 (time.monotonic() - phase_started) * 1000.0, 3
