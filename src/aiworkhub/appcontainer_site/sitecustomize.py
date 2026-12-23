@@ -212,3 +212,18 @@ if __name__ == "sitecustomize":
         return _mktemp(suffix, prefix, dir)
 
     tempfile.mktemp = _mktemp_local_pipe
+
+    # NF-2026-02808: CPython 3.12 answers ``platform.processor()`` /
+    # ``platform.platform()`` with a WMI query that never returns inside an
+    # AppContainer (an xdist worker hung ~30 min at session start).  ``platform``
+    # falls back to ``PROCESSOR_IDENTIFIER`` / the registry-free answers on
+    # ``OSError``, so make the query fail fast with exactly that.
+    import platform
+
+    def _wmi_query_unavailable(table, *keys):
+        raise OSError("WMI is not available in the AppContainer validation lane")
+
+    if hasattr(platform, "_wmi_query"):
+        platform._wmi_query = _wmi_query_unavailable
+    if hasattr(platform, "_wmi"):
+        platform._wmi = None

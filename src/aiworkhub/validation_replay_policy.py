@@ -321,3 +321,39 @@ def gate_timeout_verdict(blockers: Any, rows: Any) -> bool:
         if not isinstance(row, Mapping) or row.get("timed_out") is not True:
             return False
     return True
+
+
+# NF-2026-02808: a pytest-xdist worker that hangs at session start (the stdlib
+# ``platform`` WMI query inside the Windows AppContainer lane) dumps its stacks
+# through faulthandler and exits before any test node is collected.  That says
+# nothing about the candidate's tests: it is environmental.
+ENVIRONMENT_FAILURE_CLASS = "validation_environment"
+_FAULTHANDLER_DUMP = ("most recent call first", "timeout (")
+# The xdist worker function that queries platform() at session start.  A test
+# hanging later also has xdist/execnet frames, so only this proves startup.
+_XDIST_STARTUP_FRAME = "in getinfodict"
+_TEST_NODE_EVIDENCE = re.compile(
+    r"\.py::|\b[1-9]\d* (?:passed|failed|error|errors|skipped|xfailed|xpassed)\b"
+    r"|collected [1-9]\d* item|^(?:failed|error) ",
+    re.MULTILINE,
+)
+
+
+def xdist_startup_hang(diagnostic: Any) -> bool:
+    """True when ``diagnostic`` is a faulthandler dump inside xdist worker startup.
+
+    All three must hold: a faulthandler stack dump, the xdist worker's
+    session-start frame, and no sign that any test node was collected, passed or
+    failed.  Anything else (including an unreadable diagnostic) is False, so an
+    unknown failure stays a test failure.
+    """
+    if not isinstance(diagnostic, str) or not diagnostic:
+        return False
+    text = diagnostic[-65536:].lower()
+    if not any(marker in text for marker in _FAULTHANDLER_DUMP):
+        return False
+    if "most recent call first" not in text:
+        return False
+    if _XDIST_STARTUP_FRAME not in text:
+        return False
+    return _TEST_NODE_EVIDENCE.search(text) is None

@@ -11194,6 +11194,11 @@ def _validation_failure_class(record: Mapping[str, Any]) -> str:
         return "type_check_failure"
     if "ruff" in command:
         return "lint_failure"
+    if "pytest" in command:
+        from . import validation_replay_policy  # NF-2026-02808: one owner
+
+        if validation_replay_policy.xdist_startup_hang(diagnostic):
+            return validation_replay_policy.ENVIRONMENT_FAILURE_CLASS
     if "pytest" in command or "unittest" in command or "assertionerror" in diagnostic:
         return "test_failure"
     return "nonzero_exit"
