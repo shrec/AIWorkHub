@@ -60,9 +60,11 @@ def test_template_unclassified_names_closest_template_and_field():
     with pytest.raises(TaskTemplateError) as excinfo:
         classify_task_card(**_RAW_CARD)
     message = str(excinfo.value)
+    # NF-2026-03091: a mismatching list field also names the expected list.
     pattern = (
         r"^template_unclassified:no registered template matched; "
-        r"closest (?P<template>\S+): (?P<field>\S+) differs; or pass "
+        r"closest (?P<template>\S+): (?P<field>\S+) differs"
+        r"(?: \(expected \[.*\]\))?; or pass "
         r"custom_template_escape='audited_custom_unclassified'$"
     )
     match = re.match(pattern, message)

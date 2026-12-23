@@ -1951,6 +1951,46 @@ def _read_first_matches(declared: Any, expected: Any) -> bool:
     )
 
 
+def _read_first_is_advisory(name: str, card: Mapping[str, Any]) -> bool:
+    """Whether ``read_first`` is a reading hint rather than part of the template.
+
+    NF-2026-03091: ``read_first`` widens no write scope and no gate. For
+    ``custom_validation`` on an ordinary Python card -- a Python file in
+    ``allowed_writes`` and only Python validation commands -- it is therefore
+    kept as declared (an omitted one takes the template's own list) instead of
+    having to equal ``allowed_writes``. Every other card keeps the exact match:
+    the seven built-ins, and the non-Python cards that
+    ``_auto_select_caller_validation`` classifies, which still require an
+    omitted ``read_first``. The predicate reads only digest-bound card fields,
+    so classification and launch authentication always agree on it.
+    """
+    if name != CALLER_VALIDATION_TEMPLATE_NAME:
+        return False
+    writes = card.get("allowed_writes") or []
+    commands = card.get("validation") or []
+    return (
+        bool(commands)
+        and any(_is_python_path(path) for path in writes)
+        and all(
+            isinstance(command, str) and _is_python_validation_command(command)
+            for command in commands
+        )
+    )
+
+
+_EXPECTED_LIST_MAX_CHARS = 240
+
+
+def _expected_list_suffix(expected: Any) -> str:
+    """`` (expected [...])`` for a list-valued mismatch, bounded; else empty."""
+    if not isinstance(expected, (list, tuple)):
+        return ""
+    text = json.dumps(list(expected), ensure_ascii=True, separators=(",", ":"))
+    if len(text) > _EXPECTED_LIST_MAX_CHARS:
+        text = text[: _EXPECTED_LIST_MAX_CHARS - 3] + "..."
+    return f" (expected {text})"
+
+
 def _template_roles_match(declared: Any, expanded: Mapping[str, Any]) -> bool:
     """Whether a stored card's ``validation_roles`` match a fresh expansion.
 
@@ -2140,6 +2180,17 @@ def _authenticated_current_provenance(
     )
     for field in fields:
         if field == "validation_roles" and _template_roles_match(card.get(field), expected):
+            continue
+        # NF-2026-03091: an advisory read_first is not re-derived from the
+        # expansion. It stays bound by the embedded expanded_contract equality
+        # and the expanded_contract_digest checked above and below, so editing
+        # it after creation (outside the audited amendment path, which re-binds
+        # the provenance) still de-authenticates the card.
+        if (
+            field == "read_first"
+            and isinstance(card.get(field), (list, tuple))
+            and _read_first_is_advisory(name, card)
+        ):
             continue
         if not _expansion_field_matches(field, card.get(field), expected.get(field)):
             return None
@@ -2835,6 +2886,7 @@ def _classify_task_card_unbound(
         return authenticated
     closest_template: str | None = None
     closest_field: str | None = None
+    closest_expected: Any = None
     closest_rank = -1
     field_rank = {
         "expand_error": 0,
@@ -2865,6 +2917,7 @@ def _classify_task_card_unbound(
             rank = field_rank["expand_error"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "expand_error", rank
+                closest_expected = None
             continue
         if (
             expanded["allowed_writes"] != writes
@@ -2884,6 +2937,7 @@ def _classify_task_card_unbound(
             rank = field_rank[bad_field]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, bad_field, rank
+                closest_expected = expanded[bad_field]
             continue
         if (
             name in _CARD_SCOPED_TEMPLATES
@@ -2895,16 +2949,25 @@ def _classify_task_card_unbound(
             rank = field_rank["work_kind"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "work_kind", rank
+                closest_expected = expanded["work_kind"]
             continue
-        if not _read_first_matches(first, list(expanded["read_first"])):
+        # NF-2026-03091: read_first is a reading hint for custom_validation (see
+        # _read_first_is_advisory), so a declared list is kept as declared and
+        # an omitted one takes the template's own.
+        read_first_advisory = _read_first_is_advisory(name, card_view)
+        if not read_first_advisory and not _read_first_matches(
+            first, list(expanded["read_first"])
+        ):
             rank = field_rank["read_first"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "read_first", rank
+                closest_expected = list(expanded["read_first"])
             continue
         if not _template_roles_match(roles, expanded):
             rank = field_rank["validation_roles"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "validation_roles", rank
+                closest_expected = list(expanded.get("validation_roles") or [])
             continue
         if (
             minimality_contract is not None
@@ -2913,8 +2976,11 @@ def _classify_task_card_unbound(
             rank = field_rank["minimality_contract"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "minimality_contract", rank
+                closest_expected = None
             continue
         stored = dict(card_view)
+        if read_first_advisory and not first:
+            stored["read_first"] = list(expanded["read_first"])
         for field in (
             "template_id",
             "template_full_id",
@@ -2951,7 +3017,8 @@ def _classify_task_card_unbound(
         return auto_selected
     message = (
         f"template_unclassified:no registered template matched; closest "
-        f"{closest_template}: {closest_field} differs; or pass "
+        f"{closest_template}: {closest_field} differs"
+        f"{_expected_list_suffix(closest_expected)}; or pass "
         f"custom_template_escape='audited_custom_unclassified'"
     )
     raise TaskTemplateError(message[:512])

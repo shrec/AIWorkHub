@@ -1434,6 +1434,17 @@ def create_task(
     )
     if not read_only and isinstance(embedded_minimality, str) and embedded_minimality:
         card["minimality_contract"] = embedded_minimality
+    # NF-2026-03091: an omitted read_first is stored as the template's own list
+    # (the receipt hashed it), exactly as minimality is above. Both the card and
+    # the idempotency payload take it, so an identical retry still reconciles.
+    template_read_first = (
+        embedded_contract.get("read_first")
+        if isinstance(embedded_contract, Mapping)
+        else None
+    )
+    if not read_first2 and isinstance(template_read_first, list) and template_read_first:
+        card["read_first"] = list(template_read_first)
+        requested_payload["read_first"] = list(template_read_first)
     card["template_provenance"] = bound_provenance
     if derived_writes2:
         card["allowed_writes_derived"] = derived_writes2
