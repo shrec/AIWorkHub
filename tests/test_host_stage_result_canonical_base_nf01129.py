@@ -118,10 +118,11 @@ def test_an_unrelated_canonical_change_still_reuses_the_result(tmp_path, staged)
     _directory, result, raw = _stage_result(
         tmp_path, {"request_id": REQUEST, "state": "failed", **_stamp(tmp_path)}
     )
-    # Neither a selected test nor in its conftest chain: not a test input of this card.
+    # Neither a selected test, in its conftest chain nor importable source.
     _write(tmp_path, "tests/test_unrelated.py", b"def test_u():\n    assert 1\n")
-    _write(tmp_path, "src/mod.py", b"VALUE = 3\n")
+    _write(tmp_path, "docs/mod.py", b"VALUE = 3\n")
     _write(tmp_path, "docs/conftest.py", b"X = 1\n")
+    _write(tmp_path, ".aiworkhub/notes.py", b"X = 2\n")
     assert hvs.accept_step(tmp_path, SWEEP_CARD, REQUEST, TASK, workspace, EVIDENCE) == (
         "host_validation_stage_failed"
     )
@@ -164,7 +165,8 @@ def test_a_changed_test_input_around_a_selected_test_also_reruns(tmp_path, stage
 def test_a_neighbour_named_by_a_host_command_is_a_test_input(tmp_path):
     _canonical(tmp_path)
     before = hvs.card_canonical_base_digest(tmp_path, COMMAND_CARD)
-    _write(tmp_path, "src/mod.py", b"VALUE = 9\n")  # not named by the command
+    _write(tmp_path, "docs/mod.py", b"VALUE = 9\n")  # not named by the command, not source
+    _write(tmp_path, "tests/test_unrelated.py", b"def test_u():\n    assert 1\n")
     assert hvs.card_canonical_base_digest(tmp_path, COMMAND_CARD) == before
     _write(tmp_path, NEIGHBOUR, GREEN)
     assert hvs.card_canonical_base_digest(tmp_path, COMMAND_CARD) not in ("", before)

@@ -222,6 +222,18 @@ HANDOVER_LAUNCH_ADOPTED = "launch_adopted"
 HANDOVER_LAUNCH_REFUSED = "launch_refused"
 MAX_BASE_INPUT_FILES = 20000
 _BASE_WALK_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
+# NF-2026-03059: the importable source tree a selected test reads. Dot
+# directories (.git, .aiworkhub, .scratch, .venv) are never walked either.
+_SOURCE_WALK_SKIP_DIRS = frozenset({"docs", "venv", "site-packages"})
+_SOURCE_SUFFIXES = frozenset({".py", ".pyi", ".pyx", ".pxd"})
+
+
+def _is_source_module_name(name: str) -> bool:
+    """Whether *name* is an importable source file that is not itself a test module."""
+    path = Path(name)
+    if path.suffix.lower() not in _SOURCE_SUFFIXES:
+        return False
+    return not (path.stem.startswith("test_") or path.stem.endswith("_test"))
 TREE_FILE = "tree.json"
 RUNNING_FILE = "running.lock"
 # NF-2026-01090: per-command bounded stdout/stderr, ``<stage dir>/logs/<n>.stdout|.stderr``.
@@ -2420,6 +2432,22 @@ def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
             path = resolve(conftest)
             if conftest not in entries and path is not None and path.is_file():
                 add_file(conftest, path)
+    # NF-2026-03059: a selected test imports the canonical source tree, so a
+    # source module another card changed makes the base differ. Only a spec
+    # that selects a test file reads it: a spec of tool commands imports nothing.
+    if any(token.startswith("file:") for token in entries.values()):
+        for current, dirs, names in os.walk(root, onerror=_raise_walk_error):
+            dirs[:] = sorted(
+                name
+                for name in dirs
+                if name not in _BASE_WALK_SKIP_DIRS
+                and name not in _SOURCE_WALK_SKIP_DIRS
+                and not name.startswith(".")
+            )
+            for name in sorted(names):
+                if _is_source_module_name(name):
+                    full = Path(current) / name
+                    add_file(full.relative_to(root).as_posix(), full)
     return entries
 
 
