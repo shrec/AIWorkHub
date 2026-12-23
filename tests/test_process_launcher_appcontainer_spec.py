@@ -1884,7 +1884,9 @@ def test_appcontainer_validation_timeout_carries_partial_output(
 
     assert excinfo.value.timeout == 5
     assert excinfo.value.output == "collected 2 items\n"
-    assert excinfo.value.stderr == "slow\n"
+    # The kill appends the live process tree after the captured output (da263c80).
+    assert excinfo.value.stderr.startswith("slow\n")
+    assert "aiworkhub_live_process_tree:before=validation_backstop" in excinfo.value.stderr
     assert launches[0].terminated
     assert launches[0].closed
 
