@@ -55,6 +55,7 @@ from . import process_launcher_ext11
 from . import process_launcher_ext12
 from . import process_launcher_ext13
 from . import process_launcher_ext15
+from . import process_launcher_ext16
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -10574,31 +10575,36 @@ class ProcessManager:
                             raise _WorkerBlockerReported(blocker)
                         # NF-2026-02812: measured before any output/validation raise, so their terminals keep the gate.
                         worker_mcp_gate = _worker_mcp_live_call_gate(metadata, request_id)
-                        required_output_records = validate_required_outputs(
-                            workspace,
-                            metadata.get("required_outputs") or [],
-                            allow_empty=tuple(
-                                metadata.get("allow_empty_required_outputs") or []
-                            ),
-                            allow_unchanged=tuple(
-                                metadata.get("allow_unchanged_required_outputs") or []
-                            ),
-                            replay_authorization=metadata.get(
-                                "validation_only_replay_authorization"
-                            ),
-                            replay_task_id=str(metadata.get("task_id") or ""),
-                            replay_actor=core.CODEX_RUNNER,
-                            replay_predecessor_request_id=str(
-                                (predecessor or {}).get("request_id")
-                                or ""
-                            ),
-                            replay_claim_epoch=metadata.get("claim_epoch"),
-                            rework_predecessor=(
-                                predecessor if isinstance(predecessor, dict) else None
-                            ),
-                            strict_rework_inheritance=True,
-                            validation_only_replay=validation_only_replay,
-                        )
+                        try:
+                            required_output_records = validate_required_outputs(
+                                workspace,
+                                metadata.get("required_outputs") or [],
+                                allow_empty=tuple(metadata.get("allow_empty_required_outputs") or []),
+                                allow_unchanged=tuple(
+                                    metadata.get("allow_unchanged_required_outputs") or []
+                                ),
+                                replay_authorization=metadata.get(
+                                    "validation_only_replay_authorization"
+                                ),
+                                replay_task_id=str(metadata.get("task_id") or ""),
+                                replay_actor=core.CODEX_RUNNER,
+                                replay_predecessor_request_id=str(
+                                    (predecessor or {}).get("request_id")
+                                    or ""
+                                ),
+                                replay_claim_epoch=metadata.get("claim_epoch"),
+                                rework_predecessor=(
+                                    predecessor if isinstance(predecessor, dict) else None
+                                ),
+                                strict_rework_inheritance=True,
+                                validation_only_replay=validation_only_replay,
+                            )
+                        except WorkspaceError as refusal:
+                            # NF-2026-00783: record the real delta's validation rows, then keep the refusal.
+                            validations = process_launcher_ext16.refusal_validation_rows(
+                                refusal, changed, _run_finalization_validations,
+                                validation_only_replay=validation_only_replay)
+                            raise
                         validated_required_paths = {
                             rec["path"]
                             for rec in required_output_records
