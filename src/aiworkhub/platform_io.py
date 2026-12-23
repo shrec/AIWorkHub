@@ -29,6 +29,7 @@ import traceback
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict, TypeVar, cast
 
@@ -4343,6 +4344,99 @@ def pinned_paths(paths: "list[Path]") -> "Iterator[None]":
     finally:
         for handle in reversed(handles):
             kernel32.CloseHandle(handle)
+
+
+# NF-2026-00682: the one protocol-alert schema and bounded atomic writer.  The
+# stdio server, the dependency-free stdio FastMCP server and the App Server mux
+# sideband all record a rejected request here; none restates the format.
+PROTOCOL_ALERT_RELATIVE_PARTS = (".aiworkhub", "runtime", "mcp_protocol_alerts.json")
+PROTOCOL_ALERT_SCHEMA_ID = "aiworkhub.mcp_control_plane.protocol_alert.v1"
+PROTOCOL_ALERT_FIELD_MAX_LEN = 200
+PROTOCOL_ALERT_REQUEST_ID_MAX_LEN = 64
+_PROTOCOL_ALERT_LOCK = threading.Lock()
+
+
+def protocol_alert_repo_root() -> Path | None:
+    """Return ``AIWORKHUB_REPO_ROOT`` when it names an existing directory."""
+
+    raw = os.environ.get("AIWORKHUB_REPO_ROOT", "").strip()
+    if not raw:
+        return None
+    try:
+        root = Path(raw)
+        return root if root.is_dir() else None
+    except OSError:
+        return None
+
+
+def record_protocol_alert(
+    repo_root: Path | None,
+    *,
+    method: Any,
+    request_id: Any,
+    repo_identity: str,
+    boundary: str,
+    reason: str,
+) -> None:
+    """Best-effort durable count plus the latest rejected-request record.
+
+    Every string field is truncated to ``PROTOCOL_ALERT_FIELD_MAX_LEN`` and the
+    file always holds exactly one ``latest`` entry, so its size is bounded.  The
+    read-increment-replace runs under a process lock and the temp file name is
+    unique per process and thread, so concurrent writers never share a temp
+    file and the destination is replaced atomically.
+    """
+
+    if repo_root is None:
+        return
+    tmp_path: Path | None = None
+    try:
+        path = repo_root.joinpath(*PROTOCOL_ALERT_RELATIVE_PARTS)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with _PROTOCOL_ALERT_LOCK:
+            count = 0
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                count = int(existing.get("count") or 0)
+            except (OSError, ValueError, TypeError, AttributeError):
+                count = 0
+            record = {
+                "schema_id": PROTOCOL_ALERT_SCHEMA_ID,
+                "count": count + 1,
+                "latest": {
+                    "method": str(method)[:PROTOCOL_ALERT_FIELD_MAX_LEN] if method is not None else None,
+                    "request_id": request_id
+                    if request_id is None or isinstance(request_id, (str, int, float, bool))
+                    else str(request_id)[:PROTOCOL_ALERT_REQUEST_ID_MAX_LEN],
+                    "repo_identity": repo_identity[:PROTOCOL_ALERT_FIELD_MAX_LEN],
+                    "boundary": boundary,
+                    "reason": reason[:PROTOCOL_ALERT_FIELD_MAX_LEN],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
+            }
+            tmp_path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def record_protocol_alert_from_env(boundary: str, *, method: Any, request_id: Any, reason: str) -> None:
+    """Record an alert against ``AIWORKHUB_REPO_ROOT``; a no-op when it is unset."""
+
+    root = protocol_alert_repo_root()
+    if root is None:
+        return
+    record_protocol_alert(
+        root,
+        method=method,
+        request_id=request_id,
+        repo_identity=root.name,
+        boundary=boundary,
+        reason=reason,
+    )
 
 
 # ---------------------------------------------------------------------------

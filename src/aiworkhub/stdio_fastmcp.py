@@ -9,17 +9,15 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import sys
 import types
 import typing
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from . import __version__
 from . import mcp_stateless
 from . import mcp_tool_metadata as _tool_metadata
+from . import platform_io
 from .tool_recovery import (
     missing_required_refusal,
     resolve_tool_arguments,
@@ -331,56 +329,6 @@ def _tool_result(tools: dict[str, Any], params: Any) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, default=str)}]}
 
 
-_PROTOCOL_ALERT_RELATIVE_PARTS = (".aiworkhub", "runtime", "mcp_protocol_alerts.json")
-_PROTOCOL_ALERT_SCHEMA_ID = "aiworkhub.mcp_control_plane.protocol_alert.v1"
-_PROTOCOL_ALERT_FIELD_MAX_LEN = 200
-
-
-def _protocol_alert_repo_root() -> Path | None:
-    raw = os.environ.get("AIWORKHUB_REPO_ROOT", "").strip()
-    if not raw:
-        return None
-    try:
-        root = Path(raw)
-        return root if root.is_dir() else None
-    except OSError:
-        return None
-
-
-def _record_protocol_alert(*, method: Any, request_id: Any, reason: str) -> None:
-    repo_root = _protocol_alert_repo_root()
-    if repo_root is None:
-        return
-    try:
-        path = repo_root.joinpath(*_PROTOCOL_ALERT_RELATIVE_PARTS)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        count = 0
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-            count = int(existing.get("count") or 0)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            count = 0
-        record = {
-            "schema_id": _PROTOCOL_ALERT_SCHEMA_ID,
-            "count": count + 1,
-            "latest": {
-                "method": str(method)[:_PROTOCOL_ALERT_FIELD_MAX_LEN] if method is not None else None,
-                "request_id": request_id
-                if request_id is None or isinstance(request_id, (str, int, float, bool))
-                else str(request_id)[:64],
-                "repo_identity": repo_root.name[:_PROTOCOL_ALERT_FIELD_MAX_LEN],
-                "boundary": "stdio_fastmcp",
-                "reason": reason[:_PROTOCOL_ALERT_FIELD_MAX_LEN],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-        }
-        tmp_path = path.with_name(path.name + ".tmp")
-        tmp_path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(tmp_path, path)
-    except OSError:
-        pass
-
-
 def _validate_rpc_params(method: Any, params: Any, *, request_id: Any) -> dict[str, Any]:
     """Fail closed on non-object params before any dispatch reaches a tool."""
 
@@ -393,7 +341,9 @@ def _validate_rpc_params(method: Any, params: Any, *, request_id: Any) -> dict[s
         if params == ""
         else f"invalid_params:non_object:{type(params).__name__}"
     )
-    _record_protocol_alert(method=method, request_id=request_id, reason=reason)
+    platform_io.record_protocol_alert_from_env(
+        "stdio_fastmcp", method=method, request_id=request_id, reason=reason
+    )
     raise ProtocolError(-32602, reason)
 
 

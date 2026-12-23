@@ -108,7 +108,6 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
@@ -136,6 +135,7 @@ try:
         is_windows,
         open_readonly_shared,
         open_windows_root_directory_handle,
+        record_protocol_alert,
         rename_windows_relative_child,
         stat_owned_by_current_user,
     )
@@ -149,6 +149,7 @@ except ImportError:  # direct-script Codex mux entrypoint
         open_windows_relative_regular_file_descriptor,
         open_readonly_shared,
         open_windows_root_directory_handle,
+        record_protocol_alert,
         rename_windows_relative_child,
         is_windows,
         stat_owned_by_current_user,
@@ -1276,46 +1277,7 @@ def _dedup_key(child_epoch: str, method: str, params: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-_PROTOCOL_ALERT_RELATIVE_PARTS = (".aiworkhub", "runtime", "mcp_protocol_alerts.json")
-_PROTOCOL_ALERT_SCHEMA_ID = "aiworkhub.mcp_control_plane.protocol_alert.v1"
-_PROTOCOL_ALERT_FIELD_MAX_LEN = 200
-
-
-def _record_protocol_alert(
-    repo_root: Path | None, *, method: Any, request_id: Any, repo_identity: str, reason: str
-) -> None:
-    """Best-effort, non-blocking durable record of a rejected sideband request."""
-
-    if repo_root is None:
-        return
-    try:
-        path = repo_root.joinpath(*_PROTOCOL_ALERT_RELATIVE_PARTS)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        count = 0
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-            count = int(existing.get("count") or 0)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            count = 0
-        record = {
-            "schema_id": _PROTOCOL_ALERT_SCHEMA_ID,
-            "count": count + 1,
-            "latest": {
-                "method": str(method)[:_PROTOCOL_ALERT_FIELD_MAX_LEN] if method is not None else None,
-                "request_id": request_id
-                if request_id is None or isinstance(request_id, (str, int, float, bool))
-                else str(request_id)[:64],
-                "repo_identity": repo_identity[:_PROTOCOL_ALERT_FIELD_MAX_LEN],
-                "boundary": "app_server_mux_sideband",
-                "reason": reason[:_PROTOCOL_ALERT_FIELD_MAX_LEN],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-        }
-        tmp_path = path.with_name(path.name + ".tmp")
-        tmp_path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(tmp_path, path)
-    except OSError:
-        pass
+_PROTOCOL_ALERT_BOUNDARY = "app_server_mux_sideband"
 
 
 def _project_sideband_response(method: str, response: dict[str, Any]) -> dict[str, Any]:
@@ -1972,11 +1934,12 @@ class AppServerMux:
                 if params == ""
                 else f"invalid_params:non_object:{type(params).__name__}"
             )
-            _record_protocol_alert(
+            record_protocol_alert(
                 self._repo_root,
                 method=method,
                 request_id=None,
                 repo_identity=self._repo_id or (self._repo_root.name if self._repo_root else "unknown"),
+                boundary=_PROTOCOL_ALERT_BOUNDARY,
                 reason=reason,
             )
             raise SidebandRejected(reason)
@@ -2249,11 +2212,12 @@ class AppServerMux:
                     if params == ""
                     else f"invalid_params:non_object:{type(params).__name__}"
                 )
-                _record_protocol_alert(
+                record_protocol_alert(
                     self._repo_root,
                     method=method,
                     request_id=None,
                     repo_identity=self._repo_id or (self._repo_root.name if self._repo_root else "unknown"),
+                    boundary=_PROTOCOL_ALERT_BOUNDARY,
                     reason=reason,
                 )
                 self._send_json(conn, {"ok": False, "error": "invalid_params"})
