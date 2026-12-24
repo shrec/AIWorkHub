@@ -52,7 +52,6 @@ from urllib.parse import quote, unquote
 
 from .neighbour_select import (
     CONTRACT_TIER_PREFIX,
-    LANE_STRUCTURAL,
     NeighbourSelection,
     _segment_matches,
     _valid_root_glob,
@@ -876,10 +875,9 @@ def _merged(
     """
     plan = getattr(selection, "native", None)
     if plan is None or plan.reason.startswith(UNDECLARED_REASON):
-        method = METHOD_SOURCE_GRAPH if selection.lane == LANE_STRUCTURAL else ""
         changes: dict[str, Any] = {}
-        if method and (selection.tests or selection.production_paths):
-            changes["selection_method"] = method
+        if selection.tests or selection.production_paths:
+            changes["selection_method"] = METHOD_SOURCE_GRAPH
         if plan is not None:
             changes["selection_reason"] = f"native_test_impact:{plan.reason}"
         return _extended(selection, **changes) if changes else selection

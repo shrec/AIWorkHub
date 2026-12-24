@@ -17,7 +17,6 @@ import pytest
 
 from aiworkhub import accept_neighbour_tests as neighbours
 from aiworkhub import card_contract_advice
-from aiworkhub import source_graph as sg
 
 ENGINE = "src/tinypkg/engine.py"
 RATCHET = neighbours.INVARIANT_TESTS[0]
@@ -78,7 +77,7 @@ def test_a_path_loaded_test_is_selected_when_testmap_relates_nothing(
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert selection.tests == ("tests/test_x.py",)
     assert selection.referencing == ("tests/test_x.py",)
-    assert selection.reason == "no_related_tests"
+    assert selection.reason == ""
     evidence = selection.evidence()
     assert evidence["referencing"] == ["tests/test_x.py"]
     assert evidence["referencing_omitted"] == 0
@@ -86,23 +85,22 @@ def test_a_path_loaded_test_is_selected_when_testmap_relates_nothing(
     assert evidence["omitted"] == 0 and evidence["related_count"] == 0
 
 
-def test_a_ratchet_survives_a_full_neighbour_cap(
+def test_a_ratchet_survives_a_full_development_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = [f"tests/test_n{index:02d}.py" for index in range(20)]
     for path in paths:
-        _write(tmp_path, path)
+        _write(tmp_path, path, "from tinypkg import engine\n\n" + PLAIN)
     _write(tmp_path, "tests/test_engine_ratchet.py", RATCHETED)
-    _testmap(monkeypatch, {**{path: 90 for path in paths}, "tests/test_engine_ratchet.py": 10})
+    _testmap(monkeypatch)
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    # NF-2026-02734: the ratchet fills before the ranking under the 12-file development
-    # budget, so the last ranked file is deferred to the post-accept sweep instead.
+    # NF-2026-02734: the ratchet fills first under the 12-file development budget, so
+    # the last direct importers are deferred instead.
     budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
-    assert selection.tests == (*paths[: budget - 1], "tests/test_engine_ratchet.py")
-    assert selection.deferred_tests == tuple(paths[budget - 1 : neighbours.MAX_NEIGHBOUR_TESTS])
+    assert selection.tests == ("tests/test_engine_ratchet.py", *paths[: budget - 1])
+    assert selection.deferred_tests == tuple(paths[budget - 1 :])
     assert selection.referencing == ("tests/test_engine_ratchet.py",)
-    # "omitted" still counts testmap omissions only: 21 related, 12 kept by rank.
-    assert selection.evidence()["omitted"] == 9
+    assert selection.evidence()["omitted"] == 0
 
 
 def test_referencing_tests_already_run_are_not_duplicated_and_order_is_stable(
@@ -110,22 +108,20 @@ def test_referencing_tests_already_run_are_not_duplicated_and_order_is_stable(
 ) -> None:
     _write(tmp_path, RATCHET, 'LIMITS = {"src/tinypkg/engine.py": 10}\n')
     _write(tmp_path, "tests/test_declared.py", PATH_LOADED)
-    _write(tmp_path, "tests/test_mapped.py", PATH_LOADED)
     _write(tmp_path, "tests/test_b_loaded.py", PATH_LOADED)
     _write(tmp_path, "tests/test_a_loaded.py", PATH_LOADED)
     _write(tmp_path, "tests/test_z_ratchet.py", RATCHETED)
-    _testmap(monkeypatch, {"tests/test_mapped.py": 50})
+    _testmap(monkeypatch)
     declared = ["python -m pytest tests/test_declared.py -q"]
     first = neighbours.select_neighbour_tests(tmp_path, [ENGINE], declared)
     assert first.tests == (
-        "tests/test_mapped.py",
         RATCHET,
         "tests/test_z_ratchet.py",
         "tests/test_a_loaded.py",
         "tests/test_b_loaded.py",
     )
     assert first.invariant == (RATCHET,)
-    assert first.referencing == first.tests[2:]
+    assert first.referencing == first.tests[1:]
     assert len(set(first.tests)) == len(first.tests)
     assert first.evidence()["omitted"] == 0
     for _ in range(3):
@@ -147,16 +143,15 @@ def test_referencing_tests_have_their_own_ceiling_and_record_the_overflow(
     assert selection.evidence()["referencing_omitted"] == 3
 
 
-def test_referencing_tests_survive_an_unavailable_index_and_limit_zero_runs_nothing(
+def test_referencing_tests_run_beside_the_invariants_and_limit_zero_runs_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(tmp_path, RATCHET)
     _write(tmp_path, "tests/test_x.py", PATH_LOADED)
-    _testmap(monkeypatch, freshness=sg.SourceGraphError("index_missing: no db"))
-    unavailable = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert unavailable.reason == "index_missing"
-    assert unavailable.tests == (RATCHET, "tests/test_x.py")
-    assert unavailable.referencing == ("tests/test_x.py",)
+    _testmap(monkeypatch)
+    selected = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
+    assert selected.tests == (RATCHET, "tests/test_x.py")
+    assert selected.referencing == ("tests/test_x.py",)
 
     disabled = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [], limit=0)
     assert disabled.tests == () and disabled.reason == "neighbour_limit_zero"
@@ -167,9 +162,8 @@ def test_an_unreadable_tests_dir_keeps_the_selection_and_names_the_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(tmp_path, RATCHET)
-    _write(tmp_path, "tests/test_mapped.py")
     _write(tmp_path, "tests/test_x.py", PATH_LOADED)
-    _testmap(monkeypatch, {"tests/test_mapped.py": 50})
+    _testmap(monkeypatch)
     real_scandir = os.scandir
 
     def denied(path: Any) -> Any:
@@ -179,7 +173,7 @@ def test_an_unreadable_tests_dir_keeps_the_selection_and_names_the_failure(
 
     monkeypatch.setattr(neighbours.os, "scandir", denied)
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == ("tests/test_mapped.py", RATCHET)
+    assert selection.tests == (RATCHET,)
     assert selection.referencing == ()
     assert selection.referencing_reason == "referencing_scan_failed:PermissionError"
     assert selection.evidence()["referencing_reason"] == "referencing_scan_failed:PermissionError"

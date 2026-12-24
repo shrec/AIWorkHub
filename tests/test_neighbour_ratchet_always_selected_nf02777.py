@@ -132,7 +132,10 @@ def test_seam_ratchet_a_ranked_lane_holds_is_not_deferred_by_the_budget(
         tests=(*ranked, _SEAM_TEST), reason="", limit=12
     )
     _write(tmp_path, _SEAM_TEST, SEAM)
-    monkeypatch.setattr(neighbours, "_select", lambda *_args: structural)
+    monkeypatch.setattr(
+        neighbours, "_with_invariants",
+        lambda _root, sel, *_a: replace(sel, tests=sel.tests + structural.tests),
+    )
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert _SEAM_TEST in selection.tests
     assert _SEAM_TEST not in selection.deferred_tests
@@ -146,15 +149,15 @@ def test_seam_ratchet_a_ranked_lane_holds_is_not_deferred_by_the_budget(
 
 def test_the_budget_with_pins_is_a_superset_of_the_budget_without() -> None:
     ranked = tuple(f"tests/test_rank_{index:03d}.py" for index in range(40))
-    reach = tuple(f"tests/test_reach_{index:02d}.py" for index in range(BUDGET))
+    direct = tuple(f"tests/test_direct_{index:02d}.py" for index in range(BUDGET))
     pins = (ranked[5], ranked[-1])
     plain = neighbours.NeighbourSelection(
-        tests=(*ranked, *reach), reason="", limit=12, reach=reach
+        tests=(*ranked, *direct), reason="", limit=12, direct=direct
     )
     pinned = replace(plain, structural_reference=pins)
     without = neighbours._with_dev_budget(plain, (), ())
     with_pins = neighbours._with_dev_budget(pinned, (), ())
-    assert without.tests == reach
+    assert without.tests == direct
     kept = set(without.tests) | set(pins)
     assert with_pins.tests == tuple(entry for entry in plain.tests if entry in kept)
     assert with_pins.deferred_tests == tuple(
@@ -195,7 +198,10 @@ def test_a_failed_pin_scan_leaves_the_selection_uncut(
 ) -> None:
     ranked = tuple(f"tests/test_ranked_{index:02d}.py" for index in range(20))
     structural = neighbours.NeighbourSelection(tests=ranked, reason="", limit=12)
-    monkeypatch.setattr(neighbours, "_select", lambda *_args: structural)
+    monkeypatch.setattr(
+        neighbours, "_with_invariants",
+        lambda _root, sel, *_a: replace(sel, tests=sel.tests + structural.tests),
+    )
 
     def broken(*_args: Any, **_kwargs: Any) -> Any:
         raise PermissionError(13, "Access is denied")

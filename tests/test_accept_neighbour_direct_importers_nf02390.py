@@ -113,27 +113,15 @@ def test_all_fifteen_direct_importers_are_selected_with_limit_twelve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncut: None
 ) -> None:
     _repo(tmp_path)
-    _write(tmp_path, "tests/test_ranked_a.py", "")
-    _write(tmp_path, "tests/test_ranked_b.py", "")
-    # The testmap ranks three importers and two other files. The ranked lane keeps
-    # its own order unchanged; the twelve importers it does not hold are appended.
-    _fake_graph(
-        monkeypatch,
-        {MODULE: (
-            (IMPORTERS[0], 90), (IMPORTERS[1], 80), (IMPORTERS[2], 70),
-            ("tests/test_ranked_a.py", 60), ("tests/test_ranked_b.py", 50),
-        )},
-    )
+    _fake_graph(monkeypatch, {})
     selection = neighbours.select_neighbour_tests(tmp_path, [MODULE], [], limit=12)
 
     assert selection.direct == IMPORTERS
     assert set(IMPORTERS) <= set(selection.tests)
     assert selection.direct_omitted == 0 and selection.direct_reason == ""
-    assert selection.tests[:5] == (
-        *IMPORTERS[:3], "tests/test_ranked_a.py", "tests/test_ranked_b.py"
-    )
-    assert selection.tests[-12:] == IMPORTERS[3:]
-    assert selection.direct_added == 12
+    # Every importer runs whole after the referencing tier; ``limit`` cuts none of them.
+    assert selection.tests == (*MENTIONS, *IMPORTERS)
+    assert selection.direct_added == len(IMPORTERS)
     assert len(selection.tests) == len(set(selection.tests))
     assert set(selection.referencing) == set(MENTIONS)
     assert not set(NOT_DIRECT) & set(selection.direct)
@@ -146,25 +134,17 @@ def test_all_fifteen_direct_importers_are_selected_with_limit_twelve(
 def test_the_development_budget_runs_importers_first_and_defers_the_rest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """NF-2026-02734: the same 22-file composition under the real 12-file budget."""
+    """NF-2026-02734: the same 20-file composition under the real 12-file budget."""
     _repo(tmp_path)
-    _write(tmp_path, "tests/test_ranked_a.py", "")
-    _write(tmp_path, "tests/test_ranked_b.py", "")
-    _fake_graph(
-        monkeypatch,
-        {MODULE: (
-            (IMPORTERS[0], 90), (IMPORTERS[1], 80), (IMPORTERS[2], 70),
-            ("tests/test_ranked_a.py", 60), ("tests/test_ranked_b.py", 50),
-        )},
-    )
+    _fake_graph(monkeypatch, {})
     selection = neighbours.select_neighbour_tests(tmp_path, [MODULE], [], limit=12)
-    composed = {*IMPORTERS, *MENTIONS, "tests/test_ranked_a.py", "tests/test_ranked_b.py"}
-    assert len(selection.tests) == neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    composed = {*IMPORTERS, *MENTIONS}
+    budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    assert len(selection.tests) == budget
     assert {*selection.tests, *selection.deferred_tests} == composed
     assert list(selection.deferred_tests) == sorted(selection.deferred_tests)
-    # Direct importers and referencing tests fill before the ranking.
-    assert {"tests/test_ranked_a.py", "tests/test_ranked_b.py"} <= set(selection.deferred_tests)
-    assert set(IMPORTERS[:3]) | set(MENTIONS) <= set(selection.tests)
+    # One tier: referencing tests and direct importers fill in selection order.
+    assert selection.tests == (*MENTIONS, *IMPORTERS[: budget - len(MENTIONS)])
     assert selection.direct == IMPORTERS  # the tier itself is unchanged
 
 
@@ -213,9 +193,8 @@ def test_overflow_drops_the_least_related_importer_not_the_alphabetically_last(
     assert set(selection.direct) == set(IMPORTERS[2:])
     assert selection.direct_omitted == 2
     assert selection.direct_reason == f"direct_importer_cap:{cap}:omitted=2"
-    # Additive: the ranked lane keeps its 12 highest; only the uncovered importer is appended.
-    assert selection.tests[:12] == tuple(reversed(IMPORTERS[3:]))
-    assert selection.tests[-1] == IMPORTERS[2] and selection.direct_added == 1
+    # Additive: every kept importer is appended whole, in the tier's own order.
+    assert selection.tests[-cap:] == selection.direct and selection.direct_added == cap
 
 
 def test_the_direct_cap_is_its_own_named_ceiling() -> None:
@@ -286,14 +265,12 @@ def test_the_tier_is_additive_and_never_replaces_a_node_id() -> None:
         reason="",
         limit=12,
         related_count=2,
-        selection_mode="node",
-        node_count=1,
     )
     direct = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
     merged = neighbours._with_direct(base, direct, 0, "")
     assert merged.tests == ("tests/test_a.py::test_f", "tests/test_c.py", "tests/test_b.py")
     assert merged.direct == direct and merged.direct_added == 1
-    assert merged.related_count == 2 and merged.node_count == 1
+    assert merged.related_count == 2
     assert merged.evidence()["omitted"] == 0
 
 
@@ -310,7 +287,7 @@ def test_a_failed_direct_scan_keeps_the_selection_and_names_the_failure(
     monkeypatch.setattr(neighbours, "_direct_importers", boom)
     failed = neighbours.select_neighbour_tests(tmp_path, [MODULE], [], limit=12)
     assert failed.tests == baseline.tests[: len(baseline.tests) - baseline.direct_added]
-    assert failed.tests[0] == IMPORTERS[0]
+    assert failed.tests == MENTIONS
     assert failed.direct == () and failed.direct_reason == "direct_scan_failed:RuntimeError"
 
 

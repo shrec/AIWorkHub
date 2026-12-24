@@ -403,7 +403,7 @@ _STAGE_CARD = {"allowed_writes": [], "validation": ["python -m pytest tests/test
 _STAGE_TESTS = ("tests/test_ranked.py", "tests/test_inv.py", "tests/test_direct.py")
 _STAGE_SELECTION = neighbours.NeighbourSelection(
     tests=_STAGE_TESTS, reason="", limit=12, invariant=("tests/test_inv.py",),
-    direct=("tests/test_direct.py",), direct_added=1, lane=neighbours.LANE_STRUCTURAL,
+    direct=("tests/test_direct.py",), direct_added=1,
 )
 
 

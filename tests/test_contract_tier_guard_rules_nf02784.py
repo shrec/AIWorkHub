@@ -8,17 +8,15 @@ file as data. Each fires on its trigger paths and on no unrelated path.
 Why the existing ``tree_inventory`` rule did not select the wall-clock guard for a newly
 added test file: the rule *did* select it (``contract_tier`` carried the guard). The
 dev budget then deferred it. Contract-tier entries rank at the invariant tier, below
-every reach file, and only ``structural_reference`` files were pinned, so a wide reach
-filled the 12-file budget and the guard landed in ``deferred_tests``. The fix pins every
-``contract_tier`` file after the budget fill, so a guard a rule selected is never cut.
+every importer-tier file, and only ``structural_reference`` files were pinned, so a wide
+tier filled the 12-file budget and the guard landed in ``deferred_tests``. The fix pins
+every ``contract_tier`` file after the budget fill, so a guard a rule selected is never cut.
 """
 
 from __future__ import annotations
 
 import subprocess
-from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -26,7 +24,6 @@ from aiworkhub import accept_neighbour_tests as neighbours
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WALL_CLOCK_GUARD = "tests/test_wall_clock_bounds_nf02548.py"
-RANKED = "tests/test_ranked_neighbour.py"
 GIT_TIMEOUT_SECONDS = 60
 NEW_RULE_NAMES = ("conftest_shape", "policy_render", "sandbox_grant")
 # rule -> (trigger paths, selected guard tests)
@@ -93,30 +90,12 @@ def _tracked_paths() -> frozenset[str] | None:
     )
 
 
-@pytest.fixture(autouse=True)
-def _ranked_lane(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_select(
-        root: Path, changed: Any, declared: Any, limit: int, candidate_root: Any
-    ) -> neighbours.NeighbourSelection:
-        return neighbours.NeighbourSelection(
-            tests=(RANKED,), reason="", limit=limit, related_count=1
-        )
-
-    monkeypatch.setattr(neighbours, "_select", fake_select)
-
-
-def test_added_test_guard_survives_a_wide_reach(
+def test_added_test_guard_survives_a_wide_direct_tier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _on_disk(tmp_path, WALL_CLOCK_GUARD)
-    reach = tuple(f"tests/test_reach_{index:02d}.py" for index in range(13))
-
-    def fake_reach(
-        root: Path, selection: neighbours.NeighbourSelection, *_a: Any, **_k: Any
-    ) -> neighbours.NeighbourSelection:
-        return replace(selection, reach=reach, tests=selection.tests + reach)
-
-    monkeypatch.setattr(neighbours, "_with_reach", fake_reach)
+    direct = tuple(f"tests/test_direct_{index:02d}.py" for index in range(13))
+    monkeypatch.setattr(neighbours, "_direct_importers", lambda *_a, **_k: (direct, 0, ""))
     selection = neighbours.select_neighbour_tests(
         tmp_path, ["src/aiworkhub/some_module.py", "tests/test_brand_new_probe.py"], []
     )

@@ -112,7 +112,7 @@ def _make_tree(path: Path, *, repository: bool, with_data: bool) -> Path:
 
 @pytest.fixture(autouse=True)
 def _no_testmap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The structural testmap lane relates no test to any module here."""
+    """The testmap relates no test to any module here."""
     monkeypatch.setattr(
         neighbours._advice, "_freshness_states", lambda _root, paths: {p: "fresh" for p in paths}
     )
@@ -174,7 +174,6 @@ def test_the_static_lane_selects_the_tests_that_open_the_data_file(
     (candidate / DATA).write_bytes(b'{"v": 2}\n')
     monkeypatch.setattr(neighbours, "MAX_REFERENCING_TESTS", 50)
     selection = neighbours.select_neighbour_tests(root, [DATA], [], candidate_root=candidate)
-    assert selection.lane == neighbours.LANE_STRUCTURAL
     # Every spelling ranks as a full-path hit: path order among them.
     assert selection.referencing == POSITIVE
     assert selection.tests == POSITIVE

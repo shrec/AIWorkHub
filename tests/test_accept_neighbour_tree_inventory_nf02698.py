@@ -23,7 +23,6 @@ from aiworkhub import accept_neighbour_tests as neighbours
 from aiworkhub import repo_policy
 
 GUARD = "tests/test_wall_clock_bounds_nf02548.py"
-RANKED = "tests/test_ranked_neighbour.py"
 RAW_BOUND = """\
 import time
 
@@ -35,20 +34,6 @@ def test_raw_bound():
 """
 DECLARED_TEST = "tests/test_web_inventory.py"
 DECLARED = {"rule": "web_inventory", "roots": ["web/**/*.ts"], "tests": [DECLARED_TEST]}
-
-
-@pytest.fixture(autouse=True)
-def _ranked_lane(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The ranked lanes return one fixed neighbour, so only the tiers decide."""
-
-    def fake_select(
-        root: Path, changed: Any, declared: Any, limit: int, candidate_root: Any
-    ) -> neighbours.NeighbourSelection:
-        return neighbours.NeighbourSelection(
-            tests=(RANKED,), reason="", limit=limit, related_count=1
-        )
-
-    monkeypatch.setattr(neighbours, "_select", fake_select)
 
 
 def _on_disk(root: Path, *paths: str, text: str = "") -> None:

@@ -18,14 +18,12 @@ The fix pins every collected test that reads a changed module's ``__file__``
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from aiworkhub import accept_neighbour_direct as direct_mod
-from aiworkhub import accept_neighbour_nodes as nodes
 from aiworkhub import accept_neighbour_tests as neighbours
 from aiworkhub import card_contract_advice
 from aiworkhub import source_graph as sg
@@ -83,7 +81,8 @@ LIMITS_TEXT = (
     "    tree = ast.parse(Path(w.__file__).read_text(encoding='utf-8'))\n"
     "    assert tree.body\n"
 )
-WORKERS = tuple(f"tests/test_worker_tool_{index}.py" for index in range(3))
+# Path order puts them before LIMITS, so without its pin the budget defers LIMITS.
+WORKERS = tuple(f"tests/test_a_worker_tool_{index}.py" for index in range(3))
 WORKER_TEXT = (
     "from aiworkhub import worker_ai_tools_mcp\n\n\n"
     "def test_tool():\n    assert worker_ai_tools_mcp.exit_preflight() == 2\n"
@@ -129,17 +128,10 @@ def _candidate(tmp_path: Path) -> tuple[Path, Path]:
     return root, candidate
 
 
-def _empty_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(sg.SCHEMA)
-    return conn
-
-
 @pytest.fixture()
 def graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fresh testmap answering ``SCORES``, an empty call-edge index, the direct cap
-    lowered so the hub overflows it, and a one-file development budget."""
+    """A fresh testmap answering ``SCORES``, the direct cap lowered so the hub overflows
+    it, and a one-file development budget."""
 
     def fake_states(root: Path, paths: Any) -> dict[str, str]:
         return {path: "fresh" for path in paths}
@@ -156,7 +148,6 @@ def graph(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(card_contract_advice, "_freshness_states", fake_states)
     monkeypatch.setattr(sg, "analytics_query", fake_query)
-    monkeypatch.setattr(nodes, "_connect", lambda _root: _empty_db())
     monkeypatch.setattr(direct_mod, "DIRECT_IMPORTER_CAP", CAP)
     monkeypatch.setattr(neighbours, "DEV_NEIGHBOUR_BUDGET_FILES", 1)
 
@@ -172,22 +163,19 @@ def _reasons(selection: Any) -> dict[str, str]:
 
 @pytest.mark.parametrize("with_candidate", [False, True], ids=["no_candidate", "candidate_tree"])
 def test_a_process_launcher_change_always_runs_its_ratchet_test(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph: None, with_candidate: bool
+    tmp_path: Path, graph: None, with_candidate: bool
 ) -> None:
     if with_candidate:
         root, candidate = _candidate(tmp_path)
-        monkeypatch.setattr(direct_mod, "REACH_CAP", 2)
     else:
         root, candidate = _tree(tmp_path), None
     selection = neighbours.select_neighbour_tests(
         root, [HUB_MOD], [], limit=1, candidate_root=candidate
     )
 
-    # The direct tier trimmed the importer list -- the hub cap without a candidate tree,
-    # the ``direct_unrelated`` cut with one -- so this is not a vacuous pass; the pinned
-    # ratchet importer survives either cut.
-    prefix = "direct_unrelated:" if with_candidate else f"direct_importer_cap:{CAP}:"
-    assert selection.direct_reason.startswith(prefix)
+    # The hub cap trimmed the importer list, so this is not a vacuous pass; the pinned
+    # ratchet importer survives the cut.
+    assert selection.direct_reason.startswith(f"direct_importer_cap:{CAP}:")
     assert selection.direct_omitted > 0
     assert RATCHET in selection.direct
     # Run for real, not deferred: the budget of one file cut the scored hub importers.

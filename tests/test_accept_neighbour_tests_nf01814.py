@@ -1,9 +1,8 @@
 """NF-2026-01814: accept runs the changed modules' neighbour tests on the combined tree.
 
-The selector reuses ``card_contract_advice``'s testmap pass, drops the tests the
-card's validation already names, ranks by score with a deterministic tie order
-and caps the selection. An unavailable index yields no selection and a named
-reason; a red neighbour run refuses with ``neighbour_tests_failed:``.
+The selector drops the tests the card's validation already names and keeps a
+deterministic order; no changed module or no related test yields no selection and a
+named reason; a red neighbour run refuses with ``neighbour_tests_failed:``.
 """
 
 from __future__ import annotations
@@ -16,104 +15,31 @@ from typing import Any
 import pytest
 
 from aiworkhub import accept_neighbour_tests as neighbours
-from aiworkhub import card_contract_advice
 from aiworkhub import process_launcher_accept_review
-from aiworkhub import source_graph as sg
 from aiworkhub.toolchain_authority import RECEIPT_CARD_KEY
 from aiworkhub.validation_skip_audit import env_skip_row_fields
 from aiworkhub.worker_workspace import ValidationRunError, WorkspaceError
 
 ENGINE = "src/tinypkg/engine.py"
-HELPERS = "src/tinypkg/helpers.py"
-FLOOR = card_contract_advice.RELATED_TEST_SCORE_FLOOR
 
 
-def _related(*rows: tuple[str, int]) -> dict[str, Any]:
-    return {
-        "scope": "query_matches",
-        "related_tests": [
-            {"file_path": path, "score": score, "reasons": []} for path, score in rows
-        ],
-        "truncated": False,
-    }
-
-
-def _fake_graph(
-    monkeypatch: pytest.MonkeyPatch,
-    answers: dict[str, Any],
-    *,
-    freshness: Any = None,
-) -> list[tuple[Any, ...]]:
-    calls: list[tuple[Any, ...]] = []
-
-    def fake_states(root: Path, paths: Any) -> dict[str, str]:
-        if isinstance(freshness, BaseException):
-            raise freshness
-        return {path: (freshness or {}).get(path, "fresh") for path in paths}
-
-    def fake_query(
-        root: Path,
-        mode: str,
-        query: str,
-        budget: int = 64,
-        *,
-        target: str | None = None,
-        cursor: str | None = None,
-    ) -> Any:
-        calls.append((mode, query, budget, target))
-        answer = answers.get(target, _related())
-        if isinstance(answer, BaseException):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(card_contract_advice, "_freshness_states", fake_states)
-    monkeypatch.setattr(sg, "analytics_query", fake_query)
-    return calls
-
-
-def _tests_on_disk(root: Path, *paths: str) -> None:
+def _tests_on_disk(root: Path, *paths: str, text: str = "") -> None:
     for relative in paths:
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        target.write_text(text + "def test_ok():\n    assert True\n", encoding="utf-8")
+
+
+def _importers_on_disk(root: Path, *paths: str) -> None:
+    """Test files that directly import the changed ``tinypkg.engine``."""
+    _tests_on_disk(root, *paths, text="import tinypkg.engine\n\n\n")
 
 
 # --- the selector ---------------------------------------------------------------------
 
 
-def test_ranks_by_score_then_path_and_keeps_the_best_score_per_test(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(
-        tmp_path, "tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"
-    )
-    calls = _fake_graph(
-        monkeypatch,
-        {
-            ENGINE: _related(("tests/test_b.py", 40), ("tests/test_c.py", 12)),
-            HELPERS: _related(("tests/test_a.py", 40), ("tests/test_c.py", 80),
-                              ("tests/test_d.py", FLOOR - 1)),
-        },
-    )
-    selection = neighbours.select_neighbour_tests(
-        tmp_path, [HELPERS, ENGINE, "tests/test_x.py", "docs/a.md"], []
-    )
-    assert selection.tests == ("tests/test_c.py", "tests/test_a.py", "tests/test_b.py")
-    assert selection.reason == ""
-    assert selection.production_paths == (ENGINE, HELPERS)
-    budget = card_contract_advice.TESTMAP_BUDGET
-    assert calls == [("testmap", ENGINE, budget, ENGINE), ("testmap", HELPERS, budget, HELPERS)]
-
-
-def test_tests_the_declared_validation_names_are_not_selected_twice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(tmp_path, "tests/test_a.py", "tests/test_b.py", "tests/sub/test_s.py")
-    _fake_graph(
-        monkeypatch,
-        {ENGINE: _related(("tests/test_a.py", 50), ("tests/test_b.py", 40),
-                          ("tests/sub/test_s.py", 30))},
-    )
+def test_tests_the_declared_validation_names_are_not_selected_twice(tmp_path: Path) -> None:
+    _importers_on_disk(tmp_path, "tests/test_a.py", "tests/test_b.py", "tests/sub/test_s.py")
     selection = neighbours.select_neighbour_tests(
         tmp_path,
         [ENGINE],
@@ -122,100 +48,39 @@ def test_tests_the_declared_validation_names_are_not_selected_twice(
     assert selection.tests == ("tests/test_b.py",)
 
 
-def test_selection_is_capped_and_the_ceiling_is_twelve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    paths = [f"tests/test_n{index:02d}.py" for index in range(20)]
-    _tests_on_disk(tmp_path, *paths)
-    _fake_graph(monkeypatch, {ENGINE: _related(*((path, 50) for path in paths))})
-
-    capped = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [], limit=3)
-    assert capped.tests == tuple(paths[:3])
-    assert capped.evidence()["omitted"] == 17
-
-    ceiling = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [], limit=500)
-    assert len(ceiling.tests) == neighbours.MAX_NEIGHBOUR_TESTS == 12
+def test_the_ceiling_is_twelve_and_limit_zero_disables_the_selection(tmp_path: Path) -> None:
+    _importers_on_disk(tmp_path, "tests/test_a.py")
+    assert neighbours.MAX_NEIGHBOUR_TESTS == 12
     assert neighbours.DEFAULT_NEIGHBOUR_LIMIT <= neighbours.MAX_NEIGHBOUR_TESTS
-    assert neighbours.select_neighbour_tests(tmp_path, [ENGINE], []).tests == tuple(
-        paths[: neighbours.DEFAULT_NEIGHBOUR_LIMIT]
-    )
-
     disabled = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [], limit=0)
     assert disabled.tests == () and disabled.reason == "neighbour_limit_zero"
 
 
-def test_selection_is_deterministic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_selection_is_deterministic(tmp_path: Path) -> None:
     paths = ["tests/test_z.py", "tests/test_m.py", "tests/test_a.py"]
-    _tests_on_disk(tmp_path, *paths)
-    _fake_graph(monkeypatch, {ENGINE: _related(*((path, 20) for path in paths))})
+    _importers_on_disk(tmp_path, *paths)
     first = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert first.tests == ("tests/test_a.py", "tests/test_m.py", "tests/test_z.py")
+    assert first.reason == ""
+    assert first.production_paths == (ENGINE,)
     assert neighbours.select_neighbour_tests(tmp_path, [ENGINE], []) == first
 
 
-def test_missing_or_unquotable_test_paths_are_dropped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(tmp_path, "tests/test_here.py", "tests/test a.py")
-    _fake_graph(
-        monkeypatch,
-        {ENGINE: _related(("tests/test_gone.py", 90), ("tests/test a.py", 80),
-                          ("tests/test_here.py", 10))},
-    )
-    selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == ("tests/test_here.py",)
-
-
-def test_selection_keeps_only_files_pytest_collects_by_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(
+def test_selection_keeps_only_files_pytest_collects_by_default(tmp_path: Path) -> None:
+    _importers_on_disk(
         tmp_path,
         "tests/runner_x_smoke.py",
         "tests/helper_x.py",
         "tests/test_kept.py",
         "tests/kept_test.py",
     )
-    _fake_graph(
-        monkeypatch,
-        {ENGINE: _related(("tests/runner_x_smoke.py", 90), ("tests/helper_x.py", 85),
-                          ("tests/test_kept.py", 10), ("tests/kept_test.py", 10))},
-    )
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert selection.tests == ("tests/kept_test.py", "tests/test_kept.py")
 
 
-def test_unavailable_index_returns_no_tests_and_a_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_graph(monkeypatch, {}, freshness=sg.SourceGraphError("index_missing: no db"))
-    selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == ()
-    assert selection.reason == "index_missing"
-    assert selection.evidence()["reason"] == "index_missing"
-
-
-def test_engine_failure_and_stale_paths_return_no_tests_and_a_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_graph(monkeypatch, {ENGINE: RuntimeError("locked")})
-    failed = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert failed.tests == ()
-    assert failed.reason == "source_graph_unavailable:RuntimeError"
-
-    _fake_graph(monkeypatch, {}, freshness={ENGINE: "stale"})
-    stale = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert stale.tests == () and stale.reason == "index_stale"
-    assert stale.evidence()["unavailable_paths"] == [{"path": ENGINE, "reason": "index_stale"}]
-
-
-def test_no_production_change_or_no_related_test_is_a_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls = _fake_graph(monkeypatch, {})
+def test_no_production_change_or_no_related_test_is_a_reason(tmp_path: Path) -> None:
     none = neighbours.select_neighbour_tests(tmp_path, ["tests/test_a.py", "README.md"], [])
     assert none.tests == () and none.reason == "no_changed_production_python"
-    assert calls == []
 
     unrelated = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert unrelated.tests == () and unrelated.reason == "no_related_tests"
@@ -225,72 +90,34 @@ def test_selector_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     def boom(*_args: Any, **_kwargs: Any) -> Any:
         raise TypeError("unexpected")
 
-    _fake_graph(monkeypatch, {})
-    monkeypatch.setattr(card_contract_advice, "_related_tests", boom)
+    monkeypatch.setattr(neighbours, "_production_paths", boom)
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert selection.tests == ()
     assert selection.reason == "neighbour_selection_failed:TypeError"
 
 
-def test_selector_reuses_the_contract_advice_testmap_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(tmp_path, "tests/test_a.py")
-    _fake_graph(monkeypatch, {ENGINE: _related(("tests/test_a.py", 50))})
-    real = card_contract_advice._related_tests
-    seen: list[Any] = []
-
-    def spy(*args: Any) -> Any:
-        seen.append(args)
-        return real(*args)
-
-    monkeypatch.setattr(card_contract_advice, "_related_tests", spy)
-    assert neighbours.select_neighbour_tests(tmp_path, [ENGINE], []).tests == (
-        "tests/test_a.py",
-    )
-    assert len(seen) == 1
-    assert not hasattr(neighbours, "analytics_query")
-
-
 RATCHET = "tests/test_module_size_ratchet.py"
 
 
-def test_invariant_test_is_selected_when_testmap_finds_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_invariant_test_is_selected_when_nothing_else_is(tmp_path: Path) -> None:
     _tests_on_disk(tmp_path, RATCHET)
-    _fake_graph(monkeypatch, {})
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert selection.tests == (RATCHET,)
-    assert selection.reason == "no_related_tests"
+    assert selection.reason == ""
     assert selection.evidence()["invariant"] == [RATCHET]
     assert selection.evidence()["selected"] == [RATCHET]
 
 
-def test_invariant_test_is_selected_when_testmap_is_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_invariant_test_is_not_selected_without_changed_src_python(tmp_path: Path) -> None:
     _tests_on_disk(tmp_path, RATCHET)
-    _fake_graph(monkeypatch, {}, freshness=sg.SourceGraphError("index_missing: no db"))
-    selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == (RATCHET,)
-    assert selection.reason == "index_missing"
-
-
-def test_invariant_test_is_not_selected_without_changed_src_python(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _tests_on_disk(tmp_path, RATCHET)
-    _fake_graph(monkeypatch, {})
     selection = neighbours.select_neighbour_tests(tmp_path, ["tests/test_a.py", "README.md"], [])
     assert selection.tests == () and selection.reason == "no_changed_production_python"
 
 
 def test_invariant_test_named_by_the_declared_validation_is_not_duplicated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     _tests_on_disk(tmp_path, RATCHET)
-    _fake_graph(monkeypatch, {ENGINE: _related((RATCHET, 50))})
     selection = neighbours.select_neighbour_tests(
         tmp_path, [ENGINE], [f"python -m pytest {RATCHET} -q"]
     )
@@ -298,21 +125,14 @@ def test_invariant_test_named_by_the_declared_validation_is_not_duplicated(
     assert "invariant" not in selection.evidence()
 
 
-def test_invariant_test_does_not_consume_the_neighbour_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    paths = [f"tests/test_n{index:02d}.py" for index in range(20)]
-    _tests_on_disk(tmp_path, RATCHET, *paths)
-    _fake_graph(monkeypatch, {ENGINE: _related(*((path, 50) for path in paths))})
-    selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    cap = neighbours.MAX_NEIGHBOUR_TESTS
-    # NF-2026-02734: the ranked lane still holds its 12, but the development budget
-    # (12 files over every tier) keeps the invariant before the last ranked file and
-    # defers that one to the post-accept sweep.
-    budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
-    assert selection.tests == (*paths[: budget - 1], RATCHET)
-    assert selection.deferred_tests == tuple(paths[budget - 1 : cap])
-    assert selection.evidence()["omitted"] == 8
+def test_invariant_test_does_not_consume_the_neighbour_limit(tmp_path: Path) -> None:
+    paths = [f"tests/test_n{index:02d}.py" for index in range(5)]
+    _tests_on_disk(tmp_path, RATCHET)
+    _importers_on_disk(tmp_path, *paths)
+    selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [], limit=3)
+    assert selection.tests == (RATCHET, *paths)
+    assert selection.deferred_tests == ()
+    assert selection.evidence()["omitted"] == 0
 
 
 # --- the run --------------------------------------------------------------------------

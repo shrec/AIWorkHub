@@ -1,12 +1,10 @@
-"""Neighbour-test selection: lanes, tiers, contract tier and dev budget (NF-2026-02787).
+"""Neighbour-test selection: tiers, contract tier and dev budget (NF-2026-02787).
 
 Phase 1 of the ``accept_neighbour_tests`` split: the code that decides WHICH
-neighbour tests run -- :func:`select_neighbour_tests` and its structural lane, the
-contract-gate pin, the contract tier with its static table,
-the repository-declared tier rules and their glob matching, the referencing,
-reach, direct-importer and primary-test tiers, and the development budget's cut.
-Behaviour is unchanged: every body below was moved verbatim from
-:mod:`aiworkhub.accept_neighbour_tests`.
+neighbour tests run -- :func:`select_neighbour_tests`, the contract-gate pin, the
+contract tier with its static table, the repository-declared tier rules and their
+glob matching, the referencing, direct-importer and primary-test tiers, and the
+development budget's cut. Every selected entry is a whole test file.
 
 :mod:`aiworkhub.accept_neighbour_tests` stays the public facade and re-exports
 every name defined here, so no caller changes.
@@ -17,8 +15,8 @@ moved body binds every neighbour-lane name it reads -- a function, class or
 constant of the facade or of a split module, this module included, and the
 facade's module aliases (``_advice``, ``_impact``, ``_direct``) -- with one
 function-local ``from .accept_neighbour_tests import ...`` executed at call time,
-so ``monkeypatch.setattr(accept_neighbour_tests, "_select", ...)`` (or
-``_with_reach``, ``CONTRACT_TIER_RULES``, ``DEV_NEIGHBOUR_BUDGET_FILES``, ...)
+so ``monkeypatch.setattr(accept_neighbour_tests, "_with_referencing", ...)`` (or
+``CONTRACT_TIER_RULES``, ``DEV_NEIGHBOUR_BUDGET_FILES``, ...)
 keeps intercepting the call and no test is repointed. Only what a definition
 evaluates at module load -- the dataclasses, the static rule table and the
 constants it and a signature default bind -- is owned here. This module imports
@@ -43,8 +41,8 @@ DEFAULT_NEIGHBOUR_LIMIT = MAX_NEIGHBOUR_TESTS
 # NF-2026-02734: the development budget over the SUM of every tier below (measured
 # 2026-12-16: 160-257 selected tests, 6981-7132 s finalization runs). A file counts once
 # however many of its node ids are selected; a file a declared run collects whole costs
-# nothing. What the budget cuts is ``deferred_tests``, run by the post-accept sweep. A
-# fixed constant, deliberately not a setting; the release cut still runs the full suite.
+# nothing. What the budget cuts is named in ``deferred_tests``. A fixed constant,
+# deliberately not a setting; the release cut still runs the full suite.
 DEV_NEIGHBOUR_BUDGET_FILES = 12
 DEV_BUDGET_PREFIX = "dev_budget"
 # Repository-wide invariants no testmap links to one module; they run whenever
@@ -209,8 +207,6 @@ MAX_REFERENCING_TESTS = 12
 REFERENCING_SCAN_MAX_BYTES = 1024 * 1024
 # The ``referencing_reason`` prefix of a failed scan; the dev budget then cuts nothing.
 REFERENCING_SCAN_FAILED = "referencing_scan_failed"
-# NF-2026-02220: the lane that decides the ranked part of a selection.
-LANE_STRUCTURAL = "structural"
 # ``accept_neighbour_tests._impact_tests`` (the release cut's argv folding) keeps its one
 # argv under the 32767-character Windows command line; node ids fold to files first.
 MAX_IMPACT_COMMAND_CHARS = 24_000
@@ -225,21 +221,13 @@ class NeighbourSelection:
     limit: int
     production_paths: tuple[str, ...] = ()
     related_count: int = 0
-    unavailable_paths: tuple[Mapping[str, str], ...] = field(default=())
     invariant: tuple[str, ...] = ()
     referencing: tuple[str, ...] = ()
     referencing_omitted: int = 0
     referencing_reason: str = ""
-    # NF-2026-02102: "node" or "file_fallback"; empty when no candidate_root was given.
-    selection_mode: str = ""
-    node_count: int = 0
-    fallback_reasons: tuple[Mapping[str, str], ...] = field(default=())
     # NF-2026-02162: the pinned MCP contract gate and why it was added.
     contract_gate: tuple[str, ...] = ()
     contract_gate_reason: str = ""
-    # NF-2026-02220: the lane that decided (LANE_STRUCTURAL), and why when it says.
-    lane: str = ""
-    lane_reason: str = ""
     # NF-2026-02245: the contract-tier tests added, each row {"test", "reason"}; the
     # rule tests missing on disk, each row {"test", "reason"}; or why the tier failed.
     contract_tier: tuple[str, ...] = ()
@@ -253,14 +241,6 @@ class NeighbourSelection:
     direct_omitted: int = 0
     direct_reason: str = ""
     direct_added: int = 0
-    # NF-2026-01130: the entries the reach tier appended (a test reaching a changed
-    # name through a re-exporting module or a fake) -- node ids where every site lies
-    # in a test node (NF-2026-02540), whole files otherwise -- the files whose node ids
-    # it folded, how many whole files REACH_CAP left out, and why.
-    reach: tuple[str, ...] = ()
-    reach_folded: tuple[str, ...] = ()
-    reach_omitted: int = 0
-    reach_reason: str = ""
     # NF-2026-02695: the changed modules' primary test files appended last, outside
     # ``limit``, because no declared run or entry covered them; why, or why it failed.
     primary_test: tuple[str, ...] = ()
@@ -268,10 +248,10 @@ class NeighbourSelection:
     # The collected test files the candidate added or changed: a run that only skips
     # them records them as ``unexecuted``. Bookkeeping, not part of the selection.
     changed_tests: tuple[str, ...] = field(default=(), compare=False)
-    # NF-2026-02734: the entries DEV_NEIGHBOUR_BUDGET_FILES cut (sorted, exact ids; the
-    # post-accept sweep runs them), the budget applied, the files the kept entries cost,
-    # and why the budget could not be applied (the selection then runs uncut). The tier
-    # tuples above keep recording what each tier selected, deferred entries included.
+    # NF-2026-02734: the entries DEV_NEIGHBOUR_BUDGET_FILES cut (sorted, exact ids), the
+    # budget applied, the files the kept entries cost, and why the budget could not be
+    # applied (the selection then runs uncut). The tier tuples above keep recording what
+    # each tier selected, deferred entries included.
     deferred_tests: tuple[str, ...] = ()
     budget_files: int = field(default=0, compare=False)
     budget_used_files: int = field(default=0, compare=False)
@@ -299,7 +279,6 @@ class NeighbourSelection:
             - len(self.contract_gate)
             - len(self.contract_tier)
             - len(self.referencing)
-            - len(self.reach)
             - len(self.primary_test)
         )
         record: dict[str, Any] = {
@@ -344,28 +323,12 @@ class NeighbourSelection:
             record["structural_reference_reasons"] = [
                 dict(row) for row in self.structural_reference_reasons
             ]
-        if self.reach or self.reach_omitted:
-            record["reach"] = list(self.reach)
-            record["reach_folded"] = list(self.reach_folded)
-            record["reach_omitted"] = self.reach_omitted
-        if self.reach_reason:
-            record["reach_reason"] = self.reach_reason
         if self.primary_test:
             record["primary_test"] = list(self.primary_test)
         if self.primary_test_reason:
             record["primary_test_reason"] = self.primary_test_reason
         if self.reason:
             record["reason"] = self.reason
-        if self.unavailable_paths:
-            record["unavailable_paths"] = [dict(row) for row in self.unavailable_paths]
-        if self.selection_mode:
-            record["selection_mode"] = self.selection_mode
-            record["node_level"] = self.selection_mode == "node"
-            record["node_count"] = self.node_count
-            record["fallback_reasons"] = [dict(row) for row in self.fallback_reasons]
-        if self.lane:
-            record["lane"] = self.lane
-            record["lane_reason"] = self.lane_reason
         if self.absent_in_tree:
             record["absent_in_tree"] = list(self.absent_in_tree)
         if self.absent_in_tree_reason:
@@ -381,27 +344,19 @@ def select_neighbour_tests(
     limit: int = DEFAULT_NEIGHBOUR_LIMIT,
     candidate_root: Path | str | None = None,
 ) -> NeighbourSelection:
-    """Rank the related tests of ``changed_paths`` that ``declared_commands`` miss.
+    """Select the neighbour tests of ``changed_paths`` that ``declared_commands`` miss.
 
-    The structural lane decides (``lane="structural"``, ``lane_reason`` empty).
-
-    Structural: highest testmap score first, ties by path, capped at ``limit`` (at most
-    ``MAX_NEIGHBOUR_TESTS``). Only test files present under ``repo_root`` are
-    kept. With ``candidate_root`` the impacted test nodes replace those files
-    when every changed path maps to nodes (NF-2026-02102). ``INVARIANT_TESTS``
-    and the tests that load a changed module by path or ratchet its size
-    follow, outside that cap; only the ratchet tests are pinned past every later
-    cap, budget and reuse (NF-2026-02777, ``structural_reference``). Never raises.
+    Every selected entry is a whole test file. With a changed ``src/`` module,
+    ``INVARIANT_TESTS``, the MCP contract gate, the contract tier and the tests that
+    load a changed module by path or ratchet its size are selected, outside ``limit``;
+    only the ratchet tests are pinned past every later cap and budget (NF-2026-02777,
+    ``structural_reference``). Only test files present under ``repo_root`` are kept.
+    Never raises.
 
     NF-2026-02390: the tests that directly import a changed module (``direct``)
-    are added last, outside ``limit`` under ``DIRECT_IMPORTER_CAP``
-    with any overflow in ``direct_omitted``/``direct_reason``. The tier is strictly
-    additive: every entry above stays as it was, node ids included, and only the
-    importers no entry already covers are appended.
-
-    NF-2026-02540: both tiers cut by relevance, not count. The reach tier appends
-    node ids where its sites lie inside test nodes; with every changed name known
-    the direct tier keeps only testmap-related importers (``direct_unrelated``).
+    follow, outside ``limit`` under ``DIRECT_IMPORTER_CAP`` with any overflow in
+    ``direct_omitted``/``direct_reason``. The tier is strictly additive: every entry
+    above stays as it was, and only the importers no entry already covers are appended.
 
     NF-2026-02695: each changed module's primary test file
     (``tests/test_<stem>.py``) present under ``repo_root`` is appended whole after
@@ -411,27 +366,25 @@ def select_neighbour_tests(
     NF-2026-02734: the composed selection is then cut to
     :data:`DEV_NEIGHBOUR_BUDGET_FILES` files over the SUM of every tier above
     (:func:`_with_dev_budget`); no tier is removed, and the cut entries are named in
-    ``deferred_tests`` for the post-accept sweep. Under budget ``tests`` is unchanged.
+    ``deferred_tests``. Under budget ``tests`` is unchanged. A selection that holds no
+    test then says ``no_related_tests``.
     """
     from .accept_neighbour_tests import (
         CONTRACT_TIER_PREFIX,
-        LANE_STRUCTURAL,
         PRIMARY_TEST_PREFIX,
         REFERENCING_SCAN_FAILED,
+        _advice,
         _bounded_limit,
-        _changed_names,
         _changed_tests,
         _direct_importers,
         _empty,
         _production_paths,
-        _select,
         _with_contract_gates,
         _with_contract_tier,
         _with_dev_budget,
         _with_direct,
         _with_invariants,
         _with_primary_tests,
-        _with_reach,
         _with_referencing,
     )
 
@@ -440,15 +393,18 @@ def select_neighbour_tests(
         return _empty(NEIGHBOUR_TESTS_OFF_REASON, bounded)
     try:
         changed_paths = tuple(changed_paths)
-    except Exception:  # an unreadable path list selects through no lane, never raises
+    except Exception:  # an unreadable path list selects through no tier, never raises
         changed_paths = ()
     try:
-        selection = _select(
-            Path(repo_root), changed_paths, declared_commands, bounded, candidate_root
-        )
-    except Exception as exc:  # the lane is evidence-gathering: it records, never raises
+        if bounded == 0:
+            selection = _empty("neighbour_limit_zero", bounded)
+        elif not (production := _production_paths(changed_paths)):
+            selection = _empty("no_changed_production_python", bounded)
+        else:
+            consulted = tuple(production[: _advice.MAX_PRODUCTION_PATHS])
+            selection = _empty("", bounded, production_paths=consulted)
+    except Exception as exc:  # the selection is evidence-gathering: it records, never raises
         selection = _empty(f"neighbour_selection_failed:{type(exc).__name__}", bounded)
-    selection = replace(selection, lane=LANE_STRUCTURAL, lane_reason="")
     try:
         selection = _with_invariants(Path(repo_root), selection, changed_paths, declared_commands)
     except Exception:  # the invariant addition must never turn a selection into a raise
@@ -474,34 +430,12 @@ def select_neighbour_tests(
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"{REFERENCING_SCAN_FAILED}:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
-    changed: tuple[frozenset[str], tuple[str, ...]] | None = None
-    if candidate_root is not None:
-        try:  # NF-2026-02540: one changed-name diff shared by the reach and direct tiers
-            changed = _changed_names(
-                Path(repo_root), _production_paths(changed_paths), candidate_root
-            )
-        except Exception:  # each tier recomputes it and names its own failure
-            changed = None
-    reach_ok = True
-    try:
-        selection = _with_reach(
-            Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
-            changed=changed,
-        )
-    except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
-        reach_ok = False
-        reason = f"reach_scan_failed:{type(exc).__name__}"
-        selection = replace(selection, reach_reason=reason)
     selection = replace(selection, changed_tests=_changed_tests(changed_paths))
     try:
-        # NF-2026-02540: the direct tier trusts the reach tier for importers naming a
-        # change; when that scan failed or its cap omitted files it gets no candidate
-        # tree and fails closed. NF-2026-02976: a pinned structural reference (a ratchet
-        # test of a changed module) is never cut by the hub cap.
+        # NF-2026-02976: a pinned structural reference (a ratchet test of a changed
+        # module) is never cut by the hub cap.
         direct, direct_omitted, direct_reason = _direct_importers(
             Path(repo_root), changed_paths, declared_commands, bounded,
-            candidate_root if reach_ok and not selection.reach_omitted else None,
-            changed=changed,
             pinned=frozenset(
                 str(entry).split("::", 1)[0] for entry in selection.structural_reference
             ),
@@ -519,6 +453,8 @@ def select_neighbour_tests(
         selection = replace(selection, primary_test_reason=failed)
     # NF-2026-02734: the development budget orders and cuts the composed selection.
     selection = _with_dev_budget(selection, changed_paths, declared_commands)
+    if not selection.tests and not selection.reason:
+        selection = replace(selection, reason="no_related_tests")
     if candidate_root is None:
         return selection
     # NF-2026-02951: LAST, after every tier and the budget. The run executes inside
@@ -543,11 +479,11 @@ def select_neighbour_tests(
 # NF-2026-02734: the budget's fill order; a file takes the first tier any of its
 # entries belongs to. The referencing tier (a test loading or ratcheting a changed
 # module by its path) names the changed module as directly as an importer does, so
-# it fills beside reach/direct. Every entry no tier claims is the ranked lane's.
+# it fills beside direct. An entry no tier claims fills last.
 _BUDGET_TIER_CHANGED = 0  # candidate-changed tests, each changed module's primary test
-_BUDGET_TIER_REACH = 1  # reach, direct importers, referencing
+_BUDGET_TIER_REACH = 1  # direct importers, referencing
 _BUDGET_TIER_INVARIANT = 2  # INVARIANT_TESTS, contract gate, contract tier
-_BUDGET_TIER_RANKED = 3  # the structural ranking
+_BUDGET_TIER_RANKED = 3  # an entry no tier above claims
 
 
 def _apply_dev_budget(
@@ -582,7 +518,7 @@ def _apply_dev_budget(
     primaries = [_primary_test_path(path) for path in _production_paths(changed_paths)]
     claim((*_changed_tests(changed_paths), *primaries, *selection.primary_test),
           _BUDGET_TIER_CHANGED)
-    claim((*selection.reach, *selection.direct, *selection.referencing), _BUDGET_TIER_REACH)
+    claim((*selection.direct, *selection.referencing), _BUDGET_TIER_REACH)
     claim((*selection.invariant, *selection.contract_gate, *selection.contract_tier),
           _BUDGET_TIER_INVARIANT)
     order: dict[str, int] = {}
@@ -638,9 +574,8 @@ def _with_contract_gates(
     """NF-2026-02162: pin the MCP schema-freeze gate when a tool-surface module changed.
 
     The whole gate file is appended outside the neighbour cap, so the cap never drops
-    it and a successful node lane does not hide it. Ranked entries of the gate file
-    (file or node ids) fold into the pinned whole file. A gate the declared validation
-    already names is not run twice; a gate file missing from ``root`` is named.
+    it. A gate the declared validation already names is not run twice; a gate file
+    missing from ``root`` is named.
     """
     from .accept_neighbour_tests import (
         CONTRACT_GATE_MODULES,
@@ -666,16 +601,11 @@ def _with_contract_gates(
             selection, contract_gate_reason=f"contract_gate_missing:{CONTRACT_GATE_TEST}"
         )
     reason = "contract_gate:" + ",".join(path.rsplit("/", 1)[-1] for path in surface)
-    kept = tuple(test for test in selection.tests if test.split("::", 1)[0] != CONTRACT_GATE_TEST)
-    folded = len(selection.tests) - len(kept)
-    node_count = selection.node_count - folded if selection.selection_mode == "node" else 0
     return replace(
         selection,
-        tests=kept + (CONTRACT_GATE_TEST,),
+        tests=selection.tests + (CONTRACT_GATE_TEST,),
         contract_gate=(CONTRACT_GATE_TEST,),
         contract_gate_reason=reason,
-        related_count=max(0, selection.related_count - folded),
-        node_count=max(0, node_count),
     )
 
 
@@ -1040,167 +970,23 @@ def _with_referencing(
     )
 
 
-def _with_reach(
-    root: Path,
-    selection: NeighbourSelection,
-    changed_paths: Iterable[Any],
-    declared_commands: Sequence[str],
-    candidate_root: Path | str | None,
-    *,
-    changed: tuple[frozenset[str], tuple[str, ...]] | None = None,
-) -> NeighbourSelection:
-    """NF-2026-01130: run every test that reaches a changed module through a fake.
-
-    See :mod:`aiworkhub.accept_neighbour_direct` for the predicate. The changed names
-    (:func:`_changed_names`; ``changed`` is that result when the caller has it) are the
-    functions, classes, methods and module-level bindings whose source differs between
-    ``root`` and ``candidate_root``; without a candidate tree only a changed module
-    reached as an attribute (``server.core``) selects. A reaching file the selection
-    holds whole needs nothing. One it holds as node ids keeps them only when every
-    site lies inside those very nodes; otherwise no node of it is provably unrelated
-    and the node ids fold into the whole file.
-
-    NF-2026-02540: any other reaching file whose sites all lie inside known test
-    nodes is appended as those node ids (``file::node``, sorted), uncapped -- relevant
-    by construction. A file that binds a changed module itself is appended that way
-    only when every changed name is known; with unknown names it stays whole, as the
-    direct tier it would otherwise have run under. The remaining files (a site in a
-    helper, a fixture, module level, or an unparseable file) are appended whole, at
-    most ``REACH_CAP``; on overflow they are ordered by testmap score first
-    (:func:`_overflow_order`, ``:unranked:<why>`` when it cannot answer) and the
-    overflow is named. ``_with_direct``, which runs after, skips files already
-    covered. Declared, invariant and unreadable-name problems follow the other tiers.
-    """
-    from .accept_neighbour_tests import (
-        INVARIANT_TESTS,
-        _advice,
-        _changed_names,
-        _collected_tests,
-        _direct,
-        _overflow_order,
-        _production_paths,
-        _scan_workers,
-        _testmap_scores,
-        _tree_files,
-    )
-
-    if selection.limit == 0:
-        return selection
-    production = _production_paths(changed_paths)
-    modules = _direct.changed_modules(production)
-    if not modules:
-        return selection
-    if changed is None:
-        changed = _changed_names(root, production, candidate_root)
-    names = set(changed[0])
-    problems = list(changed[1])
-    known = candidate_root is not None and not problems
-    packages = sorted({module.split(".", 1)[0] for module in modules})
-    sources = [
-        item
-        for package in packages
-        for item in _tree_files(  # unbounded: an oversized re-exporter fails closed when read
-            root, f"src/{package}", lambda child: child.endswith(".py"), bounded=False
-        )
-    ]
-    reexporters, module_aliases, name_aliases = _direct.scan_reexporters(
-        sources, modules, frozenset(names), workers=_scan_workers(len(sources))
-    )
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
-    whole = {test for test in selection.tests if "::" not in test}
-    candidates = [
-        (test, path)
-        for test, path in _collected_tests(root)
-        if test not in whole and test not in INVARIANT_TESTS and not _advice._covers(named, test)
-    ]
-    leaves = frozenset({module.rsplit(".", 1)[-1] for module in modules} | module_aliases)
-    hits = _direct.scan_reach(
-        candidates, modules, reexporters, leaves, _direct.reach_names(names | name_aliases),
-        workers=_scan_workers(len(candidates)),
-    )
-    held: dict[str, set[str]] = {}
-    for test in selection.tests:
-        if "::" in test:
-            file, node = test.split("::", 1)
-            held.setdefault(file, set()).add(node)
-    folds: list[str] = []
-    file_adds: list[str] = []
-    node_adds: list[str] = []
-    for hit in hits:
-        nodes = held.get(hit.test)
-        if nodes is not None:
-            if hit.nodes is None or not hit.nodes <= nodes:
-                folds.append(hit.test)
-        elif hit.nodes is not None and (known or not hit.direct):
-            node_adds.extend(f"{hit.test}::{node}" for node in sorted(hit.nodes))
-        else:  # NF-2026-01146: a direct-tier file that reaches a change is reached here too
-            file_adds.append(hit.test)
-    unranked = ""
-    if len(file_adds) > _direct.REACH_CAP:
-        scores, why, _complete = _testmap_scores(root, production, named)
-        file_adds_ranked, unranked = _overflow_order(file_adds, scores, why)
-        file_adds = list(file_adds_ranked)
-    kept, omitted, cap_reason = _direct.cap_tests(
-        file_adds, _direct.REACH_CAP, _direct.REACH_CAP_REASON
-    )
-    if cap_reason:
-        cap_reason += unranked
-    # A problem (unreadable/unparseable/unnamed/module-level change) is evidence even
-    # when nothing reaches: the replace below records it with ``reach=()``.
-    if not folds and not kept and not node_adds and not omitted and not problems:
-        return selection
-    folded_files = set(folds)
-    tests = tuple(test for test in selection.tests if test.split("::", 1)[0] not in folded_files)
-    folded = len(selection.tests) - len(tests)
-    appended = tuple(sorted(folded_files | set(kept) | set(node_adds)))
-    node_count = selection.node_count
-    if selection.selection_mode == "node":
-        node_count = max(0, node_count - folded)
-    return replace(
-        selection,
-        tests=tests + appended,
-        related_count=max(0, selection.related_count - folded),
-        node_count=node_count,
-        reach=appended,
-        reach_folded=tuple(sorted(folded_files)),
-        reach_omitted=omitted,
-        reach_reason=";".join(reason for reason in (*problems, cap_reason) if reason),
-    )
-
-
 def _direct_importers(
     root: Path,
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
     limit: int,
-    candidate_root: Path | str | None = None,
     *,
-    changed: tuple[frozenset[str], tuple[str, ...]] | None = None,
     pinned: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, ...], int, str]:
     """NF-2026-02390: ``(direct, omitted, reason)`` for the changed ``src/`` modules.
 
     Every collected test that imports a changed module (see
     :mod:`aiworkhub.accept_neighbour_direct`), minus the tests the declared
-    validation names and ``INVARIANT_TESTS``.
-
-    NF-2026-02540: when the changed names are known for every changed production
-    path (``candidate_root`` given and :func:`_changed_names` named no problem --
-    ``changed`` is that result when the caller already has it), an importer that
-    names a change is the reach tier's, so only the importers the testmap relates
-    to a changed path (score > 0) are kept, highest score first, uncapped, followed by
-    any importer the reach tier never scanned (over ``REFERENCING_SCAN_MAX_BYTES``);
-    the rest are counted in ``omitted`` with ``direct_unrelated:omitted=N``.
-
-    Fail closed to the NF-2026-02390 tier otherwise -- no ``candidate_root``, any
-    changed-name problem, or a testmap that does not answer for every changed
-    path: all importers, capped at ``DIRECT_IMPORTER_CAP`` with the overflow
-    counted and named. Within the cap the files keep path order; on overflow they
-    are first ordered by testmap score (:func:`_overflow_order`), so the cut drops
-    the least-related importers. When the scores cannot be read, path order
-    decides and the reason says ``unranked``.
+    validation names and ``INVARIANT_TESTS``: all of them while they fit
+    ``DIRECT_IMPORTER_CAP``, in path order. On overflow they are first ordered by
+    testmap score (:func:`_overflow_order`), so the cut drops the least-related
+    importers. When the scores cannot be read, path order decides and the reason
+    says ``unranked``.
 
     NF-2026-02971: the cap is per changed module. On overflow, a module with more
     importers than the cap is a hub, and only the files binding nothing but hubs are
@@ -1213,8 +999,6 @@ def _direct_importers(
     from .accept_neighbour_tests import (
         INVARIANT_TESTS,
         _advice,
-        _by_score,
-        _changed_names,
         _collected_tests,
         _direct,
         _overflow_order,
@@ -1242,33 +1026,9 @@ def _direct_importers(
     )
     if not found:
         return (), 0, ""
-    known = False
-    if candidate_root is not None:
-        try:
-            if changed is None:
-                changed = _changed_names(root, production, candidate_root)
-            known = not changed[1]
-        except Exception:  # unknown names: the unfiltered tier decides
-            known = False
-    if not known and len(found) <= _direct.DIRECT_IMPORTER_CAP:
-        return _direct.cap_direct(found)
-    scores, why, complete = _testmap_scores(root, production, named)
-    if known and complete and scores is not None:
-        # The reach tier only lists files within REFERENCING_SCAN_MAX_BYTES: an importer
-        # it never saw is not proven unrelated, so it stays (fail closed), after the related.
-        offered = {test for test, _path in _collected_tests(root)}
-        related = _by_score([test for test in found if scores.get(test, 0.0) > 0], scores)
-        unseen = tuple(test for test in found if test not in offered and test not in related)
-        # NF-2026-02976: a pinned ratchet importer is never "unrelated": it checks the file.
-        held = {*related, *unseen}
-        kept = related + unseen + tuple(
-            test for test in found if test in pinned and test not in held
-        )
-        omitted = len(found) - len(kept)
-        reason = f"{_direct.DIRECT_UNRELATED_REASON}:omitted={omitted}" if omitted else ""
-        return kept, omitted, reason
     if len(found) <= _direct.DIRECT_IMPORTER_CAP:
         return _direct.cap_direct(found)
+    scores, why, _complete = _testmap_scores(root, production, named)
     ranked, unranked = _overflow_order(found, scores, why)
     # NF-2026-02971: the overflow is a hub's; the importers of every other changed module
     # stay outside the cap. Only the overflowing files are rescanned per module.
@@ -1348,67 +1108,3 @@ def _with_primary_tests(
         primary_test=added,
         primary_test_reason=f"{PRIMARY_TEST_PREFIX}:" + ",".join(modules),
     )
-
-
-def _select(
-    root: Path,
-    changed_paths: Iterable[Any],
-    declared_commands: Sequence[str],
-    limit: int,
-    candidate_root: Path | str | None = None,
-) -> NeighbourSelection:
-    """The testmap-ranked lane; it never depends on the NF-2026-02390 direct tier."""
-    from .accept_neighbour_tests import (
-        _COLLECTED_TEST_PATH,
-        _TEST_PATH,
-        NeighbourSelection,
-        _advice,
-        _empty,
-        _production_paths,
-        _testmap_related,
-        _with_nodes,
-    )
-
-    if limit == 0:
-        return _empty("neighbour_limit_zero", limit)
-    production = _production_paths(changed_paths)
-    if not production:
-        return _empty("no_changed_production_python", limit)
-    consulted = tuple(production[: _advice.MAX_PRODUCTION_PATHS])
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
-    try:
-        freshness = _advice._freshness_states(root, consulted)
-    except Exception as exc:  # unresolved repo, missing or unreadable index, ...
-        return _empty(_advice._failure_reason(exc), limit, production_paths=consulted)
-    freshness, best, unavailable, answered = _testmap_related(root, consulted, named, freshness)
-    if not answered:
-        reason = unavailable[0]["reason"] if unavailable else "testmap_not_answered"
-        return _empty(
-            reason, limit, production_paths=consulted, unavailable_paths=tuple(unavailable)
-        )
-    runnable = {
-        test: score
-        for test, (score, _path) in best.items()
-        if _TEST_PATH.fullmatch(test)
-        and _COLLECTED_TEST_PATH.fullmatch(test)
-        and (root / test).is_file()
-    }
-    ranked = sorted(runnable.items(), key=lambda item: (-item[1], item[0]))
-    tests = tuple(test for test, _score in ranked[:limit])
-    selection = NeighbourSelection(
-        tests=tests,
-        reason="" if tests else "no_related_tests",
-        limit=limit,
-        production_paths=consulted,
-        related_count=len(ranked),
-        unavailable_paths=tuple(unavailable),
-    )
-    if candidate_root is None:
-        return selection
-    try:
-        return _with_nodes(root, Path(candidate_root), selection, freshness, named)
-    except Exception as exc:  # unknown never selects fewer than the file rule
-        failed = ({"path": "", "reason": f"node_selection_failed:{type(exc).__name__}"},)
-        return replace(selection, selection_mode="file_fallback", fallback_reasons=failed)

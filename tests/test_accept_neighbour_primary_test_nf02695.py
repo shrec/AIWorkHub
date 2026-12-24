@@ -1,31 +1,29 @@
 """NF-2026-02695: a changed module's primary test file always runs at accept.
 
 Measured: eaec5f77 was accepted while tests/test_worker_workspace.py had 16 failures.
-The structural lane's cap (``MAX_NEIGHBOUR_TESTS``) ranked the module's own test file
-out and no later tier added it. ``select_neighbour_tests`` now appends each changed
-module's ``tests/test_<stem>.py`` last, outside ``limit``, unless a
-declared run or an existing entry (file or node id) already covers it. The tier is
-strictly additive, named in the record, and never raises.
+A neighbour cap ranked the module's own test file out and no later tier added it.
+``select_neighbour_tests`` now appends each changed module's ``tests/test_<stem>.py``
+last, outside ``limit``, unless a declared run or an existing entry (file or node id)
+already covers it. The tier is strictly additive, named in the record, and never raises.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from aiworkhub import accept_neighbour_tests as neighbours
-from aiworkhub import card_contract_advice
-from aiworkhub import source_graph as sg
 
 MOD = "src/pkg/widget.py"
 TEST_A = "tests/test_a.py"
 TEST_B = "tests/test_b.py"
 TEST_WIDGET = "tests/test_widget.py"
 NODE_W = f"{TEST_WIDGET}::test_w"
-# No test body imports or names the module: only the testmap ranking relates them, so
-# neither the direct nor the referencing tier can add the primary file by itself.
+# No test body imports or names the module, so neither the direct nor the referencing
+# tier can add the primary file by itself.
 _FILES = {
     "src/pkg/__init__.py": "",
     MOD: "def w():\n    return 1\n",
@@ -34,12 +32,6 @@ _FILES = {
     TEST_B: "def test_b():\n    assert True\n",
     TEST_WIDGET: "def test_w():\n    assert True\n",
 }
-# The testmap ranks the primary file last, so a cap of 2 drops it.
-_RANKED = [
-    {"file_path": TEST_A, "score": 90, "reasons": []},
-    {"file_path": TEST_B, "score": 80, "reasons": []},
-    {"file_path": TEST_WIDGET, "score": 60, "reasons": []},
-]
 
 
 @pytest.fixture
@@ -50,21 +42,6 @@ def root(tmp_path: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(text.encode("utf-8"))
     return tree
-
-
-@pytest.fixture(autouse=True)
-def _structural_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_query(
-        root: Path, mode: str, query: str, budget: int = 64, *,
-        target: str | None = None, cursor: str | None = None,
-    ) -> Any:
-        rows = list(_RANKED) if target == MOD else []
-        return {"scope": "query_matches", "related_tests": rows, "truncated": False}
-
-    monkeypatch.setattr(
-        card_contract_advice, "_freshness_states", lambda root, paths: dict.fromkeys(paths, "fresh")
-    )
-    monkeypatch.setattr(sg, "analytics_query", fake_query)
 
 
 def _select(root: Path, *, changed: Any = (MOD,), declared: Any = (), limit: int = 2) -> Any:
@@ -78,35 +55,32 @@ def test_primary_test_path_is_tests_test_stem() -> None:
     assert neighbours._primary_test_path(MOD) == TEST_WIDGET
 
 
-def test_a_cap_that_drops_the_primary_test_still_runs_it(
+def test_the_primary_test_runs_though_no_other_tier_relates_it(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     selection = _select(root)
-    assert selection.lane == neighbours.LANE_STRUCTURAL
-    assert selection.tests == (TEST_A, TEST_B, TEST_WIDGET)
+    assert selection.tests == (TEST_WIDGET,)
     assert selection.primary_test == (TEST_WIDGET,)
     assert selection.primary_test_reason == "primary_test:widget.py"
     evidence = selection.evidence()
-    assert evidence["selected"] == [TEST_A, TEST_B, TEST_WIDGET]
+    assert evidence["selected"] == [TEST_WIDGET]
     assert evidence["primary_test"] == [TEST_WIDGET]
     assert evidence["primary_test_reason"] == "primary_test:widget.py"
-    # The tier sits outside the cap: the ranked part still omits the one it dropped.
-    assert evidence["omitted"] == 1
-    # Without the tier the cap drops the module's own test file -- the eaec5f77 hole.
+    assert evidence["omitted"] == 0
+    # Without the tier the module's own test file does not run -- the eaec5f77 hole.
     monkeypatch.setattr(neighbours, "_with_primary_tests", lambda _root, sel, *_a: sel)
-    capped = _select(root)
-    assert TEST_WIDGET not in capped.tests
-    assert capped.tests == (TEST_A, TEST_B)
+    assert _select(root).tests == ()
 
 
 def test_an_entry_or_node_id_of_the_file_covers_it(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _select(root, limit=3).primary_test == ()  # the ranking already holds it
-    held = lambda *a, **_k: neighbours.NeighbourSelection(  # noqa: E731
-        tests=(NODE_W,), reason="", limit=a[3]
-    )
-    monkeypatch.setattr(neighbours, "_select", held)
+    def held(
+        _root: Path, selection: neighbours.NeighbourSelection, *_a: Any
+    ) -> neighbours.NeighbourSelection:
+        return replace(selection, tests=selection.tests + (NODE_W,))
+
+    monkeypatch.setattr(neighbours, "_with_invariants", held)
     selection = _select(root)
     assert selection.tests == (NODE_W,)
     assert selection.primary_test == () and selection.primary_test_reason == ""
@@ -151,7 +125,7 @@ def test_a_raising_tier_is_named_and_never_raises(
 
     monkeypatch.setattr(neighbours, "_with_primary_tests", boom)
     selection = _select(root)
-    assert selection.tests == (TEST_A, TEST_B)
+    assert selection.tests == ()
     assert selection.primary_test == ()
     assert selection.primary_test_reason == "primary_test_failed:RuntimeError"
     assert selection.evidence()["primary_test_reason"] == "primary_test_failed:RuntimeError"

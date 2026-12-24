@@ -2,7 +2,7 @@
 
 A candidate that changed only ``vscode-extension/extension.js`` ran no neighbour test at
 accept although a Python test reads that file. For every changed non-test path outside
-``src/**.py`` the structural lane now selects the collected tests whose text names the
+``src/**.py`` the selector now selects the collected tests whose text names the
 repo-relative path (or a distinctive basename). Documentation, ``src/**.py`` modules and
 test-only changes keep their earlier behaviour.
 """
@@ -105,7 +105,7 @@ def _select(root: Path, candidate: Path | None, changed: Any) -> Any:
 
 @pytest.fixture(autouse=True)
 def _no_testmap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The structural testmap lane relates no test to any module here."""
+    """The testmap relates no test to any module here."""
     monkeypatch.setattr(
         neighbours._advice, "_freshness_states", lambda _root, paths: {p: "fresh" for p in paths}
     )
@@ -132,8 +132,6 @@ def test_a_changed_non_src_python_path_is_a_selector_path(tmp_path: Path) -> Non
 def test_an_unmapped_extension_selects_the_tests_that_name_it(tmp_path: Path) -> None:
     root, candidate = _trees(tmp_path, with_extension=False)
     selection = _select(root, candidate, [EXT])
-    assert selection.lane == neighbours.LANE_STRUCTURAL
-    assert selection.lane_reason == ""
     assert selection.reason == "no_changed_production_python"
     # The full path ranks before a bare, distinctive basename.
     assert selection.tests == (TEST_X, TEST_BARE)
@@ -197,6 +195,4 @@ def test_tests_only_and_docs_only_changes_select_nothing(tmp_path: Path, changed
     selection = _select(root, candidate, changed)
     assert selection.tests == ()
     assert selection.reason == "no_changed_production_python"
-    assert selection.lane == neighbours.LANE_STRUCTURAL
-    assert selection.lane_reason == ""
     assert selection.production_paths == () and selection.referencing == ()

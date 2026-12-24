@@ -8,6 +8,7 @@ them by a static rule table, each with a ``contract_tier:`` reason.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -44,18 +45,21 @@ def _all_rule_tests(root: Path) -> None:
         _on_disk(root, *rule.tests)
 
 
+def _base_tests(monkeypatch: pytest.MonkeyPatch, tests: tuple[str, ...]) -> None:
+    """The first tier returns ``tests`` as the base selection, so only the tiers decide."""
+
+    def fake_invariants(
+        root: Path, selection: neighbours.NeighbourSelection, changed: Any, declared: Any
+    ) -> neighbours.NeighbourSelection:
+        return replace(selection, tests=selection.tests + tests)
+
+    monkeypatch.setattr(neighbours, "_with_invariants", fake_invariants)
+
+
 @pytest.fixture(autouse=True)
 def _ranked_lane(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The ranked lanes return one fixed neighbour, so only the tiers decide."""
-
-    def fake_select(
-        root: Path, changed: Any, declared: Any, limit: int, candidate_root: Any
-    ) -> neighbours.NeighbourSelection:
-        return neighbours.NeighbourSelection(
-            tests=(RANKED,), reason="", limit=limit, related_count=1
-        )
-
-    monkeypatch.setattr(neighbours, "_select", fake_select)
+    """One fixed neighbour precedes every tier."""
+    _base_tests(monkeypatch, (RANKED,))
 
 
 def _reasons(selection: neighbours.NeighbourSelection) -> dict[str, str]:
@@ -202,31 +206,13 @@ def test_nothing_on_disk_still_returns_the_ranked_selection(tmp_path: Path) -> N
     assert "contract_tier" not in selection.evidence()
 
 
-def test_tier_dedupes_with_the_selection_and_the_declared_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tier_dedupes_with_the_declared_validation(tmp_path: Path) -> None:
     _all_rule_tests(tmp_path)
-    first, second = TOOL_SURFACE[0], TOOL_SURFACE[1]
-
-    def fake_select(*_a: Any, **_k: Any) -> neighbours.NeighbourSelection:
-        return neighbours.NeighbourSelection(
-            tests=(RANKED, f"{second}::test_one", f"{second}::test_two"),
-            reason="",
-            limit=12,
-            related_count=3,
-            selection_mode="node",
-            node_count=3,
-        )
-
-    monkeypatch.setattr(neighbours, "_select", fake_select)
+    first = TOOL_SURFACE[0]
     declared = [f"python -m pytest -q {first}"]
     selection = neighbours.select_neighbour_tests(tmp_path, [SERVER], declared)
     assert first not in selection.tests  # the declared run already covers it
-    assert selection.tests.count(second) == 1
-    assert not any(test.startswith(f"{second}::") for test in selection.tests)
-    # NF-2026-02881: tool_surface gained two more pins, both added after ``second``.
-    assert selection.contract_tier == (second,) + TOOL_SURFACE[2:]
-    assert selection.node_count == 1
+    assert selection.contract_tier == TOOL_SURFACE[1:]
     assert selection.evidence()["omitted"] == 0
 
 
@@ -234,13 +220,7 @@ def test_a_test_already_selected_whole_is_not_added_twice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _all_rule_tests(tmp_path)
-
-    def fake_select(*_a: Any, **_k: Any) -> neighbours.NeighbourSelection:
-        return neighbours.NeighbourSelection(
-            tests=(README_TESTS[0],), reason="", limit=12, related_count=1
-        )
-
-    monkeypatch.setattr(neighbours, "_select", fake_select)
+    _base_tests(monkeypatch, (README_TESTS[0],))
     selection = neighbours.select_neighbour_tests(tmp_path, ["README.md"], [])
     assert selection.tests == (README_TESTS[0],) + README_TESTS[1:]
     assert selection.contract_tier == README_TESTS[1:]

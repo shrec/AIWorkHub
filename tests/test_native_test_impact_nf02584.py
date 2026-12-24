@@ -347,8 +347,8 @@ def test_a_stale_index_runs_the_full_command(
 def test_a_python_change_only_gains_the_method_name(repo: Path) -> None:
     changed = ["src/pkg/mod.py", "docs/guide.md"]
     plain = NeighbourSelection(
-        tests=("tests/test_mod.py",), reason="", limit=12, lane=neighbours.LANE_STRUCTURAL,
-        lane_reason="r", production_paths=("src/pkg/mod.py",), related_count=1,
+        tests=("tests/test_mod.py",), reason="", limit=12,
+        production_paths=("src/pkg/mod.py",), related_count=1,
     )
     tiered = neighbours._with_contract_tier(repo, plain, changed, [], None)
     assert tiered is plain
@@ -372,7 +372,6 @@ def test_native_entries_survive_the_development_budget(repo: Path) -> None:
     plan = native.plan_native(repo, ["src/math.c"])
     wide = NeighbourSelection(
         tests=tuple(f"tests/test_{index}.py" for index in range(40)), reason="", limit=12,
-        lane=neighbours.LANE_STRUCTURAL, lane_reason="r",
     )
     selection = neighbours._with_dev_budget(native.with_plan(wide, plan), ["src/math.c"], [])
     assert len(_commands(selection)) == 2
@@ -441,10 +440,7 @@ def test_a_native_failure_is_not_rerun_away_by_a_flaky_pytest_node(
 ) -> None:
     node = "tests/test_x.py::test_x"
     plan = native.plan_native(repo, ["tests/test_math.c"])
-    plain = NeighbourSelection(
-        tests=("tests/test_x.py",), reason="", limit=12,
-        lane=neighbours.LANE_STRUCTURAL, lane_reason="r",
-    )
+    plain = NeighbourSelection(tests=("tests/test_x.py",), reason="", limit=12)
     selection = native.with_native_entries(native.with_plan(plain, plan), [])
     command = TARGET.replace("{target}", "test_math")
     runner = _Runner(frozenset({command}), pytest_red=node)

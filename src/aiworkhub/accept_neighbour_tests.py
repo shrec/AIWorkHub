@@ -18,16 +18,12 @@ returns no evidence, refuses the accept with ``neighbour_tests_failed:``, unless
 every node still red after the serial rerun also fails on a full checkout of
 canonical HEAD: that is recorded as ``base_red`` and does not refuse (NF-2026-02101).
 
-NF-2026-02220: the ranking above is the structural lane (``lane: structural``), which
-decides every selection. The recorded test-impact map
-(:mod:`aiworkhub.test_impact_select`) narrows only the release cut, which folds its
-selection into argv with :func:`_impact_tests` and checks it with :func:`_map_state`.
+The recorded test-impact map (:mod:`aiworkhub.test_impact_select`) narrows only the
+release cut, which folds its selection into argv with :func:`_impact_tests` and checks
+it with :func:`_map_state`.
 
-NF-2026-01130: a test that reaches a changed name only through a re-exporting module
-and a fake (``monkeypatch.setattr(server.core, ...)``, ``"_prepared_quality_review"``)
-runs whole in the reach tier, and node ids of such a file fold into it unless every
-site lies in a selected node. A candidate-added or -changed test file whose every
-selected node skipped in the run is recorded as ``unexecuted``, not as passed.
+NF-2026-01130: a candidate-added or -changed test file whose every selected node
+skipped in the run is recorded as ``unexecuted``, not as passed.
 
 NF-2026-02971: the direct tier's ``DIRECT_IMPORTER_CAP`` is per changed module. When a
 hub module (more importers than the cap) overflows it, only the files that bind nothing
@@ -52,7 +48,6 @@ from pathlib import Path
 from typing import Any
 
 from . import accept_neighbour_direct as _direct
-from . import accept_neighbour_nodes as _nodes
 from . import card_contract_advice as _advice
 # The runner's module objects stay facade attributes (``neighbours._finalizer``,
 # ``neighbours.host_heavy_slots.hold``): the same objects neighbour_runner holds.
@@ -107,7 +102,6 @@ from .neighbour_select import DEFAULT_NEIGHBOUR_LIMIT as DEFAULT_NEIGHBOUR_LIMIT
 from .neighbour_select import DEV_BUDGET_PREFIX as DEV_BUDGET_PREFIX
 from .neighbour_select import DEV_NEIGHBOUR_BUDGET_FILES as DEV_NEIGHBOUR_BUDGET_FILES
 from .neighbour_select import INVARIANT_TESTS as INVARIANT_TESTS
-from .neighbour_select import LANE_STRUCTURAL as LANE_STRUCTURAL
 from .neighbour_select import MAX_DECLARED_ROOTS as MAX_DECLARED_ROOTS
 from .neighbour_select import MAX_DECLARED_TESTS as MAX_DECLARED_TESTS
 from .neighbour_select import MAX_DECLARED_TIER_RULES as MAX_DECLARED_TIER_RULES
@@ -128,14 +122,12 @@ from .neighbour_select import TierRuleError as TierRuleError
 from .neighbour_select import _apply_dev_budget as _apply_dev_budget
 from .neighbour_select import _direct_importers as _direct_importers
 from .neighbour_select import _segment_matches as _segment_matches
-from .neighbour_select import _select as _select
 from .neighbour_select import _tier_trigger as _tier_trigger
 from .neighbour_select import _under_any_root as _under_any_root
 from .neighbour_select import _valid_declared_test as _valid_declared_test
 from .neighbour_select import _valid_root_glob as _valid_root_glob
 from .neighbour_select import _with_contract_gates as _with_contract_gates
 from .neighbour_select import _with_primary_tests as _with_primary_tests
-from .neighbour_select import _with_reach as _with_reach
 from .neighbour_select import _with_referencing as _with_referencing
 from .neighbour_select import declared_tier_rules as declared_tier_rules
 from .neighbour_select import glob_matches as glob_matches
@@ -548,9 +540,8 @@ def _contract_tier(
 
     ``CONTRACT_TIER_RULES`` is read in table order; each rule test is added at most
     once, outside the neighbour cap, with the reason of the first rule that selected
-    it. A test the declared validation names or the selection already holds as a
-    whole file is not run twice, and ranked node ids of an added test fold into the
-    whole file. A rule test missing from ``root`` is named in
+    it. A test the declared validation names or the selection already holds is not
+    run twice. A rule test missing from ``root`` is named in
     ``contract_tier_skipped`` and adds nothing.
     """
     if selection.limit == 0:
@@ -592,16 +583,9 @@ def _contract_tier(
             added[test] = f"{CONTRACT_TIER_PREFIX}:{rule.rule}:{trigger}"
     if not added and not skipped:
         return replace(selection, contract_tier_reason=policy_reason) if policy_reason else selection
-    kept = tuple(test for test in selection.tests if test.split("::", 1)[0] not in added)
-    folded = len(selection.tests) - len(kept)
-    node_count = selection.node_count
-    if selection.selection_mode == "node":
-        node_count = max(0, node_count - folded)
     return replace(
         selection,
-        tests=kept + tuple(added),
-        related_count=max(0, selection.related_count - folded),
-        node_count=node_count,
+        tests=selection.tests + tuple(added),
         contract_tier=tuple(added),
         contract_tier_reasons=tuple(
             {"test": test, "reason": reason} for test, reason in added.items()
@@ -897,42 +881,6 @@ def _changed_tests(changed_paths: Iterable[Any]) -> tuple[str, ...]:
     )
 
 
-def _read_source(path: Path) -> str | None:
-    """One module's text; ``None`` when absent. An unreadable file raises (named by the caller)."""
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-
-
-def _changed_names(
-    root: Path, production: Sequence[str], candidate_root: Path | str | None
-) -> tuple[frozenset[str], tuple[str, ...]]:
-    """``(names, problems)``: the changed names of ``production`` between ``root`` and
-    ``candidate_root``, and every reason they are incomplete, each ``<problem>:<path>``.
-
-    A problem is ``unreadable:<error>``, or what :func:`changed_symbols` names
-    (``unparseable:``, ``unnamed_change``, ``module_level``). Without
-    ``candidate_root`` no name is known (the caller treats that as unknown too).
-    The reach and direct tiers share one result (NF-2026-02540): parsed once.
-    """
-    if candidate_root is None:
-        return frozenset(), ()
-    names: set[str] = set()
-    problems: list[str] = []
-    for path in production:
-        try:
-            old, new = _read_source(root / path), _read_source(Path(candidate_root) / path)
-        except (OSError, UnicodeDecodeError) as exc:  # unknown names: the attribute rule stays
-            problems.append(f"unreadable:{type(exc).__name__}:{path}")
-            continue
-        found, problem = _direct.changed_symbols(old, new)
-        names |= found
-        if problem:
-            problems.append(f"{problem}:{path}")
-    return frozenset(names), tuple(problems)
-
-
 def _read_test(path: Path) -> str:
     """The head of one test file; an unreadable one reads as empty, so only it ranks None."""
     try:
@@ -1034,48 +982,6 @@ def _primary_test_path(path: str) -> str:
     """
     stem = posixpath.splitext(posixpath.basename(path))[0]
     return f"{_TESTS_DIR}/test_{stem}.py"
-
-
-def _with_nodes(
-    root: Path,
-    candidate_root: Path,
-    selection: NeighbourSelection,
-    freshness: Mapping[str, str],
-    named: Sequence[str],
-) -> NeighbourSelection:
-    """NF-2026-02102: the impacted test nodes replace the ranked files only when
-    every production path maps to nodes; any fallback keeps the file selection."""
-    nodes, reasons = _nodes.select_nodes(
-        root, candidate_root, selection.production_paths, freshness
-    )
-    files = {node: node.split("::", 1)[0] for node in nodes}
-    kept = tuple(
-        node for node in nodes
-        if files[node] not in INVARIANT_TESTS and not _advice._covers(named, files[node])
-    )
-    reasons += tuple(
-        {"path": node, "reason": "node_unrunnable"}
-        for node in kept
-        if not (
-            _NODE_ID.fullmatch(node)
-            and _COLLECTED_TEST_PATH.fullmatch(files[node])
-            and (root / files[node]).is_file()
-        )
-    )
-    # Node ids come from the canonical index: a candidate-edited test file may lack them.
-    same = {
-        f: _nodes.unchanged_in_candidate(root, candidate_root, f) for f in {files[n] for n in kept}
-    }
-    reasons += tuple(
-        {"path": node, "reason": "test_file_changed_in_candidate"}
-        for node in kept if not same[files[node]]
-    )
-    if reasons:
-        return replace(selection, selection_mode="file_fallback", fallback_reasons=reasons)
-    return replace(
-        selection, tests=kept, reason="" if kept else "no_related_tests",
-        related_count=len(kept), selection_mode="node", node_count=len(kept),
-    )
 
 
 def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]:

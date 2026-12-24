@@ -6,10 +6,7 @@ not run ``tests/test_process_launcher_appcontainer_spec.py``, a direct importer 
 ``process_launcher_launch_isolated`` that calls ``launch_isolated``; 12 tests went red on
 canonical. The tier that dropped it:
 
-* the hub's whole-file reach adds overflowed ``REACH_CAP``, so ``select_neighbour_tests``
-  handed the direct tier no candidate tree (NF-2026-02540 fail-closed rule) and the
-  ``direct_unrelated`` filter never ran;
-* the direct tier then pooled the importers of all three modules, ranked them by testmap
+* the direct tier pooled the importers of all three modules, ranked them by testmap
   score and cut the pool at ``DIRECT_IMPORTER_CAP`` -- one cap shared with the hub. The
   hub's high-scoring importers filled it and the spec file (score 0 for the hub) fell out
   as part of ``direct_importer_cap:64:omitted=N``.
@@ -23,14 +20,12 @@ sparse checkout without that test file.
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from aiworkhub import accept_neighbour_direct as direct_mod
-from aiworkhub import accept_neighbour_nodes as nodes
 from aiworkhub import accept_neighbour_tests as neighbours
 from aiworkhub import card_contract_advice
 from aiworkhub import source_graph as sg
@@ -52,8 +47,7 @@ SOURCES = {
     ),
 }
 CAP = 4
-# The hub's importers: each names the hub's changed function in a helper, outside every
-# test node, so with a candidate tree the reach tier must add them as whole files.
+# The hub's importers: each names the hub's changed function in a helper.
 HUBS = tuple(f"tests/test_pl_hub_{index}.py" for index in range(6))
 HUB_TEXT = (
     "from aiworkhub import process_launcher\n\n\n"
@@ -97,13 +91,6 @@ def _candidate(tmp_path: Path) -> tuple[Path, Path]:
     return root, candidate
 
 
-def _empty_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(sg.SCHEMA)
-    return conn
-
-
 @pytest.fixture()
 def graph(monkeypatch: pytest.MonkeyPatch) -> None:
     """A fresh testmap answering ``SCORES`` per changed path, an empty call-edge index,
@@ -124,7 +111,6 @@ def graph(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(card_contract_advice, "_freshness_states", fake_states)
     monkeypatch.setattr(sg, "analytics_query", fake_query)
-    monkeypatch.setattr(nodes, "_connect", lambda _root: _empty_db())
     monkeypatch.setattr(direct_mod, "DIRECT_IMPORTER_CAP", CAP)
 
 
@@ -150,19 +136,13 @@ def test_the_selection_for_the_change_includes_the_spec_file(tmp_path: Path, gra
     assert selection.direct_reason.startswith(f"direct_importer_cap:{CAP}:")
 
 
-def test_a_reach_overflow_handoff_still_keeps_the_spec_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph: None
-) -> None:
-    """The measured path: the hub overflows REACH_CAP, the direct tier gets no candidate."""
+def test_a_candidate_tree_still_keeps_the_spec_file(tmp_path: Path, graph: None) -> None:
+    """The measured shape with its candidate tree: the direct tier decides as without it."""
     root, candidate = _candidate(tmp_path)
-    monkeypatch.setattr(direct_mod, "REACH_CAP", 2)
     selection = neighbours.select_neighbour_tests(
         root, CHANGED, [], limit=1, candidate_root=candidate
     )
 
-    assert selection.reach_omitted > 0
-    assert SPEC not in selection.reach  # it names no changed name: only the direct tier has it
-    assert "direct_unrelated" not in selection.direct_reason
     assert selection.direct_reason.startswith(f"direct_importer_cap:{CAP}:")
     assert SPEC in selection.direct and BOTH in selection.direct
     assert SPEC in (*selection.tests, *selection.deferred_tests)

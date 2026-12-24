@@ -25,10 +25,8 @@ from aiworkhub import neighbour_select
 MOVED_NAMES = (
     "NeighbourSelection",
     "select_neighbour_tests",
-    "_select",
     "_apply_dev_budget",
     "_with_referencing",
-    "_with_reach",
     "_direct_importers",
     "_with_primary_tests",
     "_with_contract_gates",
@@ -59,7 +57,6 @@ MOVED_NAMES = (
     "TIER_TRIGGER_ADDED_TEST",
     "TIER_TRIGGER_TREE_INVENTORY",
     "REFERENCING_SCAN_FAILED",
-    "LANE_STRUCTURAL",
     "PRIMARY_TEST_PREFIX",
     "MAX_DECLARED_TIER_RULES",
     "MAX_DECLARED_ROOTS",
@@ -97,18 +94,15 @@ def test_every_select_definition_is_reexported_by_the_facade() -> None:
         assert getattr(neighbours, name, None) is getattr(neighbour_select, name), name
 
 
-def _ranked(tests: tuple[str, ...]) -> Any:
-    return neighbour_select.NeighbourSelection(
-        tests=tests, reason="", limit=neighbour_select.DEFAULT_NEIGHBOUR_LIMIT,
-        related_count=len(tests),
-    )
-
-
 def test_facade_patches_intercept_the_moved_selection(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     tests = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
-    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
+    monkeypatch.setattr(
+        neighbours,
+        "_with_referencing",
+        lambda _root, selection, *_a, **_k: replace(selection, tests=selection.tests + tests),
+    )
     monkeypatch.setattr(
         neighbours,
         "_with_contract_gates",
@@ -118,28 +112,22 @@ def test_facade_patches_intercept_the_moved_selection(
 
     selection = neighbour_select.select_neighbour_tests(tmp_path, (), ())
 
-    assert selection.lane == neighbour_select.LANE_STRUCTURAL
     assert selection.contract_gate_reason == "patched"
     assert selection.budget_files == 1
     assert selection.tests == ("tests/test_a.py",)
     assert selection.deferred_tests == ("tests/test_b.py", "tests/test_c.py")
 
 
-def test_facade_patch_of_select_intercepts_the_structural_lane(
+def test_facade_patch_of_direct_importers_intercepts_the_direct_tier(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(
-        neighbours,
-        "_select",
-        lambda *_a, **_k: neighbour_select.NeighbourSelection(
-            tests=("tests/test_a.py",), reason="", limit=1
-        ),
+        neighbours, "_direct_importers", lambda *_a, **_k: (("tests/test_a.py",), 0, "")
     )
 
     selection = neighbour_select.select_neighbour_tests(tmp_path, (), ())
 
-    assert selection.lane == neighbour_select.LANE_STRUCTURAL
-    assert selection.lane_reason == ""
+    assert selection.direct == ("tests/test_a.py",)
     assert selection.tests == ("tests/test_a.py",)
 
 

@@ -8,6 +8,7 @@ last step drops those entries and names them under ``absent_in_tree``.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +25,12 @@ def _touch(root: Path, *names: str) -> None:
         path.write_text("def test_x() -> None:\n    pass\n", encoding="utf-8")
 
 
-def _ranked(tests: tuple[str, ...]) -> Any:
-    return neighbour_select.NeighbourSelection(
-        tests=tests, reason="", limit=neighbour_select.DEFAULT_NEIGHBOUR_LIMIT,
-        related_count=len(tests),
+def _base(monkeypatch: pytest.MonkeyPatch, tests: tuple[str, ...]) -> None:
+    """The first tier returns ``tests``; the tiers after it and the filter decide the rest."""
+    monkeypatch.setattr(
+        neighbours,
+        "_with_invariants",
+        lambda _root, selection, *_a, **_k: replace(selection, tests=selection.tests + tests),
     )
 
 
@@ -36,8 +39,7 @@ def trees(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     canonical, snapshot = tmp_path / "canonical", tmp_path / "snapshot"
     _touch(canonical, "tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
     _touch(snapshot, "tests/test_a.py", "tests/test_c.py")  # test_b arrived later
-    tests = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py::test_x")
-    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
+    _base(monkeypatch, ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py::test_x"))
     monkeypatch.setattr(neighbours, "DEV_NEIGHBOUR_BUDGET_FILES", 50)
     return canonical, snapshot
 
@@ -64,8 +66,7 @@ def test_node_id_whose_file_is_missing_is_dropped(
     monkeypatch: pytest.MonkeyPatch, trees: tuple[Path, Path]
 ) -> None:
     canonical, snapshot = trees
-    tests = ("tests/test_a.py::test_x", "tests/test_b.py::test_x")
-    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
+    _base(monkeypatch, ("tests/test_a.py::test_x", "tests/test_b.py::test_x"))
     selection = _select(canonical, snapshot)
     assert "tests/test_b.py::test_x" not in selection.tests
     assert "tests/test_b.py::test_x" in selection.absent_in_tree
