@@ -264,16 +264,26 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.50
+## What's new in 0.13.51
 
-The first published release since 0.13.38. The full list is in the changelog.
+**Fixed**
 
-- **Windows sandbox:** Ninja, CTest and Node test runners now run inside it; Flutter and Dart checks go to the host lane instead of hanging; OpenCode and Kilo workers start again.
-- **Configurable SDKs and dependencies:** register a machine's toolchains once for all repositories, and name the installed dependency folders that checks may read.
-- **More languages:** first-contact suggestions for PHP, Dart/Flutter, .NET, Ruby and PlatformIO, and source files that are not UTF-8 are indexed and editable.
-- **Speed:** the first index of a large repository is much faster (VS Code 1354 → 109 s, Airflow 825 → 154 s, gRPC 673 → 373 s), and idle CPU load is lower.
-- **Simpler acceptance:** neighbour tests use one selection and one run; the background sweep, the test-impact map in the accept path and partial result reuse are gone.
-- **Learning:** recorded lessons and collected knowledge now reach the worker's prompt.
+- A deleted path that has no bytes in the base counts as "reviewer could not inspect" and blocks the accept (NF-2026-03100)
+- Dashboard freezes for 100-130 s every few minutes: the storage scan runs inline on the reader's only thread (NF-2026-03131)
+- Host validation scratch trees are left in .aiworkhub/temp forever when one file cannot be deleted (NF-2026-03132)
+- release_cut: a rerun deletes the previous attempt's test basetemp inside pytest startup, close to the 1200 s stall limit (NF-2026-03135)
+- Accept starts serialized dependents before its own commit, so their worktrees are seeded from the old HEAD (NF-2026-03139)
+- Accept refuses a sound candidate when an outside git diff cleared the sparse worktree's skip-worktree bits (NF-2026-03141)
+
+**Changed**
+
+- Auto-accept clean high-risk candidates when the repository opts in; keep the bad-outcome brake (NF-2026-03128)
+- Exchange server: show a small status preview of every connected hub (NF-2026-03129)
+- Exchange server: per-version cost history on the problem page, short windows labelled insufficient (NF-2026-03130)
+- Idle dashboard polls the MCP server about 50 times a minute and small reads queue behind the full snapshot (NF-2026-03133)
+- Dashboard: add a modern view without pop-ups beside the current one (NF-2026-03134)
+- release_cut: one untracked --allow-dirty document makes every retry run the whole host suite, and the 22+ minute first-contact replays repeat before each attempt (NF-2026-03138)
+- Extension test gate stops at the first red file and runs one file at a time; a gate naming several files skips the flake check (NF-2026-03140)
 
 ## Documentation
 
