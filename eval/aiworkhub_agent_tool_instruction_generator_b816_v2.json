@@ -1,21 +1,21 @@
 {
-  "canonical_bytes": 8741,
-  "canonical_sha256": "838fa9e8b13a8d664bf71b4e31e81f21affceab63830be4c3285b44ee8b9f073",
+  "canonical_bytes": 8478,
+  "canonical_sha256": "670d5e0b4882ba219295689e33474768089fe794d8717326ae44462366d1fab8",
   "projections": {
     ".github/copilot-instructions.md": {
-      "bytes": 6232,
-      "canonical_sha256": "838fa9e8b13a8d664bf71b4e31e81f21affceab63830be4c3285b44ee8b9f073",
-      "sha256": "c94e6eced3c3470637cf54c3d78739fa793f6f311982354345db00285e6b6616"
+      "bytes": 5969,
+      "canonical_sha256": "670d5e0b4882ba219295689e33474768089fe794d8717326ae44462366d1fab8",
+      "sha256": "3b7f7d1da6891c321c1ad51a80706c3ff9a0ebf8da43d3f433b68e09e909b4ea"
     },
     "AGENTS.md": {
-      "bytes": 6210,
-      "canonical_sha256": "838fa9e8b13a8d664bf71b4e31e81f21affceab63830be4c3285b44ee8b9f073",
-      "sha256": "d13a4ec3ae6d5f3d7d1d8aa509252877b95823518fb97436fca0b72498c8e3fd"
+      "bytes": 5947,
+      "canonical_sha256": "670d5e0b4882ba219295689e33474768089fe794d8717326ae44462366d1fab8",
+      "sha256": "ea4210cbe48ab9449b4b83a2205d85aaffd41718d9c077de0992b62742fa7a28"
     },
     "CLAUDE.md": {
-      "bytes": 5966,
-      "canonical_sha256": "838fa9e8b13a8d664bf71b4e31e81f21affceab63830be4c3285b44ee8b9f073",
-      "sha256": "20edc04981ae338069c254ba24793ea6e157e882232150a6265f900b1432e9a6"
+      "bytes": 5703,
+      "canonical_sha256": "670d5e0b4882ba219295689e33474768089fe794d8717326ae44462366d1fab8",
+      "sha256": "9419b6c2b83e8fc6e95d85b76513399d5a3fd71c41080a6ec1cd634e4e8a8349"
     }
   },
   "schema_id": "aiworkhub.task_mcp.agent_tool_instruction_generator_b816_v2.eval.v1"

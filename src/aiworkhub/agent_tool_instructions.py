@@ -352,7 +352,7 @@ POLICY = ToolPolicy(
         # rule): overlapping source writes failed at accept (promotion_conflict
         # three times, 1713 s / 747 s accept phases), so launch serializes a
         # source overlap behind processing/review cards (launch_phase_timing).
-        "Launch serializes source-overlapping worktree cards: a card whose source allowed_writes overlap a processing or review card gets them added to depends_on, starts no worker and is refused as serialized_behind, and dependency autolaunch starts it once they are accepted; parallel_overlap=true launches in parallel with merge_risks reported, test-only or doc-only overlap stays an advisory merge_risk, the accept-time three-way merge plus combined-tree revalidation stays the gate, only in-place canonical writers (no worktree) own their scope exclusively, and unmet dependencies still serialize.",
+        "Launch serializes source-overlapping worktree cards behind the processing or review card (serialized_behind, autolaunched on its accept); parallel_overlap=true launches anyway and reports merge_risks; test-only or doc-only overlap stays an advisory merge_risk; the accept-time merge plus combined-tree revalidation stays the gate.",
         "A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.",
         "Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.",
         "Record obstacles as NeedFix with measured evidence; never work around them silently.",

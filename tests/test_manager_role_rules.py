@@ -60,15 +60,11 @@ SELF_HOSTING_ROLE_STATEMENTS = (
 # NF-2026-03019 (replacing NF-2026-01126): every fragment of the launch rule
 # that serializes a source overlap and keeps test/doc overlap advisory.
 PARALLEL_LAUNCH_STATEMENTS = (
-    "Launch serializes source-overlapping worktree cards",
-    "a card whose source allowed_writes overlap a processing or review card gets them added to depends_on",
-    "starts no worker and is refused as serialized_behind",
-    "dependency autolaunch starts it once they are accepted",
-    "parallel_overlap=true launches in parallel with merge_risks reported",
+    "Launch serializes source-overlapping worktree cards behind the processing or review card",
+    "serialized_behind, autolaunched on its accept",
+    "parallel_overlap=true launches anyway and reports merge_risks",
     "test-only or doc-only overlap stays an advisory merge_risk",
-    "the accept-time three-way merge plus combined-tree revalidation stays the gate",
-    "only in-place canonical writers (no worktree) own their scope exclusively",
-    "unmet dependencies still serialize",
+    "the accept-time merge plus combined-tree revalidation stays the gate",
 )
 
 
