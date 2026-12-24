@@ -18,6 +18,7 @@ delta.
 from __future__ import annotations
 
 import subprocess
+import types
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -223,3 +224,171 @@ def test_tracked_base_file_modified_to_non_canonical_bytes_still_violates(
 
     with pytest.raises(worker_workspace.WorkspaceError, match=f"scope_violation:{SHARED}"):
         worker_workspace.enforce_scope(workspace, git_phase=ACCEPT_PHASE)
+
+
+# NF-2026-03141: a plain ``git diff`` while the quality gate's fill files are on
+# disk clears their skip-worktree bits; once the fill is removed they read `` D``.
+FOREIGN = {
+    "foreign/y.txt": b"y = 1\n",
+    "foreign/z.txt": b"z = 1\n",
+    "foreign/w.txt": b"w = 1\n",
+    "foreign/keep.txt": b"keep = 1\n",
+}
+
+
+@pytest.fixture
+def retained_sparse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[worker_workspace.WorkerWorkspace]:
+    repo = _repo(tmp_path, monkeypatch)
+    for relative, data in FOREIGN.items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_bytes(data)
+    _git(repo, "add", *FOREIGN)
+    _git(repo, "commit", "-qm", "foreign tracked files")
+    workspace = worker_workspace.create_workspace(
+        repo,
+        "e" * 32,
+        {"allowed_writes": ["source.py"], "required_outputs": []},
+        "validation",
+    )
+    try:
+        (workspace.path / "source.py").write_text("value = 2\n", encoding="utf-8")
+        yield workspace
+    finally:
+        worker_workspace.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+
+
+def _fill_diff_remove(
+    workspace: worker_workspace.WorkerWorkspace, edited: str | None = None
+) -> None:
+    """Fill on disk, an outside plain ``git diff HEAD`` runs, the fill is removed."""
+
+    fill = ["foreign/y.txt", "foreign/z.txt"]
+    for relative in fill:
+        _leak(workspace, relative, FOREIGN[relative])
+    if edited:
+        _leak(workspace, edited, FOREIGN[edited] + b"# candidate edit\n")
+    subprocess.run(
+        ["git", "diff", "HEAD"], cwd=workspace.path, check=True,
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+    )
+    for relative in fill:
+        (workspace.path / relative).unlink()
+
+
+def _status(workspace: worker_workspace.WorkerWorkspace) -> list[str]:
+    return subprocess.run(
+        ["git", "status", "--porcelain", "-uall"], cwd=workspace.path, check=True,
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+    ).stdout.splitlines()
+
+
+def test_absent_fill_files_with_cleared_skip_worktree_bits_are_dropped(
+    retained_sparse,
+) -> None:
+    workspace = retained_sparse
+    _fill_diff_remove(workspace)
+    assert " D foreign/y.txt" in _status(workspace)
+
+    assert worker_workspace.enforce_scope(workspace, git_phase=ACCEPT_PHASE) == ["source.py"]
+
+
+def test_deleted_tracked_file_inside_sparse_patterns_still_violates(
+    retained_sparse,
+) -> None:
+    workspace = retained_sparse
+    _git(workspace.path, "sparse-checkout", "add", "/foreign/keep.txt")
+    assert (workspace.path / "foreign/keep.txt").is_file()
+    _fill_diff_remove(workspace)
+    (workspace.path / "foreign/keep.txt").unlink()
+
+    with pytest.raises(
+        worker_workspace.WorkspaceError, match="scope_violation:foreign/keep.txt"
+    ) as raised:
+        worker_workspace.enforce_scope(workspace, git_phase=ACCEPT_PHASE)
+    assert "foreign/y.txt" not in str(raised.value)
+
+
+def test_edited_tracked_file_outside_sparse_patterns_still_violates(
+    retained_sparse,
+) -> None:
+    workspace = retained_sparse
+    _fill_diff_remove(workspace, edited="foreign/w.txt")
+
+    with pytest.raises(
+        worker_workspace.WorkspaceError, match="scope_violation:foreign/w.txt"
+    ) as raised:
+        worker_workspace.enforce_scope(workspace, git_phase=ACCEPT_PHASE)
+    assert "foreign/y.txt" not in str(raised.value)
+
+
+class _Recorder:
+    """Injected ``run`` double: records argv, answers per ``git`` verb."""
+
+    def __init__(self, *, reapply: int = 0, listing: int = 0, rows: str = "") -> None:
+        self.codes = {"reapply": reapply, "ls-files": listing}
+        self.rows = rows
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **_kwargs):
+        self.calls.append(list(argv))
+        verb = "reapply" if "reapply" in argv else argv[1]
+        stdout = self.rows if verb == "ls-files" else ""
+        return types.SimpleNamespace(
+            returncode=self.codes.get(verb, 1), stdout=stdout, stderr=""
+        )
+
+    def verbs(self) -> list[str]:
+        return [c[2] if c[1] == "sparse-checkout" else c[1] for c in self.calls]
+
+
+def _drop(tmp_path: Path, changed: list[str], run: _Recorder) -> list[str]:
+    from aiworkhub.accept_scope_canonical_identity import drop_leaked_canonical
+
+    (tmp_path / "present.txt").write_text("present\n", encoding="utf-8")
+    scoped = types.SimpleNamespace(
+        repo=tmp_path / "canonical", path=tmp_path, allowed_writes=["source.py"]
+    )
+    return drop_leaked_canonical(
+        scoped, changed, lambda p, allowed: p in set(allowed),
+        run=run, timeout=5, phase=ACCEPT_PHASE,
+    )
+
+
+def test_no_absent_outside_path_makes_no_sparse_checkout_call(tmp_path: Path) -> None:
+    run = _Recorder(rows="S gone.txt\0")
+
+    assert _drop(tmp_path, ["source.py", "present.txt"], run) == ["source.py", "present.txt"]
+    assert "reapply" not in run.verbs()
+    assert "ls-files" not in run.verbs()
+
+
+def test_only_absent_outside_paths_tagged_skip_worktree_are_dropped(
+    tmp_path: Path,
+) -> None:
+    run = _Recorder(rows="S gone.txt\0H kept.txt\0S unrelated.txt\0")
+    changed = ["source.py", "gone.txt", "kept.txt", "present.txt"]
+
+    assert _drop(tmp_path, changed, run) == ["source.py", "kept.txt", "present.txt"]
+    assert run.verbs().count("reapply") == 1
+    assert ["git", "ls-files", "-t", "-z"] in run.calls
+
+
+def test_thousands_of_absent_paths_still_repaired(tmp_path: Path) -> None:
+    from aiworkhub.accept_scope_canonical_identity import MAX_LEAK_PROBE_PATHS
+
+    names = [f"gone/{n}.txt" for n in range(MAX_LEAK_PROBE_PATHS * 4)]
+    run = _Recorder(rows="".join(f"S {n}\0" for n in names))
+
+    assert _drop(tmp_path, ["source.py", *names], run) == ["source.py"]
+
+
+@pytest.mark.parametrize("failing", ["reapply", "ls-files"])
+def test_failed_sparse_git_call_drops_nothing(tmp_path: Path, failing: str) -> None:
+    run = _Recorder(**{("reapply" if failing == "reapply" else "listing"): 1},
+                    rows="S gone.txt\0")
+
+    assert _drop(tmp_path, ["source.py", "gone.txt"], run) == ["source.py", "gone.txt"]
+    if failing == "reapply":
+        assert "ls-files" not in run.verbs()

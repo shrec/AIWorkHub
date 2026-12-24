@@ -26,11 +26,22 @@ Every other path keeps its delta, so bytes that differ from canonical, a path
 the candidate may write, or anything a failed Git probe cannot prove still
 raises ``scope_violation`` (fail closed). The probe is bounded: past
 ``MAX_LEAK_PROBE_PATHS`` outside paths nothing is relaxed.
+
+NF-2026-03141, second shape. While the fill files are on disk, a plain
+``git diff``/``git status`` by another process clears the skip-worktree bit of
+every present file; once the fill is removed those paths read `` D``. Outside
+paths absent on disk are therefore re-skipped with one
+``git sparse-checkout reapply`` and dropped only when ``git ls-files -t -z``
+tags them ``S`` again. That bit returns solely for absent paths outside the
+sparse patterns, so a deleted in-pattern file or an edited outside file stays
+a delta, and a failed call drops nothing. ``MAX_LEAK_PROBE_PATHS`` does not
+apply to this repair.
 """
 
 from __future__ import annotations
 
 import filecmp
+import os
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -141,6 +152,36 @@ def leaked_canonical_paths(
     return leaked
 
 
+def resparsed_absent_paths(
+    worktree: Path,
+    absent: Sequence[str],
+    *,
+    run: RunGit,
+    timeout: float,
+    phase: str,
+) -> set[str]:
+    """Subset of the absent ``absent`` paths that ``sparse-checkout reapply`` re-skips.
+
+    A plain ``git diff`` by another process clears the skip-worktree bit of
+    every file present while the gate's fill is on disk; once the fill is
+    removed those paths read `` D``. ``reapply`` sets the bit again only for
+    absent paths outside the sparse patterns, so a deleted in-pattern file
+    keeps its `` D`` row. Either Git call failing returns nothing (fail closed).
+    """
+
+    probe = {"cwd": worktree, "timeout": timeout, "phase": phase}
+    if run(["git", "sparse-checkout", "reapply"], **probe).returncode != 0:
+        return set()
+    listing = run(["git", "ls-files", "-t", "-z"], **probe)
+    if listing.returncode != 0:
+        return set()
+    wanted = set(absent)
+    return {
+        row[2:] for row in _nul_rows(listing.stdout)
+        if row[:2] == "S " and row[2:] in wanted
+    }
+
+
 def drop_leaked_canonical(
     workspace: _ScopedWorkspace,
     changed: Sequence[str],
@@ -150,13 +191,19 @@ def drop_leaked_canonical(
     timeout: float,
     phase: str = "review_acceptance",
 ) -> list[str]:
-    """``changed`` minus outside-scope byte copies of canonical HEAD blobs."""
+    """``changed`` minus outside-scope byte copies and cleared-bit absences."""
 
     outside = [p for p in changed if not matches(p, workspace.allowed_writes)]
     if not outside:
         return list(changed)
+    worktree = Path(workspace.path)
     leaked = leaked_canonical_paths(
-        Path(workspace.repo), Path(workspace.path), outside,
+        Path(workspace.repo), worktree, outside,
         run=run, timeout=timeout, phase=phase,
     )
+    absent = [p for p in outside if not os.path.lexists(worktree / p)]
+    if absent:
+        leaked |= resparsed_absent_paths(
+            worktree, absent, run=run, timeout=timeout, phase=phase
+        )
     return [p for p in changed if p not in leaked]
