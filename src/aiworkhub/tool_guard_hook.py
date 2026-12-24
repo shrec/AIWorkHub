@@ -95,22 +95,20 @@ REMINDER_MAX_BYTES = 1200
 READ_LIMIT_CEILING = 2000
 # Exact registered manager tool names the host defers; manager_bootstrap hands
 # them back as one ToolSearch select line, which this hook prints with --reminder.
+# Everyday tools only: the reload is paid after every compaction, and in 334 of
+# them accept_review was used in 44% of its reloads, reject_review in 15%.
+# close_card accepts a green card; load the rare, long schemas when they are called.
 MANAGER_TOOLSEARCH_SELECT_NAMES: tuple[str, ...] = (
     "aiworkhub_task_show",
     "aiworkhub_agent_task_status",
     "aiworkhub_review_packet",
-    "aiworkhub_agent_accept_preview",
-    "aiworkhub_agent_accept_review",
-    "aiworkhub_task_reject_review",
+    "aiworkhub_manager_close_card",
     "aiworkhub_needfix_show",
-    "aiworkhub_needfix_list",
-    "aiworkhub_needfix_preview_convert",
     "aiworkhub_needfix_convert",
     "aiworkhub_agent_launch_task",
     "aiworkhub_claude_callback_wait",
     "aiworkhub_claude_callback_ack",
     "aiworkhub_manager_source_graph_query",
-    "aiworkhub_manager_workforce_rank",
     # NF-2026-02458 / NF-2026-02903: the recipe surface the operator contract and
     # the recipe gate hint name, so it is loaded before the first hand command.
     "aiworkhub_manager_recipe_run",

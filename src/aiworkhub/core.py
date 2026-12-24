@@ -3643,8 +3643,8 @@ def manager_bootstrap(
         reply["callback_adoption"] = _adopt_callbacks_on_bootstrap(reply["manager_route"])
         # NF-2026-01921: the host re-defers MCP tool schemas after every compaction.
         reply["toolsearch_select"] = "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES)
-        reply["toolsearch_hint"] = ("After a context compaction, run this ToolSearch select first to reload "
-                                    "the manager tool schemas.")
+        reply["toolsearch_hint"] = ("After a context compaction, this ToolSearch select reloads the everyday manager "
+                                    "tools; load any other tool only when you are about to call it.")
         reply["mailbox"] = manager_mailbox.mailbox_block(reply["manager_route"], root)  # NF-2026-00240
         reply["host_local_git_exclude"] = repo_git_exclude.bootstrap_receipt(root)  # NF-2026-01013
         # NF-2026-02873: full recipe seed, digest-gated, on its own worker thread
