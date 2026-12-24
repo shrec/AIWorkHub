@@ -10945,7 +10945,7 @@ def aiworkhub_agent_accept_review(
     # accept job has no caller to answer, so on its own thread it waits for the
     # claim and the section without bound, like the auto-accept lane, instead of
     # discarding the validation it already ran.
-    from . import accept_job
+    from . import accept_job, accept_overlap_steer, process_launcher_ext17
 
     lock_wait = None if accept_job.in_detached_job() else ACCEPT_LOCK_WAIT_SECONDS
     claim = _AcceptLockClaim(task_id, lock_wait)
@@ -11044,13 +11044,9 @@ def aiworkhub_agent_accept_review(
         with accept_phase("settle_callbacks"):
             receipt.update(core.settle_callbacks_after_decision(task_id))
         with accept_phase("commit_promoted"):
-            # NF-2026-02661: the commit runs inside the canonical-tree section
-            # the promotion entered, against the snapshot taken there. An ok
-            # reply whose promotion never entered it (a manager without the
-            # bound hook) enters it here, bounded like the promotion, and a
-            # busy section fails closed: never an ok reply with the promoted
-            # bytes left uncommitted. With no promoted path commit_promoted
-            # runs no git and needs no section.
+            # NF-2026-02661: commit inside the section the promotion entered, on its
+            # snapshot; a manager without the bound hook enters it here, and a busy
+            # section fails closed. No promoted path: no git, no section.
             if hand_promotion is not None:
                 # A hand promotion's bytes are already committed: no commit is made.
                 receipt["commit"] = {
@@ -11062,6 +11058,9 @@ def aiworkhub_agent_accept_review(
             else:
                 busy = section.enter() if receipt.get("promoted_paths") else None
                 if busy is not None:
+                    # NF-2026-03139: the accept landed and this call holds no section.
+                    process_launcher_ext17.start_dependents_after_accept(
+                        core.repo_root(), task_id, receipt)
                     return {
                         **busy,
                         "ok": False,
@@ -11073,6 +11072,7 @@ def aiworkhub_agent_accept_review(
                         "accept_landed": True,
                         "request_id": request_id,
                         "promoted_paths": list(receipt.get("promoted_paths") or []),
+                        "dependency_autolaunch": receipt.get("dependency_autolaunch"),
                         "commit": {
                             "state": "failed",
                             "reason": "canonical_section_busy",
@@ -11085,19 +11085,18 @@ def aiworkhub_agent_accept_review(
                     snapshots[-1], receipt, card if isinstance(card, dict) else None,
                     task_id=task_id, request_id=request_id, commit_message=commit_message,
                 )
-                # NF-2026-02904: queue the background POSIX replay of the accept
-                # commit; it never waits and never changes this reply.
+                # NF-2026-02904: background POSIX replay of the commit; never waits.
                 core.schedule_posix_replay_after_accept(
                     task_id, request_id, receipt["commit"],
                     card if isinstance(card, dict) else None,
                 )
         # Promotion and commit are done: leave the section before the close-out.
         section.leave()
-        from . import accept_overlap_steer  # NF-2026-02998: best effort, shared helper
-
-        receipt["overlap_steering"] = accept_overlap_steer.steer_after_accept(
+        receipt["overlap_steering"] = accept_overlap_steer.steer_after_accept(  # NF-2026-02998
             core.repo_root(), receipt, task_id=task_id, request_id=request_id
         )
+        # NF-2026-03139: dependents start only now, seeded from the accept commit.
+        process_launcher_ext17.start_dependents_after_accept(core.repo_root(), task_id, receipt)
         receipt[phase_key] = with_residual(phases, accept_started)
         closed_out = _with_learning_closeout(
             receipt,

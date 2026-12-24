@@ -550,6 +550,11 @@ def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
     assert commit["state"] == "skipped", commit
     assert commit["reason"] in {"not_a_git_work_tree", "repo_root_not_git_toplevel"}, commit
     assert commit["paths"] == PROMOTED
+    # NF-2026-03139: the tool starts the serialized dependents after its commit;
+    # nothing depends on this card, so nothing is launched.
+    started = receipt.pop("dependency_autolaunch")
+    assert (started["ok"], started["trigger_task_id"]) == (True, TASK_ID), started
+    assert (started["launched"], started["not_started_recorded"]) == ([], []), started
     expected = {
         "schema_id": "aiworkhub.accept_review_receipt.v1",
         **decisions.accept_result,
@@ -559,6 +564,8 @@ def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
         "include_card": "none",
         "commit": commit,
         "accept_phase_seconds": receipt["accept_phase_seconds"],
+        # No Source Graph daemon runs here, so the pre-start refresh is not triggered.
+        "source_graph_refresh": {"ok": True, "triggered": False, "reason": "no_running_daemon"},
         # NF-2026-02703: the decision reply always names the leased callback
         # batches it settled; nothing was leased here, so the list is empty.
         "callback_settled": [],

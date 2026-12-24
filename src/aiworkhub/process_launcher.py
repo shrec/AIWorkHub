@@ -12713,10 +12713,10 @@ class ProcessManager:
 
         The implementation lives in
         :func:`process_launcher_accept_review.accept_review`; this method is the
-        delegation plus the post-accept dependent start (NF-2026-03049).  See
-        that module for the contract, which is unchanged by the move.
+        delegation.  It starts no dependent: its callers do, after their own
+        accept commit (NF-2026-03139, ``process_launcher_ext17``).
         """
-        result = _accept_review_impl(
+        return _accept_review_impl(
             self,
             request_id,
             task_id,
@@ -12728,8 +12728,6 @@ class ProcessManager:
             confirm_high_risk=confirm_high_risk,
             manager_correction=manager_correction,
         )
-        # NF-2026-03049: the accept that lands here never reached mark_done's hook.
-        return process_launcher_ext17.start_dependents_after_accept(self.repo, task_id, result)
 
     def accept_preview(
         self,

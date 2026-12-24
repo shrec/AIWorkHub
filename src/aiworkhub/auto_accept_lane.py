@@ -620,6 +620,7 @@ def run_accept(
     the call carries no such keyword at all.
     """
     from . import accept_commit, accept_overlap_steer, learning_commit_store, task_store
+    from . import process_launcher_ext17
 
     with _accept_scope(task_id):
         snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
@@ -665,6 +666,11 @@ def run_accept(
         request_id=request_id,
         manager={"provider": ACTOR, "session_id": f"{ACTOR}:{request_id}"[:128]},
     )
+    # NF-2026-03139: dependents start only after the accept scope, its commit
+    # (a failed or skipped one included) and steering, so they seed from HEAD.
+    started = process_launcher_ext17.start_dependents_after_accept(
+        Path(repo), task_id, {"ok": True}
+    )
     reply: dict[str, Any] = {
         "ok": True,
         "accepted_by": ACTOR,
@@ -673,6 +679,7 @@ def run_accept(
         "learning_disposition": disposition,
         "callback_settled": settle.get("callback_settled", []),
         "overlap_steering": overlap,
+        "dependency_autolaunch": started.get("dependency_autolaunch"),
     }
     if settle.get("callback_settle_error"):
         reply["callback_settle_error"] = settle["callback_settle_error"]
