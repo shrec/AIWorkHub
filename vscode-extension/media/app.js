@@ -506,6 +506,7 @@ const COMPACT_COUNT_TIERS = [
   { limit: 1e6, suffix: "M" },
   { limit: 1e3, suffix: "k" },
 ];
+const COMPACT_FULL_LIMIT = 1e5;
 
 // Resolved through navigator so the decimal separator follows the reader's
 // locale and tests can pin one deterministic locale instead of asserting
@@ -514,11 +515,9 @@ function compactLocale() {
   return typeof navigator !== "undefined" && navigator.language ? navigator.language : undefined;
 }
 
-// Four significant digits: every integer in the 1k decade stays distinct
-// (1000 -> 1k, 1001 -> 1.001k) while the tile text stays within the same
-// six-character budget the compact KPI layout already assumed. One decimal
-// collapsed 1000 and 1001 onto the same label, so a lifecycle counter could
-// tick a thousand times without the panel showing any progress at all.
+// From 100,000 up the compact tiers keep at least four significant digits
+// (123.5k, 1.235M) within the six-character tile budget; smaller values print
+// as full grouped integers, so two different integers never share a label.
 function compactFractionDigits(mantissa) {
   const magnitude = Math.abs(mantissa);
   if (magnitude < 10) {
@@ -547,9 +546,10 @@ function formatMantissa(value, digits, locale) {
 function formatCompactNumber(value, locale) {
   const amount = numberValue(value);
   const magnitude = Math.abs(amount);
-  const smallest = COMPACT_COUNT_TIERS[COMPACT_COUNT_TIERS.length - 1];
-  if (magnitude < smallest.limit) {
-    return formatMantissa(amount, 0, locale);
+  // Below 100,000 the whole grouped integer fits the tile and keeps every
+  // integer distinct (2,058 / 11,280 / 99,999); only larger values go compact.
+  if (Math.round(magnitude) < COMPACT_FULL_LIMIT) {
+    return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(amount);
   }
   let index = COMPACT_COUNT_TIERS.length - 1;
   while (index > 0 && magnitude >= COMPACT_COUNT_TIERS[index - 1].limit) {
@@ -739,7 +739,8 @@ function renderSummary(snapshot) {
     target.title = `${numberValue(outcomes[metric])} ${outcomeTitle[metric]}`;
   }
   const totals = snapshot.cost_usage && snapshot.cost_usage.totals ? snapshot.cost_usage.totals : {};
-  elements.lastSync.textContent = `Synced ${formatRelativeTime(snapshot.generated_at)}`;
+  const syncedAgo = formatRelativeTime(snapshot.generated_at);
+  elements.lastSync.textContent = syncedAgo === "Now" ? "Synced just now" : `Synced ${syncedAgo}`;
   // Unknown usage is a dash, never 0; a reported total_tokens of 0 is a real 0.
   const tokensKnown = totals.available !== false && isKnownCount(totals.total_tokens);
   const tokensMetric = document.querySelector("#metric-tokens");
@@ -2270,8 +2271,8 @@ function renderKpis(snapshot) {
     ["Optional suppression", headline.optimization_reduction_rate == null ? "—" : kpiPercent(headline.optimization_reduction_rate), `${measuredCount(headline.optimization_bytes_removed)} section bytes removed`, "accent"],
     ["Envelope overhead", headline.envelope_overhead_rate == null ? "—" : kpiPercent(headline.envelope_overhead_rate), `${measuredCount(headline.envelope_bytes_added)} serialization bytes added`, numberValue(headline.envelope_bytes_added) ? "neutral" : "good"],
     ["Provider cache hit", kpiPercent(headline.provider_cache_hit_rate), `${measuredCount(headline.provider_measured_tasks)} provider-measured tasks`, "accent"],
-    ["Cost / review-ready", headline.cost_per_review_ready_usd == null ? "—" : `$${Number(headline.cost_per_review_ready_usd).toFixed(4)}`, "provider-reported cost only", "neutral"],
-    ["Observed cost", `$${Number(headline.cost_usd || 0).toFixed(2)}`, `${measuredCount(headline.total_tokens)} recorded tokens`, "neutral"],
+    ["Cost / review-ready", headline.cost_per_review_ready_usd == null ? "—" : formatMoney(headline.cost_per_review_ready_usd), "provider-reported cost only", "neutral"],
+    ["Observed cost", formatMoney(headline.cost_usd || 0), `${measuredCount(headline.total_tokens)} recorded tokens`, "neutral"],
   ];
   // A cell with no measurement is styled as prose, not as a figure, so it
   // cannot be scanned as a number in a column of numbers.
@@ -3335,7 +3336,8 @@ function renderMemoryEntries() {
       createElement("span", "memory-scope", `${String(entry.scope || "persistent")} · ${String(entry.status || "active")}`),
     );
     const meta = [entry.tags, entry.updated_at ? new Date(entry.updated_at).toLocaleString() : ""].filter(Boolean).join(" · ");
-    article.append(heading, createElement("p", "memory-value", String(entry.value || "")));
+    article.appendChild(heading);
+    appendStoredText(article, entry.value);
     if (meta) article.appendChild(createElement("span", "memory-meta", meta));
     fragment.appendChild(article);
   }
@@ -3373,7 +3375,8 @@ function renderSessionEntries() {
       createElement("strong", "memory-key", String(entry.source_id || "Session event")),
       createElement("span", "memory-scope", String(entry.kind || "event")),
     );
-    article.append(heading, createElement("p", "memory-value", String(entry.content || "")));
+    article.appendChild(heading);
+    appendStoredText(article, entry.content);
     if (entry.timestamp) article.appendChild(createElement("time", "memory-meta", new Date(entry.timestamp).toLocaleString()));
     fragment.appendChild(article);
   }
@@ -3414,7 +3417,7 @@ function renderKbEntries() {
     const key = entry.title && entry.key ? createElement("span", "memory-meta", String(entry.key)) : null;
     if (key) article.append(heading, key);
     else article.appendChild(heading);
-    article.appendChild(createElement("p", "memory-value", String(entry.body || "")));
+    appendStoredText(article, entry.body);
     const meta = [entry.tags, entry.source_refs].filter(Boolean).join(" · ");
     if (meta) article.appendChild(createElement("span", "memory-meta", meta));
     fragment.appendChild(article);
@@ -3457,6 +3460,12 @@ const NEEDFIX_WORK_STATE_FILTERS = [
 function needfixWorkStateLabel(workState) {
   const key = String(workState || "");
   return NEEDFIX_WORK_STATE_LABELS[key] || key.replace(/_/g, " ");
+}
+
+// One label for every raw state badge: "review_ready" reads "Review ready".
+function stateLabelText(value) {
+  const text = String(value || "").replace(/_/g, " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function needfixIsFinished(entry) {
@@ -3660,17 +3669,21 @@ function renderNeedfixList() {
     heading.append(
       createElement("strong", "", String(entry.title || entry.id || "Untitled")),
     );
+    const workStateLabel = entry.work_state ? needfixWorkStateLabel(entry.work_state) : "";
     if (entry.work_state) {
       const finished = needfixIsFinished(entry);
       const badge = createElement(
         "span",
         `work-state-badge work-state-${String(entry.work_state)} ${finished ? "work-state-finished" : "work-state-open"}`,
-        needfixWorkStateLabel(entry.work_state),
+        workStateLabel,
       );
       badge.title = finished ? "Finished: no longer open work" : "Open work";
       heading.appendChild(badge);
     }
-    heading.appendChild(createElement("span", `status-badge status-${String(entry.status || "captured")}`, String(entry.status || "captured")));
+    const statusLabel = stateLabelText(entry.status || "captured");
+    if (statusLabel !== workStateLabel) {
+      heading.appendChild(createElement("span", `status-badge status-${String(entry.status || "captured")}`, statusLabel));
+    }
     button.append(
       heading,
       createElement("span", "needfix-list-meta", `${String(entry.id || "")} · ${String(entry.kind || "other")} · ${String(entry.severity || "medium")} impact · ${difficulty.label} difficulty (${difficulty.score}) · readiness ${numberValue(entry.readiness_score)}`),
@@ -3779,6 +3792,29 @@ function appendNeedfixObject(parent, title, value, open = false) {
   parent.appendChild(section);
 }
 
+const STORED_LEAD_KEYS = ["lesson", "summary", "root_cause", "invariant", "reason", "message", "title", "text", "content"];
+
+// A stored entry that is a JSON object reads as its lesson (or its short
+// scalar fields) with every field kept one click away; anything else prints
+// as the text it is. Content only goes in through textContent.
+function appendStoredText(article, text) {
+  const value = parseJsonLike(text);
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    article.appendChild(createElement("p", "memory-value", String(text || "")));
+    return;
+  }
+  let lead = STORED_LEAD_KEYS.map((key) => value[key]).find((item) => typeof item === "string" && item.trim());
+  if (!lead) {
+    lead = Object.entries(value)
+      .filter(([key, item]) => !/^schema_id$|_id$|_sha256$/.test(key)
+        && (typeof item === "number" || typeof item === "boolean" || (typeof item === "string" && item.trim() && item.length <= 80)))
+      .map(([, item]) => String(item))
+      .join(" · ");
+  }
+  if (lead) article.appendChild(createElement("p", "memory-value", lead));
+  appendNeedfixObject(article, "All fields", value, false);
+}
+
 function appendNeedfixEvents(parent, events) {
   const section = createElement("details", "needfix-object needfix-events");
   section.appendChild(createElement("summary", "", `Audit events (${events.length})`));
@@ -3827,7 +3863,7 @@ function renderNeedfixDetail(payload) {
   heading.append(
     createElement("div", "", String(item.id || "")),
     createElement("h3", "", String(item.title || "Untitled")),
-    createElement("span", `status-badge status-${String(item.status || "captured")}`, String(item.status || "captured")),
+    createElement("span", `status-badge status-${String(item.status || "captured")}`, stateLabelText(item.status || "captured")),
   );
   fragment.appendChild(heading);
   fragment.appendChild(createElement("p", "needfix-description", String(item.description || "No description")));
@@ -3992,7 +4028,7 @@ function renderRoadmapList() {
     const heading = createElement("span", "needfix-list-heading");
     heading.append(
       createElement("strong", "", String(entry.title || entry.id || "Untitled")),
-      createElement("span", `status-badge status-${String(entry.status || "proposed")}`, String(entry.status || "proposed")),
+      createElement("span", `status-badge status-${String(entry.status || "proposed")}`, stateLabelText(entry.status || "proposed")),
     );
     button.append(
       heading,
@@ -4027,7 +4063,7 @@ function renderRoadmapDetail(payload) {
   heading.append(
     createElement("div", "", String(item.id || "")),
     createElement("h3", "", String(item.title || "Untitled")),
-    createElement("span", `status-badge status-${String(item.status || "proposed")}`, String(item.status || "proposed")),
+    createElement("span", `status-badge status-${String(item.status || "proposed")}`, stateLabelText(item.status || "proposed")),
   );
   fragment.appendChild(heading);
   fragment.appendChild(createElement("p", "needfix-description", String(item.outcome || "No outcome stated")));
@@ -4391,7 +4427,7 @@ function renderReturns(snapshot) {
   }
   const fragment = document.createDocumentFragment();
   for (const item of page) {
-    const row = taskSignalRow(item, item.validation_status || "review", validationClass(item.validation_status));
+    const row = taskSignalRow(item, stateLabelText(item.validation_status || "review"), validationClass(item.validation_status));
     if (item.objective) {
       row.appendChild(createElement("span", "signal-message", item.objective));
     }
@@ -4412,12 +4448,12 @@ function renderRuns(snapshot) {
   const fragment = document.createDocumentFragment();
   for (const run of runs.slice(0, 60)) {
     const stateName = run.observed_state || run.state || "unknown";
-    const stateClass = ["review_ready", "exited"].includes(stateName)
+    const stateClass = ["review_ready", "accepted", "exited"].includes(stateName)
       ? "pass"
       : ["blocked", "timed_out", "monitor_error", "exited_without_review"].includes(stateName)
         ? "fail"
         : stateName === "running" ? "" : "stale";
-    const row = taskSignalRow(run, stateName, stateClass);
+    const row = taskSignalRow(run, stateLabelText(stateName), stateClass);
     const details = [
       run.adapter_id,
       run.model,
@@ -4977,6 +5013,8 @@ function renderReviewEvidence(evidence) {
 function renderTaskDetail(card) {
   const status = canonicalStatus(card);
   elements.detailHeading.textContent = card.task_id || state.selectedTaskId;
+  if (card.title) elements.detailHeading.dataset.title = String(card.title);
+  else delete elements.detailHeading.dataset.title;
   elements.detailStatus.textContent = status;
   elements.detailStatus.className = `status-badge ${status}`;
   elements.detailStatus.hidden = false;
@@ -6149,6 +6187,7 @@ function clearTaskDetail() {
   state.detailRequest += 1;
   persistState();
   elements.detailHeading.textContent = "No task selected";
+  delete elements.detailHeading.dataset.title;
   elements.detailStatus.hidden = true;
   elements.detailLoading.hidden = true;
   elements.detailError.hidden = true;
@@ -6170,6 +6209,7 @@ function requestTaskDetail(taskId) {
   persistState();
   renderTaskTable();
   elements.detailHeading.textContent = taskId;
+  delete elements.detailHeading.dataset.title;
   elements.detailStatus.hidden = true;
   elements.detailEmpty.hidden = true;
   elements.detailContent.hidden = true;

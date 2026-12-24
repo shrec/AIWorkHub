@@ -73,7 +73,7 @@ test("Accepted and Rejected prefer distinct work-card counts over decision event
     work_card_outcomes: WORK_CARD_OUTCOMES,
     cost_usage: { totals: { total_tokens: 10 } },
   });
-  assert.equal(nodes.get("#metric-accepted").textContent, "1.747k");
+  assert.equal(nodes.get("#metric-accepted").textContent, "1,747");
   assert.equal(nodes.get("#metric-rejected").textContent, "540");
   const acceptedTitle = nodes.get("#metric-accepted").title;
   assert.match(acceptedTitle, /1747 work cards accepted/);
@@ -81,14 +81,14 @@ test("Accepted and Rejected prefer distinct work-card counts over decision event
   assert.match(acceptedTitle, /reviewer-child cards accepted: 2707/);
   assert.match(nodes.get("#metric-rejected").title, /Decision events: 1770/);
   // Card-level tiles are untouched.
-  assert.equal(nodes.get("#metric-archived").textContent, "6.206k");
+  assert.equal(nodes.get("#metric-archived").textContent, "6,206");
   assert.equal(nodes.get("#metric-finished").textContent, "5");
 });
 
 test("without work_card_outcomes the tiles fall back to outcome_counts and say they count events", () => {
   const nodes = render({ outcome_counts: EVENT_COUNTS });
-  assert.equal(nodes.get("#metric-accepted").textContent, "4.454k");
-  assert.equal(nodes.get("#metric-rejected").textContent, "1.8k");
+  assert.equal(nodes.get("#metric-accepted").textContent, "4,454");
+  assert.equal(nodes.get("#metric-rejected").textContent, "1,800");
   assert.match(nodes.get("#metric-accepted").title, /4454 accepted decision events/);
   assert.match(nodes.get("#metric-rejected").title, /decision events/);
 });

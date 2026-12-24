@@ -210,3 +210,26 @@ test("lifecycle counters render compactly while the title keeps the exact intege
   assert.equal(tokens.textContent, "1.235M");
   assert.equal(tokens.title, "1234567 tokens");
 });
+
+// The webview (media/app.js) prints whole grouped integers below 100,000; this
+// browser dashboard formatter above keeps its own compact form.
+test("the webview formatter prints grouped integers below 100,000 and compact tiers above", () => {
+  const appSource = require("./helpers/source-text").appSource();
+  const start = appSource.indexOf("function numberValue(value) {");
+  const tail = appSource.indexOf("function formatCompactNumber(value, locale) {", start);
+  assert.ok(start >= 0 && tail > start, "webview formatter must be extractable");
+  const context = { navigator: { language: "en-US" } };
+  vm.createContext(context);
+  vm.runInContext(
+    `${appSource.slice(start, appSource.indexOf("\n}\n", tail) + 2)}\nglobalThis.formatCount = formatCount;`,
+    context,
+  );
+  const expected = [[999, "999"], [1000, "1,000"], [1001, "1,001"], [2058, "2,058"], [99999, "99,999"],
+    [100000, "100k"], [123456, "123.5k"], [1234567, "1.235M"], [-1001, "-1,001"]];
+  for (const [value, text] of expected) {
+    assert.equal(context.formatCount(value), text);
+  }
+  const seen = new Set();
+  for (let value = 0; value < 100000; value += 1) seen.add(context.formatCount(value));
+  assert.equal(seen.size, 100000, "two different integers below 100,000 printed the same text");
+});

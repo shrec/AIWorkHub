@@ -106,8 +106,8 @@ test("the extracted formatCount seam region evaluates on its own", () => {
     context,
   );
   assert.equal(context.formatCount(999), "999");
-  assert.equal(context.formatCount(1000), "1k");
-  assert.equal(context.formatCount(1001), "1.001k");
+  assert.equal(context.formatCount(1000), "1,000");
+  assert.equal(context.formatCount(1001), "1,001");
   assert.equal(context.formatCount(999999999), "1B");
   assert.equal(context.formatCount(1.5e12), "1.5T");
 });
@@ -139,13 +139,13 @@ test("values below the compact threshold render as the exact integer", () => {
 });
 
 test("the 1k boundary stays visually progressive", () => {
-  assert.equal(compact(1000), "1k");
-  assert.equal(compact(1001), "1.001k");
+  assert.equal(compact(1000), "1,000");
+  assert.equal(compact(1001), "1,001");
   assert.notEqual(compact(1000), compact(1001));
-  assert.equal(compact(1010), "1.01k");
-  assert.equal(compact(1100), "1.1k");
-  assert.equal(compact(1999), "1.999k");
-  assert.equal(compact(9999), "9.999k");
+  assert.equal(compact(2058), "2,058");
+  assert.equal(compact(11280), "11,280");
+  assert.equal(compact(99999), "99,999");
+  assert.equal(compact(100000), "100k");
 });
 
 test("every increment in the 1k decade produces a distinct label", () => {
@@ -167,7 +167,7 @@ test("large values roll over into the next tier instead of showing 1000 of the p
 });
 
 test("compact output never carries a grouping separator", () => {
-  const values = [1000, 1001, 12345, 123456, 999999, 999999999, 1.5e12, 999999999999999];
+  const values = [100000, 123456, 999999, 999999999, 1.5e12, 999999999999999];
   for (const value of values) {
     const rendered = compact(value);
     // A sign, digits, one optional en-US decimal point and one tier suffix --
@@ -182,7 +182,7 @@ test("compact output never carries a grouping separator", () => {
 
 test("negative counts keep their sign and tier", () => {
   assert.equal(compact(-999), "-999");
-  assert.equal(compact(-1001), "-1.001k");
+  assert.equal(compact(-1001), "-1,001");
 });
 
 test("non-numeric input degrades to zero rather than raw JSON or NaN", () => {
@@ -190,13 +190,13 @@ test("non-numeric input degrades to zero rather than raw JSON or NaN", () => {
   assert.equal(compact(undefined), "0");
   assert.equal(compact("not-a-number"), "0");
   assert.equal(compact({ total: 1001 }), "0");
-  assert.equal(compact("1001"), "1.001k");
+  assert.equal(compact("1001"), "1,001");
 });
 
 test("an unmeasured metric still reads as unmeasured, not as zero", () => {
   assert.equal(enUS.measuredCount("no_sample"), "not measured");
   assert.equal(enUS.measuredCount(null), "not measured");
-  assert.equal(enUS.measuredCount(1001), "1.001k");
+  assert.equal(enUS.measuredCount(1001), "1,001");
 });
 
 test("the compact KPI tile keeps its six-character budget", () => {
@@ -210,7 +210,7 @@ test("the compact KPI tile keeps its six-character budget", () => {
 
 test("the decimal separator follows the requested locale", { skip: deDeAvailable ? false : "full ICU unavailable" }, () => {
   const deDe = loadFormatter("de-DE");
-  assert.equal(deDe.formatCompactNumber(1001, "de-DE"), "1,001k");
+  assert.equal(deDe.formatCompactNumber(1001, "de-DE"), "1.001");
   assert.equal(deDe.formatCompactNumber(1.5e12, "de-DE"), "1,5T");
   assert.ok(
     !deDe.formatCompactNumber(123456, "de-DE").includes("."),
@@ -219,10 +219,10 @@ test("the decimal separator follows the requested locale", { skip: deDeAvailable
 });
 
 test("formatCount resolves the host locale internally from its single argument", () => {
-  assert.equal(enUS.formatCount(1001), "1.001k");
+  assert.equal(enUS.formatCount(1001), "1,001");
   assert.equal(enUS.formatCount.length, 1, "formatCount must stay a one-argument function");
   const deDe = loadFormatter("de-DE");
-  assert.equal(deDe.formatCount(1001), deDeAvailable ? "1,001k" : "1.001k");
+  assert.equal(deDe.formatCount(1001), deDeAvailable ? "1.001" : "1,001");
   // A webview host without navigator.language must still render, not throw.
   const noNavigator = loadFormatter(undefined);
   assert.equal(typeof noNavigator.formatCount(1001), "string");
@@ -279,10 +279,10 @@ test("lifecycle counters render compactly while the title keeps the exact intege
   });
 
   const expected = [
-    ["#metric-active", "1.001k", "1001"],
+    ["#metric-active", "1,001", "1001"],
     ["#metric-pending", "999", "999"],
     ["#metric-processing", "0", "0"],
-    ["#metric-review", "1k", "1000"],
+    ["#metric-review", "1,000", "1000"],
     ["#metric-blocked", "1B", "999999999"],
     ["#metric-stale", "7", "7"],
   ];
@@ -296,8 +296,8 @@ test("lifecycle counters render compactly while the title keeps the exact intege
   // Outcome tiles keep the exact integer at the head of the tooltip, followed
   // by what the tile counts.
   const expectedOutcomes = [
-    ["#metric-accepted", "1.001k", "1001 "],
-    ["#metric-rejected", "1k", "1000 "],
+    ["#metric-accepted", "1,001", "1001 "],
+    ["#metric-rejected", "1,000", "1000 "],
     ["#metric-archived", "999", "999 "],
     ["#metric-superseded", "0", "0 "],
     ["#metric-finished", "1.5T", "1500000000000 "],
