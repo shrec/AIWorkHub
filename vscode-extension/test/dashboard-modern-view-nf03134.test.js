@@ -107,6 +107,7 @@ class FakeElement {
     this.listeners = [];
     this.text = "";
     this.classList = new FakeClassList(this);
+    this.style = {};
   }
   get id() { return this.getAttribute("id") || ""; }
   set id(value) { this.setAttribute("id", value); }
@@ -153,6 +154,13 @@ class FakeElement {
     this.listeners.push({ type, handler, capture: options === true || Boolean(options && options.capture) });
   }
   click() { return dispatch(this, "click"); }
+  focus() {}
+  replaceChildren(...nodes) {
+    this.children.forEach((child) => { child.parentNode = null; });
+    this.children = [];
+    this.text = "";
+    nodes.forEach((node) => this.appendChild(node));
+  }
   show() { this.open = true; }
   showModal() {
     if (this.open) throw new Error("InvalidStateError: the dialog is already open");
@@ -174,6 +182,7 @@ class FakeDocument {
   get documentElement() { return this.root.children.find((el) => el.tagName === "HTML"); }
   get body() { return this.documentElement.children.find((el) => el.tagName === "BODY"); }
   createElement(tag) { return new FakeElement(this, tag); }
+  createElementNS(namespace, tag) { return new FakeElement(this, tag); }
   getElementById(id) { return walk(this.root).find((el) => el.id === id) || null; }
   querySelectorAll(selector) { return this.root.querySelectorAll(selector); }
   querySelector(selector) { return this.root.querySelector(selector); }
@@ -261,6 +270,15 @@ function bootModern() {
   const before = new Map(walk(doc.root).filter((el) => el.id).map((el) => [el.id, el]));
   const foundation = doc.getElementById("coding-foundation-dialog");
   foundation.addEventListener("click", (event) => { if (event.target === foundation) foundation.close(); });
+  // The window the extension posts snapshots to: deliver() sends one "message" event.
+  const win = {
+    listeners: [],
+    addEventListener(type, handler) { this.listeners.push({ type, handler }); },
+    deliver(data) {
+      for (const entry of this.listeners.filter((item) => item.type === "message")) entry.handler({ type: "message", data });
+    },
+  };
+  doc.defaultView = win;
   vm.runInNewContext(modernSource, { document: doc });
   for (const button of doc.querySelectorAll("[data-close-dialog]")) {
     button.addEventListener("click", () => doc.getElementById(button.getAttribute("data-close-dialog")).close());
@@ -268,7 +286,7 @@ function bootModern() {
   for (const dialog of doc.querySelectorAll("dialog")) {
     dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
   }
-  return { doc, before };
+  return { doc, before, win };
 }
 
 const normalizeNonce = (html) => html.replace(/nonce-[^']+'/g, "nonce-X'").replace(/nonce="[^"]*"/g, 'nonce="X"');
@@ -603,9 +621,163 @@ test("the manager chat is today's sidebar moved whole and modern.js never touche
   for (const m of modernSource.matchAll(/(\w+)\.hidden\s*=/g)) assert.equal(m[1], "tasksPage", "only its own page uses hidden");
 });
 
+const hasPanel = (doc) => doc.getElementById("modern-shell").classList.contains("has-panel");
+const paneActive = (doc, name) => doc.querySelector(`.modern-pane[data-pane="${name}"]`).classList.contains("is-active");
+const chooseTask = (doc) => {
+  const row = doc.createElement("tr");
+  const cell = doc.createElement("td");
+  row.appendChild(cell);
+  doc.getElementById("task-table-body").appendChild(row);
+  cell.click();
+};
+// app.js owns the collapse button: this fake flips aria-expanded as its handler does.
+const watchCollapse = (doc, expanded) => {
+  const collapse = doc.getElementById("manager-chat-collapse");
+  const seen = { clicks: 0, collapse };
+  collapse.setAttribute("aria-expanded", expanded);
+  collapse.addEventListener("click", () => {
+    seen.clicks += 1;
+    collapse.setAttribute("aria-expanded", String(collapse.getAttribute("aria-expanded") !== "true"));
+  });
+  return seen;
+};
+const fireDocument = (doc, type) => {
+  for (const entry of doc.listeners.filter((item) => item.type === type)) entry.handler.call(doc, { type });
+};
+
+test("the right panel is closed at the start, opens for a chosen task and closes with Close", () => {
+  const { doc } = bootModern();
+  assert.equal(hasPanel(doc), false, "the shell starts without has-panel");
+  chooseTask(doc);
+  assert.equal(hasPanel(doc), true, "choosing a task opens the panel");
+  assert.ok(paneActive(doc, "details"), "on Details");
+  assert.equal(doc.querySelector(".modern-subtab[data-subtab=\"transcript\"]").getAttribute("aria-selected"), "true", "on Transcript");
+  doc.querySelector(".modern-close-panel").click();
+  assert.equal(hasPanel(doc), false, "Close removes has-panel");
+});
+
+test("the Manager chat toggle opens the chat and clicks the collapse button only when its state disagrees", () => {
+  const { doc } = bootModern();
+  const toggle = doc.querySelector(".modern-chat-toggle");
+  assert.ok(toggle && doc.querySelector(".header-actions").contains(toggle), "the toggle sits in the header actions");
+  const seen = watchCollapse(doc, "false");
+  toggle.click();
+  assert.equal(hasPanel(doc), true);
+  assert.ok(paneActive(doc, "chat"));
+  assert.equal(toggle.getAttribute("aria-pressed"), "true");
+  assert.equal(seen.clicks, 1, "a collapsed chat is expanded through app.js");
+  assert.equal(seen.collapse.getAttribute("aria-expanded"), "true");
+  toggle.click();
+  assert.equal(hasPanel(doc), false);
+  assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(seen.clicks, 2, "an expanded chat is collapsed through app.js");
+  seen.collapse.setAttribute("aria-expanded", "true");
+  toggle.click();
+  assert.equal(hasPanel(doc), true);
+  assert.equal(seen.clicks, 2, "an already expanded chat is not clicked again");
+});
+
+test("an open page hides a Details panel but keeps an opened chat", () => {
+  const { doc } = bootModern();
+  const kb = doc.getElementById("kb-dialog");
+  chooseTask(doc);
+  assert.equal(hasPanel(doc), true);
+  kb.showModal();
+  assert.equal(hasPanel(doc), false, "Details give way to the page");
+  kb.querySelector(".dialog-close").click();
+  doc.flushCloses();
+  assert.equal(hasPanel(doc), true, "Details return with the Tasks page");
+  watchCollapse(doc, "false");
+  doc.querySelector(".modern-chat-toggle").click();
+  assert.ok(paneActive(doc, "chat"));
+  kb.showModal();
+  assert.equal(hasPanel(doc), true, "the chat stays beside the page");
+  assert.ok(paneActive(doc, "chat"));
+});
+
+test("DOMContentLoaded opens the chat when app.js left it expanded", () => {
+  const { doc } = bootModern();
+  const seen = watchCollapse(doc, "false");
+  fireDocument(doc, "DOMContentLoaded");
+  assert.equal(hasPanel(doc), false, "a collapsed chat stays closed");
+  seen.collapse.setAttribute("aria-expanded", "true");
+  fireDocument(doc, "DOMContentLoaded");
+  assert.equal(hasPanel(doc), true);
+  assert.ok(paneActive(doc, "chat"));
+  assert.equal(doc.querySelector(".modern-chat-toggle").getAttribute("aria-pressed"), "true");
+  assert.equal(seen.clicks, 0, "the persisted state is followed, not toggled");
+});
+
+test("a snapshot message with daily decisions draws 14 bars; without them the trend stays off", () => {
+  const { doc, win } = bootModern();
+  const trend = doc.querySelector(".modern-trend");
+  assert.ok(trend.classList.contains("is-modern-off"), "off until there is data");
+  for (const data of [
+    { type: "other", payload: {} },
+    { type: "snapshot", payload: {} },
+    { type: "snapshot", payload: { generated_at: "2026-03-20T12:00:00Z", history_series: {} } },
+    { type: "snapshot", payload: { history_series: { daily_decisions: { days: [] } } } },
+  ]) {
+    win.deliver(data);
+    assert.ok(trend.classList.contains("is-modern-off"), `still off for ${JSON.stringify(data)}`);
+  }
+  win.deliver({
+    type: "snapshot",
+    payload: {
+      generated_at: "2026-03-20T12:00:00Z",
+      history_series: {
+        daily_decisions: {
+          days: [
+            { day: "2026-03-19", work_card: { accepted: 3, rejected: 1 } },
+            { day: "2026-03-20", work_card: { accepted: 5 } },
+          ],
+        },
+      },
+    },
+  });
+  assert.ok(!trend.classList.contains("is-modern-off"));
+  const bars = trend.querySelectorAll(".modern-trend-bar");
+  assert.equal(bars.length, 14);
+  assert.equal(bars.at(-1).style.height, "100%");
+  assert.equal(bars.at(-2).style.height, "60%");
+  assert.equal(bars[0].style.height, "0%");
+  const total = trend.querySelector(".modern-trend-label").children.find((node) => node.tagName === "STRONG");
+  assert.equal(total.textContent, "8 in 14 days");
+});
+
+test("the NeedFix capture form folds into a closed New entry, and nav entries lead with an icon", () => {
+  const { doc } = bootModern();
+  const capture = doc.getElementById("needfix-capture-form");
+  const fold = capture.parentNode;
+  assert.equal(fold.tagName, "DETAILS");
+  assert.ok(fold.classList.contains("modern-capture"));
+  assert.equal(fold.open, false, "closed until opened");
+  assert.equal(fold.children[0].tagName, "SUMMARY");
+  assert.equal(fold.children[0].textContent, "New entry");
+  assert.ok(doc.getElementById("needfix-dialog").contains(fold));
+  for (const id of ["modern-nav-tasks", "header-needfix", "header-roadmap", "header-history", "header-mail", "header-skills",
+    "header-tool-recipes", "header-development-rules", "header-semantic-edit-coverage"]) {
+    const entry = doc.getElementById(id);
+    assert.ok(doc.querySelector(".modern-nav").contains(entry), `#${id} is in the nav`);
+    assert.equal(entry.firstChild && entry.firstChild.tagName, "SVG", `#${id} starts with an svg`);
+  }
+});
+
+test("a click on a health card that opens a page marks that page's own nav entry", () => {
+  const { doc } = bootModern();
+  const operations = doc.getElementById("operations-dialog");
+  const card = doc.getElementById("header-storage");
+  assert.ok(doc.querySelector(".modern-health").contains(card));
+  card.addEventListener("click", () => { if (!operations.open) operations.showModal(); });
+  card.click();
+  const current = doc.querySelector(".modern-nav").querySelectorAll("[aria-current]");
+  assert.equal(current.length, 1);
+  assert.equal(current[0].id, "open-operations", "the System entry is marked, not the health card");
+});
+
 test("modern.css uses the whole window, the theme variables and the narrow layouts", () => {
   const declarations = modernCss.replace(/@media[^{]*\{/g, "");
-  for (const m of declarations.matchAll(/max-width:\s*([^;]+);/g)) assert.equal(m[1].trim(), "none");
+  for (const m of declarations.matchAll(/max-width:\s*([^;]+);/g)) assert.equal(m[1].trim().replace(/\s*!important$/, ""), "none");
   for (const m of declarations.matchAll(/box-shadow:\s*([^;]+);/g)) assert.equal(m[1].trim(), "none");
   for (const m of declarations.matchAll(/transition:\s*([^;]+);/g)) assert.equal(m[1].trim(), "background-color 120ms");
   assert.doesNotMatch(modernCss, /gradient|animation|@keyframes/);
@@ -613,23 +785,34 @@ test("modern.css uses the whole window, the theme variables and the narrow layou
     assert.doesNotMatch(m[1], /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(white|black)\b/, `literal colour in "${m[1]}"`);
   }
   const rootBlock = appCss.match(/:root \{([\s\S]*?)\n\}/)[1];
-  const allowed = new Set(["--vscode-editor-font-family"]);
+  const allowed = new Set(["--vscode-editor-font-family", "--vscode-font-family"]);
   for (const m of rootBlock.matchAll(/(--[\w-]+):/g)) allowed.add(m[1]);
+  // Custom properties modern.css declares itself (--hover, --chosen, --tile-tone).
+  for (const m of modernCss.matchAll(/(--[\w-]+)\s*:/g)) allowed.add(m[1]);
   for (const m of modernCss.matchAll(/var\((--[\w-]+)/g)) assert.ok(allowed.has(m[1]), `${m[1]} is not an app.css theme variable`);
-  assert.match(modernCss, /grid-template-columns: 224px minmax\(0, 1fr\) clamp\(360px, 32vw, 640px\);/);
-  assert.match(modernCss, /\.modern-shell\.is-wide \.modern-body \{\s*grid-template-columns: 224px minmax\(0, 1fr\) 50vw;/);
+  assert.match(modernCss, /\n\.modern-body \{\s*display: grid;\s*grid-template-columns: 224px minmax\(0, 1fr\);/);
+  assert.match(modernCss, /\.modern-shell\.has-panel \.modern-body \{\s*grid-template-columns: 224px minmax\(0, 1fr\) clamp\(360px, 30vw, 600px\);/);
+  assert.match(modernCss, /\.modern-shell\.has-panel\.is-wide \.modern-body \{\s*grid-template-columns: 224px minmax\(0, 1fr\) 50vw;/);
   assert.match(modernCss, /\.modern-view #modern-pages > dialog \{[^}]*width: 100%;[^}]*max-width: none;[^}]*position: static;|\.modern-view #modern-pages > dialog \{[^}]*position: static;[^}]*width: 100%;[^}]*max-width: none;/);
   assert.match(modernCss, /\.modern-view \.is-modern-off \{\s*display: none !important;/);
-  assert.match(modernCss, /\.modern-view #header-insights-toggle \{\s*display: none;/);
+  assert.match(modernCss, /\.modern-view #dashboard-shell,\s*\.modern-view #header-insights-toggle,\s*\.modern-view #manager-chat-collapse \{\s*display: none;/,
+    "the insights toggle and the chat collapse button are one grouped rule");
   assert.match(modernCss, /:where\(\.modern-view\) button \{[^}]*background: var\(--surface-subtle\);[^}]*color: var\(--ink\);/,
     "an unclassed button never keeps the browser's own face");
-  assert.match(modernCss, /\.modern-view #manager-chat-collapse \{\s*display: none;/);
+  const rail = modernCss.match(/@media \(max-width: 1000px\) \{([\s\S]*?)\n\}/);
+  assert.ok(rail, "missing the 1000px icon rail");
+  assert.match(rail[1], /grid-template-columns: 48px minmax\(0, 1fr\);/);
   const narrow = modernCss.match(/@media \(max-width: 760px\) \{([\s\S]*?)\n\}/);
   assert.ok(narrow, "missing the 760px layout");
-  assert.match(narrow[1], /\.modern-nav \{[^}]*flex-direction: row;[^}]*overflow-x: auto;/);
-  assert.match(narrow[1], /grid-template-columns: minmax\(0, 1fr\);/);
-  assert.match(modernCss, /@media \(max-width: 600px\) \{[^@]*th:nth-child\(3\)/);
-  assert.match(modernCss, /@media \(max-width: 420px\) \{[^@]*th:nth-child\(4\)/);
+  assert.match(narrow[1], /\.modern-shell\.has-panel \.modern-pages \{\s*display: none;/, "an open panel takes the page's place");
+  assert.match(narrow[1], /grid-template-columns: 48px minmax\(0, 1fr\);/);
+  // The table drops its least useful column first, by the width of the page area.
+  assert.match(modernCss, /container: modern-page \/ inline-size;/);
+  for (const [width, column] of [[1200, 5], [1000, 6], [875, 3], [770, 4], [600, 7], [440, 8]]) {
+    assert.match(modernCss, new RegExp(`@container modern-page \\(width < ${width}px\\) \\{[^@]*:nth-child\\(${column}\\) \\{ display: none; \\}`),
+      `column ${column} leaves below ${width}px`);
+  }
+  assert.doesNotMatch(modernCss, /@media \(max-width: (600|420)px\)/, "columns follow the page area, not the window");
   assert.doesNotMatch(modernCss, /\[hidden\]\s*\{[^}]*display:(?!\s*none)/, "never overrides app.js hidden");
 });
 
