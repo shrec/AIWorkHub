@@ -10,6 +10,7 @@ owns only the pure, repository-bound snapshot/detail builders that
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 import math
 import os
@@ -2112,6 +2113,36 @@ def _default_repo_root() -> Path:
     return core.repo_root()
 
 
+# NF-2026-03145: the last result of each decision-count method, one entry per
+# method (so at most two entries, each a small dict), keyed by the change mark
+# read BEFORE computing. A repository switch changes the mark's db path, so two
+# repositories never see each other's counts. Only a successful computation is
+# stored, and a caller always gets a deep copy.
+_DECISION_MEMO_EVENTS = ("accept_review", "reject_review", "archived", "superseded")
+_DECISION_MEMO_LOCK = Lock()
+_DECISION_MEMO: dict[str, tuple[Any, Any]] = {}
+
+
+def _decision_change_mark(repo_root: Path | str | None) -> tuple[Any, ...] | None:
+    """The mark of the decision rows, or ``None`` when it cannot be read."""
+    try:
+        return task_store.aggregate_change_mark(repo_root, _DECISION_MEMO_EVENTS)
+    except (task_store.TaskStoreError, sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def _decision_memo_value(name: str, key: Any, compute: Callable[[], Any]) -> Any:
+    """Serve ``name``'s memoized value for ``key`` or compute and store it."""
+    with _DECISION_MEMO_LOCK:
+        entry = _DECISION_MEMO.get(name)
+        if entry is not None and entry[0] == key:
+            return copy.deepcopy(entry[1])
+    value = compute()  # outside the lock: it is a database read
+    with _DECISION_MEMO_LOCK:
+        _DECISION_MEMO[name] = (key, value)
+    return copy.deepcopy(value)
+
+
 class DashboardProvider:
     """Adapter over the canonical AIWorkHub task_store plus the package's
     existing read-only process/cost/collision providers."""
@@ -2354,7 +2385,16 @@ class DashboardProvider:
         headline are defined on it; see ``get_work_card_decision_counts`` for
         the per-distinct-work-card series.
         """
-        return task_store.manager_decision_counts(self.repo_root)
+        mark = _decision_change_mark(self.repo_root)
+        if mark is None:
+            return task_store.manager_decision_counts(self.repo_root)
+        # No tasks row is read and a joined terminal_review row is always older
+        # than its decision, so (db path, per-event high-water marks) is the key.
+        return _decision_memo_value(
+            "manager",
+            mark[:2],
+            partial(task_store.manager_decision_counts, self.repo_root),
+        )
 
     def get_work_card_decision_counts(self) -> dict[str, Any]:
         """Latest review decision per DISTINCT card, split by population.
@@ -2385,6 +2425,16 @@ class DashboardProvider:
                 "measured": False,
                 "reason": str(getattr(readiness, "reason", "storage_not_ready")),
             }
+        # The population is read from ``tasks``, so the whole mark is the key.
+        mark = _decision_change_mark(self.repo_root)
+        if mark is None:
+            return self._compute_work_card_decision_counts()
+        return _decision_memo_value(
+            "work_card", mark, self._compute_work_card_decision_counts
+        )
+
+    def _compute_work_card_decision_counts(self) -> dict[str, Any]:
+        """Run the two aggregate statements of ``get_work_card_decision_counts``."""
         conn = sqlite_readonly.connect_readonly(
             task_store.canonical_db_path(self.repo_root)
         )

@@ -2077,7 +2077,7 @@ def list_tasks(root: str | Path, *, status: str | None = None, limit: int = 500)
     query = LIST_TASKS_SELECT_SQL
     params: list[Any] = []
     if status and status != "all":
-        query += f" WHERE ({_CANONICAL_STATUS_CASE_SQL}) = ?"
+        query += f" WHERE +rowid IN (SELECT rowid FROM tasks WHERE ({_CANONICAL_STATUS_CASE_SQL}) = ?)"
         params.append(status)
     query += LIST_TASKS_ORDER_SQL
     params.append(bounded_limit)
@@ -2526,7 +2526,7 @@ def list_task_cards(
     filters: list[str] = []
     params: list[Any] = []
     if status and status != "all":
-        filters.append(f"({_CANONICAL_STATUS_CASE_SQL}) = ?")
+        filters.append(f"+rowid IN (SELECT rowid FROM tasks WHERE ({_CANONICAL_STATUS_CASE_SQL}) = ?)")
         params.append(status)
     if topic:
         filters.append(f"{_TASK_TOPIC_FILTER_SQL} = ?")
