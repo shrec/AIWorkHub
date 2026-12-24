@@ -73,6 +73,7 @@ const {
   handleInboundMessage,
   initializedRepositoryRoot,
   pushSettings,
+  restrictExchangeFileAcl,
   setExchangeTokenCommand,
   updateExchangeSettings,
   EXCHANGE_DIR_PARTS,
@@ -89,36 +90,48 @@ const POSIX = process.platform !== "win32";
 const UNBOUND = Object.freeze({ server_url: "", label: "", token_stored: false, repository_bound: false, sync: null });
 const client = { callTool: async () => ({ ok: true, revision: 7, features: { context_graph: true } }) };
 
-// The AppContainer validation lane resolves no real path (realpath fails EPERM), so
-// the writer's containment check refuses every exchange directory there with
-// unsafe_path -- production's fail-closed answer, measured once below on a fresh
-// temp directory (exchange-settings-nf02841.test.js measures the same lane). Only
-// that exact cause skips the tests that read or write client.json; any other
-// outcome -- success, another cause, POSIX, an exception -- runs them.
-function realpathLaneCause() {
-  if (POSIX) return null;
+// The AppContainer validation lane refuses two things the writer needs, each measured
+// once below on a fresh temp directory (exchange-settings-nf02841.test.js measures the
+// same lane): a real path may not resolve (realpath fails EPERM), so the containment
+// check answers unsafe_path; and a new file cannot be opened for WRITE_DAC, so icacls
+// exits 5 and a write fails closed with acl_failed:icacls_exit_5. Only those exact
+// causes skip the tests they block; any other outcome -- success, another cause,
+// POSIX, an exception -- runs them.
+function probeLaneCauses() {
+  const none = { realpath: null, acl: null };
+  if (POSIX) return none;
   let dir = "";
   try {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "nf02935-lane-probe-"));
-  } catch (_err) {
-    return null; // an unknown outcome never skips
-  }
-  try {
-    fs.realpathSync(dir);
-    return null;
-  } catch (err) {
-    return (err && err.code) || null;
-  } finally {
+    let realpath = null;
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
-    } catch (_cleanupErr) {
-      // Best-effort cleanup of the probe's temp directory.
+      fs.realpathSync(dir);
+    } catch (err) {
+      realpath = (err && err.code) || null;
+    }
+    const probe = path.join(dir, "probe.json");
+    fs.closeSync(fs.openSync(probe, "wx", 0o600));
+    return { realpath, acl: restrictExchangeFileAcl(probe) };
+  } catch (_err) {
+    return none; // an unknown outcome never skips
+  } finally {
+    if (dir) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch (_cleanupErr) {
+        // Best-effort cleanup of the probe's temp directory.
+      }
     }
   }
 }
-const LANE_SKIP = realpathLaneCause() === "EPERM"
+const LANE_CAUSES = probeLaneCauses();
+const LANE_SKIP = LANE_CAUSES.realpath === "EPERM"
   && "NF-2026-02935: the AppContainer validation lane resolves no real path (EPERM), so the "
     + "containment check refuses the exchange directory with unsafe_path; host/CI run this test";
+// A win32 write meets the containment check first, then the ACL step.
+const WRITE_LANE_SKIP = LANE_SKIP || (LANE_CAUSES.acl === "icacls_exit_5"
+  && "NF-2026-02935: the AppContainer validation lane denies WRITE_DAC on a new file "
+    + "(icacls_exit_5), so the write fails closed; host/CI run this test");
 
 /** A repository initialized the way the dashboard's B850 guard requires: a
  * project manifest that names a real repo_id. */
@@ -262,7 +275,7 @@ test("the label rule: at most 64 characters, none of them a control character", 
   assert.ok(pythonLimit >= 64, `exchange_client.MAX_LABEL_CHARS is ${pythonLimit}`);
 });
 
-test("updateExchangeSettings writes the bound repository's url and label, keeping the token, hub_id and every other key", { skip: LANE_SKIP }, async () => {
+test("updateExchangeSettings writes the bound repository's url and label, keeping the token, hub_id and every other key", { skip: WRITE_LANE_SKIP }, async () => {
   await withSandbox(async (sandbox) => {
     const repo = initializeRepo(path.join(sandbox, "repo"), REPO_IDS[0]);
     bindActiveRepoIdentityForTest(repo);
@@ -307,7 +320,7 @@ test("updateExchangeSettings writes the bound repository's url and label, keepin
   });
 });
 
-test("two repositories keep independent exchange settings", { skip: LANE_SKIP }, async () => {
+test("two repositories keep independent exchange settings", { skip: WRITE_LANE_SKIP }, async () => {
   await withSandbox(async (sandbox) => {
     const first = initializeRepo(path.join(sandbox, "first"), REPO_IDS[0]);
     const second = initializeRepo(path.join(sandbox, "second"), REPO_IDS[1]);
@@ -398,7 +411,7 @@ test("with no initialized repository bound the update and the token command are 
   });
 });
 
-test("the token never appears in any webview payload or message", { skip: LANE_SKIP }, async () => {
+test("the token never appears in any webview payload or message", { skip: WRITE_LANE_SKIP }, async () => {
   await withSandbox(async (sandbox) => {
     const repo = initializeRepo(path.join(sandbox, "repo"), REPO_IDS[0]);
     writeClient(repo.root, { url: SERVER_URL, label: "lab", token: TOKEN, hub_id: HUB_ID });
@@ -432,7 +445,7 @@ test("the token never appears in any webview payload or message", { skip: LANE_S
   });
 });
 
-test("the token command writes the masked entry into the bound repository's client.json; empty removes it", { skip: LANE_SKIP }, async () => {
+test("the token command writes the masked entry into the bound repository's client.json; empty removes it", { skip: WRITE_LANE_SKIP }, async () => {
   await withSandbox(async (sandbox) => {
     const repo = initializeRepo(path.join(sandbox, "repo"), REPO_IDS[0]);
     writeClient(repo.root, { url: SERVER_URL, label: "lab", hub_id: HUB_ID });
@@ -625,7 +638,7 @@ test("nothing read a VS Code configuration key for the Exchange", () => {
 // redaction (a path-like label came back from the next Save as
 // "<redacted-host-path>"), and a url longer than EXCHANGE_URL_MAX_CHARS is
 // refused before client.json is touched.
-test("a path-like label round-trips unredacted and an over-long url is refused", { skip: LANE_SKIP }, async () => {
+test("a path-like label round-trips unredacted and an over-long url is refused", { skip: WRITE_LANE_SKIP }, async () => {
   await withSandbox(async (sandbox) => {
     const repo = initializeRepo(path.join(sandbox, "repo"), REPO_IDS[0]);
     bindActiveRepoIdentityForTest(repo);
