@@ -467,6 +467,139 @@ def test_snapshot_view_never_exceeds_response_bound_even_when_everything_is_huge
         assert result[field] == {"transport_truncated": True}
 
 
+def _mature_snapshot() -> dict:
+    """A mature-repository snapshot: over 1 MiB, mostly bodies no page reads."""
+    by_topic = {
+        f"topic-{index:04d}": {"cost_usd": index, "detail": "t" * 1200}
+        for index in range(700)
+    }
+    by_day = {f"2026-01-{index:03d}": {"cost_usd": index, "n": "d" * 100} for index in range(365)}
+    snapshot = dict(FAKE_SNAPSHOT)
+    snapshot["cost_usage"] = {
+        "label": "usage",
+        "ledger": {
+            "totals": {"cost_usd": 12.5, "tokens": 99},
+            "claude_code_sessions": {"count": 3, "rows": [{"id": "s1"}]},
+            "other_key": {"kept": True},
+            "aggregates": {
+                "by_runner": {"claude": {"cost_usd": 7}},
+                "by_topic": by_topic,
+                "by_day": by_day,
+            },
+            "cost_per_accepted_outcome": {"x": "c" * 2000},
+            "model_outcomes": [{"m": "o" * 2000}],
+            "retry_economics": {"r": "e" * 2000},
+        },
+    }
+    snapshot["agent_processes"] = {
+        "count": 28,
+        "processes": [
+            {"pid": index, "status": "running", "ai_infra_context": {"blob": "i" * 6000}}
+            for index in range(28)
+        ],
+    }
+    snapshot["task_plan"] = {
+        "ready": ["a"],
+        "terminal_artifacts_excluded": [{"task_id": f"T-{i}", "why": "w" * 150} for i in range(200)],
+    }
+    snapshot["workforce_catalog"] = {
+        "workers": [
+            {
+                "worker_id": f"w{index}",
+                "outcomes": {
+                    "sample_count": 5,
+                    "accepted_rate": 0.8,
+                    "retry_count": 1,
+                    "rate_basis": {"basis": "b" * 1800},
+                    "by_class": {"cls": "c" * 200},
+                },
+            }
+            for index in range(26)
+        ]
+    }
+    snapshot["completion_inbox"] = {"items": [{"id": "c1"}]}
+    snapshot["warnings"] = ["warn-1"]
+    snapshot["summaries"] = {"queue": "ok"}
+    snapshot["callback_bridge_health"] = {"state": "healthy"}
+    return snapshot
+
+
+def test_snapshot_view_full_keeps_sections_on_mature_snapshot(monkeypatch):
+    import copy
+
+    mature = _mature_snapshot()
+    assert dashboard_mcp_app._byte_len(mature) > 1024 * 1024
+    before = copy.deepcopy(mature)
+    monkeypatch.setattr(dashboard, "build_snapshot", lambda **_kwargs: dict(mature))
+
+    result = dashboard_mcp_app.snapshot_view(full=True)
+
+    assert mature == before
+    assert dashboard_mcp_app._byte_len(result) <= dashboard_mcp_app.MAX_SNAPSHOT_RESPONSE_BYTES
+    assert "transport_truncated_fields" not in result
+    ledger = result["cost_usage"]["ledger"]
+    assert ledger["totals"] == before["cost_usage"]["ledger"]["totals"]
+    assert ledger["claude_code_sessions"] == before["cost_usage"]["ledger"]["claude_code_sessions"]
+    assert ledger["other_key"] == {"kept": True}
+    assert ledger["aggregates"] == {"by_runner": {"claude": {"cost_usd": 7}}}
+    for dropped in ("cost_per_accepted_outcome", "model_outcomes", "retry_economics"):
+        assert dropped not in ledger
+    rows = result["agent_processes"]["processes"]
+    assert [row["pid"] for row in rows] == list(range(28))
+    assert all(row["status"] == "running" and "ai_infra_context" not in row for row in rows)
+    assert result["task_plan"]["terminal_artifacts_excluded_count"] == 200
+    assert "terminal_artifacts_excluded" not in result["task_plan"]
+    assert result["task_plan"]["ready"] == ["a"]
+    for worker in result["workforce_catalog"]["workers"]:
+        assert worker["outcomes"] == {"sample_count": 5, "accepted_rate": 0.8, "retry_count": 1}
+    for field in ("completion_inbox", "warnings", "summaries", "callback_bridge_health"):
+        assert result[field] == before[field]
+    assert result["transport_omitted_paths"] == sorted(
+        [
+            "agent_processes.processes[*].ai_infra_context",
+            "cost_usage.ledger.aggregates.by_day",
+            "cost_usage.ledger.aggregates.by_topic",
+            "cost_usage.ledger.cost_per_accepted_outcome",
+            "cost_usage.ledger.model_outcomes",
+            "cost_usage.ledger.retry_economics",
+            "task_plan.terminal_artifacts_excluded",
+            "workforce_catalog.workers[*].outcomes.by_class",
+            "workforce_catalog.workers[*].outcomes.rate_basis",
+        ]
+    )
+
+    # A second call that knows the first reply's digests gets unchanged sections as unchanged.
+    digests = {
+        key: dashboard_mcp_app._snapshot_section_digest(value) for key, value in result.items()
+    }
+    second = dashboard_mcp_app.snapshot_view(
+        full=True, previous={dashboard_mcp_app.SNAPSHOT_SECTION_DIGESTS_FIELD: digests}
+    )
+    assert second["snapshot_mode"] == "delta"
+    assert "cost_usage" not in second["changed_sections"]
+    assert "agent_processes" not in second["changed_sections"]
+    assert mature == before
+
+
+def test_project_full_snapshot_omits_nothing_when_bodies_are_absent():
+    snapshot = {
+        "tasks": [],
+        "cost_usage": {"ledger": {"totals": {}, "aggregates": {"by_runner": {}}}},
+        "agent_processes": {"processes": [{"pid": 1}, "odd"]},
+        "task_plan": {"terminal_artifacts_excluded": []},
+        "workforce_catalog": {"workers": [{"outcomes": {"sample_count": 1}}, {"outcomes": None}, 3]},
+    }
+    before = {key: dict(value) if isinstance(value, dict) else value for key, value in snapshot.items()}
+
+    projected = dashboard_mcp_app._project_full_snapshot(snapshot)
+
+    assert "transport_omitted_paths" not in projected
+    assert projected == snapshot
+    assert snapshot == before
+    for missing in ({}, {"cost_usage": "x", "agent_processes": [], "task_plan": 1, "workforce_catalog": None}):
+        assert dashboard_mcp_app._project_full_snapshot(missing) == missing
+
+
 # ---------------------------------------------------------------------------
 # snapshot_view: bounded quarantine history and known-contract suppression
 # ---------------------------------------------------------------------------

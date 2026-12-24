@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from aiworkhub import (
     __version__,
@@ -64,9 +64,12 @@ from aiworkhub import (
 # changes what build_snapshot()/build_task_detail() compute, only how much of
 # it survives one tool call. Every drop is reported, never silent.
 # A dashboard refresh is a control-plane heartbeat, not a history export.
-# Keep it comfortably below common MCP/Webview message thresholds; detailed
-# task, log, memory, session and KB data already have dedicated bounded tools.
-MAX_SNAPSHOT_RESPONSE_BYTES = 512 * 1024
+# The full snapshot is first projected without inner bodies no page reads
+# (_project_full_snapshot); a mature repository then measures about 515 KB,
+# so the bound is 768 KiB. Task detail already uses 1 MiB on the same
+# transport, and polls use the section delta. Detailed task, log, memory,
+# session and KB data have dedicated bounded tools.
+MAX_SNAPSHOT_RESPONSE_BYTES = 768 * 1024
 MAX_TASK_DETAIL_RESPONSE_BYTES = 1 * 1024 * 1024
 
 # Largest / least essential first. status_counts, tasks, and row_counts are
@@ -2427,6 +2430,137 @@ def _bounded_storage_usage(usage: Any) -> Any:
     return bounded
 
 
+# Inner bodies no dashboard page reads; the full reply drops them so the
+# sections that carry usage, returns, runs and warnings survive the bound.
+_LEDGER_DROPPED_KEYS: tuple[str, ...] = (
+    "cost_per_accepted_outcome",
+    "model_outcomes",
+    "retry_economics",
+)
+_OUTCOME_DROPPED_KEYS: tuple[str, ...] = ("rate_basis", "by_class")
+
+
+def _omit_keys(
+    value: Any,
+    path: str,
+    omitted: set[str],
+    *,
+    drop: tuple[str, ...] = (),
+    keep_only: tuple[str, ...] | None = None,
+) -> Any:
+    """Copy of a mapping without the named keys; records each dropped dotted path."""
+    if not isinstance(value, Mapping):
+        return value
+    if keep_only is not None:
+        doomed = [key for key in value if key not in keep_only]
+    else:
+        doomed = [key for key in value if key in drop]
+    if not doomed:
+        return value
+    for key in doomed:
+        omitted.add(f"{path}.{key}")
+    return {key: item for key, item in value.items() if key not in doomed}
+
+
+def _project_rows(rows: Any, project: Callable[[Any], Any]) -> Any:
+    """New list with ``project`` applied to every mapping row; other values pass through."""
+    if not isinstance(rows, list):
+        return rows
+    return [project(row) if isinstance(row, Mapping) else row for row in rows]
+
+
+def _project_cost_usage(cost_usage: Any, omitted: set[str]) -> Any:
+    if not isinstance(cost_usage, Mapping):
+        return cost_usage
+    ledger = cost_usage.get("ledger")
+    if not isinstance(ledger, Mapping):
+        return cost_usage
+    projected = _omit_keys(
+        ledger, "cost_usage.ledger", omitted, drop=_LEDGER_DROPPED_KEYS
+    )
+    aggregates = projected.get("aggregates")
+    if isinstance(aggregates, Mapping):
+        projected = dict(projected)
+        projected["aggregates"] = _omit_keys(
+            aggregates,
+            "cost_usage.ledger.aggregates",
+            omitted,
+            keep_only=("by_runner",),
+        )
+    return {**cost_usage, "ledger": projected}
+
+
+def _project_task_plan(task_plan: Any, omitted: set[str]) -> Any:
+    if not isinstance(task_plan, Mapping):
+        return task_plan
+    excluded = task_plan.get("terminal_artifacts_excluded")
+    if not isinstance(excluded, list) or not excluded:
+        return task_plan
+    omitted.add("task_plan.terminal_artifacts_excluded")
+    projected = {
+        key: item for key, item in task_plan.items() if key != "terminal_artifacts_excluded"
+    }
+    projected["terminal_artifacts_excluded_count"] = len(excluded)
+    return projected
+
+
+def _project_full_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy of a full snapshot without inner bodies no dashboard page reads.
+
+    Never mutates the input (it can be the memoized build's own object): every
+    dict/list on a touched path is copied. What was really dropped is listed,
+    sorted, in ``transport_omitted_paths`` (``[*]`` marks rows); the field is
+    absent when nothing was dropped.
+    """
+    omitted: set[str] = set()
+    result = dict(snapshot)
+    if "cost_usage" in result:
+        result["cost_usage"] = _project_cost_usage(result["cost_usage"], omitted)
+    processes = result.get("agent_processes")
+    if isinstance(processes, Mapping):
+        result["agent_processes"] = {
+            **processes,
+            "processes": _project_rows(
+                processes.get("processes"),
+                lambda row: _omit_keys(
+                    row,
+                    "agent_processes.processes[*]",
+                    omitted,
+                    drop=("ai_infra_context",),
+                ),
+            ),
+        } if "processes" in processes else processes
+    if "task_plan" in result:
+        result["task_plan"] = _project_task_plan(result["task_plan"], omitted)
+    catalog = result.get("workforce_catalog")
+    if isinstance(catalog, Mapping) and "workers" in catalog:
+        result["workforce_catalog"] = {
+            **catalog,
+            "workers": _project_rows(
+                catalog.get("workers"),
+                lambda row: _project_worker(row, omitted),
+            ),
+        }
+    if omitted:
+        result["transport_omitted_paths"] = sorted(omitted)
+    return result
+
+
+def _project_worker(row: Mapping[str, Any], omitted: set[str]) -> Mapping[str, Any]:
+    outcomes = row.get("outcomes")
+    if not isinstance(outcomes, Mapping):
+        return row
+    return {
+        **row,
+        "outcomes": _omit_keys(
+            outcomes,
+            "workforce_catalog.workers[*].outcomes",
+            omitted,
+            drop=_OUTCOME_DROPPED_KEYS,
+        ),
+    }
+
+
 def _known_contract_identity(identity: Any, known_contract_sha256: Any = "") -> Any:
     """Drop the contract prose from ``identity`` unless the caller's digest differs from the current one."""
     known = str(known_contract_sha256 or "").strip().lower()
@@ -2973,7 +3107,10 @@ def _snapshot_view_scoped(
         pass
     if full:
         snapshot["snapshot_mode"] = "full"
-        result = _debug_stage("bound_snapshot", lambda: _bound_snapshot(snapshot))
+        result = _debug_stage(
+            "bound_snapshot",
+            lambda: _bound_snapshot(_project_full_snapshot(snapshot)),
+        )
         if known_section_digests is not None:
             known = known_section_digests
             result = _debug_stage("snapshot_delta", lambda: _snapshot_delta(result, known))
