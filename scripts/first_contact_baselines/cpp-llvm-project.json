@@ -1,0 +1,551 @@
+{
+  "aiworkhub_revision": "665d130b9f16e080b8795ca440df64098b834269",
+  "corpus_id": "cpp-llvm-project",
+  "exit_code": 1,
+  "network_used": true,
+  "os": {
+    "machine": "AMD64",
+    "release": "11",
+    "system": "Windows"
+  },
+  "outcome": {
+    "accepted_commit": "51493a2bc05ebad64216d831fde8c9315e00d0d2",
+    "adapter_id": "claude_cli",
+    "attempts": [
+      {
+        "cause": null,
+        "failure_class": null,
+        "failure_kind": null,
+        "reason": "",
+        "request_id": "ea869db06c464d5ca7ca8b544e8e776f",
+        "state": "review_ready"
+      }
+    ],
+    "cancelled": [],
+    "card": {
+      "acceptance": [
+        "compare of \"\\x80\" with \"a\" returns 1 and the reverse returns -1; \"\\xff\" is greater than \"\\x7f\"; operator<, <=, >, >= agree with compare for these pairs.",
+        "ASCII ordering, equal strings, a prefix against a longer string, the empty string and embedded NUL bytes (built with the pointer and length constructor) give the same results as before.",
+        "The new file libc/test/src/__support/CPP/string_view_order_check.cpp includes only src/__support/CPP/string_view.h and proves all of this with static_assert, so compiling it with -fsyntax-only is the whole check. It is not added to any CMakeLists.txt."
+      ],
+      "allowed_writes": [
+        "libc/src/__support/CPP/string_view.h",
+        "libc/test/src/__support/CPP/string_view_order_check.cpp"
+      ],
+      "objective": "In libc/src/__support/CPP/string_view.h, compareMemory subtracts two plain char values, so on targets where char is signed a byte of 0x80 or above is negative and sorts before every ASCII character: string_view(\"\\x80\").compare(string_view(\"a\")) returns -1. std::string_view (char_traits<char>::compare) and memcmp compare the bytes as unsigned char and return a positive result. Compare the bytes as unsigned char. So that the fix can be checked at compile time without building libc, also make compareMemory, min, equals, compare and the six comparison operators constexpr (the class is already partly constexpr). Every other result must stay the same.",
+      "read_first": [
+        "libc/src/__support/CPP/string_view.h",
+        "libc/test/src/__support/CPP/stringview_test.cpp"
+      ],
+      "required_outputs": [
+        "libc/src/__support/CPP/string_view.h",
+        "libc/test/src/__support/CPP/string_view_order_check.cpp"
+      ],
+      "title": "libc cpp::string_view orders bytes above 0x7F after ASCII, as std::string_view does",
+      "validation": [
+        "clang++ -std=c++17 -fsyntax-only -DLIBC_NAMESPACE=__llvm_libc_check -I libc libc/test/src/__support/CPP/string_view_order_check.cpp"
+      ]
+    },
+    "changed_paths": [
+      "libc/src/__support/CPP/string_view.h",
+      "libc/test/src/__support/CPP/string_view_order_check.cpp"
+    ],
+    "cost_reason": "",
+    "cost_usd": 0.21776979999999996,
+    "deadline_seconds": 5400,
+    "decision": "accepted",
+    "decline_reasons": [],
+    "elapsed_seconds": {
+      "accept": 55.75,
+      "create_launch": 137.985,
+      "review": 1626.547,
+      "worker": 1419.906
+    },
+    "events_reason": "",
+    "model": null,
+    "request_ids": [
+      "ea869db06c464d5ca7ca8b544e8e776f"
+    ],
+    "reviewers": 1,
+    "reviewers_reason": "",
+    "runner": "claude_sonnet-5",
+    "server": {
+      "calls": [
+        "aiworkhub_task_create",
+        "aiworkhub_agent_launch_task",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_task_cost_ledger"
+      ],
+      "close_error": "",
+      "exit_code": 0,
+      "server_exited": true,
+      "tree_gone": null,
+      "tree_reason": "tree_unprobed_on_windows"
+    },
+    "task_id": "first_contact_20261223T235455Z-a66313c1",
+    "tokens": 249707,
+    "tokens_reason": ""
+  },
+  "provider_tokens": 249707,
+  "python_version": "3.12.4",
+  "repository_revision": "a4bf6cd7cfb1a1421ba92bca9d017b49936c55e4",
+  "repository_url": "https://github.com/llvm/llvm-project",
+  "room": {
+    "cleanup_error": "PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: '<abs>'",
+    "kept": false,
+    "path": ".aiworkhub/runtime/first_contact/20261223T235455Z-a66313c1/repo",
+    "removed": false
+  },
+  "run_id": "20261223T235455Z-a66313c1",
+  "schema_id": "aiworkhub.first_contact.v1",
+  "steps": [
+    {
+      "elapsed_seconds": 155.9573,
+      "facts": {
+        "revision": "a4bf6cd7cfb1a1421ba92bca9d017b49936c55e4",
+        "room": "repo",
+        "submodules": "none_declared"
+      },
+      "name": "clean_room",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0462,
+      "facts": {
+        "durable_dirs": [
+          ".aiworkhub/config",
+          ".aiworkhub/kb",
+          ".aiworkhub/memory",
+          ".aiworkhub/sessions",
+          ".aiworkhub/source_graph",
+          ".aiworkhub/tasking"
+        ],
+        "manifest": ".aiworkhub/project.json",
+        "runtime_dir": ".aiworkhub/runtime"
+      },
+      "name": "bootstrap",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 1851.339,
+      "facts": {
+        "edges_written": 4684333,
+        "entities_written": 1213882,
+        "error_count": 5,
+        "errors": [
+          {
+            "error": "'utf-8' codec can't decode byte 0xc2 in position 71: invalid continuation byte",
+            "file": "llvm/utils/lit/tests/shtest-encoding.py",
+            "status": "decode_error_fail_closed"
+          },
+          {
+            "error": "invalid syntax:40",
+            "file": "openmp/runtime/tools/summarizeStats.py",
+            "status": "parse_error_fail_closed"
+          },
+          {
+            "error": "Missing parentheses in call to 'print'. Did you mean print(...)?:89",
+            "file": "polly/lib/External/isl/imath/tools/findthreshold.py",
+            "status": "parse_error_fail_closed"
+          },
+          {
+            "error": "Missing parentheses in call to 'print'. Did you mean print(...)?:53",
+            "file": "polly/utils/jscop2cloog.py",
+            "status": "parse_error_fail_closed"
+          },
+          {
+            "error": "Missing parentheses in call to 'print'. Did you mean print(...)?:12",
+            "file": "polly/utils/pyscop/jscop2iscc.py",
+            "status": "parse_error_fail_closed"
+          }
+        ],
+        "extraction_seconds": 229.984,
+        "files_changed": 68279,
+        "files_removed": 0,
+        "files_seen": 68279,
+        "files_skipped": 0,
+        "files_unchanged": 0,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 4328493056,
+        "lsp_configured_languages": [],
+        "phase_seconds": {
+          "extraction": 229.984,
+          "git_metrics": 0.297,
+          "hash": 0.0,
+          "merge": 474.156,
+          "quality": 84.359,
+          "resolution": 922.407,
+          "total": 1737.266
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_cold",
+      "reason": "index_reported_errors:5",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 128.5362,
+      "facts": {
+        "edges_written": 0,
+        "entities_written": 0,
+        "error_count": 0,
+        "errors": [],
+        "extraction_seconds": 0.016,
+        "files_changed": 0,
+        "files_removed": 0,
+        "files_seen": 68279,
+        "files_skipped": 0,
+        "files_unchanged": 68279,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 4328497152,
+        "phase_seconds": {
+          "extraction": 0.016,
+          "git_metrics": 0.11,
+          "hash": 18.015,
+          "merge": 0.031,
+          "quality": 0.0,
+          "resolution": 0.0,
+          "total": 71.719
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_warm",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.6051,
+      "facts": {
+        "checked_directory_names": 21,
+        "indexed_files": 68279,
+        "offender_count": 0,
+        "offenders": []
+      },
+      "name": "exclusions",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.008,
+      "facts": {
+        "declared_not_installed": [],
+        "declared_tools": [
+          "mypy",
+          "pytest",
+          "ruff"
+        ],
+        "installed_tools": [
+          "mypy",
+          "pytest",
+          "ruff"
+        ],
+        "languages": [
+          "python"
+        ],
+        "toolchain_registry": {
+          "hint": "Register compilers in .aiworkhub/config/toolchains.json or ~/.config/aiworkhub/toolchains.json (schema aiworkhub.toolchains.v1); see docs/GETTING_STARTED.md.",
+          "path": ".aiworkhub/config/toolchains.json",
+          "schema": "aiworkhub.toolchains.v1",
+          "state": "absent"
+        }
+      },
+      "name": "toolchain",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0023,
+      "facts": {
+        "commands": [],
+        "derivation": "quality_evidence.load_repo_config",
+        "status": {
+          "config_present": false,
+          "declared_check_count": 0,
+          "reason": "quality_config_missing",
+          "status": "unverified",
+          "suggested_checks": [
+            {
+              "command": [
+                "python",
+                "-m",
+                "pytest"
+              ],
+              "language": "python"
+            }
+          ]
+        }
+      },
+      "name": "validation",
+      "reason": "product_derived_no_validation:quality_config_missing",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 0.2375,
+      "facts": {
+        "classification_reason": "compatible_generic_python_production_plus_test",
+        "classified_as": "implementation_with_tests",
+        "inputs": {
+          "mandatory_changed_outputs": [
+            ".github/workflows/ci-post-commit-analyzer-run.py",
+            "clang/bindings/python/tests/cindex/test_access_specifiers.py"
+          ],
+          "production_paths": [
+            ".github/workflows/ci-post-commit-analyzer-run.py"
+          ],
+          "test_paths": [
+            "clang/bindings/python/tests/cindex/test_access_specifiers.py"
+          ]
+        },
+        "launched": false,
+        "stored": false,
+        "template": "implementation_with_tests",
+        "validation": [
+          "python3 -m pytest -q clang/bindings/python/tests/cindex/test_access_specifiers.py",
+          "python3 -m ruff check .github/workflows/ci-post-commit-analyzer-run.py clang/bindings/python/tests/cindex/test_access_specifiers.py",
+          "git diff --check"
+        ]
+      },
+      "name": "card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 86.1631,
+      "facts": {
+        "auto_accept_config": ".aiworkhub/config/auto_accept.json",
+        "card_keys": [
+          "acceptance",
+          "allowed_writes",
+          "objective",
+          "read_first",
+          "required_outputs",
+          "title",
+          "validation"
+        ],
+        "stored": true,
+        "task_id": "first_contact_20261223T235455Z-a66313c1"
+      },
+      "name": "outcome_card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 1471.7299,
+      "facts": {
+        "attempts": 1,
+        "request_ids": [
+          "ea869db06c464d5ca7ca8b544e8e776f"
+        ],
+        "status": "review",
+        "substatus": "review_ready",
+        "task_id": "first_contact_20261223T235455Z-a66313c1"
+      },
+      "name": "outcome_worker",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 1682.5549,
+      "facts": {
+        "accepted_commit": "51493a2bc05ebad64216d831fde8c9315e00d0d2",
+        "attempts": 1,
+        "changed_paths": [
+          "libc/src/__support/CPP/string_view.h",
+          "libc/test/src/__support/CPP/string_view_order_check.cpp"
+        ],
+        "request_ids": [
+          "ea869db06c464d5ca7ca8b544e8e776f"
+        ],
+        "task_id": "first_contact_20261223T235455Z-a66313c1"
+      },
+      "name": "outcome_decision",
+      "reason": "",
+      "state": "pass"
+    }
+  ],
+  "summary": {
+    "fail": 0,
+    "pass": 9,
+    "unknown": 2
+  }
+}
