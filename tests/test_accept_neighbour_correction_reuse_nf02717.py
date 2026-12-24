@@ -355,9 +355,10 @@ def test_accept_site_passes_the_correction_to_the_inline_neighbour_run() -> None
         "_neighbour_finalization_reuse(terminal_review, validation_reuse, correction_record)"
     )
     assert keywords["corrected_paths"] == "_correction_paths(correction_record)"
-    # Exact reuse and the red refusal still read the accept's own validation reuse.
-    [stage] = [
+    # Exact reuse still reads the accept's own validation reuse.
+    [exact] = [
         node for node in ast.walk(fn)
-        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("accept_neighbour_stage")
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith(".reused_finalization_neighbours")
     ]
-    assert [ast.unparse(arg) for arg in stage.args][1] == "validation_reuse"
+    assert ast.unparse(exact.args[0]) == "validation_reuse"

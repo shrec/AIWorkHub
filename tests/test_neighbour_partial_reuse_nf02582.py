@@ -613,8 +613,8 @@ def test_accept_site_passes_the_partial_reuse_inputs() -> None:
         node for node in ast.walk(fn)
         if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".run_neighbour_tests")
     ]
-    # NF-2026-02734: the stage's ``run_subset`` runner is built by
-    # ``_sweep.subset_runner``, so the accept site keeps exactly one inline call.
+    # NF-2026-03118: the accept site keeps exactly one inline call, run when exact
+    # finalization reuse misses.
     [call] = [
         node for node in calls
         if any(kw.arg == "finalization_reuse" for kw in node.keywords)

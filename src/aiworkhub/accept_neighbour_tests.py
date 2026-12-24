@@ -218,7 +218,7 @@ RERUN_NOT_ATTEMPTED = "rerun_not_attempted:"
 # NF-2026-02757: one wall-clock ceiling (time.monotonic seconds, from the stage's first
 # candidate attempt) over the candidate run, the flaky rerun and the base-red run. Once
 # spent before the rerun or the base-red step, neither starts: the refusal names this
-# reason and the nodes it defers (``deferred_nodes``) for the post-accept sweep.
+# reason and the nodes it left unrun (``deferred_nodes``).
 NEIGHBOUR_STAGE_BUDGET_SECONDS = 300
 NEIGHBOUR_STAGE_BUDGET_EXHAUSTED = "neighbour_stage_budget_exhausted"
 # NF-2026-02757: every failed node of the first attempt is an environment fault; the
@@ -1662,8 +1662,7 @@ def run_finalization_neighbours(
     :func:`finalization_neighbour_refusal` (NF-2026-02436).
     NF-2026-02740: the neighbours run without the test-impact recorder; with
     ``request_id`` this request's stale shard is discarded and ``impact_shard`` names
-    ``not_recorded:post_accept_sweep``: the accepted selection is recorded off the
-    critical path by the post-accept sweep (``post_accept_neighbour_sweep``).
+    ``not_recorded:post_accept_sweep``.
     NF-2026-02607: ``prior`` -- the replay's finalization reuse carrying the prior
     neighbour record -- and this snapshot's ``combined_tree`` resume a red record
     (:func:`_red_resume_plan`); any doubt runs the full selection and names why
@@ -1815,7 +1814,7 @@ def run_finalization_neighbours(
         failed["base_red_refused"] = str(detail.get("base_red_refused") or "")[
             :_FIRST_FAILURE_CHARS
         ]
-        # NF-2026-02757: the nodes a spent stage budget left to the post-accept sweep.
+        # NF-2026-02757: the nodes a spent stage budget left unrun.
         deferred_nodes = detail.get("deferred_nodes")
         if isinstance(deferred_nodes, list):
             failed["deferred_nodes"] = [str(name) for name in deferred_nodes]
@@ -1851,7 +1850,7 @@ def run_finalization_neighbours(
     if candidate_digests_at_run is not None:  # absent means unknown: accept never reuses
         evidence[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
     if request_id is not None:
-        # NF-2026-02740: the post-accept sweep records the accepted selection instead.
+        # NF-2026-02740: the neighbours run without the recorder; no shard is kept.
         discard_impact_shard(repo_root, request_id)
         evidence[IMPACT_SHARD_KEY] = _impact_result(None, "not_recorded:post_accept_sweep")
     evidence.update(tree_notes)  # NF-2026-02952: empty unless a sparse tree acted

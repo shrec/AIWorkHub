@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -179,7 +180,7 @@ def test_the_class_only_rises_and_an_unknown_class_is_refused() -> None:
     with pytest.raises(ValueError, match="host_slot_priority_unknown"):
         with hs.slot_priority("urgent"):
             pass
-    assert hs.PRIORITY_CLASSES == (hs.ACCEPT, hs.RERUN, hs.FINALIZATION, hs.SWEEP)
+    assert hs.PRIORITY_CLASSES == (hs.ACCEPT, hs.RERUN, hs.FINALIZATION)
 
 
 def _starved(monkeypatch: pytest.MonkeyPatch, seen: list[str]) -> None:
@@ -242,7 +243,7 @@ def test_status_reports_holders_and_waiters_in_service_order(tmp_path: Path) -> 
     try:
         reply = hs.status(tmp_path)
         assert reply["ok"] is True
-        assert reply["service_order"] == ["accept", "rerun", "finalization", "sweep"]
+        assert reply["service_order"] == ["accept", "rerun", "finalization"]
         assert [(row["slot"], row["priority"]) for row in reply["holders"]] == [(0, "rerun")]
         assert [row["priority"] for row in reply["waiters"]] == ["accept", "finalization"]
         for row in reply["waiters"]:
@@ -252,6 +253,49 @@ def test_status_reports_holders_and_waiters_in_service_order(tmp_path: Path) -> 
     finally:
         for item in (held, finalization, accept):
             item.release() if isinstance(item, hs.HostSlot) else item.close()
+
+
+@contextmanager
+def _legacy_wait_ticket(slots_dir: Path, started_ns: int) -> Iterator[str]:
+    """A live wait ticket an older version wrote under its removed class name ``sweep``."""
+    from aiworkhub import platform_io
+
+    name = hs._ticket_name(
+        "wait", "sweep", 1, started_ns, os.getpid(), "0legacy0", started_ns,
+        threading.get_ident(),
+    )
+    path = slots_dir / hs.TICKETS_DIRNAME / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = platform_io.open_lock_file(path)
+    try:
+        platform_io.lock_fd(fd, blocking=False)
+        yield name
+    finally:
+        platform_io.unlock_fd(fd)
+        os.close(fd)
+        path.unlink(missing_ok=True)
+
+
+def test_a_request_of_the_removed_sweep_class_is_served_last_and_raises_nothing(
+    tmp_path: Path,
+) -> None:
+    assert hs.PRIORITY_CLASSES == (hs.ACCEPT, hs.RERUN, hs.FINALIZATION)
+    # Older than any live waiter: first-come alone would serve it first.
+    started = time.time_ns() - 3600 * 1_000_000_000
+    with _legacy_wait_ticket(tmp_path, started) as name:
+        info = hs._parse_ticket(name)
+        assert info is not None and info.priority == "sweep"
+        assert info.key == (len(hs.PRIORITY_CLASSES), started, name)
+        for known in hs.PRIORITY_CLASSES:
+            assert hs.service_key(known, time.time_ns(), "z") < info.key
+        reply = hs.status(tmp_path)
+        assert reply["ok"] is True
+        assert reply["service_order"] == ["accept", "rerun", "finalization"]
+        assert [row["priority"] for row in reply["waiters"]] == ["sweep"]
+        # A finalization waiter, the lowest live class, is served before it.
+        slot, _waited, reason = hs.wait_acquire(0, slots_dir=tmp_path, count=1)
+        assert slot is not None and reason == "acquired"
+        slot.release()
     assert hs.status(tmp_path)["holders"] == [] and hs.status(tmp_path)["waiters"] == []
 
 

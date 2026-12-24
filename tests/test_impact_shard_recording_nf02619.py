@@ -7,8 +7,8 @@ so each xdist worker's shard write under ``<tree>/.aiworkhub/runtime/test_impact
 raised inside ``pytest_sessionfinish``; xdist had already queued ``workerfinished``, the
 controller saw a clean run, and the harvest globbed an empty directory.
 
-These tests drive the real recorded-run -> ``record_impact_shard`` path -- since
-NF-2026-02740 the post-accept sweep's (``post_accept_neighbour_sweep.record_impact_in_tree``)
+These tests drive the real recorded-run -> ``record_impact_shard`` path -- the owner's
+recorded run, harvest and merge (``test_test_impact_refresh_nf02560._record_in_tree``)
 -- with a real recorded ``pytest -n <width>`` run whose cwd and ``--rootdir=.`` are the
 tree, nested where a worktree sits
 (``<canonical>/.aiworkhub/runtime/worktrees/<id>/worktree``). The tree's shard directory
@@ -37,20 +37,19 @@ for _place in (_HERE.parent / "src", _HERE):
         sys.path.insert(0, str(_place))
 
 from aiworkhub import accept_neighbour_tests as neighbours  # noqa: E402
-from aiworkhub import post_accept_neighbour_sweep as sweep  # noqa: E402
 from aiworkhub import test_impact_recorder as recorder  # noqa: E402
 from aiworkhub import test_impact_select as tis  # noqa: E402
 from test_test_impact_nf02054 import ALPHA, BETA, _MAP, _record  # noqa: E402
 from test_test_impact_refresh_nf02560 import (  # noqa: E402
     BETA_BODY,
     CORE,
-    _CARD,
     _accept,
+    _at,
     _candidate,
     _decoded,
     _plain_tree,
     _real_run,
-    _selection,
+    _record_in_tree,
     _with_map,
 )
 
@@ -94,11 +93,10 @@ def layout(tmp_path: Path, full_map: bytes) -> Iterator[tuple[Path, Path]]:
     shutil.rmtree(_fallback_root(tree), ignore_errors=True)
 
 
-_SHARD = "post-accept-sweep-1"
-
-
-def _sweep(canonical: Path, tree: Path) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
-    """NF-2026-02740: the post-accept sweep's recorded run in ``tree``, its commands and rows."""
+def _recorded(
+    canonical: Path, tree: Path
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """A recorded run of ``_TESTS`` in ``tree``, harvested and merged; its commands and rows."""
     calls: list[str] = []
     rows: list[dict[str, Any]] = []
 
@@ -108,10 +106,7 @@ def _sweep(canonical: Path, tree: Path) -> tuple[dict[str, Any], list[str], list
         rows.extend(ran)
         return ran
 
-    outcome = sweep.record_impact_in_tree(
-        canonical, _TESTS, _SHARD, card=_CARD, run=run,
-        workspace=SimpleNamespace(path=str(tree)), route_metadata={},
-    )
+    outcome = _record_in_tree(canonical, _at(tree), run, *_TESTS)
     return outcome, calls, rows
 
 
@@ -123,8 +118,8 @@ def test_a_green_recorded_run_in_a_tree_without_writable_shards_yields_a_request
 ) -> None:
     canonical, tree = layout
     blocked = _block_tree_shards(tree)
-    _accept(canonical, BETA_BODY)  # the sweep records canonical HEAD after the promotion
-    outcome, calls, rows = _sweep(canonical, tree)
+    _accept(canonical, BETA_BODY)  # the recorded run records canonical HEAD after the promotion
+    outcome, calls, rows = _recorded(canonical, tree)
     [command] = calls
     assert neighbours.IMPACT_RECORDER_ARG in command
     assert " -n 0 " not in command  # production's xdist workers write the shards
@@ -143,7 +138,7 @@ def test_a_green_recorded_run_in_a_tree_without_writable_shards_yields_a_request
     assert _folded(report["directory"]) == _folded(recorder.fallback_shard_directory(tree))
     assert any(_folded(blocked) in _folded(place) for place in report["refused"]), report
 
-    # ...and the sweep merged it: the map moves on for both recorded rows.
+    # ...and the merge folded it: the map moves on for both recorded rows.
     merged = outcome["merge"]
     assert merged["reason"] is None and merged["tests"] == 2, merged
     data = (canonical / _MAP).read_bytes()
@@ -157,7 +152,7 @@ def test_a_green_recorded_run_in_a_tree_without_writable_shards_yields_a_request
 def test_a_writable_tree_keeps_its_own_shard_directory(layout: tuple[Path, Path]) -> None:
     canonical, tree = layout
     _accept(canonical, BETA_BODY)
-    outcome, _calls, rows = _sweep(canonical, tree)
+    outcome, _calls, rows = _recorded(canonical, tree)
     shard = outcome["shard"]
     assert shard["reason"] is None and shard["tests"] == 2, shard
     assert outcome["merge"]["reason"] is None, outcome

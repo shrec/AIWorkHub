@@ -3463,10 +3463,6 @@ def supplemental_rounds_exhausted(reviewers: list[dict[str, Any]]) -> set[str]:
     }
 
 
-# NF-2026-02667: the neighbour-stage path of an accept whose refusal is certain.
-NEIGHBOUR_PATH_SKIPPED = "skipped_certain_refusal"
-
-
 def correction_clearable_blind_lenses(
     reviewers: list[dict[str, Any]],
     reviewer_request_ids: list[str] | None,
@@ -4727,20 +4723,8 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             ",".join(red_neighbours["failed"]) or red_neighbours["first_failure"],
             finalization_neighbour_tests=red_neighbours,
         ))
-    # NF-2026-02621: a red post-accept neighbour sweep routes auto-accept to the manager.
-    # NF-2026-02686: it is reported under ``auto_accept_hold``, never in ``blockers``
-    # (``blocked``/``blockers`` mean "refuses accept_review"; only the lane refuses on it).
-    from . import post_accept_neighbour_sweep as _sweep
     from . import recent_accept_clobber as _clobber
 
-    sweep_hold = _sweep.hold_state(self.repo)
-    auto_accept_hold = (
-        _blocker(
-            _sweep.HOLD_BLOCKER_KIND, str(sweep_hold.get("reason") or ""), auto_accept_hold=sweep_hold
-        )
-        if sweep_hold is not None
-        else None
-    )
     if correction_report is not None and not correction_report["ok"]:
         preview_blockers.append({
             **_blocker("manager_correction_invalid", correction_report["reason"]),
@@ -4768,8 +4752,6 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         "pending_context_write_intents": intents,
         **fold,
         "blockers": preview_blockers,
-        # NF-2026-02686: the sweep hold refuses only the auto-accept lane, never accept_review.
-        "auto_accept_hold": auto_accept_hold,
         # NF-2026-02752: advisory, never in ``blockers``; only the auto-accept lane refuses on it.
         _clobber.PREVIEW_KEY: _clobber.preview_section(self.repo, evidence, changed),
         # NF-2026-02080: advisory only -- warnings here never join ``blockers``.
@@ -5305,15 +5287,12 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_correction_paths",
     "_neighbour_finalization_reuse",
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
-    # NF-2026-02621: the accept's phase recorder, read by the neighbour stage.
-    "_ACCEPT_PHASE_RECORDER",
     # NF-2026-02667: the certain blind-lens refusal that skips the neighbour stage.
     "certain_blind_refusal",
     # NF-2026-01189: lenses a correction's repaired gate check may still clear.
     "correction_clearable_blind_lenses",
     # NF-2026-03006: the hashes a decided candidate's risk signals are read from.
     "decided_candidate_path_hashes",
-    "NEIGHBOUR_PATH_SKIPPED",
     # NF-2026-02664: the already-decided finding filter for needfix_candidates.
     "drop_decided_needfix_candidates",
     # NF-2026-02661: the bound canonical-tree section, entered before promotion.
@@ -7261,7 +7240,6 @@ def accept_review(
                 )
                 combined_tree[accept_revalidation.EVIDENCE_KEY] = dict(revalidation_decision)
                 try:
-                    from . import post_accept_neighbour_sweep as _sweep
                     from . import process_launcher_accept_static_first as _static_first
 
                     # NF-2026-02642: the seconds-long static checks (declared
@@ -7300,8 +7278,8 @@ def accept_review(
                             )
                         )
                     # Refusal only: the ratchet test still runs in the neighbour stage.
-                    # NF-2026-02734: or in the post-accept sweep when the development
-                    # budget deferred it; this seconds-long refusal still checks it here.
+                    # NF-2026-02734: this seconds-long refusal also checks a ratchet test
+                    # the development budget deferred out of the neighbour selection.
                     from dataclasses import replace as _with_tests
 
                     _static_first.refuse_oversized_modules(
@@ -7365,8 +7343,6 @@ def accept_review(
                     # reused tree and selection is reused instead.
                     # NF-2026-02582: else, once canonical moved, only the tests whose
                     # input closure touches a path changed since finalization re-run.
-                    # NF-2026-02621: a green record of these exact candidate bytes is
-                    # reused across a moved HEAD; that remainder goes to the post-accept sweep.
                     # NF-2026-02667: skipped when the gate's refusal is already certain;
                     # never green, and a passing gate refuses on it below.
                     if neighbour_skip_reason:
@@ -7375,14 +7351,21 @@ def accept_review(
                             "passed": False,
                             "skipped": True,
                             "skip_reason": neighbour_skip_reason,
-                            _sweep.PATH_KEY: NEIGHBOUR_PATH_SKIPPED,
-                            _sweep.QUEUED_COUNT_KEY: 0,
+                            "neighbour_stage_path": "skipped_certain_refusal",
+                            "queued_test_count": 0,
                         }
                     else:
                         with accept_phase("neighbour_tests"):
-                            neighbour_tests = _sweep.accept_neighbour_stage(
-                                neighbour_selection, validation_reuse, union_validation_reuse,
-                                inline=lambda: accept_neighbour_tests.run_neighbour_tests(
+                            exact = accept_neighbour_tests.reused_finalization_neighbours(
+                                validation_reuse, union_validation_reuse, neighbour_selection
+                            )
+                            if exact is not None:
+                                neighbour_tests = {
+                                    **dict(exact),
+                                    "neighbour_stage_path": "reused_finalization_exact",
+                                }
+                            else:
+                                inline = accept_neighbour_tests.run_neighbour_tests(
                                     neighbour_selection,
                                     card,
                                     run=_run_declared_validations,
@@ -7398,28 +7381,8 @@ def accept_review(
                                     # Compared with the finalization record's candidate digests.
                                     candidate_paths=changed,
                                     corrected_paths=_correction_paths(correction_record),
-                                ),
-                                combined_tree=combined_tree, workspace=union_workspace,
-                                request_id=getattr(workspace, "request_id", None),
-                                task_id=task_id, candidate_paths=changed,
-                                risk_tier=risk_profile.get("effective_tier"), repo=self.repo,
-                                phases=_ACCEPT_PHASE_RECORDER.get(),
-                                # NF-2026-02734: the budget's deferred tests run here only
-                                # when the sweep queue cannot take them; a correction
-                                # re-selects (budgeted) for its own paths and runs that.
-                                run_subset=_sweep.subset_runner(
-                                    card, run=_run_declared_validations,
-                                    workspace=union_workspace, route_metadata=latest,
-                                ),
-                                finalization_record=_neighbour_finalization_reuse(
-                                    terminal_review, validation_reuse, correction_record
-                                ),
-                                corrected_paths=_correction_paths(correction_record),
-                                select_corrected=_sweep.corrected_selector(
-                                    self.repo, _declared_validation_commands(card),
-                                    candidate_root=getattr(workspace, "path", None),
-                                ),
-                            )
+                                )
+                                neighbour_tests = {**dict(inline), "neighbour_stage_path": "inline"}
                     combined_tree["validation"] = union_validations
                     combined_tree["quality_gate"] = union_quality
                     combined_tree["neighbour_tests"] = neighbour_tests
@@ -8521,19 +8484,11 @@ def accept_review(
                 changed_paths=list(promoted),
                 failure_category="",
             )
-        # NF-2026-02621: one coalesced background sweep of the queued drift remainders.
-        from . import post_accept_neighbour_sweep as _sweep
-
-        with accept_phase("neighbour_sweep"):
-            neighbour_sweep = _sweep.after_promotion(self.repo, request_id, execute=(
-                _sweep.neighbour_executor(self.repo, card, _run_declared_validations, latest)
-            ))
         with accept_phase("test_impact_refresh"):
             test_impact_refresh = merge_accepted_impact_shard(self.repo, request_id)  # never raises
         accepted_reply = {
             "ok": True, "request_id": request_id, "task_id": task_id,
             "promoted_paths": promoted,
-            **({"post_accept_neighbour_sweep": neighbour_sweep} if neighbour_sweep else {}),
             "reviewer_finalization": reviewer_finalization,
             "acceptance_evidence_record": acceptance_evidence_record,
             "accepted_outcome_receipt": accepted_outcome_receipt,

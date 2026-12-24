@@ -12,6 +12,7 @@ git shapes from canned data, and the pytest runner is a stand-in.
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 
 from aiworkhub import accept_neighbour_tests as neighbours
-from aiworkhub import post_accept_neighbour_sweep as sweep
+from aiworkhub import auto_accept_lane, completion_inbox, process_launcher, quality_evidence
 from aiworkhub import process_launcher_accept_review as accept_review
 from aiworkhub import process_launcher_validation as launcher_validation
 from aiworkhub import quality_reviewer
@@ -156,29 +157,13 @@ def _finalizer_reuse(tree: Path, selected: tuple[str, ...]) -> dict[str, Any]:
     }
 
 
-class _Rechecked:
-    """NF-2026-02734: what a high-risk accept with a green record re-checks.
-
-    The plan's re-run set is queued for the post-accept sweep; nothing runs inline.
-    """
-
-    def __init__(self, runner: _Runner, evidence: dict[str, Any]) -> None:
-        self.runner = runner
-        self.evidence = evidence
-
-    def ran(self) -> set[str]:
-        assert self.runner.commands == []  # no inline neighbour run at accept
-        assert self.evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
-        return set(self.evidence[sweep.QUEUED_TESTS_KEY])
-
-
 def _high_risk_accept(
     tree: Path,
     reuse: dict[str, Any],
     selection: neighbours.NeighbourSelection = _SELECTION,
-) -> tuple[dict[str, Any], _Rechecked]:
-    """The accept's neighbour stage at risk tier high: exact reuse misses, the green
-    record is reused (NF-2026-02734) and the plan's re-run set is queued."""
+) -> tuple[dict[str, Any], _Runner]:
+    """The accept's neighbour stage at risk tier high: HEAD moved, so exact reuse misses
+    and the selection runs once inline, its partial plan re-running only what it must."""
     runner = _Runner()
     workspace = SimpleNamespace(repo=tree, path=tree, base_oid=_ACC)
     combined = {"canonical_delta_paths": []}
@@ -186,18 +171,13 @@ def _high_risk_accept(
         "full_validation_snapshot": reuse["full_validation_snapshot"],
         "tree_identity_receipt": {"head_moved": True},
     }
-    evidence = sweep.accept_neighbour_stage(
-        selection, reuse, union,
-        inline=lambda: neighbours.run_neighbour_tests(
-            selection, _CARD, run=runner, workspace=workspace, route_metadata={},
-            finalization_reuse=reuse, combined_tree=combined, request_id=_REQUEST,
-            candidate_paths=_CANDIDATE,
-        ),
-        combined_tree=combined, workspace=workspace, request_id=_REQUEST,
-        task_id="needfix-NF-2026-02667", candidate_paths=_CANDIDATE,
-        risk_tier="high", repo=tree,
+    assert neighbours.reused_finalization_neighbours(reuse, union, selection) is None
+    evidence = neighbours.run_neighbour_tests(
+        selection, _CARD, run=runner, workspace=workspace, route_metadata={},
+        finalization_reuse=reuse, combined_tree=combined, request_id=_REQUEST,
+        candidate_paths=_CANDIDATE,
     )
-    return evidence, _Rechecked(runner, evidence)
+    return dict(evidence), runner
 
 
 def _row(*paths: str) -> dict[str, Any]:
@@ -209,9 +189,7 @@ def _row(*paths: str) -> dict[str, Any]:
 
 def test_high_risk_accept_reuses_tests_outside_the_delta(tree: Path, git: _Git) -> None:
     evidence, runner = _high_risk_accept(tree, _finalizer_reuse(tree, _SELECTION.tests))
-    # NF-2026-02734: high risk reuses the green record; the re-run set is queued.
-    assert evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
-    assert sweep.DEFERRAL_DECLINED_KEY not in evidence
+    # NF-2026-03118: high risk runs inline; the partial plan re-runs only what it must.
     assert evidence["reused_from"] == neighbours.PARTIAL_REUSE_SOURCE
     assert evidence["lane"] == neighbours.LANE_STRUCTURAL
     assert evidence["selection_mode"] == "file_fallback"
@@ -314,12 +292,10 @@ def test_doubtful_changes_still_run_the_full_selection(
         _write(tree, path, text)
     git.diff = [(status, path), ("M", _CHANGED)]
     evidence, runner = _high_risk_accept(tree, _finalizer_reuse(tree, _SELECTION.tests))
-    # NF-2026-02734: an unnarrowable drift queues the whole selection for the sweep.
+    # An unnarrowable drift re-runs the whole selection inline.
     assert runner.ran() == set(_SELECTION.tests)
-    assert evidence["reused_from"] == neighbours.FINALIZATION_REUSE_SOURCE
     assert "rerun_reasons" not in evidence
     assert evidence[neighbours.PARTIAL_REUSE_DECLINED_KEY] == cause
-    assert evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
 
 
 def test_plan_fields_without_reasons_report_none() -> None:
@@ -392,10 +368,11 @@ def test_the_neighbour_stage_is_skipped_on_a_certain_refusal() -> None:
         node
         for node in ast.walk(module)
         if isinstance(node, ast.If) and ast.unparse(node.test) == "neighbour_skip_reason"
-        and "accept_neighbour_stage(" in ast.unparse(node)
+        and "reused_finalization_neighbours(" in ast.unparse(node)
     ]
     assert "'skipped': True" in ast.unparse(skip.body[0])
-    assert "_sweep.accept_neighbour_stage(" in ast.unparse(skip.orelse[0])
+    assert "'neighbour_stage_path': 'skipped_certain_refusal'" in ast.unparse(skip.body[0])
+    assert "reused_finalization_neighbours(" in ast.unparse(skip.orelse[0])
 
 
 def test_a_gate_that_passes_after_a_skip_refuses() -> None:
@@ -431,3 +408,239 @@ def test_a_test_patching_the_candidate_by_name_reruns_on_its_imports(
         "closure_intersects_changed": _row(_RANKED),
         "candidate_closure_intersects_changed": _row(patcher),
     }
+
+
+# --- NF-2026-03118: an accept has exactly two neighbour paths -------------------------
+
+# The removed background sweep's names are assembled, never spelled, so no file names them.
+_HOLD_KEY = "_".join(("auto", "accept", "hold"))
+_SWEEP_DIR = "_".join(("post", "accept", "neighbour", "sweep"))
+
+
+def _exact_reuse(
+    tree: Path, selection: neighbours.NeighbourSelection
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A green finalization record of this tree and selection, and the union reusing it."""
+    reuse = _finalizer_reuse(tree, selection.tests)
+    union = {
+        "full_validation_snapshot": reuse["full_validation_snapshot"],
+        "tree_identity_receipt": {"head_moved": False},
+    }
+    return reuse, union
+
+
+def _neighbour_stage(
+    tree: Path,
+    selection: neighbours.NeighbourSelection,
+    reuse: dict[str, Any] | None,
+    union: dict[str, Any] | None,
+) -> tuple[dict[str, Any], _Runner]:
+    """The accept's stage as accept_review writes it: exact reuse, else one inline run."""
+    runner = _Runner()
+    exact = neighbours.reused_finalization_neighbours(reuse, union, selection)
+    if exact is not None:
+        return {**dict(exact), "neighbour_stage_path": "reused_finalization_exact"}, runner
+    inline = neighbours.run_neighbour_tests(
+        selection, _CARD, run=runner,
+        workspace=SimpleNamespace(repo=tree, path=tree, base_oid=_ACC), route_metadata={},
+        finalization_reuse=reuse, combined_tree={"canonical_delta_paths": []},
+        request_id=_REQUEST, candidate_paths=_CANDIDATE,
+    )
+    return {**dict(inline), "neighbour_stage_path": "inline"}, runner
+
+
+def test_an_exact_finalization_record_is_reused_and_nothing_runs(tree: Path) -> None:
+    reuse, union = _exact_reuse(tree, _SELECTION)
+    evidence, runner = _neighbour_stage(tree, _SELECTION, reuse, union)
+    assert evidence["neighbour_stage_path"] == "reused_finalization_exact"
+    assert evidence["reused_from"] == neighbours.FINALIZATION_REUSE_SOURCE
+    assert evidence["passed"] is True
+    assert runner.commands == []
+
+
+@pytest.mark.parametrize("variant", ["red_record", "other_selection", "head_moved", "no_record"])
+def test_anything_else_runs_the_selection_once_inline(
+    tree: Path, git: _Git, variant: str
+) -> None:
+    reuse: dict[str, Any] | None
+    union: dict[str, Any] | None
+    reuse, union = _exact_reuse(tree, _SELECTION)
+    record = reuse["full_validation_snapshot"]["neighbour_tests"]
+    if variant == "red_record":
+        record["passed"] = False
+    elif variant == "other_selection":
+        record["selected"] = [_RANKED]
+    elif variant == "head_moved":
+        union["tree_identity_receipt"] = {"head_moved": True}
+    else:
+        reuse, union = None, None
+    evidence, runner = _neighbour_stage(tree, _SELECTION, reuse, union)
+    assert evidence["neighbour_stage_path"] == "inline"
+    assert len(runner.commands) == 1  # one run, never a queue
+    if variant in {"red_record", "no_record"}:
+        # Nothing green to narrow from: the whole selection runs.
+        assert runner.ran() == set(_SELECTION.tests)
+    else:
+        # The green record narrows the inline run to what changed since finalization.
+        assert evidence["reused_from"] == neighbours.PARTIAL_REUSE_SOURCE
+        assert runner.ran() == set(evidence["rerun_tests"])
+
+
+def test_a_selection_with_deferred_tests_queues_nothing_after_the_promotion(
+    tree: Path, git: _Git
+) -> None:
+    selection = neighbours.NeighbourSelection(
+        tests=(_RANKED,), reason="", limit=1, deferred_tests=(_DIRECT,),
+    )
+    evidence, runner = _neighbour_stage(tree, selection, None, None)
+    assert evidence["neighbour_stage_path"] == "inline"
+    assert runner.ran() == {_RANKED}  # the budget-deferred test is neither run nor queued
+    assert not (tree / ".aiworkhub" / "runtime" / _SWEEP_DIR).exists()
+    source = Path(accept_review.__file__).read_text(encoding="utf-8")
+    assert "neighbour_sweep" not in source
+    assert "after_promotion(" not in source
+
+
+def test_the_accept_has_exactly_two_neighbour_paths() -> None:
+    module = _accept_review_ast()
+    paths = {
+        value.value
+        for node in ast.walk(module)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "neighbour_stage_path"
+        and isinstance(value, ast.Constant)
+    }
+    assert paths == {"skipped_certain_refusal", "reused_finalization_exact", "inline"}
+    [skip] = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "neighbour_skip_reason"
+        and "reused_finalization_neighbours(" in ast.unparse(node)
+    ]
+    [stage] = skip.orelse
+    assert isinstance(stage, ast.With)
+    assert ast.unparse(stage.items[0].context_expr) == "accept_phase('neighbour_tests')"
+    text = ast.unparse(stage)
+    assert (
+        "accept_neighbour_tests.reused_finalization_neighbours("
+        "validation_reuse, union_validation_reuse, neighbour_selection)"
+    ) in text
+    assert text.count("accept_neighbour_tests.run_neighbour_tests(") == 1
+    assert [ast.unparse(node.test) for node in ast.walk(stage) if isinstance(node, ast.If)] == [
+        "exact is not None"
+    ]
+
+
+# --- NF-2026-03118: a stale hold file of an older version holds nothing ---------------
+
+
+def _lane_packet() -> dict[str, Any]:
+    """The clean low-risk packet of tests/test_auto_accept_lane_nf02103.py."""
+    return {
+        "ok": True,
+        "risk": {"effective_tier": "low", "required_reviewer_lenses": ["correctness"]},
+        "gates": {
+            "quality_gate_passed": True,
+            "worker_mcp_gate": {
+                "present": True, "gated": True, "satisfied": True,
+                "receipt_conformance_blocking": False,
+            },
+            "destructive_diff_checks": [{"check_id": "deleted_tests", "status": "passed"}],
+        },
+        "review": {
+            "lenses": [{
+                "lens": "correctness", "usable": True, "required": True, "selected": True,
+                "finding_count": 0, "observation_count": 0,
+            }],
+            "findings": [],
+            "observations": [],
+            "refine_required": False,
+        },
+        "accept_preview": {"evaluated": True, "blocked": False, "blockers": []},
+        "truncation": {"dropped_sections": []},
+        "diff": {"changed_path_count": 2},
+        auto_accept_lane.PACKET_AUTO_SCOPE_TESTS: [],
+    }
+
+
+def _inbox_card() -> dict[str, Any]:
+    return {
+        "task_id": "T-HOLD", "runner": "claude_worker_b1", "topic": "task_mcp",
+        "status": "review", "risk_tier": "low", "claim_epoch": 1,
+        "terminal_review": {
+            "substatus": "review_ready",
+            "evidence": {
+                "request_identity": {
+                    "request_id": "R-HOLD", "task_id": "T-HOLD",
+                    "runner": "claude_worker_b1", "topic": "task_mcp",
+                },
+                "changed_paths": ["src/aiworkhub/service.py"],
+                "validation": [],
+            },
+        },
+    }
+
+
+class _Manager:
+    def __init__(self, repo: Path, card: dict[str, Any]) -> None:
+        self.repo = repo
+        self._card = card
+
+    def _show_task(self, _task_id: str) -> dict[str, Any]:
+        return self._card
+
+    def _context_write_intent_snapshot(self, _request_id: str) -> dict[str, Any]:
+        return {"ok": True, "counts": {"pending": 0}}
+
+
+def _seam_preview(monkeypatch: pytest.MonkeyPatch, card: dict[str, Any]) -> None:
+    """Stub only the collaborators that read the review ledger; the preview is real."""
+    module = accept_review
+    monkeypatch.setattr(process_launcher, "_parse_card", lambda _raw, _task: card)
+    monkeypatch.setattr(module, "accept_in_flight", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "accept_reviewer_rows", lambda *_a, **_k: ([], []))
+    monkeypatch.setattr(module, "bound_finding_dispositions", lambda *_a, **_k: {})
+    monkeypatch.setattr(module, "_disposition_candidate_sha256", lambda *_a, **_k: "")
+    monkeypatch.setattr(module, "queued_reviewer_actions", lambda *_a, **_k: [])
+    monkeypatch.setattr(module, "accept_gate_blockers", lambda *_a, **_k: [])
+    monkeypatch.setattr(module, "module_size_ratchet_blockers", lambda *_a, **_k: [])
+    monkeypatch.setattr(module, "_base_ci_advisory", lambda _repo: {})
+    monkeypatch.setattr(
+        module, "accept_reviewer_verdict",
+        lambda *_a, **_k: {"blockers": [], "lenses": [], "refine_required": False},
+    )
+    monkeypatch.setattr(
+        quality_evidence, "repository_requires_explicit_human_approval", lambda _repo: False
+    )
+
+
+def test_a_stale_hold_file_of_an_older_version_holds_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    card = _inbox_card()
+    _seam_preview(monkeypatch, card)
+    manager = _Manager(tmp_path, card)
+    clear = accept_review.accept_preview(manager, "R-HOLD", "T-HOLD")
+    stale = tmp_path / ".aiworkhub" / "runtime" / _SWEEP_DIR / f"{_HOLD_KEY}.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(
+        json.dumps({"held": True, "status": "red", "reason": f"{_SWEEP_DIR}_red"}),
+        encoding="utf-8",
+    )
+    held = accept_review.accept_preview(manager, "R-HOLD", "T-HOLD")
+    assert held["evaluated"] is True
+    assert _HOLD_KEY not in clear and _HOLD_KEY not in held
+    assert held["blocked"] is False and held["blocked"] == clear["blocked"]
+    assert held["blockers"] == clear["blockers"] == []
+    # The review packet no longer projects the key, and the lane no longer reads it.
+    section = completion_inbox.review_packet(
+        "R-HOLD", card=card, task_id="T-HOLD",
+        accept_preview={**held, _HOLD_KEY: {"kind": "x", "error": "y"}},
+    )["accept_preview"]
+    assert _HOLD_KEY not in section
+    packet = _lane_packet()
+    packet["accept_preview"] = section
+    assert auto_accept_lane.eligibility(packet) == (True, [])
+    packet["accept_preview"] = {**section, _HOLD_KEY: "garbage"}
+    assert auto_accept_lane.eligibility(packet) == (True, [])

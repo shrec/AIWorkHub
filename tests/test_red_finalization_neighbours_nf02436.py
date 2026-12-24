@@ -350,9 +350,11 @@ def test_accept_refuses_from_the_record_before_the_neighbour_run() -> None:
     stages = [
         node for node in ast.walk(fn)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func).endswith("accept_neighbour_stage")
+        and ast.unparse(node.func).endswith(
+            (".reused_finalization_neighbours", ".run_neighbour_tests")
+        )
     ]
-    assert stages and call.lineno < min(node.lineno for node in stages)
+    assert len(stages) == 2 and call.lineno < min(node.lineno for node in stages)
 
 
 # --- only a recorded test verdict refuses; an evidence-free refusal is unrunnable ----

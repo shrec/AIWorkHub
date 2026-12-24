@@ -94,6 +94,7 @@ def test_accept_review_orders_static_checks_before_the_slow_stages() -> None:
         first_line("refuse_oversized_modules"),
         first_line("_union_validations_once"),
         first_line("refuse_recorded_red_neighbours"),
-        first_line("accept_neighbour_stage"),
+        first_line("reused_finalization_neighbours"),
+        first_line("run_neighbour_tests"),
     ]
     assert order == sorted(order) and len(set(order)) == len(order)

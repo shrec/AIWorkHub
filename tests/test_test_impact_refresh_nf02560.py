@@ -6,8 +6,8 @@ runs in that copy, its worker shards become a request shard under the canonical
 checkout, and the merge folds it into the map. Recorder overhead was measured before
 wiring (see ``test_impact_recorder``'s NF-2026-02560 section): +20.6% on one real
 neighbour batch. NF-2026-02740: that run is no longer finalization's -- finalization
-runs its neighbours plain, and the post-accept sweep records the accepted selection on
-canonical HEAD (``post_accept_neighbour_sweep.record_impact_in_tree``) and merges it.
+runs its neighbours plain; here the accepted selection is recorded on canonical HEAD by
+the owner's recorded run, harvested and merged (``_record_in_tree``).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import json
 import shlex
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,7 +29,6 @@ for _place in (_HERE.parent / "src", _HERE):
         sys.path.insert(0, str(_place))
 
 from aiworkhub import accept_neighbour_tests as neighbours  # noqa: E402
-from aiworkhub import post_accept_neighbour_sweep as sweep  # noqa: E402
 from aiworkhub import test_impact_recorder as recorder  # noqa: E402
 from aiworkhub import test_impact_select as tis  # noqa: E402
 from aiworkhub.toolchain_authority import RECEIPT_CARD_KEY  # noqa: E402
@@ -166,15 +166,40 @@ def _finalize(
     )
 
 
-_SHARD = "post-accept-sweep-1"
+_SHARD = "accepted-impact-1"
 
 
-def _sweep_record(canonical: Path, head: Path, run: Any, *tests: str) -> dict[str, Any]:
-    """NF-2026-02740: the post-accept sweep's recorded run in ``head`` (canonical HEAD's checkout)."""
-    return sweep.record_impact_in_tree(
-        canonical, tests, _SHARD, card=_CARD, run=run,
-        workspace=SimpleNamespace(path=str(head)), route_metadata={},
+def _at(tree: Path) -> SimpleNamespace:
+    return SimpleNamespace(path=str(tree))
+
+
+def _record_in_tree(canonical: Path, workspace: Any, run: Any, *tests: str) -> dict[str, Any]:
+    """A recorded neighbour run in ``workspace``, harvested as ``_SHARD``, merged into ``canonical``.
+
+    Composes the owner's steps -- ``run_neighbour_tests(record_impact=True)``, then
+    ``record_impact_shard``, then ``merge_accepted_impact_shard`` -- and never raises:
+    ``shard`` and ``merge`` name each step's outcome (``merge`` is ``None`` when untried).
+    """
+    selection = neighbours.NeighbourSelection(
+        tests=tuple(tests), reason="impact_recording", limit=len(tests)
     )
+    try:
+        evidence = neighbours.run_neighbour_tests(
+            selection, _CARD, run=run, workspace=workspace, route_metadata={},
+            base_workspace=lambda _ws, _card: nullcontext(workspace), record_impact=True,
+        )
+    except Exception as exc:  # noqa: BLE001 -- a red recorded run leaves the map as it is
+        return {"shard": neighbours._impact_failure("run", exc), "merge": None}
+    if not evidence.get(neighbours.IMPACT_RECORDED_KEY):
+        reason = evidence.get("impact_recording_discarded") or "recorded_run_env_skipped"
+        return {"shard": neighbours._impact_result(None, f"not_recorded:{reason}"), "merge": None}
+    shard = neighbours.record_impact_shard(
+        neighbours._tree_root(workspace), canonical, request_id=_SHARD,
+        rows=evidence.get("validation"),
+    )
+    if shard.get("reason") is not None:
+        return {"shard": shard, "merge": None}
+    return {"shard": shard, "merge": neighbours.merge_accepted_impact_shard(canonical, _SHARD)}
 
 
 def _stale_reasons(selection: tis.Selection, test: str) -> list[str]:
@@ -182,10 +207,10 @@ def _stale_reasons(selection: tis.Selection, test: str) -> list[str]:
     return [reason for key in (test, file) for reason in selection.selected.get(key, ())]
 
 
-# --- finalization runs plain; the post-accept sweep records and merges -------------------
+# --- finalization runs plain; a recorded run on canonical HEAD records and merges ---------
 
 
-def test_sweep_shard_merged_after_accept_leaves_the_neighbours_fresh_on_the_new_head(
+def test_a_shard_merged_after_accept_leaves_the_neighbours_fresh_on_the_new_head(
     monkeypatch: pytest.MonkeyPatch, canonical: Path, tmp_path: Path, full_map: bytes
 ) -> None:
     tree = _candidate(tmp_path / "candidate", BETA_BODY)
@@ -208,7 +233,7 @@ def test_sweep_shard_merged_after_accept_leaves_the_neighbours_fresh_on_the_new_
         return real_merge(repo, shard_id)
 
     monkeypatch.setattr(neighbours, "merge_accepted_impact_shard", spy)
-    outcome = _sweep_record(canonical, tree, _real_run, "tests/test_beta.py")
+    outcome = _record_in_tree(canonical, _at(tree), _real_run, "tests/test_beta.py")
     shard, merged = outcome["shard"], outcome["merge"]
     assert shard["reason"] is None and shard["tests"] == 1, outcome
     assert Path(shard["path"]) == seen["path"]
@@ -326,10 +351,10 @@ def test_a_blocked_candidate_leaves_no_shard(
     assert not recorder.request_shard_directory(canonical, "req-1").exists()
 
 
-# --- a failed recorder never fails the sweep or touches the map ----------------------------
+# --- a failed recorder never fails the recorded run or touches the map ---------------------
 
 
-def test_a_recorder_that_breaks_the_sweep_run_is_retried_plain_and_records_nothing(
+def test_a_recorder_that_breaks_the_recorded_run_is_retried_plain_and_records_nothing(
     canonical: Path, tmp_path: Path, full_map: bytes
 ) -> None:
     tree = _candidate(tmp_path / "candidate", BETA_BODY)
@@ -342,7 +367,7 @@ def test_a_recorder_that_breaks_the_sweep_run_is_retried_plain_and_records_nothi
         calls.append(authority["validation"][0])
         return _real_run(workspace, authority, route_metadata)
 
-    outcome = _sweep_record(canonical, tree, run, "tests/test_beta.py")
+    outcome = _record_in_tree(canonical, _at(tree), run, "tests/test_beta.py")
     assert [neighbours.IMPACT_RECORDER_ARG in command for command in calls] == [True, False]
     assert outcome["shard"]["reason"] == "not_recorded:recorded_run_not_green", outcome
     assert outcome["merge"] is None
@@ -350,7 +375,7 @@ def test_a_recorder_that_breaks_the_sweep_run_is_retried_plain_and_records_nothi
     assert (canonical / _MAP).read_bytes() == full_map
 
 
-def test_a_failed_harvest_in_the_sweep_writes_nothing(
+def test_a_failed_harvest_writes_nothing(
     monkeypatch: pytest.MonkeyPatch, canonical: Path, tmp_path: Path, full_map: bytes
 ) -> None:
     tree = _candidate(tmp_path / "candidate", BETA_BODY)
@@ -359,14 +384,14 @@ def test_a_failed_harvest_in_the_sweep_writes_nothing(
         raise OSError("disk full")
 
     monkeypatch.setattr(recorder, "write_request_shard", broken)
-    outcome = _sweep_record(canonical, tree, _real_run, "tests/test_beta.py")
+    outcome = _record_in_tree(canonical, _at(tree), _real_run, "tests/test_beta.py")
     assert outcome["shard"]["reason"].startswith("record_failed:OSError"), outcome
     assert outcome["merge"] is None
     assert not recorder.request_shard_directory(canonical, _SHARD).exists()
     assert (canonical / _MAP).read_bytes() == full_map
 
 
-def test_only_the_sweeps_first_attempt_loads_the_recorder(tmp_path: Path) -> None:
+def test_only_the_recorded_runs_first_attempt_loads_the_recorder(tmp_path: Path) -> None:
     calls: list[str] = []
 
     def runner(workspace: Any, authority: Any, route_metadata: Any) -> list[dict[str, Any]]:
@@ -376,9 +401,8 @@ def test_only_the_sweeps_first_attempt_loads_the_recorder(tmp_path: Path) -> Non
     plain = neighbours.run_neighbour_tests(
         _selection("tests/test_beta.py"), _CARD, run=runner, workspace="w", route_metadata={}
     )
-    recorded = sweep.record_impact_in_tree(
-        tmp_path, ("tests/test_beta.py",), _SHARD, card=_CARD, run=runner, workspace="w",
-        route_metadata={},
+    recorded = _record_in_tree(
+        tmp_path, "w", runner, "tests/test_beta.py",
     )
     assert neighbours.IMPACT_RECORDER_ARG not in calls[0] and neighbours.IMPACT_RECORDER_ARG in calls[1]
     assert neighbours.IMPACT_RECORDED_KEY not in plain
@@ -405,9 +429,8 @@ def test_a_recorded_red_set_goes_straight_to_the_plain_node_rerun(tmp_path: Path
         calls.append(authority["validation"][0])
         return [{"command": calls[-1], **answers.pop(0)}]
 
-    outcome = sweep.record_impact_in_tree(
-        tmp_path, ("tests/test_beta.py",), _SHARD, card=_CARD, run=runner, workspace="w",
-        route_metadata={},
+    outcome = _record_in_tree(
+        tmp_path, "w", runner, "tests/test_beta.py",
     )
     assert [neighbours.IMPACT_RECORDER_ARG in command for command in calls] == [True, False]
     assert node in calls[1]

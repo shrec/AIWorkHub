@@ -2242,19 +2242,6 @@ def _review_packet_sections(
                     }
                     for row in _packet_rows(preview.get("blockers"))
                 ],
-                # NF-2026-02686: refuses only the auto-accept lane; never a blocker.
-                # Present only while a hold exists, so an unheld packet keeps its
-                # bytes; a malformed hold is still reported (fail closed).
-                **(
-                    {"auto_accept_hold": {
-                        "kind": _packet_text(hold.get("kind"), 80),
-                        "error": _packet_text(hold.get("error"), 400),
-                    } if isinstance(hold, dict) else {
-                        "kind": "malformed", "error": _packet_text(hold, 400),
-                    }}
-                    if (hold := preview.get("auto_accept_hold")) is not None
-                    else {}
-                ),
                 "reviewer_request_ids": [
                     _packet_text(v, 100)
                     for v in (preview.get("reviewer_request_ids") or [])
