@@ -499,6 +499,9 @@ for (const rel of [
   "media/app.css",
   "media/manager_console.js",
   "media/manager_console.css",
+  // NF-2026-03134: the modern dashboard view (linked only when chosen).
+  "media/modern.js",
+  "media/modern.css",
   "media/aiworkhub-icon.png",
   "media/aiworkhub-marketplace-icon.svg",
   "media/aiworkhub-marketplace-icon.png",

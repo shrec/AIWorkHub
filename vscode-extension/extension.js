@@ -421,6 +421,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "managerLoopStop",
   "managerLoopStatus",
   "managerLoopEvents",
+  "setDashboardView",
 ]);
 
 // Outbound message types the extension host posts into the Webview.
@@ -15175,6 +15176,12 @@ function handleInboundMessage(view, message) {
         await pushSettings(view);
       });
       break;
+    case "setDashboardView":
+      // NF-2026-03134: classic/modern is a remembered owner choice; any other
+      // value is ignored. The panel html is rebuilt at once and its "ready"
+      // refills every slice, so the switch needs no reload.
+      applyDashboardViewChoice(message.view, extensionContext, panel, view);
+      break;
     case "refresh":
       // The Webview may have lost its held snapshot (reload, a delta it could
       // not merge): the next post carries every slice again.
@@ -17543,7 +17550,70 @@ function codingFoundationDashboardSource() {
     applyHeaderInsightsCollapsed.toString(),
     bindHeaderInsightsToggle.toString(),
     "bindHeaderInsightsToggle(document, headerInsightsStateStore());",
+    bindDashboardViewToggle.toString(),
+    `bindDashboardViewToggle(document, null, ${JSON.stringify(DASHBOARD_VIEWS)});`,
   ].join("\n");
+}
+
+// NF-2026-03134: the dashboard has two views of ONE markup. "classic" is the
+// default; "modern" additionally links media/modern.css and media/modern.js,
+// which move the same nodes into a full-width shell. The owner's choice is a
+// per-machine preference kept in globalState.
+const DASHBOARD_VIEW_STATE_KEY = "aiworkhub.dashboardView";
+const DASHBOARD_VIEWS = Object.freeze(["classic", "modern"]);
+
+function normalizeDashboardView(value) {
+  return DASHBOARD_VIEWS.includes(value) ? value : null;
+}
+
+function storedDashboardView(context) {
+  const globalState = context && context.globalState;
+  if (globalState && typeof globalState.get === "function") {
+    return normalizeDashboardView(globalState.get(DASHBOARD_VIEW_STATE_KEY, "classic")) || "classic";
+  }
+  return "classic";
+}
+
+// Stores the choice and rebuilds the panel html at once. Returns the applied
+// view, or null when the value is not one of DASHBOARD_VIEWS.
+function applyDashboardViewChoice(value, context, targetPanel, view) {
+  const choice = normalizeDashboardView(value);
+  if (!choice) {
+    recordSystemLog(`[webview] setDashboardView ignored: view must be one of ${DASHBOARD_VIEWS.join(", ")}`);
+    return null;
+  }
+  const globalState = context && context.globalState;
+  if (globalState && typeof globalState.update === "function") {
+    Promise.resolve(globalState.update(DASHBOARD_VIEW_STATE_KEY, choice)).catch((error) => {
+      recordSystemLog(`[webview] dashboard view not stored: ${error && error.message ? error.message : String(error)}`);
+    });
+  } else {
+    recordSystemLog("[webview] dashboard view not stored: extension globalState unavailable");
+  }
+  if (!targetPanel || !targetPanel.webview) return choice;
+  if (view && targetPanel.__aiworkhubViewState !== view) return choice;
+  const extensionUri = context && context.extensionUri;
+  if (!extensionUri) {
+    recordSystemLog("[webview] dashboard view not applied: extension URI unavailable");
+    return choice;
+  }
+  targetPanel.webview.html = getHtmlForWebview(targetPanel.webview, extensionUri, choice);
+  return choice;
+}
+
+// Runs inside the webview (serialized above). The one control present in both
+// views; it posts only the fixed setDashboardView message with an allowed value.
+function bindDashboardViewToggle(doc, scope, views) {
+  const host = scope || (typeof globalThis !== "undefined" ? globalThis : null);
+  const allowed = Array.isArray(views) ? views : [];
+  const button = doc && typeof doc.getElementById === "function" ? doc.getElementById("dashboard-view-toggle") : null;
+  if (!button || typeof button.addEventListener !== "function" || typeof button.getAttribute !== "function") return false;
+  button.addEventListener("click", function onDashboardViewToggle() {
+    const target = button.getAttribute("data-view-target");
+    if (allowed.indexOf(target) === -1 || !host || typeof host.acquireVsCodeApi !== "function") return;
+    host.acquireVsCodeApi().postMessage({ type: "setDashboardView", view: target });
+  });
+  return true;
 }
 
 // Strict nonce CSP: only webview.cspSource + this exact nonce may run/style
@@ -17558,7 +17628,7 @@ function dashboardAssetUri(webview, mediaUri, fileName) {
   return webview.asWebviewUri(assetUri.with({ query: `v=${assetIdentity}` }));
 }
 
-function getHtmlForWebview(webview, extensionUri) {
+function getHtmlForWebview(webview, extensionUri, viewOverride) {
   const mediaUri = vscode.Uri.joinPath(extensionUri, "media");
   const scriptUri = dashboardAssetUri(webview, mediaUri, "app.js");
   const styleUri = dashboardAssetUri(webview, mediaUri, "app.css");
@@ -17566,6 +17636,18 @@ function getHtmlForWebview(webview, extensionUri) {
   const consoleStyleUri = dashboardAssetUri(webview, mediaUri, "manager_console.css");
   const logoUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaUri, "aiworkhub-icon.png"));
   const nonceValue = nonce();
+  // NF-2026-03134: only the modern view links its two assets; classic markup
+  // differs from before solely by the view toggle button.
+  const dashboardView = normalizeDashboardView(viewOverride) || storedDashboardView(extensionContext);
+  const modernView = dashboardView === "modern";
+  const modernStyleLink = modernView
+    ? `\n<link rel="stylesheet" href="${dashboardAssetUri(webview, mediaUri, "modern.css")}">`
+    : "";
+  const modernScriptTag = modernView
+    ? `\n  <script nonce="${nonceValue}" src="${dashboardAssetUri(webview, mediaUri, "modern.js")}"></script>`
+    : "";
+  const viewToggleTarget = modernView ? "classic" : "modern";
+  const viewToggleLabel = modernView ? "Classic view" : "New view";
   const csp = [
     "default-src 'none'",
     `style-src ${webview.cspSource}`,
@@ -17586,7 +17668,7 @@ function getHtmlForWebview(webview, extensionUri) {
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="${styleUri}">
-<link rel="stylesheet" href="${consoleStyleUri}">
+<link rel="stylesheet" href="${consoleStyleUri}">${modernStyleLink}
 <title>AIWorkHub</title>
 </head>
 <body>
@@ -17627,6 +17709,7 @@ function getHtmlForWebview(webview, extensionUri) {
       </select>
       <button class="primary-button" id="refresh-button" type="button">Refresh</button>
       <button class="primary-button" id="header-insights-toggle" type="button" aria-controls="header-insights" aria-expanded="true">Hide status</button>
+      <button class="primary-button" id="dashboard-view-toggle" type="button" data-view-target="${viewToggleTarget}" title="Switch the dashboard layout">${viewToggleLabel}</button>
       </div>
     </div>
 
@@ -18298,7 +18381,7 @@ function getHtmlForWebview(webview, extensionUri) {
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script nonce="${nonceValue}">${codingFoundationDashboardSource()}</script>
+  <script nonce="${nonceValue}">${codingFoundationDashboardSource()}</script>${modernScriptTag}
   <script nonce="${nonceValue}" src="${consoleScriptUri}"></script>
   <script nonce="${nonceValue}" src="${scriptUri}"></script>
 </body>
@@ -19032,6 +19115,15 @@ module.exports = {
     codingFoundationHeaderMarkup,
     codingFoundationDashboardSource,
     getHtmlForWebview,
+    DASHBOARD_VIEW_STATE_KEY,
+    DASHBOARD_VIEWS,
+    storedDashboardView,
+    applyDashboardViewChoice,
+    bindDashboardViewToggle,
+    bindExtensionContextForTest: (context) => {
+      extensionContext = context || null;
+      return extensionContext;
+    },
     McpStdioClient,
     liveOwnedMcpChildCount,
     terminateAllOwnedMcpChildren,

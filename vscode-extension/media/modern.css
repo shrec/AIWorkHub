@@ -1,0 +1,613 @@
+/* NF-2026-03134: the modern dashboard view. Linked by getHtmlForWebview after
+   app.css and manager_console.css, only when the owner chose "modern".
+   media/modern.js moved today's nodes into .modern-shell; these rules restyle
+   them. Colours come only from the app.css :root theme variables, so light
+   and dark VS Code themes both work. No shadows, no gradients, no animation
+   beyond a 120ms background change. The full window is used: no max-width. */
+
+.modern-view #dashboard-shell {
+  display: none;
+}
+
+.modern-shell {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.modern-shell :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Top bar: one row. */
+.modern-topbar {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-topbar .header-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.modern-topbar .brand-block {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.modern-topbar .brand-block h1 {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+.modern-topbar .repo-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+.modern-topbar .header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.modern-view #header-insights-toggle {
+  display: none;
+}
+
+/* app.css sets no element-level button colours, so an unclassed button would
+   keep the browser's white face. (0,0,1): every class rule still wins. */
+:where(.modern-view) button {
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+
+.modern-topbar button,
+.modern-tabs button,
+.modern-subtabs button,
+.modern-bottom button {
+  min-height: 32px;
+  border-radius: 6px;
+  box-shadow: none;
+  transition: background-color 120ms;
+}
+
+/* Notice bar: app.js still shows and hides each alert. */
+.modern-notices {
+  display: grid;
+  gap: 4px;
+  padding: 0 16px;
+}
+
+.modern-notices > :not([hidden]) {
+  margin: 6px 0;
+}
+
+/* Body: left nav | page area | right panel. Each column scrolls on its own. */
+.modern-body {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr) clamp(360px, 32vw, 640px);
+  min-width: 0;
+  min-height: 0;
+}
+
+.modern-shell.is-wide .modern-body {
+  grid-template-columns: 224px minmax(0, 1fr) 50vw;
+}
+
+.modern-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 8px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.modern-nav-heading {
+  padding: 0 8px 2px;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+/* Nav rows: the existing buttons and header cards, restyled in place. */
+.modern-view .modern-nav .modern-nav-entry,
+.modern-view .modern-nav .header-insight-card,
+.modern-view .modern-nav .diagnostic-icon-button,
+.modern-view .modern-nav-twin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  margin: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  transition: background-color 120ms;
+}
+
+.modern-view .modern-nav button {
+  cursor: pointer;
+}
+
+.modern-view .modern-nav button:hover {
+  background: var(--surface-subtle);
+}
+
+.modern-view .modern-nav [aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.modern-view .modern-nav .diagnostic-icon-button svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.modern-view .modern-nav .diagnostic-icon-button span {
+  display: inline;
+}
+
+.modern-view .modern-nav .header-insight-card > .header-storage-label {
+  flex: 1 0 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modern-view .modern-nav .header-insight-card > strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modern-view .modern-nav-group:not(.modern-health) .header-insight-card > span:not(.header-storage-label) {
+  display: none;
+}
+
+/* A twin row: the clickable button plus the live value of its header div. */
+.modern-view .modern-nav-twin {
+  padding: 0 8px 0 0;
+}
+
+.modern-view .modern-nav-twin > .diagnostic-icon-button {
+  flex: 1 1 auto;
+}
+
+.modern-view .modern-nav-twin > .header-insight-card {
+  flex: none;
+  width: auto;
+  min-height: 0;
+  padding: 0;
+}
+
+.modern-view .modern-nav-twin > .header-insight-card > :not(strong) {
+  display: none;
+}
+
+/* Health: one line each, label left, value right, detail as a small line. */
+.modern-view .modern-health .header-insight-card,
+.modern-view .modern-health .modern-health-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  row-gap: 0;
+  align-content: start;
+  align-items: center;
+  justify-items: start;
+  height: auto;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-health .header-insight-card > span:not(.header-storage-label) {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Manager coordination: today's band and its delivery counters, always seen. */
+.modern-coordination {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.modern-view .modern-coordination .identity-alert {
+  margin: 0;
+  border-radius: 7px 7px 0 0;
+}
+
+.modern-view .modern-coordination .callback-observability {
+  border-bottom: 0;
+  border-radius: 0 0 7px 7px;
+}
+
+/* The release line and the read-only badge sit in the always visible bottom line. */
+.modern-view .modern-bottom .release-metadata {
+  flex: none;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+/* Page area: the Tasks page or exactly one dialog shown as a page. */
+.modern-pages {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.modern-tasks-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 12px 16px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.modern-tasks-page[hidden] {
+  display: none;
+}
+
+.modern-view .modern-tasks-page .summary-strip {
+  gap: 12px;
+}
+
+.modern-view .modern-tasks-page .summary-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.modern-view .modern-tasks-page .summary-note {
+  position: static;
+  display: block;
+}
+
+.modern-view .modern-tile {
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+
+.modern-view .modern-tile:hover {
+  background: var(--surface-subtle);
+}
+
+.modern-view .modern-tile strong {
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+.modern-view .modern-tasks-page .task-workspace,
+.modern-view .modern-tasks-page .table-shell,
+.modern-view .modern-tasks-page table {
+  width: 100%;
+  max-width: none;
+}
+
+.modern-view .modern-tasks-page .status-filter {
+  min-height: 28px;
+  border-radius: 6px;
+  box-shadow: none;
+}
+
+.modern-view .modern-tasks-page .status-filter.is-active {
+  background: var(--surface-subtle);
+  border-bottom: 2px solid var(--accent);
+}
+
+.modern-view #task-table th:nth-child(1) { width: 112px; }
+.modern-view #task-table th:nth-child(8) { width: 112px; }
+
+.modern-view .needfix-list-heading .status-badge {
+  flex: none;
+  width: auto;
+  max-width: none;
+}
+
+/* The chip row is a third child of a two-column grid: give it its own row. */
+.modern-view #needfix-dialog .needfix-workspace {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.modern-view .needfix-list-heading {
+  flex-wrap: wrap;
+}
+
+.modern-view .needfix-list-heading > strong {
+  flex: 1 1 100%;
+}
+
+.modern-view .signal-badge {
+  display: inline-block;
+}
+
+.modern-view .needfix-work-state-filter {
+  grid-column: 1 / -1;
+  align-items: start;
+}
+
+/* A dialog as a page fills the page area; the id beats every class rule. */
+.modern-view #modern-pages > dialog {
+  position: static;
+  inset: auto;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  border: 0;
+  border-radius: 0;
+  background: var(--canvas);
+  box-shadow: none;
+  color: var(--ink);
+}
+
+.modern-view #modern-pages > dialog:not([open]) {
+  display: none;
+}
+
+/* Right panel: Details | Manager chat, and Widen. */
+.modern-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-tabs,
+.modern-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.modern-tabs {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.modern-subtabs {
+  margin: 8px 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.modern-tab[aria-selected="true"],
+.modern-subtab[aria-selected="true"] {
+  background: var(--surface-subtle);
+  border-bottom: 2px solid var(--accent);
+  font-weight: 600;
+}
+
+.modern-widen {
+  margin-left: auto;
+}
+
+.modern-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.modern-pane:not(.is-active) {
+  display: none;
+}
+
+.modern-pane[data-pane="chat"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modern-pane[data-pane="chat"]:not(.is-active) {
+  display: none;
+}
+
+.modern-view .modern-pane .inspector {
+  display: block;
+  grid-column: auto;
+}
+
+.modern-view .modern-pane .detail-panel {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Sub-tab hiding is a class: app.js owns the hidden attribute of each block. */
+.modern-view .is-modern-off {
+  display: none !important;
+}
+
+/* The chat sidebar, moved whole: the tab decides, so no collapse rail. */
+.modern-view #manager-chat-sidebar,
+.modern-view #manager-chat-sidebar.is-collapsed {
+  position: static;
+  flex: 1 1 auto;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  border: 0;
+}
+
+.modern-view #manager-chat-collapse {
+  display: none;
+}
+
+/* Bottom line: the last system log, one mono line, and Open logs. */
+.modern-bottom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-view .modern-bottom .activity-peek {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-bottom #last-system-log {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--fs-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The header buttons are the nav entries; their duplicates stay bound. */
+.modern-view .modern-bottom .context-view-actions {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .modern-body,
+  .modern-shell.is-wide .modern-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+  }
+
+  .modern-nav {
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  .modern-nav-group {
+    flex: none;
+    flex-direction: row;
+  }
+
+  .modern-nav-heading {
+    display: none;
+  }
+
+  .modern-view .modern-nav .modern-nav-entry,
+  .modern-view .modern-nav .header-insight-card,
+  .modern-view .modern-nav .diagnostic-icon-button,
+  .modern-view .modern-nav-twin {
+    width: auto;
+  }
+
+  .modern-right {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .modern-pages,
+  .modern-tasks-page,
+  .modern-pane {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 600px) {
+  .modern-view #task-table th:nth-child(3),
+  .modern-view #task-table td:nth-child(3) {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .modern-view #task-table th:nth-child(4),
+  .modern-view #task-table td:nth-child(4) {
+    display: none;
+  }
+}
