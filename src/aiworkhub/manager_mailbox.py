@@ -308,9 +308,13 @@ def resolve_mailbox_route() -> MailboxRoute | None:
     claude = core._claude_manager_identity()
     if claude is not None:
         return mailbox_route_from({**claude, "provider": CLAUDE_PROVIDER})
-    if core._codex_manager_identity() is not None:
+    # The OpenCode probe first: usually no descriptor, one directory read.  The
+    # Codex probe can run ``PRAGMA quick_check`` on the whole task store, and
+    # every manager reply comes through here.
+    opencode = opencode_manager_identity()
+    if opencode is None or core._codex_manager_identity() is not None:
         return None
-    return mailbox_route_from(opencode_manager_identity())
+    return mailbox_route_from(opencode)
 
 
 def _route_refusal() -> dict[str, Any]:

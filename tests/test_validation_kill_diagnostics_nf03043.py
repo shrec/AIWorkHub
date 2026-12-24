@@ -538,8 +538,9 @@ def test_pytest_dumps_a_hung_tests_stacks_before_the_row_is_killed(
     # Below the default stall window too: a silent hang dumps before it is killed.
     assert timeout < vs.STALL_SECONDS
     assert "faulthandler_exit_on_timeout" not in options  # dump only, never exit
-    # pytest itself reads the key: a misspelt one would be ignored, not applied.
-    assert float(pytestconfig.getini("faulthandler_timeout")) == timeout
+    # pytest itself reads the key: a misspelt one would be ignored (0), not applied.
+    # A run may lengthen it (scripts/release_cut.py passes ``-o faulthandler_timeout``).
+    assert float(pytestconfig.getini("faulthandler_timeout")) >= timeout
 
 
 # --------------------------------------------------------------------------- #

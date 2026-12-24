@@ -457,6 +457,15 @@ def test_an_opencode_descriptor_never_displaces_the_codex_identity(repo, monkeyp
     assert manager_mailbox.resolve_mailbox_route() is None
 
 
+def test_no_opencode_descriptor_never_runs_the_costly_codex_probe(repo, monkeypatch):
+    # Every manager reply resolves this route; the Codex probe reads the whole store.
+    def costly():
+        raise AssertionError("codex probe ran without an OpenCode route to displace")
+
+    monkeypatch.setattr(core, "_codex_manager_identity", costly)
+    assert manager_mailbox.resolve_mailbox_route() is None
+
+
 # --- callback_store parity ----------------------------------------------------------
 
 
