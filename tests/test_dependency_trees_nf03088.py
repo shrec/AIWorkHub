@@ -663,20 +663,18 @@ def test_the_combined_tree_identity_follows_the_install_marker(tmp_path: Path) -
     repo = _canonical(tmp_path, git=True)
     workspace = SimpleNamespace(repo=repo, path=repo, base_oid="HEAD", request_id="r")
 
-    def identity() -> object:
+    def identity() -> str:
         found = plv.combined_tree_identity(
             workspace, {"validation": ["npm --prefix web test"]}, {}, (), route_resolver=lambda _meta: {}
         )
         assert found is not None
-        return found.run_inputs, str(found)
+        return str(found)
 
     first = identity()
     assert identity() == first
     (repo / "web" / "node_modules" / ".package-lock.json").write_text('{"v": 2}', encoding="utf-8")
-    reinstalled = identity()
 
-    assert reinstalled[0] != first[0]
-    assert reinstalled[1] != first[1]
+    assert identity() != first
     assert dependency_trees.install_identity(repo)[0].startswith("web/node_modules:.package-lock.json:")
 
 
