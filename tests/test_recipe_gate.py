@@ -32,11 +32,6 @@ PYTEST_RECIPE_ID = "aiworkhub.validation.pytest"
 # (tool, command, class) -- one allowed command per HAND_COMMAND_CLASSES row.
 MATCHED: list[tuple[str, str, str]] = [
     ("Bash", "python -m pytest tests/test_needle_a1.py -q", "adhoc_pytest"),
-    (
-        "Bash",
-        "python -m pytest -p aiworkhub.test_impact_recorder needle_b2",
-        "test_impact_refresh",
-    ),
     ("Bash", "tail -n 40 .aiworkhub/runtime/process_logs/needle_c3.log", "process_log_tail"),
     (
         "Bash",

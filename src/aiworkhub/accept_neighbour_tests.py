@@ -18,11 +18,10 @@ returns no evidence, refuses the accept with ``neighbour_tests_failed:``, unless
 every node still red after the serial rerun also fails on a full checkout of
 canonical HEAD: that is recorded as ``base_red`` and does not refuse (NF-2026-02101).
 
-NF-2026-02220: when :mod:`aiworkhub.test_impact_select`'s recorded map is fresh for
-every changed path, its selection replaces the testmap ranking (``lane: impact_map``);
-otherwise the ranking above decides unchanged (``lane: structural``), with the reason.
-A collected test the map lacks or records stale always runs whole; any other recorded
-path the map records stale sends the decision to the structural lane.
+NF-2026-02220: the ranking above is the structural lane (``lane: structural``), which
+decides every selection. The recorded test-impact map
+(:mod:`aiworkhub.test_impact_select`) narrows only the release cut, which folds its
+selection into argv with :func:`_impact_tests` and checks it with :func:`_map_state`.
 
 NF-2026-01130: a test that reaches a changed name only through a re-exporting module
 and a fake (``monkeypatch.setattr(server.core, ...)``, ``"_prepared_quality_review"``)
@@ -102,8 +101,6 @@ from .neighbour_select import _BUDGET_TIER_REACH as _BUDGET_TIER_REACH
 from .neighbour_select import _GLOB_SEGMENT as _GLOB_SEGMENT
 from .neighbour_select import _TIER_RULE_KEYS as _TIER_RULE_KEYS
 from .neighbour_select import _TIER_RULE_NAME as _TIER_RULE_NAME
-from .neighbour_select import _UNMAPPED_FALLBACK_ANSWERED as _UNMAPPED_FALLBACK_ANSWERED
-from .neighbour_select import _UNMAPPED_MARK as _UNMAPPED_MARK
 from .neighbour_select import CONTRACT_GATE_MODULES as CONTRACT_GATE_MODULES
 from .neighbour_select import CONTRACT_GATE_TEST as CONTRACT_GATE_TEST
 from .neighbour_select import CONTRACT_TIER_PREFIX as CONTRACT_TIER_PREFIX
@@ -112,9 +109,7 @@ from .neighbour_select import DEFAULT_NEIGHBOUR_LIMIT as DEFAULT_NEIGHBOUR_LIMIT
 from .neighbour_select import DEV_BUDGET_PREFIX as DEV_BUDGET_PREFIX
 from .neighbour_select import DEV_NEIGHBOUR_BUDGET_FILES as DEV_NEIGHBOUR_BUDGET_FILES
 from .neighbour_select import INVARIANT_TESTS as INVARIANT_TESTS
-from .neighbour_select import LANE_IMPACT_MAP as LANE_IMPACT_MAP
 from .neighbour_select import LANE_STRUCTURAL as LANE_STRUCTURAL
-from .neighbour_select import MAP_DECIDES_REASON as MAP_DECIDES_REASON
 from .neighbour_select import MAX_DECLARED_ROOTS as MAX_DECLARED_ROOTS
 from .neighbour_select import MAX_DECLARED_TESTS as MAX_DECLARED_TESTS
 from .neighbour_select import MAX_DECLARED_TIER_RULES as MAX_DECLARED_TIER_RULES
@@ -134,7 +129,6 @@ from .neighbour_select import NeighbourSelection as NeighbourSelection
 from .neighbour_select import TierRuleError as TierRuleError
 from .neighbour_select import _apply_dev_budget as _apply_dev_budget
 from .neighbour_select import _direct_importers as _direct_importers
-from .neighbour_select import _impact_lane as _impact_lane
 from .neighbour_select import _segment_matches as _segment_matches
 from .neighbour_select import _select as _select
 from .neighbour_select import _tier_trigger as _tier_trigger
@@ -162,11 +156,6 @@ from .validation_skip_audit import (
 )
 from .worker_workspace import ValidationRunError, WorkspaceError
 
-# NF-2026-02560: the finalization neighbour run's first candidate attempt loads the
-# test-impact recorder; its rows refresh the canonical map incrementally at accept.
-IMPACT_RECORDER_ARG = "-paiworkhub.test_impact_recorder"
-IMPACT_RECORDED_KEY = "impact_recorded"
-IMPACT_SHARD_KEY = "impact_shard"
 # A module larger than this is not parsed for its relative imports; the rule then
 # treats the import set as unknown and selects its tests (fail closed).
 TIER_IMPORT_SCAN_MAX_BYTES = 4 * 1024 * 1024
@@ -386,100 +375,27 @@ def _map_state(root: Path, digests: Mapping[str, Any], path: str) -> str:
     return "" if _impact.content_digest(data) == recorded else "stale"
 
 
-_CANDIDATE_INDEX_GIT_TIMEOUT_SECONDS = 120
-
-
-def _read_candidate_index(candidate: Path) -> tuple[frozenset[str], frozenset[str]] | None:
-    """NF-2026-02662: ``(skip_worktree_paths, tracked_paths)`` of the candidate's index.
-
-    One ``git ls-files -t -z`` call. ``None`` -- unknown, so the caller keeps the
-    file-only presence check -- on any git error, a non-zero exit, an empty index, or
-    an entry that is not ``<tag> <path>`` or carries an undecodable byte.
-    """
-    try:
-        result = _workspace._run(
-            ["git", "-C", str(candidate), "ls-files", "-t", "-z"],
-            cwd=candidate, timeout=_CANDIDATE_INDEX_GIT_TIMEOUT_SECONDS,
-            phase="neighbour_impact_candidate_index",
-        )
-    except Exception:  # unknown is never present
-        return None
-    if result.returncode != 0 or not isinstance(result.stdout, str):
-        return None
-    skipped: set[str] = set()
-    tracked: set[str] = set()
-    for entry in result.stdout.split("\x00"):
-        if not entry:
-            continue
-        tag, separator, path = entry.partition(" ")
-        if len(tag) != 1 or not separator or not path or "�" in path:
-            return None
-        tracked.add(path)
-        if tag == "S":
-            skipped.add(path)
-    if not tracked:
-        return None
-    return frozenset(skipped), frozenset(tracked)
-
-
-class _CandidatePresence:
-    """NF-2026-02662: whether the candidate holds a path, its index read at most once.
-
-    A file in the candidate is present. So is a path the candidate's index marks
-    skip-worktree (sparse worker worktree): it is unchanged from the candidate's
-    ``HEAD`` and the tests run later in the full combined tree. With
-    ``untracked_ok``, a path the index does not track at all is host environment
-    (ignored build output), never candidate content, so it counts as present too.
-    An unreadable index leaves only the file check (fail closed).
-    """
-
-    def __init__(self, candidate: Path) -> None:
-        self.candidate = candidate
-        self._index: tuple[frozenset[str], frozenset[str]] | None = None
-        self._read = False
-
-    def holds(self, path: str, *, untracked_ok: bool) -> bool:
-        if (self.candidate / path).is_file():
-            return True
-        if not self._read:
-            self._read = True
-            self._index = _read_candidate_index(self.candidate)
-        if self._index is None:
-            return False
-        skipped, tracked = self._index
-        return path in skipped or (untracked_ok and path not in tracked)
-
-
 def _impact_tests(
     candidate: Path,
     selected: Mapping[str, Any],
     declared_commands: Sequence[str],
-    *,
-    presence: _CandidatePresence | None = None,
-    changed: Iterable[str] = (),
 ) -> tuple[tuple[str, ...], str]:
     """The selector's tests as argv tokens, minus the files a declared run collects whole.
 
     A node id needing quotes folds into its file, an invariant test's node ids into
     the whole invariant file, and every node id into its file when the argv would
     pass ``MAX_IMPACT_COMMAND_CHARS``: each fold runs more, never less. A selected
-    test that is not a present, collected file is a named reason, never dropped.
-    NF-2026-02662: an unchanged test the candidate's index marks skip-worktree is
-    present (``presence``); a changed test must be a file in ``candidate``.
+    test that is not a collected file present in ``candidate`` is a named reason,
+    never dropped. The release cut (``scripts/release_cut.py``) is the caller.
     """
     whole = _pytest_whole_files(declared_commands)
-    changed_set = frozenset(changed)
     entries: list[str] = []
     for entry in sorted(selected):
         file = entry.split("::", 1)[0]
         if not (
             _TEST_PATH.fullmatch(file)
             and _COLLECTED_TEST_PATH.fullmatch(file)
-            and (
-                (candidate / file).is_file()
-                if presence is None or file in changed_set
-                else presence.holds(file, untracked_ok=False)
-            )
+            and (candidate / file).is_file()
         ):
             return (), f"impact_map_unrunnable:{entry}"
         if _advice._covers(whole, file):
@@ -587,22 +503,6 @@ def _native_paths(changed_paths: Iterable[Any]) -> list[str]:
     )
 
 
-def _recorder_decided(root: Path, selection: NeighbourSelection, paths: Sequence[str]) -> set[str]:
-    """The ``paths`` the recorded map answered for in ``selection``'s impact lane."""
-    if selection.lane != LANE_IMPACT_MAP:
-        return set()
-    payload, _problem = _impact.load_map(_impact.map_directory(root) / _impact.MAP_FILE_NAME)
-    digests = payload.get("digests") if payload is not None else None
-    if not isinstance(digests, Mapping):
-        return set()
-    # A selection diffed from the recorded head covers content that moved since as well.
-    since = selection.lane_reason.startswith("impact_map_since_recorded_head:")
-    return {
-        path for path in paths
-        if path in digests and (since or not _map_state(root, digests, path))
-    }
-
-
 def _with_native_plan(
     root: Path,
     selection: NeighbourSelection,
@@ -611,20 +511,17 @@ def _with_native_plan(
 ) -> NeighbourSelection:
     """NF-2026-02584: attach the native plan of the changed non-Python paths; never raises.
 
-    :func:`_with_dev_budget` adds the plan's tests once every Python tier has run.
+    :func:`_with_dev_budget` adds the plan's tests once every Python tier has run. No
+    recorded map answers for any path, so every path needs a native answer.
     """
     paths = _native_paths(changed_paths)
     if selection.limit == 0 or not paths:
         return selection
-    try:
-        recorded = _recorder_decided(root, selection, paths)
-    except Exception:  # an unreadable map covers nothing: every path needs a native answer
-        recorded = set()
     deleted = [
         path for path in paths
         if candidate_root is not None and not os.path.lexists(Path(candidate_root) / path)
     ]
-    return _native.with_plan(selection, _native.plan_native(root, paths, recorded, deleted))
+    return _native.with_plan(selection, _native.plan_native(root, paths, set(), deleted))
 
 
 def _with_contract_tier(
@@ -1213,8 +1110,8 @@ _ARGFILE_PATH = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*")
 def argfile_command(command: str, tests: Sequence[str], argfile: str) -> str | None:
     """``command`` with its test list passed through ``@argfile``; ``None`` when it cannot be.
 
-    ``command`` must be :func:`neighbour_command`'s own output for ``tests`` (any width,
-    recorder or not): it ends with the space-joined ``tests`` and `` -q``, and exactly that
+    ``command`` must be :func:`neighbour_command`'s own output for ``tests`` (any
+    width): it ends with the space-joined ``tests`` and `` -q``, and exactly that
     tail becomes ``@<argfile> -q`` -- every option before it is kept byte for byte. A
     command of any other shape, an empty selection or an ``argfile`` that is not one
     relative argv-safe token yields ``None`` (the caller runs the command unchanged).
@@ -1624,20 +1521,6 @@ def relay_missing_in_candidate(candidate_root: Path | str | None) -> str:
     return relative.as_posix()
 
 
-def request_impact_refresh(repo_root: Path | str, lane_reason: str) -> dict[str, Any]:
-    """NF-2026-02742: a stale or unavailable impact lane enqueues one whole-suite map refresh.
-
-    ``test_impact_refresh.request_refresh`` decides (one refresh per global-invalidator
-    digest and HEAD, run below every heavy slot holder) and never raises; an import failure
-    is named in the reply too, so the neighbour stage never fails on its refresh.
-    """
-    try:
-        from . import test_impact_refresh
-    except Exception as exc:  # noqa: BLE001 -- the stage decides without a refresh
-        return {"enqueued": False, "reason": f"refresh_import_failed:{type(exc).__name__}"}
-    return test_impact_refresh.request_refresh(Path(repo_root), lane_reason)
-
-
 def run_finalization_neighbours(
     repo_root: Path | str,
     candidate_changed_paths: Iterable[Any],
@@ -1660,9 +1543,6 @@ def run_finalization_neighbours(
     ``error``, the failed node ids under ``failed``, the last candidate attempt's
     rows under ``validation`` and its ``failure_kind``; the caller routes it with
     :func:`finalization_neighbour_refusal` (NF-2026-02436).
-    NF-2026-02740: the neighbours run without the test-impact recorder; with
-    ``request_id`` this request's stale shard is discarded and ``impact_shard`` names
-    ``not_recorded:post_accept_sweep``.
     NF-2026-02607: ``prior`` -- the replay's finalization reuse carrying the prior
     neighbour record -- and this snapshot's ``combined_tree`` resume a red record
     (:func:`_red_resume_plan`); any doubt runs the full selection and names why
@@ -1676,7 +1556,6 @@ def run_finalization_neighbours(
     selection = select_neighbour_tests(
         repo_root, candidate, declared_commands, candidate_root=candidate_root
     )
-    request_impact_refresh(repo_root, getattr(selection, "lane_reason", ""))
     if not selection.tests:
         return None
     missing = relay_missing_in_candidate(candidate_root)
@@ -1839,8 +1718,6 @@ def run_finalization_neighbours(
         ran = note.get("rerun_tests") if isinstance(note, Mapping) else None
         scope = replace(selection, tests=tuple(ran)) if ran else selection
         failed[RED_RESUME_BASIS_KEY] = _red_resume_basis(scope, attempts, _tree_root(workspace))
-        if request_id is not None:  # a blocked candidate leaves no shard
-            discard_impact_shard(repo_root, request_id)
         failed.update(tree_notes)  # NF-2026-02952: empty unless a sparse tree acted
         return failed
     evidence["passed"] = True
@@ -1849,10 +1726,6 @@ def run_finalization_neighbours(
         evidence[ZERO_COLLECTION_RETRIED_KEY] = dict(retry_state["record"])
     if candidate_digests_at_run is not None:  # absent means unknown: accept never reuses
         evidence[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
-    if request_id is not None:
-        # NF-2026-02740: the neighbours run without the recorder; no shard is kept.
-        discard_impact_shard(repo_root, request_id)
-        evidence[IMPACT_SHARD_KEY] = _impact_result(None, "not_recorded:post_accept_sweep")
     evidence.update(tree_notes)  # NF-2026-02952: empty unless a sparse tree acted
     return evidence
 
@@ -1892,83 +1765,6 @@ def _add_selection_closure(
         worker_materialize.add_validation_closure(
             Path(tree), Path(repo_root), tests, record=notes, **_sparse_tree_git()
         )
-
-
-def _impact_result(path: Any, reason: str | None, tests: int = 0) -> dict[str, Any]:
-    return {"path": path, "reason": reason, "tests": tests}
-
-
-def _impact_failure(step: str, exc: BaseException) -> dict[str, Any]:
-    return _impact_result(None, f"{step}_failed:{type(exc).__name__}:{str(exc)[:200]}")
-
-
-_SHARD_REPORT_FIELDS = ("stdout_tail", "stderr_tail", "stdout", "stderr", "output_tail")
-
-
-def impact_shard_report(rows: Iterable[Mapping[str, Any]] | None) -> dict[str, Any] | None:
-    """NF-2026-02619: the recorder's own report of where the run's shards went, if printed."""
-    found: dict[str, Any] | None = None
-    for row in rows or ():
-        if not isinstance(row, Mapping):
-            continue
-        for field in _SHARD_REPORT_FIELDS:
-            text = row.get(field)
-            report = _impact.shard_report(text) if isinstance(text, str) and text else None
-            if report is not None:
-                found = report
-    return found
-
-
-def record_impact_shard(
-    tree: str | os.PathLike[str] | None, repo_root: Path | str, *, request_id: str, task_id: str = "",
-    rows: Iterable[Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """NF-2026-02560: the recorded neighbour run in ``tree`` as ``request_id``'s shard.
-
-    Written under ``repo_root``'s ``.aiworkhub/runtime/test_impact/shards/<request_id>/``,
-    keyed by the candidate tree digest (:func:`test_impact_recorder.write_request_shard`).
-    NF-2026-02619: ``rows`` are the recorded run's validation rows; the recorder's report
-    line in them says where the worker shards went (a read-only tree sends them to the
-    run's temp). Never raises: any failure is the returned ``reason`` and no shard is left.
-    """
-    if tree is None:
-        return _impact_result(None, "no_candidate_tree")
-    try:
-        from . import test_impact_recorder as _recorder  # imports pytest: only when used
-
-        return _recorder.write_request_shard(
-            Path(tree), Path(repo_root), request_id=request_id, task_id=task_id,
-            report=impact_shard_report(rows),
-        ).to_json()
-    except Exception as exc:  # noqa: BLE001 -- a failed recorder never fails finalization
-        discard_impact_shard(repo_root, request_id)
-        return _impact_failure("record", exc)
-
-
-def merge_accepted_impact_shard(repo_root: Path | str, request_id: str) -> dict[str, Any]:
-    """NF-2026-02560: merge the accepted request's shard into the canonical map.
-
-    Called once the accept landed; replaces only the rows the shard recorded, and only
-    when the accepted tree still holds every recorded digest. Never raises: a refusal
-    or failure leaves ``map.json`` byte-identical and is the returned ``reason``.
-    """
-    try:
-        from . import test_impact_recorder as _recorder
-
-        return _recorder.merge_request_shard(Path(repo_root), request_id).to_json()
-    except Exception as exc:  # noqa: BLE001 -- a failed merge never fails the accept
-        return _impact_failure("merge", exc)
-
-
-def discard_impact_shard(repo_root: Path | str, request_id: str) -> dict[str, Any]:
-    """NF-2026-02560: delete a rejected, blocked or superseded request's shard; never raises."""
-    try:
-        from . import test_impact_recorder as _recorder
-
-        removed = _recorder.discard_request_shard(Path(repo_root), request_id)
-    except Exception as exc:  # noqa: BLE001
-        return _impact_failure("discard", exc)
-    return _impact_result(None, None if removed else "no_request_shard")
 
 
 def _view_detail(view: Mapping[str, Any], **extra: Any) -> str:

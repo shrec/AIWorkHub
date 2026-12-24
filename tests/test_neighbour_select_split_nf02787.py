@@ -27,7 +27,6 @@ MOVED_NAMES = (
     "select_neighbour_tests",
     "_select",
     "_apply_dev_budget",
-    "_impact_lane",
     "_with_referencing",
     "_with_reach",
     "_direct_importers",
@@ -60,16 +59,12 @@ MOVED_NAMES = (
     "TIER_TRIGGER_ADDED_TEST",
     "TIER_TRIGGER_TREE_INVENTORY",
     "REFERENCING_SCAN_FAILED",
-    "LANE_IMPACT_MAP",
     "LANE_STRUCTURAL",
-    "MAP_DECIDES_REASON",
     "PRIMARY_TEST_PREFIX",
     "MAX_DECLARED_TIER_RULES",
     "MAX_DECLARED_ROOTS",
     "MAX_DECLARED_TESTS",
     "MAX_ROOT_GLOB_CHARS",
-    "_UNMAPPED_MARK",
-    "_UNMAPPED_FALLBACK_ANSWERED",
     "_BUDGET_TIER_CHANGED",
     "_BUDGET_TIER_REACH",
     "_BUDGET_TIER_INVARIANT",
@@ -102,11 +97,10 @@ def test_every_select_definition_is_reexported_by_the_facade() -> None:
         assert getattr(neighbours, name, None) is getattr(neighbour_select, name), name
 
 
-def _impact(tests: tuple[str, ...]) -> Any:
+def _ranked(tests: tuple[str, ...]) -> Any:
     return neighbour_select.NeighbourSelection(
         tests=tests, reason="", limit=neighbour_select.DEFAULT_NEIGHBOUR_LIMIT,
-        related_count=len(tests), lane=neighbour_select.LANE_IMPACT_MAP,
-        lane_reason="impact_map_fresh:1",
+        related_count=len(tests),
     )
 
 
@@ -114,7 +108,7 @@ def test_facade_patches_intercept_the_moved_selection(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     tests = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (_impact(tests), ""))
+    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
     monkeypatch.setattr(
         neighbours,
         "_with_contract_gates",
@@ -124,7 +118,7 @@ def test_facade_patches_intercept_the_moved_selection(
 
     selection = neighbour_select.select_neighbour_tests(tmp_path, (), ())
 
-    assert selection.lane == neighbour_select.LANE_IMPACT_MAP
+    assert selection.lane == neighbour_select.LANE_STRUCTURAL
     assert selection.contract_gate_reason == "patched"
     assert selection.budget_files == 1
     assert selection.tests == ("tests/test_a.py",)
@@ -134,7 +128,6 @@ def test_facade_patches_intercept_the_moved_selection(
 def test_facade_patch_of_select_intercepts_the_structural_lane(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (None, "stubbed"))
     monkeypatch.setattr(
         neighbours,
         "_select",
@@ -146,7 +139,7 @@ def test_facade_patch_of_select_intercepts_the_structural_lane(
     selection = neighbour_select.select_neighbour_tests(tmp_path, (), ())
 
     assert selection.lane == neighbour_select.LANE_STRUCTURAL
-    assert selection.lane_reason == "stubbed"
+    assert selection.lane_reason == ""
     assert selection.tests == ("tests/test_a.py",)
 
 

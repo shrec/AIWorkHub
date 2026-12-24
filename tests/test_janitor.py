@@ -774,58 +774,6 @@ def test_a_thread_that_fails_to_start_releases_the_running_marker(
     assert swept == [tmp_path.resolve()]
 
 
-# NF-2026-02979: the rework_deltas step also prunes request shards of decided tasks
-def _impact_request(repo: Path, request_id: str, task_id: str) -> Path:
-    from aiworkhub import test_impact_recorder as recorder
-
-    directory = recorder.request_shard_directory(repo, request_id)
-    directory.mkdir(parents=True)
-    (directory / "tree.json").write_text("{}", encoding="utf-8")
-    (directory / recorder.REQUEST_TASK_FILE).write_text(task_id, encoding="utf-8")
-    return directory
-
-
-def test_janitor_prunes_impact_request_shards_of_decided_tasks_only(
-    monkeypatch, tmp_path: Path
-) -> None:
-    repo = tmp_path.resolve()
-    lifecycle = {
-        "T-finished": "finished", "T-archived": "archived", "T-superseded": "superseded",
-        "T-rejected": "rejected", "T-live": "processing", "T-review": "review",
-    }
-    directories = {
-        task: _impact_request(repo, f"req-{task}", task) for task in [*lifecycle, "T-unknown"]
-    }
-    monkeypatch.setattr(
-        storage_retention,
-        "_quarantine_card_statuses",
-        lambda root, ids: {task: lifecycle[task] for task in ids if task in lifecycle},
-    )
-    _stub_steps(monkeypatch, [])
-
-    result = storage_retention._run_repository_cleanup(repo, base=repo, now=_NOW)
-
-    assert result["rework_deltas"]["impact_shards"]["removed"] == 4
-    assert result["ok"] is True
-    for task in ("T-finished", "T-archived", "T-superseded", "T-rejected"):
-        assert not directories[task].exists(), task
-    for task in ("T-live", "T-review", "T-unknown"):
-        assert directories[task].is_dir(), task
-
-
-def test_janitor_keeps_every_impact_request_shard_when_the_task_store_is_unreadable(
-    monkeypatch, tmp_path: Path
-) -> None:
-    repo = tmp_path.resolve()
-    kept = _impact_request(repo, "req-1", "T-1")
-    monkeypatch.setattr(storage_retention, "_quarantine_card_statuses", lambda root, ids: None)
-
-    result = storage_retention._prune_decided_impact_shards(repo)
-
-    assert result["removed"] == 0 and result["errors"] == []
-    assert kept.is_dir()
-
-
 def _raising(message: str):
     def step(*_args) -> dict:
         raise OSError(message)

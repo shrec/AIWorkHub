@@ -48,7 +48,7 @@ def _big_selection() -> neighbours.NeighbourSelection:
         contract_gate=(neighbours.CONTRACT_GATE_TEST,),
         contract_tier=_CONTRACT_TIER,
         referencing=_REFERENCING, reach=_REACH, direct=_DIRECT, direct_added=len(_DIRECT),
-        primary_test=(_PRIMARY,), lane=neighbours.LANE_IMPACT_MAP,
+        primary_test=(_PRIMARY,), lane=neighbours.LANE_STRUCTURAL,
     )
 
 
@@ -136,11 +136,9 @@ def test_budget_failure_keeps_the_selection_uncut(monkeypatch: pytest.MonkeyPatc
 def test_select_neighbour_tests_applies_the_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ranked = tuple(f"tests/test_impact_{index:02d}.py" for index in range(30))
-    impact = neighbours.NeighbourSelection(
-        tests=ranked, reason="", limit=12, lane=neighbours.LANE_IMPACT_MAP
-    )
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_args: (impact, ""))
+    ranked = tuple(f"tests/test_ranked_{index:02d}.py" for index in range(30))
+    structural = neighbours.NeighbourSelection(tests=ranked, reason="", limit=12)
+    monkeypatch.setattr(neighbours, "_select", lambda *_args: structural)
     selection = neighbours.select_neighbour_tests(tmp_path, (), ())
     assert selection.tests == ranked[:BUDGET]
     assert selection.deferred_tests == ranked[BUDGET:]

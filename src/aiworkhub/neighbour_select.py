@@ -1,8 +1,8 @@
 """Neighbour-test selection: lanes, tiers, contract tier and dev budget (NF-2026-02787).
 
 Phase 1 of the ``accept_neighbour_tests`` split: the code that decides WHICH
-neighbour tests run -- :func:`select_neighbour_tests` and its impact-map and
-structural lanes, the contract-gate pin, the contract tier with its static table,
+neighbour tests run -- :func:`select_neighbour_tests` and its structural lane, the
+contract-gate pin, the contract tier with its static table,
 the repository-declared tier rules and their glob matching, the referencing,
 reach, direct-importer and primary-test tiers, and the development budget's cut.
 Behaviour is unchanged: every body below was moved verbatim from
@@ -18,7 +18,7 @@ constant of the facade or of a split module, this module included, and the
 facade's module aliases (``_advice``, ``_impact``, ``_direct``) -- with one
 function-local ``from .accept_neighbour_tests import ...`` executed at call time,
 so ``monkeypatch.setattr(accept_neighbour_tests, "_select", ...)`` (or
-``_impact_lane``, ``CONTRACT_TIER_RULES``, ``DEV_NEIGHBOUR_BUDGET_FILES``, ...)
+``_with_reach``, ``CONTRACT_TIER_RULES``, ``DEV_NEIGHBOUR_BUDGET_FILES``, ...)
 keeps intercepting the call and no test is repointed. Only what a definition
 evaluates at module load -- the dataclasses, the static rule table and the
 constants it and a signature default bind -- is owned here. This module imports
@@ -209,16 +209,10 @@ MAX_REFERENCING_TESTS = 12
 REFERENCING_SCAN_MAX_BYTES = 1024 * 1024
 # The ``referencing_reason`` prefix of a failed scan; the dev budget then cuts nothing.
 REFERENCING_SCAN_FAILED = "referencing_scan_failed"
-# Neighbour refactor Phase 1.2: the impact lane's mark for paths the map lacks, and the
-# reach/direct reason when the fresh map decides for every changed path instead.
-_UNMAPPED_MARK = ";structural_for_unmapped:"
-MAP_DECIDES_REASON = "impact_map_decides"
-# NF-2026-02220: the lane that decided the ranked part of a selection -- the recorded
-# test-impact map when it is fresh for every changed path, else the structural lane.
-LANE_IMPACT_MAP = "impact_map"
+# NF-2026-02220: the lane that decides the ranked part of a selection.
 LANE_STRUCTURAL = "structural"
-# The impact lane is uncapped (never narrower than the selector), so its one argv must
-# stay under the 32767-character Windows command line; node ids fold to files first.
+# ``accept_neighbour_tests._impact_tests`` (the release cut's argv folding) keeps its one
+# argv under the 32767-character Windows command line; node ids fold to files first.
 MAX_IMPACT_COMMAND_CHARS = 24_000
 
 
@@ -243,7 +237,7 @@ class NeighbourSelection:
     # NF-2026-02162: the pinned MCP contract gate and why it was added.
     contract_gate: tuple[str, ...] = ()
     contract_gate_reason: str = ""
-    # NF-2026-02220: LANE_IMPACT_MAP or LANE_STRUCTURAL, and why that lane decided.
+    # NF-2026-02220: the lane that decided (LANE_STRUCTURAL), and why when it says.
     lane: str = ""
     lane_reason: str = ""
     # NF-2026-02245: the contract-tier tests added, each row {"test", "reason"}; the
@@ -389,11 +383,7 @@ def select_neighbour_tests(
 ) -> NeighbourSelection:
     """Rank the related tests of ``changed_paths`` that ``declared_commands`` miss.
 
-    NF-2026-02220: when the recorded test-impact map is fresh for every changed
-    path, the selector's tests decide (``lane="impact_map"``), uncapped, so the
-    run is never narrower than that result together with the declared runs.
-    Otherwise -- or when the impact lane raises -- the structural lane below
-    decides unchanged (``lane="structural"``) and ``lane_reason`` names why.
+    The structural lane decides (``lane="structural"``, ``lane_reason`` empty).
 
     Structural: highest testmap score first, ties by path, capped at ``limit`` (at most
     ``MAX_NEIGHBOUR_TESTS``). Only test files present under ``repo_root`` are
@@ -403,8 +393,8 @@ def select_neighbour_tests(
     follow, outside that cap; only the ratchet tests are pinned past every later
     cap, budget and reuse (NF-2026-02777, ``structural_reference``). Never raises.
 
-    NF-2026-02390: in either lane the tests that directly import a changed
-    module (``direct``) are added last, outside ``limit`` under ``DIRECT_IMPORTER_CAP``
+    NF-2026-02390: the tests that directly import a changed module (``direct``)
+    are added last, outside ``limit`` under ``DIRECT_IMPORTER_CAP``
     with any overflow in ``direct_omitted``/``direct_reason``. The tier is strictly
     additive: every entry above stays as it was, node ids included, and only the
     importers no entry already covers are appended.
@@ -413,7 +403,7 @@ def select_neighbour_tests(
     node ids where its sites lie inside test nodes; with every changed name known
     the direct tier keeps only testmap-related importers (``direct_unrelated``).
 
-    NF-2026-02695: in either lane each changed module's primary test file
+    NF-2026-02695: each changed module's primary test file
     (``tests/test_<stem>.py``) present under ``repo_root`` is appended whole after
     every other tier, outside ``limit``, unless a declared run or an entry already
     covers it (``primary_test``/``primary_test_reason``).
@@ -424,10 +414,8 @@ def select_neighbour_tests(
     ``deferred_tests`` for the post-accept sweep. Under budget ``tests`` is unchanged.
     """
     from .accept_neighbour_tests import (
-        _UNMAPPED_MARK,
         CONTRACT_TIER_PREFIX,
         LANE_STRUCTURAL,
-        MAP_DECIDES_REASON,
         PRIMARY_TEST_PREFIX,
         REFERENCING_SCAN_FAILED,
         _bounded_limit,
@@ -435,7 +423,6 @@ def select_neighbour_tests(
         _changed_tests,
         _direct_importers,
         _empty,
-        _impact_lane,
         _production_paths,
         _select,
         _with_contract_gates,
@@ -456,21 +443,12 @@ def select_neighbour_tests(
     except Exception:  # an unreadable path list selects through no lane, never raises
         changed_paths = ()
     try:
-        impact, why = _impact_lane(
+        selection = _select(
             Path(repo_root), changed_paths, declared_commands, bounded, candidate_root
         )
-    except Exception as exc:  # an unknown map never narrows: the structural lane decides
-        impact, why = None, f"impact_map_failed:{type(exc).__name__}"
-    if impact is not None:
-        selection = impact
-    else:
-        try:
-            selection = _select(
-                Path(repo_root), changed_paths, declared_commands, bounded, candidate_root
-            )
-        except Exception as exc:  # the lane is evidence-gathering: it records, never raises
-            selection = _empty(f"neighbour_selection_failed:{type(exc).__name__}", bounded)
-        selection = replace(selection, lane=LANE_STRUCTURAL, lane_reason=why)
+    except Exception as exc:  # the lane is evidence-gathering: it records, never raises
+        selection = _empty(f"neighbour_selection_failed:{type(exc).__name__}", bounded)
+    selection = replace(selection, lane=LANE_STRUCTURAL, lane_reason="")
     try:
         selection = _with_invariants(Path(repo_root), selection, changed_paths, declared_commands)
     except Exception:  # the invariant addition must never turn a selection into a raise
@@ -496,13 +474,8 @@ def select_neighbour_tests(
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"{REFERENCING_SCAN_FAILED}:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
-    # Neighbour refactor Phase 1.2: when the fresh map decides for every changed path,
-    # its selection already holds each recorded test node that executed the change, the
-    # importers and name sites among them, so the reach and direct scans would only re-add
-    # them at full cost. A path the map lacks (structural_for_unmapped) keeps both tiers.
-    map_decides = impact is not None and _UNMAPPED_MARK not in impact.lane_reason
     changed: tuple[frozenset[str], tuple[str, ...]] | None = None
-    if candidate_root is not None and not map_decides:
+    if candidate_root is not None:
         try:  # NF-2026-02540: one changed-name diff shared by the reach and direct tiers
             changed = _changed_names(
                 Path(repo_root), _production_paths(changed_paths), candidate_root
@@ -510,36 +483,30 @@ def select_neighbour_tests(
         except Exception:  # each tier recomputes it and names its own failure
             changed = None
     reach_ok = True
-    if map_decides:
-        selection = replace(
-            selection, reach_reason=MAP_DECIDES_REASON, direct_reason=MAP_DECIDES_REASON
+    try:
+        selection = _with_reach(
+            Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
+            changed=changed,
         )
-    else:
-        try:
-            selection = _with_reach(
-                Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
-                changed=changed,
-            )
-        except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
-            reach_ok = False
-            reason = f"reach_scan_failed:{type(exc).__name__}"
-            selection = replace(selection, reach_reason=reason)
+    except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
+        reach_ok = False
+        reason = f"reach_scan_failed:{type(exc).__name__}"
+        selection = replace(selection, reach_reason=reason)
     selection = replace(selection, changed_tests=_changed_tests(changed_paths))
     try:
         # NF-2026-02540: the direct tier trusts the reach tier for importers naming a
         # change; when that scan failed or its cap omitted files it gets no candidate
         # tree and fails closed. NF-2026-02976: a pinned structural reference (a ratchet
         # test of a changed module) is never cut by the hub cap.
-        if not map_decides:
-            direct, direct_omitted, direct_reason = _direct_importers(
-                Path(repo_root), changed_paths, declared_commands, bounded,
-                candidate_root if reach_ok and not selection.reach_omitted else None,
-                changed=changed,
-                pinned=frozenset(
-                    str(entry).split("::", 1)[0] for entry in selection.structural_reference
-                ),
-            )
-            selection = _with_direct(selection, direct, direct_omitted, direct_reason)
+        direct, direct_omitted, direct_reason = _direct_importers(
+            Path(repo_root), changed_paths, declared_commands, bounded,
+            candidate_root if reach_ok and not selection.reach_omitted else None,
+            changed=changed,
+            pinned=frozenset(
+                str(entry).split("::", 1)[0] for entry in selection.structural_reference
+            ),
+        )
+        selection = _with_direct(selection, direct, direct_omitted, direct_reason)
     except Exception as exc:  # a failed scan keeps the selection and is named, never silent
         selection = replace(selection, direct_reason=f"direct_scan_failed:{type(exc).__name__}")
     try:
@@ -580,7 +547,7 @@ def select_neighbour_tests(
 _BUDGET_TIER_CHANGED = 0  # candidate-changed tests, each changed module's primary test
 _BUDGET_TIER_REACH = 1  # reach, direct importers, referencing
 _BUDGET_TIER_INVARIANT = 2  # INVARIANT_TESTS, contract gate, contract tier
-_BUDGET_TIER_RANKED = 3  # the impact-map or structural ranking
+_BUDGET_TIER_RANKED = 3  # the structural ranking
 
 
 def _apply_dev_budget(
@@ -660,176 +627,6 @@ def _apply_dev_budget(
         selection, tests=tests, deferred_tests=deferred,
         budget_files=budget, budget_used_files=used,
     )
-
-
-def _impact_lane(
-    root: Path,
-    changed_paths: Sequence[Any],
-    declared_commands: Sequence[str],
-    limit: int,
-    candidate_root: Path | str | None,
-) -> tuple[NeighbourSelection | None, str]:
-    """NF-2026-02220: the test-impact selector's tests, or ``(None, reason)``.
-
-    The map under ``root`` must record every changed path with the content
-    ``root`` holds now; a test module ``root`` lacks counts as recorded, since the
-    selector always selects a new test whole. ``candidate_root`` must hold every
-    file the map records and every collected test of ``root``, and the selector's
-    diff of ``candidate_root`` against its ``HEAD`` must show every changed path.
-    Any miss, a full-suite answer or an unrunnable selected test is the named
-    reason, and the caller decides through the structural lane instead.
-
-    NF-2026-02542: when the map carries ``recorded_head`` and the candidate's ``HEAD``
-    descends from it, the selector diffs the candidate against that commit instead, over
-    every path: a changed path or recorded dependency whose content moved since
-    recording is then part of the change set, not a stale refusal.
-    """
-    from .accept_neighbour_tests import (
-        _UNMAPPED_FALLBACK_ANSWERED,
-        _UNMAPPED_MARK,
-        LANE_IMPACT_MAP,
-        NeighbourSelection,
-        _absorbed,
-        _advice,
-        _CandidatePresence,
-        _collected_tests,
-        _impact,
-        _impact_tests,
-        _map_state,
-        _non_python_paths,
-        _production_paths,
-        _select,
-    )
-
-    if limit == 0:
-        return None, "impact_map_skipped:neighbour_limit_zero"
-    production = _production_paths(changed_paths)
-    non_python = _non_python_paths(changed_paths)  # NF-2026-02298: selector paths too
-    if not production and not non_python:
-        return None, "impact_map_skipped:no_changed_production_python"
-    map_path = _impact.map_directory(root) / _impact.MAP_FILE_NAME
-    payload, problem = _impact.load_map(map_path)
-    digests = payload.get("digests") if payload is not None else None
-    if not isinstance(digests, Mapping):
-        return None, f"impact_map_unavailable:{problem or 'map_schema_mismatch'}"
-    changed = sorted({path for path in map(_advice._normalize_path, changed_paths) if path})
-    # NF-2026-02542: a map recorded at a commit (recorded_head) the candidate's HEAD
-    # descends from is selected from that commit, so every change since recording is in
-    # the selector's diff: a path whose content moved since then is no refusal. Without
-    # the key, or not an ancestor, or on a git error, ``since`` is None: as before.
-    head = _impact.recorded_head(payload or {})
-    since = (
-        head
-        if head is not None
-        and candidate_root is not None
-        and _impact.is_ancestor(Path(candidate_root), head)
-        else None
-    )
-    # NF-2026-02619: a changed path the map does not record as ``root`` holds it now
-    # (digest-keyed) falls back on its own: the structural lane selects for it alone and
-    # the selector decides for the rest. The whole lane falls back when no changed path
-    # maps, or when an unmapped one reconfigures every test (a global invalidator the
-    # selector would answer with the full suite, had it been shown the path).
-    unmapped = {
-        path: state
-        for path in changed
-        if (state := _map_state(root, digests, path)) and not (since and state == "stale")
-    }
-    mapped = [path for path in changed if path not in unmapped]
-    invalidating = [path for path in unmapped if _impact.is_global_invalidator(path)]
-    if invalidating or not mapped:
-        first = (invalidating or changed)[0]
-        return None, f"impact_map_{unmapped[first]}:{first}"
-    if candidate_root is None:
-        return None, "impact_map_skipped:no_candidate_tree"
-    candidate = Path(candidate_root)
-    # NF-2026-02662: a sparse worker worktree holds only part of the tree; a path its
-    # index marks skip-worktree, or does not track at all, does not make it incomplete.
-    presence = _CandidatePresence(candidate)
-    collected = [test for test, _path in _collected_tests(root, bounded=False)]
-    present = sorted(set(digests) | set(collected))
-    for path in present:
-        if (
-            path not in changed
-            and (root / path).is_file()
-            and not presence.holds(path, untracked_ok=True)
-        ):
-            return None, f"impact_map_candidate_tree_incomplete:{path}"
-    # Fail open: a collected test the map lacks, or records with other content than
-    # ``root`` holds now, is not fresh, so it runs whole whatever the selector says.
-    kept = {
-        test: ("impact_map_not_fresh_for_test",)
-        for test in collected
-        if test not in changed and _map_state(root, digests, test)
-    }
-    # NF-2026-02707: any other recorded path (a test helper, an unchanged production
-    # module) whose content moved since recording joins the change set: the selector runs
-    # whole every test whose row references it, and selection goes on for the rest. A
-    # moved global invalidator (conftest.py, pytest.ini) reconfigures every test, so the
-    # structural lane decides. With the diff from the recorded head (NF-2026-02542) every
-    # such move is in the diff already and goes through the selector's rules.
-    moved: list[str] = []
-    if since is None:
-        moved = [
-            path
-            for path in sorted(set(digests) - set(changed) - set(collected))
-            if _map_state(root, digests, path)
-        ]
-        invalidating = [path for path in moved if _impact.is_global_invalidator(path)]
-        if invalidating:
-            return None, f"impact_map_stale_dependency:{invalidating[0]}"
-    result = _impact.select_tests(
-        candidate, since or "HEAD", paths=() if since else mapped, map_path=map_path,
-        moved=tuple(moved),
-    )
-    if result.full_suite_required:
-        return None, "impact_map_full_suite:" + ";".join(result.full_suite_reasons)
-    # Only the real changed paths must be in the diff; a moved path never is.
-    unseen = [path for path in mapped if path not in result.changed_paths]
-    if unseen:
-        return None, f"impact_map_diff_missing:{unseen[0]}"
-    tests, problem = _impact_tests(
-        candidate, {**result.selected, **kept}, declared_commands,
-        presence=presence, changed=changed,
-    )
-    if problem:
-        return None, problem
-    lane_reason = f"impact_map_fresh:{len(mapped)}"
-    if moved:
-        lane_reason += f":moved_dependencies:{len(moved)}"
-    if since is not None:
-        lane_reason = (
-            f"impact_map_since_recorded_head:{len(mapped)}:changes_since_recording:"
-            f"{len(result.changed_paths)}"
-        )
-    if kept:
-        lane_reason += f";map_stale_tests_kept:{len(kept)}"
-    unavailable: tuple[Any, ...] = ()
-    if unmapped:
-        fallback = _select(root, tuple(unmapped), declared_commands, limit, candidate_root)
-        first = next(iter(unmapped))
-        # Fail closed: a structural answer that is not one (testmap or freshness refused)
-        # sends the whole lane structural, exactly as before NF-2026-02619.
-        if fallback.reason not in _UNMAPPED_FALLBACK_ANSWERED:
-            return None, f"impact_map_{unmapped[first]}:{first}"
-        unavailable = tuple(fallback.unavailable_paths)
-        tests = _absorbed([*tests, *fallback.tests])
-        lane_reason += (
-            f"{_UNMAPPED_MARK}{len(unmapped)}:impact_map_{unmapped[first]}:{first}"
-            f":{len(fallback.tests)}"
-        )
-    return NeighbourSelection(
-        tests=tests, reason="" if tests else "no_impacted_tests", limit=limit,
-        production_paths=(*production, *non_python), related_count=len(tests),
-        lane=LANE_IMPACT_MAP, lane_reason=lane_reason, unavailable_paths=unavailable,
-    ), ""
-
-
-# NF-2026-02619: the structural reasons that still answer for an unmapped path (a
-# selection, or a proven-empty one); any other reason fails the impact lane closed.
-_UNMAPPED_FALLBACK_ANSWERED = frozenset(
-    {"", "no_related_tests", "no_changed_production_python", "neighbour_limit_zero"}
-)
 
 
 def _with_contract_gates(
@@ -1116,9 +913,9 @@ def _with_referencing(
 
     Ratchet tests first, then path order, at most ``MAX_REFERENCING_TESTS``;
     tests the declared validation names, the selection holds or
-    ``INVARIANT_TESTS`` lists are left out. NF-2026-02298: when the impact lane did
-    not decide, a changed non-Python path also selects the tests whose text names its
-    repo-relative path (rank 2) or a distinctive basename (rank 3), after the stem ranks.
+    ``INVARIANT_TESTS`` lists are left out. NF-2026-02298: a changed non-Python path
+    also selects the tests whose text names its repo-relative path (rank 2) or a
+    distinctive basename (rank 3), after the stem ranks.
 
     NF-2026-02777: a collected test the declared validation does not name that binds a
     changed ``src/`` module's ``<STEM>_MAX_LINES`` ratchet (:func:`_structural_pin`) is
@@ -1130,7 +927,6 @@ def _with_referencing(
     """
     from .accept_neighbour_tests import (
         INVARIANT_TESTS,
-        LANE_IMPACT_MAP,
         MAX_REFERENCING_TESTS,
         _added_importer_stems,
         _advice,
@@ -1157,7 +953,7 @@ def _with_referencing(
         )
         - {"__init__"}  # a package's __init__.py is named by fixtures that build packages
     )
-    extra = [] if selection.lane == LANE_IMPACT_MAP else _non_python_paths(changed_paths)
+    extra = _non_python_paths(changed_paths)
     if extra:  # the receipt shows why these tests ran
         named_paths = tuple(dict.fromkeys((*selection.production_paths, *extra)))
         selection = replace(selection, production_paths=named_paths)
@@ -1513,7 +1309,7 @@ def _with_primary_tests(
     unless a declared pytest run collects it whole (``_pytest_whole_files``: a narrowed
     or node-id run never excuses it) or an entry already holds it, as the file or as a
     node id of it. Strictly additive: no entry is removed, folded or reordered, so a
-    selection that already holds the file -- the impact lane's, say -- runs as before.
+    selection that already holds the file runs as before.
     """
     from .accept_neighbour_tests import (
         _COLLECTED_TEST_PATH,

@@ -23,7 +23,6 @@ import pytest
 from aiworkhub import accept_neighbour_tests as neighbours
 from aiworkhub import native_test_impact as native
 from aiworkhub import source_graph
-from aiworkhub import test_impact_select as tis
 from aiworkhub.neighbour_select import NeighbourSelection
 from aiworkhub.repository_state import PROJECT_MANIFEST_REL
 
@@ -243,49 +242,6 @@ def test_an_undeclared_project_looks_nothing_up_and_says_so(
     )
 
 
-def _recorded_selection(repo: Path, path: str) -> NeighbourSelection:
-    """A Python impact-map selection whose map recorded ``path`` at its current content."""
-    payload = {
-        "schema_id": tis.SCHEMA_ID,
-        "digests": {path: tis.content_digest((repo / path).read_bytes())},
-    }
-    map_path = tis.map_directory(repo) / tis.MAP_FILE_NAME
-    _write(repo, {map_path.relative_to(repo).as_posix(): json.dumps(payload)})
-    return NeighbourSelection(
-        tests=("tests/test_x.py::test_x",), reason="", limit=12,
-        lane=neighbours.LANE_IMPACT_MAP, lane_reason="impact_map_fresh:1",
-    )
-
-
-def test_an_undeclared_unrecorded_path_is_named_on_the_receipt(repo: Path) -> None:
-    (repo / PROJECT_MANIFEST_REL).unlink()
-    _write(repo, {"src/foo.c": "int foo(void) { return 0; }\n"})
-    recorded = _recorded_selection(repo, "assets/logo.bin")
-    changed = ["assets/logo.bin", "src/foo.c"]
-    tiered = neighbours._with_contract_tier(repo, recorded, changed, [], None)
-    selection = neighbours._with_dev_budget(tiered, changed, [])
-    assert selection.tests == recorded.tests  # no native entry: there is no command to run
-    evidence = selection.evidence()
-    assert evidence["selection_method"] == native.METHOD_PYTHON_RECORDER
-    assert evidence["selection_reason"] == (
-        "native_test_impact:full_test_command_undeclared:src/foo.c"
-    )
-    assert evidence["native_test_impact"]["method"] == native.METHOD_FULL_FALLBACK
-
-
-def test_an_undeclared_project_with_only_recorded_paths_keeps_its_receipt(repo: Path) -> None:
-    (repo / PROJECT_MANIFEST_REL).unlink()
-    recorded = _recorded_selection(repo, "assets/logo.bin")
-    changed = ["assets/logo.bin"]
-    tiered = neighbours._with_contract_tier(repo, recorded, changed, [], None)
-    selection = neighbours._with_dev_budget(tiered, changed, [])
-    assert selection.tests == recorded.tests
-    evidence = selection.evidence()
-    assert evidence["selection_method"] == native.METHOD_PYTHON_RECORDER
-    assert "selection_reason" not in evidence
-    assert "full_test_command_undeclared" not in json.dumps(evidence)
-
-
 def test_a_failed_merge_refuses_instead_of_dropping_the_native_tests(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -388,34 +344,11 @@ def test_a_stale_index_runs_the_full_command(
 # --- the Python lanes -----------------------------------------------------------------
 
 
-def test_a_path_the_recorder_decided_adds_nothing(repo: Path) -> None:
-    path = "assets/logo.bin"
-    payload = {
-        "schema_id": tis.SCHEMA_ID,
-        "digests": {path: tis.content_digest((repo / path).read_bytes())},
-    }
-    map_path = tis.map_directory(repo) / tis.MAP_FILE_NAME
-    _write(repo, {map_path.relative_to(repo).as_posix(): json.dumps(payload)})
-    recorded = NeighbourSelection(
-        tests=("tests/test_x.py::test_x",), reason="", limit=12,
-        lane=neighbours.LANE_IMPACT_MAP, lane_reason="impact_map_fresh:1",
-    )
-    tiered = neighbours._with_contract_tier(repo, recorded, [path], [], None)
-    selection = neighbours._with_dev_budget(tiered, [path], [])
-    assert selection.tests == recorded.tests
-    assert selection.evidence()["selection_method"] == native.METHOD_PYTHON_RECORDER
-    # Content the map did not record is not the recorder's to decide.
-    _write(repo, {path: "changed\n"})
-    stale = neighbours._with_contract_tier(repo, recorded, [path], [], None)
-    assert stale.native.method == native.METHOD_FULL_FALLBACK
-
-
-@pytest.mark.parametrize("lane", [neighbours.LANE_IMPACT_MAP, neighbours.LANE_STRUCTURAL])
-def test_a_python_change_only_gains_the_method_name(repo: Path, lane: str) -> None:
+def test_a_python_change_only_gains_the_method_name(repo: Path) -> None:
     changed = ["src/pkg/mod.py", "docs/guide.md"]
     plain = NeighbourSelection(
-        tests=("tests/test_mod.py",), reason="", limit=12, lane=lane, lane_reason="r",
-        production_paths=("src/pkg/mod.py",), related_count=1,
+        tests=("tests/test_mod.py",), reason="", limit=12, lane=neighbours.LANE_STRUCTURAL,
+        lane_reason="r", production_paths=("src/pkg/mod.py",), related_count=1,
     )
     tiered = neighbours._with_contract_tier(repo, plain, changed, [], None)
     assert tiered is plain
@@ -424,9 +357,7 @@ def test_a_python_change_only_gains_the_method_name(repo: Path, lane: str) -> No
     assert selection == before and before == selection and hash(selection) == hash(before)
     evidence = selection.evidence()
     method = evidence.pop("selection_method")
-    assert method == {
-        neighbours.LANE_IMPACT_MAP: "python_recorder", neighbours.LANE_STRUCTURAL: "source_graph",
-    }[lane]
+    assert method == "source_graph"
     assert evidence == before.evidence()
 
 
@@ -478,7 +409,6 @@ def lane(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         neighbours.host_heavy_slots, "hold", lambda *_a, **_k: contextlib.nullcontext(None)
     )
-    monkeypatch.setattr(neighbours, "request_impact_refresh", lambda *_a, **_k: {})
 
 
 def _finalize(repo: Path, runner: _Runner, *changed: str) -> Any:

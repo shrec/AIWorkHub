@@ -125,14 +125,14 @@ def test_a_bare_path_mention_is_not_pinned_and_stays_under_the_cap(
 def test_seam_ratchet_a_ranked_lane_holds_is_not_deferred_by_the_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The measured shape: the impact lane already holds the seam test (it imports the
+    """The measured shape: the ranked lane already holds the seam test (it imports the
     module), so the referencing tier skipped it and the budget cut it as a ranked one."""
-    ranked = tuple(f"tests/test_impact_{index:02d}.py" for index in range(30))
-    impact = neighbours.NeighbourSelection(
-        tests=(*ranked, _SEAM_TEST), reason="", limit=12, lane=neighbours.LANE_IMPACT_MAP
+    ranked = tuple(f"tests/test_ranked_{index:02d}.py" for index in range(30))
+    structural = neighbours.NeighbourSelection(
+        tests=(*ranked, _SEAM_TEST), reason="", limit=12
     )
     _write(tmp_path, _SEAM_TEST, SEAM)
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_args: (impact, ""))
+    monkeypatch.setattr(neighbours, "_select", lambda *_args: structural)
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
     assert _SEAM_TEST in selection.tests
     assert _SEAM_TEST not in selection.deferred_tests
@@ -197,11 +197,9 @@ def test_partial_reuse_always_reruns_pinned_tests_on_a_change() -> None:
 def test_a_failed_pin_scan_leaves_the_selection_uncut(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ranked = tuple(f"tests/test_impact_{index:02d}.py" for index in range(20))
-    impact = neighbours.NeighbourSelection(
-        tests=ranked, reason="", limit=12, lane=neighbours.LANE_IMPACT_MAP
-    )
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_args: (impact, ""))
+    ranked = tuple(f"tests/test_ranked_{index:02d}.py" for index in range(20))
+    structural = neighbours.NeighbourSelection(tests=ranked, reason="", limit=12)
+    monkeypatch.setattr(neighbours, "_select", lambda *_args: structural)
 
     def broken(*_args: Any, **_kwargs: Any) -> Any:
         raise PermissionError(13, "Access is denied")

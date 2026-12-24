@@ -95,7 +95,6 @@ def neighbour_command(
     *,
     serial: bool = False,
     tree: str | os.PathLike[str] | None = None,
-    record_impact: bool = False,
 ) -> str:
     """One ``python -m pytest`` over ``tests`` with an explicit ``-n`` width.
 
@@ -107,15 +106,12 @@ def neighbour_command(
     The config pin (:func:`_neighbour_config_args`) ties rootdir and config to
     ``tree``, the tree the command runs in, never an enclosing checkout's
     (NF-2026-01001); candidate, rerun and base pass the same ``tree``.
-    ``record_impact`` loads the test-impact recorder (NF-2026-02560), as one
-    dash token so no argv parser takes the plugin name for a test path.
     """
-    from .accept_neighbour_tests import IMPACT_RECORDER_ARG, _neighbour_config_args, neighbour_width
+    from .accept_neighbour_tests import _neighbour_config_args, neighbour_width
 
     width = 0 if serial else neighbour_width(tests)
-    plugin = f" {IMPACT_RECORDER_ARG}" if record_impact else ""
     return (
-        f"python -m pytest -n {width} -rfEs{plugin} {_neighbour_config_args(tree)} "
+        f"python -m pytest -n {width} -rfEs {_neighbour_config_args(tree)} "
         + " ".join(tests)
         + " -q"
     )
@@ -301,15 +297,11 @@ def run_neighbour_tests(
     why under ``partial_reuse_declined``. A red subset refuses as usual.
     NF-2026-02607: ``red_resume`` (a finalization replay's prior reuse) narrows the
     run the same way from a prior red record (:func:`_red_resume_plan`) and never
-    from a green one. A narrowed run records no impact shard, and a red run's
+    from a green one. A red run's
     exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
     NF-2026-02717: ``corrected_paths`` (an accept's manager correction) lets that
     green record narrow a corrected candidate: the corrected paths count as changed.
-    NF-2026-02758: after that plan, an import-derived entry whose input-digest key has
-    a green result from any earlier run is dropped (:mod:`neighbour_digest_cache`);
-    the evidence then carries ``digest_cache`` and a green run records its keys.
     """
-    from . import neighbour_digest_cache as _digest_cache
     from .accept_neighbour_tests import (
         NEIGHBOUR_RESUME_ATTR,
         PARTIAL_REUSE_DECLINED_KEY,
@@ -341,31 +333,9 @@ def run_neighbour_tests(
                 )
         except _PartialReuseDeclined as exc:
             declined = str(exc)
-    discarded: dict[str, Any] = {}
-    if plan is not None and kwargs.pop("record_impact", False):
-        # A subset run would record a partial impact shard: none is recorded.
-        discarded["impact_recording_discarded"] = "partial_neighbour_run"
     if plan is not None and not plan["rerun"]:
-        return {**_partial_evidence(selection, plan, None), **discarded}
+        return _partial_evidence(selection, plan, None)
     subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
-    # NF-2026-02758: an import-derived entry whose input-digest key already has a green
-    # result from any earlier run is not run again; a narrowed run records no impact shard.
-    cache = _digest_cache.lookup_green(
-        selection, subset.tests, kwargs.get("workspace"), kwargs.get("route_metadata")
-    )
-    if cache is not None and cache.hits:
-        if kwargs.pop("record_impact", False):
-            discarded.setdefault("impact_recording_discarded", "partial_neighbour_run")
-        cached = set(cache.hits)
-        subset = replace(subset, tests=tuple(t for t in subset.tests if t not in cached))
-        if not subset.tests:
-            reused = (
-                _partial_evidence(selection, plan, None) if plan is not None
-                else {**selection.evidence(), "duration_seconds": 0.0, "passed": True}
-            )
-            if plan is None and declined:
-                reused[PARTIAL_REUSE_DECLINED_KEY] = declined
-            return _digest_cache.with_cached({**reused, **discarded}, selection, cache)
     # NF-2026-02541: a red-resumed stage reruns only the failed nodes, so it waits
     # under the rerun class; every other stage (partial reuse too) stays finalization.
     # The class only rises: inside an accept it is the accept class either way.
@@ -418,17 +388,10 @@ def run_neighbour_tests(
         # A red subset raised inside _run_selection; one that returned is green --
         # the rule run_finalization_neighbours stamps ``passed`` by, too.
         evidence["passed"] = True
-    if cache is not None:
-        # NF-2026-02758: a returned run records the key of every entry it proved green.
-        _digest_cache.record_green(cache, evidence, subset.tests)
-    if plan is not None:
-        result = {**_partial_evidence(selection, plan, evidence), **discarded}
-        return result if cache is None else _digest_cache.with_cached(result, selection, cache)
+        return _partial_evidence(selection, plan, evidence)
     if declined:
         evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
-    if cache is None:
-        return evidence
-    return _digest_cache.with_cached({**evidence, **discarded}, selection, cache)
+    return evidence
 
 
 def _run_selection(
@@ -440,7 +403,6 @@ def _run_selection(
     route_metadata: Mapping[str, Any],
     clock: Callable[[], float] = time.monotonic,
     base_workspace: Callable[[Any, Mapping[str, Any]], AbstractContextManager[Any]] | None = None,
-    record_impact: bool = False,
 ) -> dict[str, Any]:
     """Run the selection through ``run`` and return its evidence.
 
@@ -463,17 +425,10 @@ def _run_selection(
     NF-2026-02868: a spent stage budget (NF-2026-02757) no longer skips the serial rerun:
     at most ``MAX_FLAKY_RERUN_NODES`` nodes rerun once with ``-n 0`` before base-red, and
     a refusal after that still names the budget and defers the still-red nodes.
-    NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
-    candidate attempt only; a green one sets ``impact_recorded``. Any other result
-    may be the recorder's doing: a red set the serial node rerun re-decides goes
-    straight to that rerun, which runs without the recorder (NF-2026-02740);
-    anything else runs the plain command once more, which decides everything above
-    exactly as without the recorder (``impact_recording_discarded``).
     """
     from .accept_neighbour_tests import (
         ENV_SKIPPED_KEY,
         ENVIRONMENT_FAILURE_NOT_RERUN,
-        IMPACT_RECORDED_KEY,
         NEIGHBOUR_STAGE_BUDGET_EXHAUSTED,
         RERUN_NOT_ATTEMPTED,
         _attempt,
@@ -497,38 +452,17 @@ def _run_selection(
         return evidence
     # NF-2026-01001: candidate, rerun and base all pin the candidate tree's config.
     tree = _tree_root(workspace)
-    recorded = {"record_impact": True} if record_impact else {}
-    command = neighbour_command(selection.tests, tree=tree, **recorded)
+    command = neighbour_command(selection.tests, tree=tree)
     evidence["command"] = command
     started = stage_started = clock()  # NF-2026-02757: the stage budget runs from here
     rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
-    if (
-        not record_impact
-        and rows
-        and rerunnable
-        and _red(rows)
-        and _environment_only_failure(rows, tree)
-    ):
+    if rows and rerunnable and _red(rows) and _environment_only_failure(rows, tree):
         # NF-2026-02757: every failed node is an environment fault, which a rerun or a
-        # base-red run cannot change: the candidate command ran exactly once. A
-        # recorder-loaded run may be the recorder's doing (NF-2026-02560/02740) and
-        # keeps its recorder-free rerun below.
+        # base-red run cannot change: the candidate command ran exactly once.
         raise _refusal(
             selection.tests, rows, error, base_red_refused=ENVIRONMENT_FAILURE_NOT_RERUN,
             tree=tree,
         )
-    if record_impact:
-        if rows and not error and not _red(rows):
-            evidence[IMPACT_RECORDED_KEY] = True
-        elif not (rows and rerunnable and _env_skipped_only(rows)):
-            evidence["impact_recording_discarded"] = "recorded_run_not_green"
-            # NF-2026-02740: a red set the serial node rerun below re-decides (that rerun
-            # never loads the recorder) is not first rerun in full; only a run without
-            # one may be the recorder's doing, and only that reruns plain.
-            if not _rerun_plan(selection, rows, rerunnable and _red(rows))[0]:
-                command = neighbour_command(selection.tests, tree=tree)
-                evidence["command"] = command
-                rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
     candidate_ended = clock()  # one reading serves the duration and the budget check
     evidence["duration_seconds"] = round(max(0.0, candidate_ended - started), 3)
     if rows and not error and not _red(rows):

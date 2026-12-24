@@ -96,7 +96,6 @@ def _finalize(
 ) -> dict[str, Any] | None:
     monkeypatch.setattr(neighbours, "select_neighbour_tests", lambda *a, **k: _SELECTION)
     monkeypatch.setattr(neighbours, "base_commit_workspace", _no_base)
-    monkeypatch.setattr(neighbours, "discard_impact_shard", lambda *a, **k: None)
     return neighbours.run_finalization_neighbours(
         tmp_path / "repo", _CANDIDATE, _AUTHORITY, ["python -m pytest -q"],
         run=run, workspace=_workspace(tmp_path), route_metadata={}, candidate_root=None,

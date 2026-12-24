@@ -52,7 +52,6 @@ from urllib.parse import quote, unquote
 
 from .neighbour_select import (
     CONTRACT_TIER_PREFIX,
-    LANE_IMPACT_MAP,
     LANE_STRUCTURAL,
     NeighbourSelection,
     _segment_matches,
@@ -868,8 +867,8 @@ def _merged(
 ) -> NeighbourSelection:
     """Add the carried plan's tests, and name the method that decided.
 
-    Native entries join the contract tier: never cut by the development budget, never
-    answered from the Python digest cache, re-run once canonical moved. An entry whose
+    Native entries join the contract tier: never cut by the development budget, and
+    re-run once canonical moved. An entry whose
     commands the declared validation already runs is not run twice. Pytest files join the
     referencing tier, whose reuse also checks more than their Python imports. An
     undeclared project ran no native method, so the Python lane's is named, and the
@@ -877,9 +876,7 @@ def _merged(
     """
     plan = getattr(selection, "native", None)
     if plan is None or plan.reason.startswith(UNDECLARED_REASON):
-        method = {
-            LANE_IMPACT_MAP: METHOD_PYTHON_RECORDER, LANE_STRUCTURAL: METHOD_SOURCE_GRAPH,
-        }.get(selection.lane, "")
+        method = METHOD_SOURCE_GRAPH if selection.lane == LANE_STRUCTURAL else ""
         changes: dict[str, Any] = {}
         if method and (selection.tests or selection.production_paths):
             changes["selection_method"] = method

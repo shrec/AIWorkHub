@@ -233,8 +233,7 @@ _DENIALS_ROTATE_BYTES = 4 * 1024 * 1024
 # appends one count-only row ``{ts, class, recipe_id}`` here -- never the command.
 # ``manager_recipe_tools.usage`` reads it back as ``hand_command_matches``.
 RECIPE_GATE_HAND_COMMANDS_PARTS = (".aiworkhub", "runtime", "recipe_gate", "hand_commands.jsonl")
-# (class, recipe_id, regex) -- first match wins, so the specific test-impact map
-# rebuild precedes ad-hoc pytest. The recipe ids are
+# (class, recipe_id, regex) -- first match wins. The recipe ids are
 # ``manager_operator_recipes.HAND_COMMAND_RECIPES``'s; this module can import
 # nothing from ``aiworkhub``, so tests/test_recipe_gate.py asserts the two agree.
 # Where a shell command word starts: a line start or after ``; & | ( {`` (which
@@ -249,11 +248,6 @@ _COMMAND_POSITION = (
 )
 _COMMAND_WORD_END = r"(?=$|[\s;&|<>)}\"'])"
 HAND_COMMAND_CLASSES: tuple[tuple[str, str, str], ...] = (
-    (
-        "test_impact_refresh",
-        "aiworkhub.operator.test_impact_refresh",
-        r"-p\s*aiworkhub\.test_impact_recorder\b",
-    ),
     (
         "adhoc_pytest",
         "aiworkhub.operator.repo_test_subset",

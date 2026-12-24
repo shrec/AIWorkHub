@@ -55,7 +55,6 @@ def _ranked_lane(monkeypatch: pytest.MonkeyPatch) -> None:
             tests=(RANKED,), reason="", limit=limit, related_count=1
         )
 
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (None, "stubbed"))
     monkeypatch.setattr(neighbours, "_select", fake_select)
 
 

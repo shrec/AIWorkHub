@@ -536,7 +536,7 @@ def _accept_result() -> dict[str, Any]:
             "tool": "aiworkhub_manager_learning_commit",
         },
         "allowed_writes_amendment": ["tests/test_beta_nf.py"],
-        "warnings": ["test_impact_refresh_skipped"],
+        "warnings": ["workspace_cleanup_skipped"],
     }
 
 

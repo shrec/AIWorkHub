@@ -24,11 +24,10 @@ def _touch(root: Path, *names: str) -> None:
         path.write_text("def test_x() -> None:\n    pass\n", encoding="utf-8")
 
 
-def _impact(tests: tuple[str, ...]) -> Any:
+def _ranked(tests: tuple[str, ...]) -> Any:
     return neighbour_select.NeighbourSelection(
         tests=tests, reason="", limit=neighbour_select.DEFAULT_NEIGHBOUR_LIMIT,
-        related_count=len(tests), lane=neighbour_select.LANE_IMPACT_MAP,
-        lane_reason="impact_map_fresh:1",
+        related_count=len(tests),
     )
 
 
@@ -38,7 +37,7 @@ def trees(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     _touch(canonical, "tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
     _touch(snapshot, "tests/test_a.py", "tests/test_c.py")  # test_b arrived later
     tests = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py::test_x")
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (_impact(tests), ""))
+    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
     monkeypatch.setattr(neighbours, "DEV_NEIGHBOUR_BUDGET_FILES", 50)
     return canonical, snapshot
 
@@ -66,7 +65,7 @@ def test_node_id_whose_file_is_missing_is_dropped(
 ) -> None:
     canonical, snapshot = trees
     tests = ("tests/test_a.py::test_x", "tests/test_b.py::test_x")
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (_impact(tests), ""))
+    monkeypatch.setattr(neighbours, "_select", lambda *_a, **_k: _ranked(tests))
     selection = _select(canonical, snapshot)
     assert "tests/test_b.py::test_x" not in selection.tests
     assert "tests/test_b.py::test_x" in selection.absent_in_tree

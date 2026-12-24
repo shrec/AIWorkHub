@@ -1,9 +1,8 @@
 """NF-2026-02298: accept runs the neighbour tests of a changed non-Python path.
 
 A candidate that changed only ``vscode-extension/extension.js`` ran no neighbour test at
-accept although a Python test reads that file. Every changed non-test path outside
-``src/**.py`` now goes to the impact selector (``reads:<path>``); when the impact lane
-cannot decide, the structural lane selects the collected tests whose text names the
+accept although a Python test reads that file. For every changed non-test path outside
+``src/**.py`` the structural lane now selects the collected tests whose text names the
 repo-relative path (or a distinctive basename). Documentation, ``src/**.py`` modules and
 test-only changes keep their earlier behaviour.
 """
@@ -115,22 +114,7 @@ def _no_testmap(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-# (a) the impact lane selects the reading test
-
-
-def test_a_changed_extension_selects_the_test_that_reads_it(tmp_path: Path) -> None:
-    root, candidate = _trees(tmp_path, with_extension=True)
-    selection = _select(root, candidate, [EXT])
-    assert selection.lane == neighbours.LANE_IMPACT_MAP
-    assert selection.lane_reason == "impact_map_fresh:1"
-    # Both files also name the changed path (test_bare by its basename). The path-naming lane
-    # of NF-2026-02645 widens test_bare to its whole file; test_x keeps its recorded
-    # node-level read, which the names rule no longer widens (NF-2026-02880).
-    assert selection.tests == (TEST_BARE, NODE_X)
-    assert selection.production_paths == (EXT,)
-    evidence = selection.evidence()
-    assert evidence["lane"] == "impact_map" and evidence["production_paths"] == [EXT]
-    assert "reason" not in evidence
+# (a) a changed non-src Python path counts as a non-Python path
 
 
 def test_a_changed_non_src_python_path_is_a_selector_path(tmp_path: Path) -> None:
@@ -149,7 +133,7 @@ def test_an_unmapped_extension_selects_the_tests_that_name_it(tmp_path: Path) ->
     root, candidate = _trees(tmp_path, with_extension=False)
     selection = _select(root, candidate, [EXT])
     assert selection.lane == neighbours.LANE_STRUCTURAL
-    assert selection.lane_reason == f"impact_map_unmapped:{EXT}"
+    assert selection.lane_reason == ""
     assert selection.reason == "no_changed_production_python"
     # The full path ranks before a bare, distinctive basename.
     assert selection.tests == (TEST_X, TEST_BARE)
@@ -186,13 +170,8 @@ def test_a_generic_basename_matches_only_by_its_path(tmp_path: Path) -> None:
 
 
 def test_a_src_module_change_is_unchanged(tmp_path: Path) -> None:
-    root, candidate = _trees(tmp_path, with_extension=True)
-    selection = _select(root, candidate, [MOD])
-    assert selection.lane == neighbours.LANE_IMPACT_MAP
-    assert selection.tests == (NODE_M,)
-    assert selection.production_paths == (MOD,)
-    assert selection.referencing == ()
-    # The structural lane too: only the stem rule applies, never the non-Python rule.
+    root, _candidate = _trees(tmp_path, with_extension=True)
+    # The structural lane: only the stem rule applies, never the non-Python rule.
     structural = neighbours._with_referencing(
         root, neighbours._empty("x", 12, production_paths=(MOD,)), [MOD], []
     )
@@ -219,5 +198,5 @@ def test_tests_only_and_docs_only_changes_select_nothing(tmp_path: Path, changed
     assert selection.tests == ()
     assert selection.reason == "no_changed_production_python"
     assert selection.lane == neighbours.LANE_STRUCTURAL
-    assert selection.lane_reason == "impact_map_skipped:no_changed_production_python"
+    assert selection.lane_reason == ""
     assert selection.production_paths == () and selection.referencing == ()

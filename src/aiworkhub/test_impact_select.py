@@ -216,14 +216,13 @@ def is_global_invalidator(path: str) -> bool:
 # NF-2026-02619: a sandboxed run may hold its tree read-only (the Windows AppContainer
 # grants the request directories read_execute), so a recording run writes its worker
 # shards to ``<HOME or temp>/FALLBACK_SHARD_PARENT/<shard_root_key(tree)>/shards`` instead and
-# prints one ``SHARD_REPORT_PREFIX`` line naming where it wrote. The harvest reads that
-# line from the run's output; any tool can print and read it, so nothing here is pytest's.
+# prints one ``SHARD_REPORT_PREFIX`` line naming where it wrote; any tool can print and
+# read it, so nothing here is pytest's.
 SHARD_REPORT_PREFIX = "aiworkhub-test-impact-shards: "
 FALLBACK_SHARD_PARENT = "aiworkhub-test-impact"
-_SHARD_REPORT_MAX_CHARS = 64 * 1024
 # NF-2026-02742: the recorder's terminal line when a session leaves the map as it was,
-# ``f"{MAP_NOT_WRITTEN_PREFIX}{reason}{MAP_NOT_WRITTEN_SUFFIX}"``; the automatic refresh
-# (test_impact_refresh) reads the reason back from the run's output.
+# ``f"{MAP_NOT_WRITTEN_PREFIX}{reason}{MAP_NOT_WRITTEN_SUFFIX}"``, so whoever ran the
+# recording (the release cut, an operator) reads why from the run's output.
 MAP_NOT_WRITTEN_PREFIX = "test_impact: map not written ("
 MAP_NOT_WRITTEN_SUFFIX = "); the previous map is unchanged"
 # The reason prefix of a session that ran less than the whole suite (``merge_shards``).
@@ -234,22 +233,6 @@ def shard_root_key(root: str | os.PathLike[str]) -> str:
     """The tree's key in a fallback shard path: sha256 of its normcased real path."""
     text = os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(root))))
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:32]
-
-
-def shard_report(text: str) -> dict[str, Any] | None:
-    """The last well-formed ``SHARD_REPORT_PREFIX`` line in a run's ``text``, decoded."""
-    found: dict[str, Any] | None = None
-    for line in str(text).splitlines():
-        line = line.strip()
-        if not line.startswith(SHARD_REPORT_PREFIX) or len(line) > _SHARD_REPORT_MAX_CHARS:
-            continue
-        try:
-            payload = json.loads(line[len(SHARD_REPORT_PREFIX):])
-        except ValueError:
-            continue
-        if isinstance(payload, dict):
-            found = payload
-    return found
 
 
 def content_digest(data: bytes | None) -> str:

@@ -8425,7 +8425,6 @@ def accept_review(
         # seam a test could patch.
         from . import learning_commit_store as _learning_store
         from . import needfix_store as _needfix_store
-        from .accept_neighbour_tests import merge_accepted_impact_shard  # NF-2026-02560
 
         # Findings that SURVIVED ingest but were not acted on. The accept
         # landed, so nothing here blocked it -- and the reviewer card that
@@ -8484,8 +8483,6 @@ def accept_review(
                 changed_paths=list(promoted),
                 failure_category="",
             )
-        with accept_phase("test_impact_refresh"):
-            test_impact_refresh = merge_accepted_impact_shard(self.repo, request_id)  # never raises
         accepted_reply = {
             "ok": True, "request_id": request_id, "task_id": task_id,
             "promoted_paths": promoted,
@@ -8504,7 +8501,6 @@ def accept_review(
             ),
             "needfix_candidates": surviving_findings,
             "session_decision_event": session_decision_event,
-            "test_impact_refresh": test_impact_refresh,
             # The same provenance the accept EVENT carries, in the reply, so a
             # caller can see which reviewer ids were used and who supplied them
             # without re-reading the card it just finished.

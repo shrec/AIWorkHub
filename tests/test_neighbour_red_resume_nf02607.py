@@ -84,8 +84,6 @@ def git(monkeypatch: pytest.MonkeyPatch) -> _Git:
     fake = _Git()
     monkeypatch.setattr(neighbours._workspace, "_run", fake)
     monkeypatch.setattr(neighbours, "select_neighbour_tests", lambda *_a, **_k: _SELECTION)
-    monkeypatch.setattr(neighbours, "record_impact_shard", lambda *_a, **_k: {"path": None})
-    monkeypatch.setattr(neighbours, "discard_impact_shard", lambda *_a, **_k: {"path": None})
 
     @contextmanager
     def no_base(_workspace: Any, _card: Any) -> Iterator[Any]:
@@ -190,9 +188,6 @@ def test_unchanged_candidate_and_tree_runs_only_the_three_failed_nodes(
     assert evidence["selected"] == list(_TESTS)
     assert evidence["changed_path_count"] == 0
     assert neighbours.PARTIAL_REUSE_DECLINED_KEY not in evidence
-    # NF-2026-02740: finalization records no impact shard; the post-accept sweep does.
-    shard = evidence[neighbours.IMPACT_SHARD_KEY]
-    assert shard["reason"] == "not_recorded:post_accept_sweep"
     assert [call for call in git.calls if call[1] == "diff"] == []
 
 

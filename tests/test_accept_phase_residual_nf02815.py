@@ -45,7 +45,6 @@ POST_PROMOTION_PHASES = (
     "decision_evidence",
     "needfix_candidates",
     "decision_event",
-    "test_impact_refresh",
     "workspace_cleanup",
     "retention_event",
 )

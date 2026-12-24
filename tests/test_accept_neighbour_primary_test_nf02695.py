@@ -3,7 +3,7 @@
 Measured: eaec5f77 was accepted while tests/test_worker_workspace.py had 16 failures.
 The structural lane's cap (``MAX_NEIGHBOUR_TESTS``) ranked the module's own test file
 out and no later tier added it. ``select_neighbour_tests`` now appends each changed
-module's ``tests/test_<stem>.py`` last, outside ``limit``, in either lane, unless a
+module's ``tests/test_<stem>.py`` last, outside ``limit``, unless a
 declared run or an existing entry (file or node id) already covers it. The tier is
 strictly additive, named in the record, and never raises.
 """
@@ -134,29 +134,6 @@ def test_a_declared_run_that_may_skip_it_does_not_excuse_it(root: Path, command:
     selection = _select(root, declared=[command])
     assert selection.primary_test == (TEST_WIDGET,)
     assert selection.tests[-1] == TEST_WIDGET
-
-
-def test_the_impact_lane_gets_the_tier_too(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def impact(*args: Any, **_kwargs: Any) -> Any:
-        return neighbours.NeighbourSelection(
-            tests=(TEST_A,), reason="", limit=args[3],
-            lane=neighbours.LANE_IMPACT_MAP, lane_reason="impact_map_fresh:1",
-        ), ""
-
-    monkeypatch.setattr(neighbours, "_impact_lane", impact)
-    selection = _select(root)
-    assert selection.lane == neighbours.LANE_IMPACT_MAP
-    assert selection.tests == (TEST_A, TEST_WIDGET)
-    assert selection.primary_test == (TEST_WIDGET,)
-
-    def impact_holding(*args: Any, **_kwargs: Any) -> Any:
-        return neighbours.NeighbourSelection(
-            tests=(NODE_W,), reason="", limit=args[3], lane=neighbours.LANE_IMPACT_MAP,
-        ), ""
-
-    monkeypatch.setattr(neighbours, "_impact_lane", impact_holding)
-    kept = _select(root)
-    assert kept.tests == (NODE_W,) and kept.primary_test == ()
 
 
 def test_no_primary_file_or_a_disabled_lane_appends_nothing(root: Path) -> None:

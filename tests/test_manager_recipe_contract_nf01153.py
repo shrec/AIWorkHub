@@ -88,23 +88,8 @@ def test_delivered_bootstrap_contract_names_the_run_tool_and_every_operator_reci
         "aiworkhub.operator.process_liveness",
         "aiworkhub.operator.usage_rollup",
         "aiworkhub.operator.repo_test_subset",
-        "aiworkhub.operator.test_impact_refresh",
     } == set(block["hand_command_to_recipe"].values())
     assert set(block["hand_command_to_recipe"].values()) <= set(operator_ids)
-
-
-def test_test_impact_refresh_recipe_is_in_the_catalogue_nf02742():
-    """NF-2026-02742: the whole-suite map rebuild is a persisted operator recipe."""
-    recipe_id = "aiworkhub.operator.test_impact_refresh"
-    assert recipe_id in _catalogue_operator_ids()
-    (recipe,) = [item for item in mrt.CANONICAL_RECIPES if item.id == recipe_id]
-    assert [getattr(token, "text", None) for token in recipe.argv[:3]] == [
-        "python",
-        "-m",
-        "aiworkhub.test_impact_refresh",
-    ]
-    assert (recipe_id, "aiworkhub.test_impact_refresh") in mrt.OPERATOR_PACKAGE_MODULES
-    assert mrt.recipe_consumer(recipe_id) == "manager"
 
 
 def test_recipe_consumer_classification():

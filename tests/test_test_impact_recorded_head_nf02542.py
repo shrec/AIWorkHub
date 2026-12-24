@@ -1,18 +1,18 @@
-"""NF-2026-02542: the test-impact lane is usable at accept (first slice).
+"""NF-2026-02542: the recorded test-impact map names why and where it was recorded.
 
 (a) Every incomplete recorded test names why (``incomplete_reasons``: the phase or audit
 event and the exception type), and ``--explain-incomplete`` counts the map's records per
 reason. (b) A module-level change that only rebinds names -- an import line, a constant, a
 ``def`` header -- selects the tests that read the names plus the tests importing the module
 directly, and no longer every test under a ``conftest.py`` that imports the module. (c) The
-map names the commit it was recorded at (``recorded_head``) when the tree was that commit,
-and the accept lane selects from it: a module that moved on canonical since recording is
-part of the change set, not an ``impact_map_stale_dependency`` refusal. Unknowns keep the
-previous behaviour, which never narrows.
+map names the commit it was recorded at (``recorded_head``) when the tree was that commit;
+the release cut stamps it once its release commit holds the recorded tree. Unknowns keep
+the previous behaviour, which never narrows.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -26,7 +26,6 @@ for _entry in (_HERE.parent / "src", _HERE):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
-from aiworkhub import accept_neighbour_tests as neighbours  # noqa: E402
 from aiworkhub import test_impact_recorder as recorder  # noqa: E402
 from aiworkhub import test_impact_select as tis  # noqa: E402
 from test_test_impact_nf02054 import _child_env, _edit, _git, _make_repo, _record  # noqa: E402
@@ -80,41 +79,6 @@ def _install(path: Path, payload: bytes) -> Path:
     return repo
 
 
-def _commit_canonical_move(repo: Path) -> None:
-    """The unrelated change accepted on canonical after the recording."""
-    _edit(repo, OTHER_MODULE, "    return 3\n", "    return 3 + 0\n")
-    _git(repo, "add", "--", OTHER_MODULE)
-    _git(repo, "commit", "-q", "-m", "accepted after the recording")
-
-
-def _trees(tmp_path: Path, payload: bytes) -> tuple[Path, Path]:
-    """Canonical (map installed, moved on since recording) and the candidate built on it.
-
-    The candidate is its own repository with the same commits (a local clone is refused in
-    the validation sandbox); fixed commit dates give both the same oids, so the map's
-    recorded_head is an ancestor of the candidate's HEAD. The candidate changes alpha.
-    """
-    root = _install(tmp_path / "canonical", payload)
-    _commit_canonical_move(root)
-    candidate = _make_repo(tmp_path / "candidate", _TREE)
-    _commit_canonical_move(candidate)
-    _edit(candidate, CORE, "    return 1\n", "    return 1 + 0\n")
-    return root, candidate
-
-
-def _with_head(payload: bytes, value: Any) -> bytes:
-    decoded = json.loads(payload)
-    if value is None:
-        decoded.pop(tis.RECORDED_HEAD_KEY, None)
-    else:
-        decoded[tis.RECORDED_HEAD_KEY] = value
-    return json.dumps(decoded).encode("utf-8")
-
-
-def _lane(root: Path, candidate: Path) -> tuple[Any, str]:
-    return neighbours._impact_lane(root, [CORE], [], 10, candidate)
-
-
 # -- (c) recorded_head: the map names the commit it describes -------------------------------
 
 
@@ -147,78 +111,80 @@ def test_a_recorded_path_changed_in_the_worktree_writes_no_recorded_head(
     assert tis.verified_head(repo, head, staged) is None
 
 
-def _assert_moved_dependency_lane(root: Path, candidate: Path) -> None:
-    """NF-2026-02707: without a usable recorded_head the module canonical moved joins the
-    change set: the lane engages and runs whole every test whose row references it."""
-    selection, why = _lane(root, candidate)
-    assert why == "" and selection is not None
-    assert selection.lane == neighbours.LANE_IMPACT_MAP
-    assert selection.lane_reason == "impact_map_fresh:1:moved_dependencies:1"
-    assert set(selection.tests) == {ALPHA, "tests/test_other.py"}
+def _recorded_map(root: Path, content_of: dict[str, bytes], commit: str) -> Path:
+    map_path = tis.map_directory(root) / tis.MAP_FILE_NAME
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_id": tis.SCHEMA_ID,
+        "objects": [],
+        "tests": {},
+        "digests": {path: tis.content_digest(data) for path, data in content_of.items()},
+        "import_time": [],
+        "import_reads": {},
+        tis.RECORDED_COMMIT_KEY: commit,
+    }
+    map_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    return map_path
 
 
-def test_the_lane_selects_from_recorded_head_with_both_changes_and_no_others(
-    recording: bytes, tmp_path: Path
+def _release_cut() -> Any:
+    loaded = sys.modules.get("aiworkhub_release_cut")
+    if loaded is not None:
+        return loaded
+    spec = importlib.util.spec_from_file_location(
+        "aiworkhub_release_cut", _HERE.parent / "scripts" / "release_cut.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_recorded_head_is_stamped_once_the_release_commit_holds_the_recorded_tree(
+    tmp_path: Path, native_git_cwd_blocked: bool
 ) -> None:
-    root, candidate = _trees(tmp_path, recording)
-    # Without recorded_head the moved module is a moved dependency: its tests run whole.
-    (root / _MAP).write_bytes(_with_head(recording, None))
-    _assert_moved_dependency_lane(root, candidate)
-    (root / _MAP).write_bytes(recording)
-    selection, why = _lane(root, candidate)
-    assert why == "" and selection is not None
-    assert selection.lane == neighbours.LANE_IMPACT_MAP
-    assert selection.lane_reason == "impact_map_since_recorded_head:1:changes_since_recording:2"
-    # alpha's body changed in the candidate, gamma's on canonical: their tests, and only them.
-    assert set(selection.tests) == {ALPHA, OTHER}
+    """NF-2026-02742: the release cut stamps ``recorded_head`` (``stamp_recorded_head``)."""
+    _skip_without_native_git(native_git_cwd_blocked)
+    root = _make_repo(
+        tmp_path / "repo",
+        {
+            "conftest.py": "# root conftest\n",
+            "tests/test_a.py": "def test_a():\n    assert True\n",
+            "VERSION": "0.13.36\n",
+        },
+    )
+    before_bump = _git(root, "rev-parse", "HEAD").strip()
+    # The cut records after the bump rewrote a tracked release file, before the release commit.
+    (root / "VERSION").write_bytes(b"0.13.37\n")
+    recorded = {
+        "conftest.py": (root / "conftest.py").read_bytes(),
+        "tests/test_a.py": (root / "tests" / "test_a.py").read_bytes(),
+        "VERSION": b"0.13.37\n",
+    }
+    map_path = _recorded_map(root, recorded, before_bump)
+    assert recorder.stamp_recorded_head(root, before_bump) is None  # VERSION differs there
+    untouched = map_path.read_bytes()
 
+    _git(root, "add", "VERSION")
+    _git(root, "commit", "-q", "-m", "release: 0.13.37")
+    release_commit = _git(root, "rev-parse", "HEAD").strip()
+    head, why = _release_cut().stamp_impact_head(root, release_commit)
+    assert (head, why) == (release_commit, "stamped")
+    payload = json.loads(map_path.read_text(encoding="utf-8"))
+    assert payload[tis.RECORDED_HEAD_KEY] == release_commit
+    assert payload[tis.RECORDED_COMMIT_KEY] == release_commit
+    assert tis.recorded_head(payload) == release_commit
+    assert untouched != map_path.read_bytes()
 
-def test_a_changed_path_that_moved_since_recording_is_in_the_change_set(
-    recording: bytes, tmp_path: Path
-) -> None:
-    root, candidate = _trees(tmp_path, recording)
-    # The candidate changes the module canonical moved too: stale in root, no refusal now.
-    _edit(candidate, OTHER_MODULE, "def gamma():", "def gamma():\n    _ = 0")
-    selection, why = neighbours._impact_lane(root, [OTHER_MODULE], [], 10, candidate)
-    assert why == "" and selection.lane == neighbours.LANE_IMPACT_MAP
-    assert set(selection.tests) == {ALPHA, OTHER}
-
-
-@pytest.mark.parametrize(
-    ("value", "case"),
-    [(None, "no_key"), ("1" * 40, "unknown_commit"), ("HEAD", "not_a_commit_id"), (7, "not_text")],
-)
-def test_a_map_without_a_usable_recorded_head_selects_the_moved_dependency_whole(
-    recording: bytes, tmp_path: Path, value: Any, case: str
-) -> None:
-    root, candidate = _trees(tmp_path, recording)
-    (root / _MAP).write_bytes(_with_head(recording, value))
-    _assert_moved_dependency_lane(root, candidate)
-
-
-def test_a_recorded_head_that_is_no_ancestor_of_the_candidate_never_narrows(
-    recording: bytes, tmp_path: Path
-) -> None:
-    root, candidate = _trees(tmp_path, recording)
-    moved = tis.head_commit(candidate)
-    recorded = json.loads(recording)[tis.RECORDED_HEAD_KEY]
-    assert moved is not None and tis.is_ancestor(candidate, recorded)
-    assert not tis.is_ancestor(candidate, moved, recorded)
-    # A head the candidate's HEAD does not descend from (here: the candidate on an older commit).
-    _git(candidate, "checkout", "-q", "--detach", recorded)
-    (root / _MAP).write_bytes(_with_head(recording, moved))
-    # The candidate's HEAD still holds the recorded gamma, so only the move in root names
-    # test_other: it runs whole all the same (NF-2026-02707).
-    _assert_moved_dependency_lane(root, candidate)
-
-
-def test_a_global_invalidator_changed_since_recording_falls_back(recording: bytes, tmp_path: Path) -> None:
-    root, candidate = _trees(tmp_path, recording)
-    for repo in (root, candidate):
-        (repo / "pytest.ini").write_bytes(b"[pytest]\npythonpath = src\ntestpaths = tests\n# moved\n")
-        _git(repo, "add", "--", "pytest.ini")
-        _git(repo, "commit", "-q", "-m", "configuration moved")
-    assert _lane(root, candidate) == (None, "impact_map_full_suite:global_invalidator:pytest.ini")
+    # A map that does not describe the commit is left byte-identical.
+    (root / "VERSION").write_bytes(b"0.13.38\n")
+    _git(root, "commit", "-q", "-am", "drift")
+    stamped = map_path.read_bytes()
+    assert _release_cut().stamp_impact_head(root, _git(root, "rev-parse", "HEAD").strip()) == (
+        None, "not_verified",
+    )
+    assert map_path.read_bytes() == stamped
 
 
 # -- (b) a module-level change that only rebinds names --------------------------------------
@@ -542,7 +508,7 @@ def test_explain_incomplete_counts_the_records_per_reason(
     assert tis.main(["--explain-incomplete", "--map", str(tmp_path / "missing.json")]) == 2
 
 
-def test_reasons_survive_the_shard_merge_and_the_incremental_row_merge() -> None:
+def test_reasons_survive_the_shard_merge() -> None:
     sink = recorder._Sink()
     sink.fail("audit:open:OSError")
     sink.fail("audit:open:OSError")
@@ -553,11 +519,3 @@ def test_reasons_survive_the_shard_merge_and_the_incremental_row_merge() -> None
     assert row["incomplete"] is True
     assert row[tis.INCOMPLETE_REASONS_KEY] == {"audit:open:OSError": 2, "teardown:RuntimeError": 1}
     assert tis.INCOMPLETE_REASONS_KEY not in recorder._Sink().row("tests/test_a.py")
-    current = {
-        "schema_id": tis.SCHEMA_ID, "objects": [], "tests": {}, "digests": {},
-        "import_time": [], "import_reads": {},
-    }
-    merged = recorder.merge_rows(current, {"tests/test_a.py::test_a": row}, {"tests/test_a.py": "d"})
-    assert merged["tests"]["tests/test_a.py::test_a"][tis.INCOMPLETE_REASONS_KEY] == row[
-        tis.INCOMPLETE_REASONS_KEY
-    ]

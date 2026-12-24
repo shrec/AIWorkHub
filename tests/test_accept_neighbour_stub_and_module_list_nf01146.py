@@ -150,8 +150,7 @@ def _selection(tmp_path: Path, before: dict[str, str], after: dict[str, str]):
 
 @pytest.fixture
 def structural_lanes_off(monkeypatch):
-    """No recorded impact map and no testmap: only the tiers under test decide."""
-    monkeypatch.setattr(neighbours, "_impact_lane", lambda *_a, **_k: (None, "fixture"))
+    """No testmap: only the tiers under test decide."""
     monkeypatch.setattr(
         neighbours,
         "_select",
