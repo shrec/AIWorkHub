@@ -1317,12 +1317,14 @@ def test_unversioned_database_opens_as_version_one_without_data_loss(tmp_path: P
 
 def test_migration_steps_run_in_order_once_and_roll_back_as_a_whole(tmp_path: Path) -> None:
     store = exchange.ExchangeStore(tmp_path / "data")
-    step2 = (2, ("CREATE TABLE IF NOT EXISTS extra_two (x INTEGER)",))
-    step3 = (
-        3,
+    released = len(exchange.MIGRATIONS)
+    step_a = (released + 1, ("CREATE TABLE IF NOT EXISTS extra_two (x INTEGER)",))
+    step_b = (
+        released + 2,
         ("CREATE TABLE IF NOT EXISTS extra_three (x INTEGER)", "INSERT INTO extra_two VALUES (1)"),
     )
-    steps = (*exchange.MIGRATIONS, step2, step3)
+    steps = (*exchange.MIGRATIONS, step_a, step_b)
+    last = released + 2
 
     def tables(conn: sqlite3.Connection) -> set[str]:
         return {
@@ -1330,16 +1332,19 @@ def test_migration_steps_run_in_order_once_and_roll_back_as_a_whole(tmp_path: Pa
         }
 
     with store._connect() as conn:
-        assert store._migrate(conn, steps) == 3
-        assert store._migrate(conn, steps) == 3, "a second run finds nothing left to do"
+        assert store._migrate(conn, steps) == last
+        assert store._migrate(conn, steps) == last, "a second run finds nothing left to do"
         assert conn.execute("SELECT COUNT(*) FROM extra_two").fetchone()[0] == 1
-        broken = (*steps, (4, ("CREATE TABLE extra_four (x INTEGER)", "THIS IS NOT SQL")))
+        broken = (
+            *steps,
+            (last + 1, ("CREATE TABLE extra_four (x INTEGER)", "THIS IS NOT SQL")),
+        )
         with pytest.raises(sqlite3.Error):
             store._migrate(conn, broken)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == last
         assert "extra_four" not in tables(conn), "a failed step rolls the whole run back"
         assert not conn.in_transaction
-        gap = (*exchange.MIGRATIONS, (3, ("SELECT 1",)))
+        gap = (*exchange.MIGRATIONS, (released + 2, ("SELECT 1",)))
         with pytest.raises(RuntimeError, match="in order"):
             store._migrate(conn, gap)
         assert not conn.in_transaction
@@ -1485,3 +1490,80 @@ def test_dashboard_pages_with_limit_and_offset(client: Client) -> None:
     cookie = client.session_cookie()
     for path in ("/?limit=0", "/?limit=501", "/?offset=-1", "/?limit=1&limit=2"):
         assert client.request("GET", path, auth=None, cookie=cookie)[0] == 400, path
+
+
+# --------------------------------------------------------------------------- hub status
+
+
+def _hello(label: str, **extra: Any) -> dict[str, Any]:
+    return {"hub_id": "hub-" + label, "label": label, "version": "1.0.0", **extra}
+
+
+def test_hello_status_is_stored_listed_shown_and_replaced(client: Client) -> None:
+    sent = {"cards_pending": 4, "cards_review": 0, "needfix_open": 7}
+    client.call("POST", "/api/v1/hello", _hello("statushub", status=sent))
+    [hub] = client.call("GET", "/api/v1/hubs")["hubs"]
+    assert hub["status"] == sent and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", hub["status_at"])
+    row = row_with(client.page(), "statushub")
+    assert "pending 4" in row and "review 0" in row and "needfix 7" in row
+    assert "processing" not in row and "workers" not in row and "roadmap" not in row
+    assert re.search(r"\d+ s ago", row) and "no status" not in row
+    client.call("POST", "/api/v1/hello", _hello("statushub", status={"cards_pending": 1}))
+    [hub] = client.call("GET", "/api/v1/hubs")["hubs"]
+    assert hub["status"] == {"cards_pending": 1}, "a second hello replaces the counts"
+
+
+def test_hello_without_status_shows_no_status_or_keeps_the_earlier_one(client: Client) -> None:
+    client.call("POST", "/api/v1/hello", _hello("plainhub"))
+    client.call("POST", "/api/v1/hello", _hello("keptstatus", status={"workers_running": 2}))
+    first = {h["hub_id"]: h for h in client.call("GET", "/api/v1/hubs")["hubs"]}
+    assert first["hub-plainhub"]["status"] is None and first["hub-plainhub"]["status_at"] is None
+    assert "no status" in row_with(client.page(), "plainhub")
+    client.call("POST", "/api/v1/hello", _hello("keptstatus"))
+    after = {h["hub_id"]: h for h in client.call("GET", "/api/v1/hubs")["hubs"]}
+    assert after["hub-keptstatus"]["status"] == {"workers_running": 2}
+    assert after["hub-keptstatus"]["status_at"] == first["hub-keptstatus"]["status_at"]
+    assert "workers 2" in row_with(client.page(), "keptstatus")
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"secret_title": 1},
+        {"cards_pending": "3"},
+        {"cards_pending": 1.5},
+        {"cards_pending": 2.0},
+        {"cards_pending": True},
+        {"cards_pending": -1},
+        {"cards_pending": None},
+        ["cards_pending"],
+        "cards_pending",
+        7,
+    ],
+)
+def test_hello_refuses_a_bad_status_and_stores_nothing(client: Client, status: Any) -> None:
+    reply = client.request("POST", "/api/v1/hello", _hello("badhub", status=status))
+    assert reply[0] == 400, reply[2]
+    assert client.call("GET", "/api/v1/hubs")["hubs"] == []
+
+
+def test_database_of_schema_version_one_is_migrated_and_keeps_its_data(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    store = exchange.ExchangeStore(data)
+    added = store.add_report(exchange.validate_report(report("hub-a", sig("old"))), NOW)
+    store.hello(exchange.validate_hello(_hello("old")), NOW)
+    # What the released version-1 schema looks like: no hub_status table, user_version 1.
+    conn = sqlite3.connect(store.db_path)
+    try:
+        conn.execute("DROP TABLE hub_status")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    reopened = exchange.ExchangeStore(data)
+    assert reopened.schema_version == 2 and _user_version(reopened.db_path) == 2
+    assert [p["id"] for p in reopened.list_problems(None)["problems"]] == [added["problem_id"]]
+    assert {h["hub_id"] for h in reopened.list_hubs()["hubs"]} == {"hub-a", "hub-old"}
+    reopened.hello(exchange.validate_hello(_hello("old", status={"cards_review": 3})), NOW)
+    hubs = {h["hub_id"]: h for h in reopened.list_hubs()["hubs"]}
+    assert hubs["hub-old"]["status"] == {"cards_review": 3} and hubs["hub-a"]["status"] is None

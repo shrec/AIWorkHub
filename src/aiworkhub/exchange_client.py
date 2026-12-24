@@ -1078,17 +1078,39 @@ def _say_hello(
     return None
 
 
-def _greet(root: Path, config: ExchangeConfig, *, force: bool = False) -> dict[str, Any] | None:
+def _refused_status_field(reply: dict[str, Any]) -> bool:
+    """True for exactly an older server's refusal of an unknown hello field."""
+
+    return reply.get("error") == "exchange_http_400" and str(reply.get("detail", "")).startswith(
+        "invalid_request"
+    )
+
+
+def _greet(
+    root: Path,
+    config: ExchangeConfig,
+    *,
+    force: bool = False,
+    status: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
     """The hello behind the ``private_names`` guard: None once said, else the refusal.
 
-    A private-name hit in the hello sends nothing (``private_name_refused``).
+    A private-name hit in the hello sends nothing (``private_name_refused``). ``status``
+    (integer counts, see ``_hello_status``) rides along when it is not empty; a server
+    that refuses it with HTTP 400 ``invalid_request`` gets one more hello without it,
+    and any other refusal is returned as it is. The downgrade is not remembered.
     """
 
     hello = _hello_body(config)
+    if status:
+        hello["status"] = dict(status)
     hit = private_names.refusal(root, "exchange_hello", hello)
     if hit is not None:
         return _refusal("private_name_refused", hit)
-    return _say_hello(config, hello, force=force)
+    reply = _say_hello(config, hello, force=force)
+    if reply is not None and status and _refused_status_field(reply):
+        return _say_hello(config, _hello_body(config), force=force)
+    return reply
 
 
 def _problem_id(raw: Any) -> str | None:
@@ -1321,6 +1343,43 @@ def _write_sync_status(root: Path, status: Mapping[str, Any]) -> None:
         return
 
 
+def _hello_status(root: Path) -> dict[str, int]:
+    """The integer counts a periodic hello carries; a count that cannot be read is left out.
+
+    Each count is one bounded read-only query against THIS repository, imported lazily so
+    importing this module stays cheap. Integers only: no title, name, path or text can
+    leave the hub through here. Never raises; ``{}`` means nothing could be read and no
+    ``status`` is sent. ``workers_running`` has no cheap reader yet, so it is not sent.
+    """
+
+    counts: dict[str, int] = {}
+    with contextlib.suppress(Exception):
+        from . import dashboard
+
+        cards = dashboard.exact_status_counts(root)
+        for status in ("pending", "processing", "review"):
+            counts[f"cards_{status}"] = int(cards[status])
+    with contextlib.suppress(Exception):
+        from . import dashboard, needfix_store
+
+        # The store opener creates a missing database; a count must never write one.
+        if needfix_store._db_path(root).is_file():
+            total = needfix_store.count_needfix(root)
+            closed = sorted(dashboard._NEEDFIX_CLOSED_STATUSES - {"archived"})
+            counts["needfix_open"] = max(
+                0, total - sum(needfix_store.count_needfix(root, status=s) for s in closed)
+            )
+    with contextlib.suppress(Exception):
+        from . import roadmap_store
+
+        if roadmap_store._db_path(root).is_file():
+            by_status = roadmap_store.count_items_by_status(root)
+            counts["roadmap_open"] = sum(
+                int(n) for name, n in by_status.items() if name != "completed"
+            )
+    return {key: value for key, value in counts.items() if isinstance(value, int) and value >= 0}
+
+
 def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
     """Make this hub visible on the exchange server and pull its new problems.
 
@@ -1339,7 +1398,7 @@ def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
         if config.get("error") != "exchange_disabled":
             _write_sync_status(root, _sync_status(config))
         return config
-    refused = _greet(root, config, force=True)
+    refused = _greet(root, config, force=True, status=_hello_status(root))
     reply = refused if refused is not None else pull_problems(root, "new")
     _write_sync_status(root, _sync_status(reply))
     return reply

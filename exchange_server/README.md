@@ -144,14 +144,38 @@ missing type answers 415. Only `POST /login` takes a form
 
 | Method and path | Body / query | Reply |
 | --- | --- | --- |
-| `POST /api/v1/hello` | `{hub_id, label, version}` | Upserts the hub and its `last_seen`. |
+| `POST /api/v1/hello` | `{hub_id, label, version, status?}` | Upserts the hub and its `last_seen`, and stores `status` when it is sent, see [Hub status](#hub-status). |
 | `POST /api/v1/reports` | see below | `{problem_id, merged}` |
 | `GET /api/v1/problems` | optional `?status=new\|pulled\|converted\|rejected\|fixed`, `limit`, `offset` | One page of ranked problems, see [Paging](#paging). |
-| `GET /api/v1/hubs` | none | Known hubs. |
+| `GET /api/v1/hubs` | none | Known hubs, each with `status` (an object or `null`) and `status_at` (or `null`). |
 | `GET /api/v1/problems/<id>` | none | One problem with its evidence cases, opinions and related problems. `404` for an unknown id. |
 | `GET /api/v1/versions` | none | Per hub, the problems it reported that are fixed in a newer version. |
 | `POST /api/v1/problems/<id>/status` | `{status, fixed_in_version?}` | The new status. `fixed_in_version` is accepted only with `fixed`, and `fixed` needs confirmation evidence (`409` otherwise, see below). |
 | `POST /api/v1/problems/<id>/confirmations` | `{hub_id, version, verdict}` | `verdict` is `confirmed_fixed`, `still_present` or `not_observed`. Each problem, hub and version keeps one row, and the latest verdict wins. A `still_present` at or after the fix version reopens a fixed problem. |
+
+### Hub status
+
+A hub's periodic hello may carry an optional `status` object of a few counts, so the
+hub table shows more than a version and a last-seen time. **Integers only**: every
+value must be a whole number from 0 up, so nothing private (a title, a name, a path)
+can leave the hub through it. The allowed keys are one fixed list, and each is
+optional:
+
+`workers_running`, `cards_pending`, `cards_processing`, `cards_review`,
+`needfix_open`, `roadmap_open`
+
+An unknown key, a string, a float, a boolean, a negative number or a `status` that is
+not an object is refused with `400 invalid_request`, and nothing from that hello is
+stored. A hello without `status` works as before.
+
+A hello with a `status` replaces that hub's stored counts and their time (`status_at`).
+A hello without one leaves them in place, so the dashboard keeps showing the earlier
+counts with their own age; a hub that never sent a status shows `no status`. A key that
+was not sent is left out, never shown as 0.
+
+An older server refuses the unknown `status` field with `400 invalid_request`. The
+client then sends that one hello again without `status`, and tries `status` again at its
+next periodic hello, so an upgraded server is picked up without a restart.
 
 The browser pages use the login session instead of the token:
 

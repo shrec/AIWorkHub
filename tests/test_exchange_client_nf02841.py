@@ -273,8 +273,24 @@ def test_module_is_stdlib_only() -> None:
     # the request deadline's connections and lets its watchdog cut them.
     assert not roots & {"multiprocessing", "ssl", "logging"}
     # Inside the package it needs only the private-names guard, the version and the
-    # sanctioned platform facade (is_windows, headless subprocess flags).
-    assert relative == {"private_names", "_version", "platform_io"}
+    # sanctioned platform facade (is_windows, headless subprocess flags), plus the three
+    # stores whose counts the periodic hello carries, imported lazily inside
+    # _hello_status so that importing this module stays cheap.
+    assert relative == {
+        "private_names",
+        "_version",
+        "platform_io",
+        "dashboard",
+        "needfix_store",
+        "roadmap_store",
+    }
+    module_level = {
+        node.module or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.level
+        for alias in node.names
+    }
+    assert not module_level & {"dashboard", "needfix_store", "roadmap_store"}
 
 
 def test_api_vocabulary_matches_the_server(exchange: Any) -> None:
@@ -1553,3 +1569,130 @@ def test_converting_a_needfix_from_an_inbox_row_reports_converted(
     )
     assert receipt["converted_task_id"] == "task-nf2958"
     assert status_calls == [(root, "42", "converted")]
+
+
+# ------------------------------------------------------------------- hello status counts
+
+
+OLD_SERVER_REFUSAL = {
+    "ok": False,
+    "error": "exchange_http_400",
+    "detail": "invalid_request: hello has unknown field(s): status",
+}
+
+
+def _hello_posts(monkeypatch: pytest.MonkeyPatch, refuse: Any = None) -> list[dict[str, Any]]:
+    """Record every POST /hello body; ``refuse(payload)`` may answer instead of the server."""
+
+    posts: list[dict[str, Any]] = []
+    real = exchange_client._request
+
+    def recording(config: Any, method: str, path: str, payload: Any = None) -> dict[str, Any]:
+        if path == "/hello":
+            posts.append(payload)
+            answer = refuse(payload) if refuse is not None else None
+            if answer is not None:
+                return answer
+        return real(config, method, path, payload)
+
+    monkeypatch.setattr(exchange_client, "_request", recording)
+    return posts
+
+
+def _greeting_config(repo: Path, live: Live) -> Any:
+    _configure(repo, live.url, live.token, hub_id=_fresh_hub_id())
+    config = exchange_client.load_config(repo)
+    assert isinstance(config, exchange_client.ExchangeConfig)
+    return config
+
+
+def test_sync_sends_the_counts_and_the_server_shows_them(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _greeting_config(repo, live)
+    counts = {"cards_pending": 3, "cards_review": 0, "needfix_open": 12}
+    monkeypatch.setattr(exchange_client, "_hello_status", lambda root: dict(counts))
+    posts = _hello_posts(monkeypatch)
+    assert exchange_client.sync(repo)["ok"] is True
+    assert posts == [{"hub_id": config.hub_id, "label": config.label, "version": __version__,
+                      "status": counts}]
+    [hub] = live.store.list_hubs()["hubs"]
+    assert hub["status"] == counts
+    monkeypatch.setattr(exchange_client, "_hello_status", lambda root: {"cards_pending": 1})
+    assert exchange_client.sync(repo)["ok"] is True
+    [hub] = live.store.list_hubs()["hubs"]
+    assert hub["status"] == {"cards_pending": 1}, "the next sync replaces the counts"
+
+
+def test_a_hello_in_front_of_a_report_carries_no_status(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _greeting_config(repo, live)
+    monkeypatch.setattr(exchange_client, "_hello_status", lambda root: {"cards_pending": 3})
+    posts = _hello_posts(monkeypatch)
+    assert exchange_client.push_report(repo, _report())["ok"] is True
+    assert posts and all("status" not in post for post in posts)
+
+
+def test_sync_sends_no_status_when_nothing_could_be_read(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _greeting_config(repo, live)
+    posts = _hello_posts(monkeypatch)
+    # A bare temp directory has no canonical task store, NeedFix store or Roadmap store.
+    assert exchange_client.sync(repo)["ok"] is True
+    assert len(posts) == 1 and "status" not in posts[0]
+    assert not (repo / ".aiworkhub" / "runtime" / "needfix").exists()
+
+
+def test_hello_status_collects_integers_and_leaves_out_what_cannot_be_read(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub import dashboard
+
+    cards = {"pending": 5, "processing": 2, "review": 1, "blocked": 9, "finished": 400}
+    monkeypatch.setattr(dashboard, "exact_status_counts", lambda root: dict(cards))
+    status = exchange_client._hello_status(repo)
+    assert status == {"cards_pending": 5, "cards_processing": 2, "cards_review": 1}
+    assert all(type(value) is int for value in status.values())
+
+    def unreadable(root: Any) -> dict[str, int]:
+        raise OSError("store is not readable")
+
+    monkeypatch.setattr(dashboard, "exact_status_counts", unreadable)
+    assert exchange_client._hello_status(repo) == {}, "an unreadable store leaves its count out"
+
+
+def test_a_server_that_refuses_status_gets_one_hello_without_it(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _greeting_config(repo, live)
+    posts = _hello_posts(
+        monkeypatch, lambda payload: OLD_SERVER_REFUSAL if "status" in payload else None
+    )
+    status = {"cards_pending": 2}
+    assert exchange_client._greet(repo, config, force=True, status=status) is None
+    assert len(posts) == 2 and posts[0]["status"] == status and "status" not in posts[1]
+    [hub] = live.store.list_hubs()["hubs"]
+    assert hub["hub_id"] == config.hub_id and hub["status"] is None
+    # The downgrade is not remembered: the next sync tries the status again.
+    assert exchange_client._greet(repo, config, force=True, status=status) is None
+    assert len(posts) == 4 and "status" in posts[2] and "status" not in posts[3]
+
+
+def test_any_other_refusal_of_a_hello_with_status_is_not_retried(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _greeting_config(repo, live)
+    for refusal in (
+        {"ok": False, "error": "exchange_http_401", "detail": "unauthorized"},
+        {"ok": False, "error": "exchange_http_500", "detail": "invalid_request: x"},
+        {"ok": False, "error": "exchange_unreachable", "detail": ""},
+    ):
+        posts = _hello_posts(monkeypatch, lambda payload, refusal=refusal: refusal)
+        assert exchange_client._greet(repo, config, force=True, status={"cards_review": 1}) == refusal
+        assert len(posts) == 1 and "status" in posts[0]
+    # A refused hello that sent no status is returned as it is, never retried.
+    posts = _hello_posts(monkeypatch, lambda payload: OLD_SERVER_REFUSAL)
+    assert exchange_client._greet(repo, config, force=True) == OLD_SERVER_REFUSAL
+    assert len(posts) == 1

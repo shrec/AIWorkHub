@@ -288,6 +288,7 @@ PAGE_CSS = (
     ".hubs td:nth-child(2)::before{content:'Hub'}"
     ".hubs td:nth-child(3)::before{content:'Version'}"
     ".hubs td:nth-child(4)::before{content:'Last seen'}"
+    ".hubs td:nth-child(5)::before{content:'Status'}"
     ".versionhist td:nth-child(1)::before{content:'Version'}"
     ".versionhist td:nth-child(2)::before{content:'Reports'}"
     ".versionhist td:nth-child(3)::before{content:'Measured'}"
@@ -360,6 +361,19 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     verdict TEXT NOT NULL CHECK (verdict IN ({_sql_in_list(VERDICTS)})),
     created_at TEXT NOT NULL,
     UNIQUE (problem_id, hub_id, version)
+)""",
+        ),
+    ),
+    (
+        2,
+        (
+            # The counts a hub's hello carried: one row per hub, replaced by the next hello
+            # that has a status. A table, not columns on hubs, because ADD COLUMN is not
+            # idempotent.
+            """CREATE TABLE IF NOT EXISTS hub_status (
+    hub_id TEXT PRIMARY KEY,
+    status_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
 )""",
         ),
     ),
@@ -465,14 +479,65 @@ def _signature(value: Any, name: str) -> str:
     return _text(value, name, 64, min_chars=64, pattern=SIGNATURE_RE)
 
 
-def validate_hello(payload: Any) -> dict[str, str]:
-    fields = ("hub_id", "label", "version")
-    body = _require_fields(payload, fields, fields, "hello")
+# The counts a hub's hello may carry in its optional ``status`` object. Integers only, so
+# nothing private can leave the hub; every key is optional.
+HUB_STATUS_KEYS = (
+    "workers_running",
+    "cards_pending",
+    "cards_processing",
+    "cards_review",
+    "needfix_open",
+    "roadmap_open",
+)
+HUB_STATUS_LABELS = {
+    "workers_running": "workers",
+    "cards_pending": "pending",
+    "cards_processing": "processing",
+    "cards_review": "review",
+    "needfix_open": "needfix",
+    "roadmap_open": "roadmap",
+}
+
+
+def _hub_status(value: Any) -> dict[str, int]:
+    body = _require_fields(value, HUB_STATUS_KEYS, (), "status")
     return {
+        key: int(_measure(body[key], f"status.{key}", integer=True))
+        for key in HUB_STATUS_KEYS
+        if key in body
+    }
+
+
+def _stored_status(raw: Any) -> dict[str, int] | None:
+    """The status object of a stored row; None when there is none or it is unreadable."""
+    if raw is None:
+        return None
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    return {
+        key: stored[key]
+        for key in HUB_STATUS_KEYS
+        if isinstance(stored.get(key), int) and not isinstance(stored.get(key), bool)
+    }
+
+
+def validate_hello(payload: Any) -> dict[str, Any]:
+    fields = ("hub_id", "label", "version", "status")
+    body = _require_fields(payload, fields, fields[:3], "hello")
+    hello: dict[str, Any] = {
         "hub_id": _hub_id(body["hub_id"]),
         "label": _text(body["label"], "label", MAX_LABEL_CHARS),
         "version": _version(body["version"], "version"),
     }
+    if "status" in body:
+        status = _hub_status(body["status"])
+        if status:
+            hello["status"] = status
+    return hello
 
 
 REPORT_FIELDS = (
@@ -699,7 +764,8 @@ class ExchangeStore:
             (hub_id, hub_id, version, now),
         )
 
-    def hello(self, hub: Mapping[str, str], now: str) -> dict[str, str]:
+    def hello(self, hub: Mapping[str, Any], now: str) -> dict[str, Any]:
+        status = hub.get("status")
         with self._write() as conn:
             conn.execute(
                 "INSERT INTO hubs(hub_id, label, version, last_seen) VALUES (?, ?, ?, ?) "
@@ -707,6 +773,14 @@ class ExchangeStore:
                 "version = excluded.version, last_seen = excluded.last_seen",
                 (hub["hub_id"], hub["label"], hub["version"], now),
             )
+            if status:
+                # A hello without a status leaves the stored row and its own time alone.
+                conn.execute(
+                    "INSERT INTO hub_status(hub_id, status_json, received_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(hub_id) DO UPDATE SET status_json = excluded.status_json, "
+                    "received_at = excluded.received_at",
+                    (hub["hub_id"], json.dumps(status, sort_keys=True), now),
+                )
         return {**hub, "last_seen": now}
 
     def add_report(self, report: Mapping[str, Any], now: str) -> dict[str, Any]:
@@ -911,14 +985,19 @@ class ExchangeStore:
     def list_hubs(self) -> dict[str, Any]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT hub_id, label, version, last_seen FROM hubs "
-                "ORDER BY last_seen DESC, hub_id LIMIT ?",
+                "SELECT h.hub_id, h.label, h.version, h.last_seen, "
+                "s.status_json, s.received_at AS status_at FROM hubs h "
+                "LEFT JOIN hub_status s ON s.hub_id = h.hub_id "
+                "ORDER BY h.last_seen DESC, h.hub_id LIMIT ?",
                 (MAX_LISTED_HUBS + 1,),
             ).fetchall()
-        return {
-            "hubs": [dict(row) for row in rows[:MAX_LISTED_HUBS]],
-            "truncated": len(rows) > MAX_LISTED_HUBS,
-        }
+        hubs = []
+        for row in rows[:MAX_LISTED_HUBS]:
+            hub = {key: row[key] for key in ("hub_id", "label", "version", "last_seen")}
+            hub["status"] = _stored_status(row["status_json"])
+            hub["status_at"] = row["status_at"] if hub["status"] is not None else None
+            hubs.append(hub)
+        return {"hubs": hubs, "truncated": len(rows) > MAX_LISTED_HUBS}
 
     def list_problems(
         self, status: str | None, *, limit: int = DEFAULT_PAGE_LIMIT, offset: int = 0
@@ -1489,11 +1568,47 @@ def _problem_row(problem: Mapping[str, Any]) -> str:
     )
 
 
-def _hub_row(hub: Mapping[str, Any]) -> str:
+def _parse_utc(value: Any) -> datetime | None:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _age_text(then: Any, now: Any) -> str:
+    """How long before ``now`` the instant ``then`` was, as short text; '' when unreadable."""
+    start, end = _parse_utc(then), _parse_utc(now)
+    if start is None or end is None:
+        return ""
+    seconds = max(0, int((end - start).total_seconds()))
+    if seconds < 60:
+        return f"{seconds} s ago"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400} d ago"
+
+
+def _hub_status_cell(hub: Mapping[str, Any], now: str) -> str:
+    """The counts a hub sent, as short text plus their age; a missing key is left out."""
+    status = hub.get("status")
+    if not isinstance(status, Mapping) or not status:
+        return '<span class="muted">no status</span>'
+    counts = " · ".join(
+        f"{HUB_STATUS_LABELS[key]} {int(status[key])}" for key in HUB_STATUS_KEYS if key in status
+    )
+    age = _age_text(hub.get("status_at"), now)
+    suffix = f' <span class="muted">{_esc(age)}</span>' if age else ""
+    return f"{_esc(counts)}{suffix}"
+
+
+def _hub_row(hub: Mapping[str, Any], now: str) -> str:
     return (
         "<tr>"
         f"<td><strong>{_esc(hub['label'])}</strong></td><td><code>{_esc(hub['hub_id'])}</code></td>"
         f"<td>{_esc(hub['version'])}</td><td>{_esc(hub['last_seen'])}</td>"
+        f"<td>{_hub_status_cell(hub, now)}</td>"
         "</tr>"
     )
 
@@ -1609,8 +1724,8 @@ def render_page(
     problem_rows = "".join(_problem_row(problem) for problem in problems["problems"]) or (
         f'<tr><td colspan="10" class="muted">{_esc(empty)}</td></tr>'
     )
-    hub_rows = "".join(_hub_row(hub) for hub in hubs["hubs"]) or (
-        '<tr><td colspan="4" class="muted">No hubs yet.</td></tr>'
+    hub_rows = "".join(_hub_row(hub, now) for hub in hubs["hubs"]) or (
+        '<tr><td colspan="5" class="muted">No hubs yet.</td></tr>'
     )
     hubs_note = ", list truncated" if hubs["truncated"] else ""
     problems_note = ", more on the next page" if problems["truncated"] else ""
@@ -1634,7 +1749,7 @@ def render_page(
         f'<h2 id="hubs-heading">Hubs <span class="muted">({len(hubs["hubs"])}{hubs_note})'
         "</span></h2>"
         '<div class="table-wrap"><table class="grid-table hubs"><thead><tr>'
-        "<th>Label</th><th>Hub</th><th>Version</th><th>Last seen</th>"
+        "<th>Label</th><th>Hub</th><th>Version</th><th>Last seen</th><th>Status</th>"
         f"</tr></thead><tbody>{hub_rows}</tbody></table></div></section>"
         f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
     )
