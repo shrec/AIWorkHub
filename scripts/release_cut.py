@@ -177,10 +177,16 @@ belong to scripts/release_metadata.py and the receipt to
 scripts/release_receipt.py; this script orders them and adds no second copy.
 On this host it writes nothing outside the repository: the archive, the host
 suite's basetemps (b, and br for its serial rerun) and the step logs live under
-.scratch/release/VERSION. A cut keeps its own basetemps, which the diagnosis of
-its failure reads; when it starts (bump), a daemon thread removes every other
-version's b and br there while the host suite runs, never a log, baseline or
-archive beside them, and the report waits for it at most
+.scratch/release/VERSION. When a cut starts (bump), it first renames its own b and br, if
+an earlier attempt left them, to bx-1, bx-2 in the same directory, so pytest finds no old
+basetemp to delete serially (17 minutes of silence measured, inside the stall window); a
+rename that fails is reported and leaves the directory, never aborting the cut. Then a
+daemon thread deletes those renamed directories, any version's renamed leftover of an
+interrupted prune, and every other version's b and br while the host suite runs, never a
+log, baseline or archive beside them. A resumed run does the same, also one that carries
+its host suite and runs none again: the resume and carry records sit beside b, not in it,
+and the stall watch reads only the basetemp of the run in progress, so no decision reads an
+earlier attempt's. The report waits for it at most
 BASETEMP_PRUNE_JOIN_SECONDS: the JSON summary's pruned_basetemps names what it
 removed and what it could not, which never fails the cut. Inside
 WSL, the extracted tree is /tmp/aiworkhub-release-VERSION-tree and pytest's
@@ -414,11 +420,19 @@ RELEASE_SCRATCH_PARTS: tuple[str, ...] = (".scratch", "release")
 # NF-2026-02429: the host suite's basetemps in a cut's scratch directory (_host_test_argv),
 # the whole run's and its serial rerun's. Nothing deleted them, as deleting the whole
 # run's measured 203 s, so every release leaked one: 0.13.10/b held 5.0 GB, and removing
-# 0.13.*/b and br freed 46.87 GB (2026-11-25). A cut keeps its own and removes every
-# other version's in the background (BasetempPrune).
+# 0.13.*/b and br freed 46.87 GB (2026-11-25). A cut removes every other version's in the
+# background (BasetempPrune).
+# NF-2026-03135: a rerun of a cut finds its own, and pytest deletes an existing basetemp
+# serially at its start (about 17 minutes without output, 0.13.50, 2026-12-24), so the cut
+# renames them aside, to BASETEMP_ASIDE_PREFIX and a number, before its first step, and the
+# same background prune deletes what it renamed and every version's leftover of an
+# interrupted prune. The prefix stays short, as the name b does: Windows path length.
 HOST_BASETEMP = "b"
 HOST_RERUN_BASETEMP = "br"
 HOST_BASETEMP_DIRS: tuple[str, ...] = (HOST_BASETEMP, HOST_RERUN_BASETEMP)
+BASETEMP_ASIDE_PREFIX = "bx-"
+# More renamed leftovers than this in one version directory leave a basetemp where it is.
+MAX_BASETEMP_ASIDE = 1000
 # How long a cut's report waits for that prune: a cut that fails in its first minute
 # reports at most this much later, and what a prune still running then leaves, the
 # next cut removes.
@@ -1629,18 +1643,25 @@ def _remove_tree(path: Path, rmtree: Callable[..., Any]) -> str | None:
 
 
 class BasetempPrune:
-    """Removes the host basetemps of earlier versions on a daemon thread while a cut runs.
+    """Removes the host basetemps of earlier cuts on a daemon thread while a cut runs.
 
     NF-2026-02429: each cut leaves its host suite's basetemps (HOST_BASETEMP_DIRS) in its
     scratch directory, ~5 GB a release, and deleting the whole run's measured 203 s, so
     the cut that wrote them never deletes them. Each directory under .scratch/release
     (RELEASE_SCRATCH_PARTS) is one version's; of every one but ``keep_version``'s, the
-    version being cut, whose basetemps a failure's diagnosis reads, only those real
-    directories go: every log, baseline and archive beside them stays, and nothing behind
-    a link is touched. A removal that fails is recorded with its cause and never raised,
-    so a prune cannot change a cut's result. ``run`` prunes in the calling thread;
-    ``start`` runs it on a daemon thread, and ``join`` returns the summary once it ended or
-    its timeout passed, whose state is RUNNING for a prune that has not ended.
+    version being cut, those real directories go: every log, baseline and archive beside
+    them stays, and nothing behind a link is touched.
+
+    NF-2026-03135: pytest deletes a ``--basetemp`` that exists serially at its start, which
+    measured about 17 minutes without output, so a rerun of ``keep_version`` would stall.
+    ``move_aside`` therefore renames ``keep_version``'s own b and br to BASETEMP_ASIDE_PREFIX
+    names in the same directory before the thread starts (``start`` does it first), and the
+    thread deletes those as it does every version's renamed leftover of an interrupted prune.
+    A rename that fails is recorded and the directory stays, as before. A removal that fails
+    is recorded with its cause and never raised, so a prune cannot change a cut's result.
+    ``run`` moves aside and prunes in the calling thread; ``start`` runs the prune on a
+    daemon thread; ``join`` returns the summary once it ended or its timeout passed, whose
+    state is RUNNING for a prune that has not ended.
     """
 
     NOT_RUN = "not_run"
@@ -1648,21 +1669,29 @@ class BasetempPrune:
     DONE = "done"
 
     def __init__(
-        self, root: Path, keep_version: str, *, rmtree: Callable[..., Any] = shutil.rmtree
+        self,
+        root: Path,
+        keep_version: str,
+        *,
+        rmtree: Callable[..., Any] = shutil.rmtree,
+        rename: Callable[[Path, Path], Any] = os.rename,
     ) -> None:
         self.root = root
         self.keep_version = keep_version
         self.thread: threading.Thread | None = None
         self._rmtree = rmtree
+        self._rename = rename
         self._lock = threading.Lock()
         self._state = self.NOT_RUN
         self._removed: list[str] = []
         self._errors: list[str] = []
 
     def start(self) -> BasetempPrune:
-        """Run the prune on a daemon thread, which the process's exit does not wait for."""
+        """Move ``keep_version``'s basetemps aside, then prune on a daemon thread, which the
+        process's exit does not wait for."""
 
-        thread = threading.Thread(target=self.run, name="release-basetemp-prune", daemon=True)
+        self.move_aside()
+        thread = threading.Thread(target=self._prune, name="release-basetemp-prune", daemon=True)
         try:
             thread.start()
         except RuntimeError as exc:  # no thread to be had: the cut goes on unpruned
@@ -1686,8 +1715,53 @@ class BasetempPrune:
         return {"state": state, "removed": removed, "count": len(removed), "errors": errors}
 
     def run(self) -> dict[str, Any]:
-        """Prune in the calling thread and return the summary; it never raises."""
+        """Move aside and prune in the calling thread and return the summary; it never raises."""
 
+        self.move_aside()
+        return self._prune()
+
+    def move_aside(self) -> None:
+        """Rename ``keep_version``'s existing b and br to a free BASETEMP_ASIDE_PREFIX name.
+
+        Synchronous and cheap, so the suite's pytest finds no old basetemp to delete. Only
+        real directories move, inside a real version directory: never a link. A failing
+        rename (a file still open) is recorded and leaves the directory in place; it never
+        raises.
+        """
+
+        keep = self.keep_version
+        where = "/".join((*RELEASE_SCRATCH_PARTS, keep))
+        try:
+            if not keep or keep in (".", "..") or Path(keep).name != keep:
+                self._record(error=f"{where}: not a version directory name")
+                return
+            release = self._release_directory()
+            directory = None if release is None else release / keep
+            if directory is None or not _is_real_directory(directory):
+                return
+            for name in HOST_BASETEMP_DIRS:
+                self._move(directory, name)
+        except Exception as exc:  # the cut goes on, with the directories where they were
+            self._record(error=f"{where}: {_why(exc)}")
+
+    def _move(self, directory: Path, name: str) -> None:
+        source = directory / name
+        relative = source.relative_to(self.root).as_posix()
+        try:
+            if not _is_real_directory(source):
+                return
+            for number in range(1, MAX_BASETEMP_ASIDE + 1):
+                destination = directory / f"{BASETEMP_ASIDE_PREFIX}{number}"
+                if not os.path.lexists(destination):
+                    break
+            else:
+                self._record(error=f"{relative}: not moved aside: no free name below the limit")
+                return
+            self._rename(source, destination)
+        except Exception as exc:  # a failing rename is recorded; the directory stays
+            self._record(error=f"{relative}: not moved aside: {_why(exc)}")
+
+    def _prune(self) -> dict[str, Any]:
         with self._lock:
             self._state = self.RUNNING
         try:
@@ -1700,23 +1774,54 @@ class BasetempPrune:
                 self._state = self.DONE
         return self.summary()
 
-    def _targets(self) -> list[Path]:
-        """HOST_BASETEMP_DIRS of every version directory but ``keep_version``'s, by name."""
+    def _release_directory(self) -> Path | None:
+        """.scratch/release when it and .scratch are real directories, else None."""
 
         scratch = self.root / RELEASE_SCRATCH_PARTS[0]
         release = scratch.joinpath(*RELEASE_SCRATCH_PARTS[1:])
         # Both real: a link at either would lead the prune out of the repository.
         if not (_is_real_directory(scratch) and _is_real_directory(release)):
+            return None
+        return release
+
+    def _targets(self) -> list[Path]:
+        """HOST_BASETEMP_DIRS of every version directory but ``keep_version``'s, and every
+        version's renamed leftovers (BASETEMP_ASIDE_PREFIX), by name."""
+
+        release = self._release_directory()
+        if release is None:
             return []
         with os.scandir(release) as entries:
             versions = sorted(
                 entry.name
                 for entry in entries
-                if entry.name != self.keep_version
-                and entry.is_dir(follow_symlinks=False)
-                and not entry.is_junction()
+                if entry.is_dir(follow_symlinks=False) and not entry.is_junction()
             )
-        return [release / version / name for version in versions for name in HOST_BASETEMP_DIRS]
+        targets: list[Path] = []
+        for version in versions:
+            directory = release / version
+            names = [] if version == self.keep_version else list(HOST_BASETEMP_DIRS)
+            targets.extend(directory / name for name in (*names, *self._leftovers(directory)))
+        return targets
+
+    def _leftovers(self, directory: Path) -> list[str]:
+        """The real directories in ``directory`` named BASETEMP_ASIDE_PREFIX and a number."""
+
+        try:
+            with os.scandir(directory) as entries:
+                found = [
+                    entry.name
+                    for entry in entries
+                    if entry.name.startswith(BASETEMP_ASIDE_PREFIX)
+                    and entry.name[len(BASETEMP_ASIDE_PREFIX) :].isdecimal()
+                    and entry.is_dir(follow_symlinks=False)
+                    and not entry.is_junction()
+                ]
+        except OSError as exc:  # this version's leftovers stay; the others go on
+            relative = directory.relative_to(self.root).as_posix()
+            self._record(error=f"{relative}: {_why(exc)}")
+            return []
+        return sorted(found, key=lambda name: (len(name), name))
 
     def _remove(self, target: Path) -> None:
         relative = target.relative_to(self.root).as_posix()
@@ -1905,7 +2010,8 @@ class ReleaseCut:
                 self.results.append(StepResult(name, "planned", self._plan(name)))
             else:
                 if name == CUT_STEPS[0]:
-                    # The cut starts: earlier versions' basetemps go while its suite runs.
+                    # The cut starts: its own old basetemps are renamed aside before pytest
+                    # sees them, and they and earlier versions' go while its suite runs.
                     self.basetemp_prune.start()
                 if name in CUT_STEPS:
                     self._emit("run", name, self._plan(name))
@@ -2076,7 +2182,8 @@ class ReleaseCut:
     def _host_test_argv(self, nodes: Sequence[str] = ()) -> list[str]:
         # With nodes: the serial rerun of exactly those ids, in a basetemp of its own
         # because deleting the full run's basetemp measured 203 s; a later cut's
-        # BasetempPrune removes both while its own suite runs. Both runs pass the
+        # BasetempPrune removes both while its own suite runs, and a rerun of this cut
+        # renames them aside first, as pytest would delete them serially. Both runs pass the
         # per-test --timeout, so a stuck test fails with its stack instead of hanging,
         # PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends, and right
         # after -n XDIST_NO_RESTART_OPTION, so the worker that ending crashes ends the run

@@ -1526,13 +1526,18 @@ def test_a_cut_prunes_earlier_versions_basetemps_while_its_host_suite_runs(
 ) -> None:
     root = _repo(tmp_path)
     earlier = _earlier_cut_scratch(root)
-    own = root / ".scratch" / "release" / VERSION / "b" / "kept.txt"
-    _write(own, "this cut's own basetemp")
+    scratch = root / ".scratch" / "release" / VERSION
+    # An earlier attempt of this very cut left its basetemps (NF-2026-03135).
+    _write(scratch / "b" / "kept.txt", "an earlier attempt's basetemp")
+    _write(scratch / "br" / "kept.txt", "an earlier attempt's rerun basetemp")
     pruning, suite_ran = threading.Event(), threading.Event()
+    seen: list[bool] = []
 
     def host_suite(_call: Call) -> None:
         # The prune started with the cut, so it is under way before this suite ends ...
         assert pruning.wait(30), "no prune ran beside the host suite"
+        # ... and pytest finds neither basetemp of the earlier attempt to delete serially.
+        seen.append((scratch / "b").exists() or (scratch / "br").exists())
         suite_ran.set()
         return None  # the passing default
 
@@ -1547,20 +1552,24 @@ def test_a_cut_prunes_earlier_versions_basetemps_while_its_host_suite_runs(
     code, summary, lines, _ = _cut(root, "--push", runner=runner, rmtree=rmtree)
 
     assert code == 0, summary["reason"]
+    assert seen == [False]
+    removed = [
+        f".scratch/release/{CURRENT}/b",
+        f".scratch/release/{CURRENT}/br",
+        f".scratch/release/{VERSION}/bx-1",
+        f".scratch/release/{VERSION}/bx-2",
+    ]
     assert summary["pruned_basetemps"] == {
         "state": "done",
-        "removed": [f".scratch/release/{CURRENT}/b", f".scratch/release/{CURRENT}/br"],
-        "count": 2,
+        "removed": removed,
+        "count": 4,
         "errors": [],
     }
     assert not (earlier / "b").exists() and not (earlier / "br").exists()
     assert (earlier / "host_tests.log").read_text(encoding="utf-8") == "earlier log"
-    assert own.read_text(encoding="utf-8") == "this cut's own basetemp"
+    assert not (scratch / "bx-1").exists() and not (scratch / "bx-2").exists()
     # One line names them, just above the summary, as nothing failed.
-    assert lines[-2] == (
-        f"pruned  basetemps: 2 earlier basetemp(s) removed: .scratch/release/{CURRENT}/b, "
-        f".scratch/release/{CURRENT}/br"
-    )
+    assert lines[-2] == f"pruned  basetemps: 4 earlier basetemp(s) removed: {', '.join(removed)}"
 
 
 def test_a_failing_prune_is_reported_and_never_changes_the_cuts_result(tmp_path: Path) -> None:
