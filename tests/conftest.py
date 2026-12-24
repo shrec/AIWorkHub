@@ -259,6 +259,48 @@ def hermetic_worktree_root_env():
         os.environ["AIWORKHUB_WORKTREE_ROOT"] = saved
 
 
+@pytest.fixture(autouse=True)
+def hermetic_launch_job_switch():
+    """Withdraw the detached launch owner after each test.
+
+    An in-process ``server.main()`` enables it for the whole process; leaked, it
+    turned every later launch test of that xdist worker into a detached launch.
+    """
+
+    yield
+    module = sys.modules.get("aiworkhub.launch_job")
+    if module is not None:
+        module.enable(False)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def canonical_ledger_is_not_watched():
+    """A test process never adopts the live requests of the repository under test.
+
+    ``ProcessManager`` starts a watcher thread per live request it finds, and the
+    default manager finds the developer's real ledger. A later test that patches
+    ``_pid_identity_evidence`` to MISMATCH then made such a watcher finalize a
+    running worker as dead. Tests reconcile their own tmp repositories as before.
+    """
+
+    from aiworkhub import process_launcher
+
+    real = process_launcher.ProcessManager._reconcile_persisted_requests
+    canonical = {Path(__file__).resolve().parents[1]}
+    for name in ("AIWORKHUB_REPO_ROOT", "AIWORKHUB_REPO"):
+        if os.environ.get(name, "").strip():
+            canonical.add(Path(os.environ[name].strip()).resolve())
+
+    def reconcile(self):
+        if getattr(self, "repo", None) in canonical:
+            return {"watched": 0, "finalized": 0}
+        return real(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(process_launcher.ProcessManager, "_reconcile_persisted_requests", reconcile)
+        yield
+
+
 @pytest.fixture(autouse=True, scope="session")
 def pinned_workforce_cap():
     # Core-derived cap made tests host-dependent (3-core CI: concurrency_limit_reached).

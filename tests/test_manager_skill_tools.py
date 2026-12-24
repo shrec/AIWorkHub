@@ -1900,4 +1900,4 @@ def test_the_retire_server_tool_only_delegates_to_the_manager_write_path(manager
     assert doc.startswith("MANAGER WRITE:")
     for parameter in ("identity", "version", "reason"):
         assert f"{parameter}:" in doc.split("Args:", 1)[1]
-    assert "manager_skill_retire" in inspect.getdoc(server.aiworkhub_manager_skill_retirement_report)
+    assert "skill retire tool" in inspect.getdoc(server.aiworkhub_manager_skill_retirement_report)

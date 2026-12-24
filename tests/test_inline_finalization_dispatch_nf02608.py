@@ -115,6 +115,14 @@ def blocked(tmp_path, monkeypatch):
         assert not finalize_retry_dispatch.in_flight(RID), "a dispatched finalization outlived its test"
 
 
+def test_a_test_process_never_watches_the_repository_under_test():
+    """The conftest guard: the stand-in lacks every attribute a real scan reads."""
+    canonical = types.SimpleNamespace(repo=Path(__file__).resolve().parents[1])
+    assert process_launcher.ProcessManager._reconcile_persisted_requests(canonical) == {
+        "watched": 0, "finalized": 0,
+    }
+
+
 def test_reconcile_of_a_pending_request_returns_while_the_finalize_is_blocked(blocked, tmp_path):
     mgr, stub = blocked
     _seed(mgr, tmp_path, "reconcile_pending")

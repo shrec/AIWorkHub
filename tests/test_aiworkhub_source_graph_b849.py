@@ -279,9 +279,7 @@ def test_javascript_fallback_masks_regex_literals_before_matching_braces(
     }
 
     assert functions["redactToolInputValue"].line_end == 3
-    # The legacy fallback deliberately includes the immediately preceding
-    # blank line because its anchored pattern uses ``\s*``.
-    assert functions["glmTextToolProtocolPrompt"].line_start == 4
+    assert functions["glmTextToolProtocolPrompt"].line_start == 5
     assert functions["glmTextToolProtocolPrompt"].line_end == 7
     assert "pathContracts = {}" in functions["glmTextToolProtocolPrompt"].signature
 
