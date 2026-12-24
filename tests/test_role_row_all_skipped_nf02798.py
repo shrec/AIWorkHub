@@ -119,6 +119,40 @@ def test_probe_timeout_fails_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_probe_error_fails_open(tmp_path: Path) -> None:
-    _write(tmp_path, "broken", "def test_x(:\n")
+    _write(tmp_path, "broken", "# skip\ndef test_x(:\n")
     card = _card([PYTEST_ROW.format(name="broken")], ["regression"])
     assert validation_skip_probe.role_row_all_skipped_refusal(tmp_path, card) is None
+
+
+PLAIN_BODY = "def test_one():\n    assert True\n"
+MODULE_SKIP = 'import pytest\n\npytestmark = pytest.mark.skipif(True, reason="x")\n\n\n'
+
+
+@pytest.mark.parametrize(
+    ("bodies", "row", "probed"),
+    [
+        ([PLAIN_BODY], "python -m pytest -q tests/test_f0.py", False),
+        # One runnable file is enough: the other may skip whole.
+        ([SKIPPED_BODY, PLAIN_BODY], "python -m pytest -q tests/test_f0.py tests/test_f1.py", False),
+        ([SKIPPED_BODY], "python -m pytest -q tests/test_f0.py", True),
+        ([MODULE_SKIP + PLAIN_BODY * 9], "python -m pytest -q tests/test_f0.py", True),
+        # A node id selects part of the file, so the counts prove nothing.
+        ([SKIPPED_BODY + PLAIN_BODY * 9], "python -m pytest -q tests/test_f0.py::test_two", True),
+    ],
+)
+def test_pytest_starts_only_when_the_files_may_all_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: list[str],
+    row: str,
+    probed: bool,
+) -> None:
+    for index, body in enumerate(bodies):
+        _write(tmp_path, f"f{index}", body)
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        validation_skip_probe, "_run_pytest", lambda _cwd, arguments: started.append(arguments)
+    )
+    card = _card([row], ["regression"])
+    assert validation_skip_probe.role_row_all_skipped_refusal(tmp_path, card) is None
+    assert bool(started) is probed

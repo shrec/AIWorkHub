@@ -10,6 +10,11 @@ evaluates no markers and would report every skipped test as collected.)
 
 Refusal: ``role_row_all_skipped:row=<index>,role=<role>,reason=<reason>``.
 
+The two probe runs import every test module of the row on the host, before the
+worker starts: 16-164 s per launch on this repository, with no refusal in the
+first 70 launches.  So the row's files are read first, and the subprocess only
+runs when no file's text already shows a test that cannot skip.
+
 Fail open (``None``) for everything the probe cannot judge: a row without a
 role (or only ``generic``), a non-pytest row, a row naming no test path, a path
 that does not exist yet (the worker creates it), a path outside the repo, a
@@ -58,8 +63,24 @@ def _pytest_arguments(tokens: list[str]) -> list[str] | None:
     return None
 
 
-def _operand_paths(root: Path, cwd: Path, arguments: list[str]) -> bool:
-    """True when the row names at least one test path and every one exists in the repo."""
+def _may_all_skip(path: Path, whole_file: bool) -> bool:
+    """False when the text proves some selected test runs; reads the file, runs nothing.
+
+    ponytail: counts words, so one class-level ``skip`` over several tests, or a
+    ``-k`` picking only skipped ones, reads as "runs" and fails open.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    if any(mark in text for mark in ("pytestmark", "importorskip", "allow_module_level")):
+        return True
+    skips = text.count("skip")
+    return skips >= text.count("def test_") if whole_file else skips > 0
+
+
+def _probe_worthy(root: Path, cwd: Path, arguments: list[str]) -> bool:
+    """True when the row names test paths, all exist in the repo and all may fully skip."""
     options_with_value = worker_workspace._VALIDATION_OPTIONS_WITH_VALUE
     skip_next = False
     named = 0
@@ -79,6 +100,8 @@ def _operand_paths(root: Path, cwd: Path, arguments: list[str]) -> bool:
             continue
         candidate = (cwd / raw).resolve()
         if not candidate.is_relative_to(root) or not candidate.exists():
+            return False
+        if candidate.is_file() and not _may_all_skip(candidate, "::" not in token):
             return False
         named += 1
     return named > 0
@@ -188,7 +211,7 @@ def role_row_all_skipped_refusal(repo: Path, card: Mapping[str, Any]) -> str | N
         cwd = (root / cd_relative).resolve() if cd_relative else root
         if not cwd.is_relative_to(root) or not cwd.is_dir():
             continue
-        if not _operand_paths(root, cwd, arguments):
+        if not _probe_worthy(root, cwd, arguments):
             continue
         reason = _all_skipped_reason(cwd, arguments)
         if reason is not None:
