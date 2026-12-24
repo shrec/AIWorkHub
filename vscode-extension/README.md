@@ -94,16 +94,16 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.49
+## What's new in 0.13.50
 
-**Fixed**
+The first published release since 0.13.38. The full list is in the changelog.
 
-- Worker regex code search never works on Windows: its matcher processes hang on the MCP request pipe (NF-2026-03122)
-
-**Changed**
-
-- Remove the post-accept background neighbour sweep: hours per run, 57 of 65 red, almost never a usable cause (NF-2026-03118)
-- Remove the function-level and native accept re-validation: a moved HEAD or a manager correction re-runs the declared rows (NF-2026-03121)
+- **Windows sandbox:** Ninja, CTest and Node test runners now run inside it; Flutter and Dart checks go to the host lane instead of hanging; OpenCode and Kilo workers start again.
+- **Configurable SDKs and dependencies:** register a machine's toolchains once for all repositories, and name the installed dependency folders that checks may read.
+- **More languages:** first-contact suggestions for PHP, Dart/Flutter, .NET, Ruby and PlatformIO, and source files that are not UTF-8 are indexed and editable.
+- **Speed:** the first index of a large repository is much faster (VS Code 1354 → 109 s, Airflow 825 → 154 s, gRPC 673 → 373 s), and idle CPU load is lower.
+- **Simpler acceptance:** neighbour tests use one selection and one run; the background sweep, the test-impact map in the accept path and partial result reuse are gone.
+- **Learning:** recorded lessons and collected knowledge now reach the worker's prompt.
 
 ## Get started
 

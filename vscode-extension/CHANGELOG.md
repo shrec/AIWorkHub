@@ -1,5 +1,33 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.50 — 2026-12-24
+
+The first published release since 0.13.38; the versions in between were local builds.
+
+### Highlights since the last published release
+
+- **More project types build and test inside the Windows sandbox.** Ninja and CTest builds, Node test runners that start child processes, and pytest itself now run there. Flutter and Dart checks, which the sandbox cannot run, go to the host lane instead of hanging. OpenCode and Kilo workers start on Windows again.
+- **SDKs and dependency folders are configuration, not code.** A machine can register its toolchains once for all its repositories, and a repository can name the installed dependency folders (`node_modules`, `vendor` or its own) that its checks may read.
+- **New repositories get useful first suggestions.** PHP, Dart/Flutter, .NET, Ruby and PlatformIO projects are recognized. Source files that are not UTF-8 are indexed and can be edited.
+- **The first index of a large repository is much faster.** Measured: VS Code 1354 → 109 s, Airflow 825 → 154 s, gRPC 673 → 373 s.
+- **Lower idle load.** The background reconciler and the dashboard no longer redo unchanged work every few seconds. On our development machine this dropped from about 80% to 16% of one CPU core.
+- **Simpler acceptance.** Neighbour tests now use one selection and one run. The background sweep, the test-impact map in the accept path and partial result reuse are gone: in our measurements they cost hours and almost never gave a usable result.
+- **Recorded lessons reach the workers.** Lessons and collected knowledge have their own space in the worker prompt, and a bad skill can be retired.
+- **Release gate on foreign code.** Every release replays a small task on four pinned open-source projects: Airflow, gRPC, VS Code and LLVM.
+
+### Changed
+
+- Remove the test impact map from the accept and finalization lanes: it selected nothing in 194 of 194 recent runs (NF-2026-03119)
+- Neighbour tests: one simple selection, one run, and a base check with its own time budget (NF-2026-03120)
+- Neighbour tests: delete partial reuse, red resume and correction reuse, keep exact green reuse (NF-2026-03124)
+- Launch preflight reads the test files before it starts the probe for rows that would skip every test on this host.
+
+### Fixed
+
+- A reviewer launch that times out on an overloaded host reports the phase it was stuck in, not the timeout extension.
+- Tool replies to a session without a verified Claude chat, such as the dashboard, no longer check the whole task store first: 4.7 s on the first reply with a 1.3 GB store, now 0.1 s.
+- A host job that runs a stored recipe starts `python` with the repository's interpreter, not the first one on PATH. On Linux without a `python` command such a step could not start.
+
 ## 0.13.49 — 2026-12-24
 
 ### Fixed
