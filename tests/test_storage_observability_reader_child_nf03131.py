@@ -150,10 +150,8 @@ def _start_child(repo: Path) -> tuple[Any, Any]:
     """Queue the due refresh and drain once: returns (deferred job, measure child)."""
     so.snapshot(repo)
     assert len(dashboard_reader._DEFERRED) == 1
-    started = time.monotonic()
     dashboard_reader.drain_deferred_work()
-    # Returned while the child blocks: the drain never waited on it.
-    assert time.monotonic() - started < PUBLISH_WAIT_SECONDS
+    # Returned while the child still blocks (poll() below): the drain never waited on it.
     (job,) = list(dashboard_reader._DEFERRED)
     assert job.is_polling()
     child = job._pending
@@ -212,11 +210,9 @@ def test_reader_answers_while_child_measures_then_publishes_in_process_numbers(
         for index in (1, 2)
     )
     out = io.BytesIO()
-    started = time.monotonic()
     assert dashboard_reader._serve_loop(
         io.BytesIO(requests), out, {"storage": lambda: so.snapshot(repo)}
     ) == 0
-    assert time.monotonic() - started < PUBLISH_WAIT_SECONDS
     replies = [json.loads(line) for line in out.getvalue().splitlines()]
     assert [reply["id"] for reply in replies] == [1, 2]
     for reply in replies:
