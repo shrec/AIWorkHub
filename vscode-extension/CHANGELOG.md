@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.49 — 2026-12-24
+
+### Fixed
+
+- Worker regex code search never works on Windows: its matcher processes hang on the MCP request pipe (NF-2026-03122)
+
+### Changed
+
+- Remove the post-accept background neighbour sweep: hours per run, 57 of 65 red, almost never a usable cause (NF-2026-03118)
+- Remove the function-level and native accept re-validation: a moved HEAD or a manager correction re-runs the declared rows (NF-2026-03121)
+
 ## 0.13.48 — 2026-12-24
 
 ### Fixed
