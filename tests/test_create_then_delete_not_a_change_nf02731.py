@@ -201,3 +201,71 @@ def test_unreadable_base_probe_drops_nothing(
     assert ww.changed_paths(workspace) == sorted([CREATED, DOOMED, RENAMED, SEEDED])
     assert workspace.net_noop_drops == {}
     assert "net_noop_drops" not in workspace.as_metadata()
+
+
+# NF-2026-03100: a zero-byte placeholder the hub created for an allowed_writes
+# path the repository never had is judged against parent_baseline when absent.
+PLACEHOLDER = "src/placeholder.py"
+
+
+def _timeout(*_args, **_kwargs):
+    raise ww.GitCommandTimeout(
+        phase="workspace_scope", argv=["git", "diff"], cwd=Path("."),
+        timeout=1.0, pid=0, tree_terminated=True,
+    )
+
+
+def _quiet_git(argv, **_kwargs):
+    """Git answers an empty diff/untracked listing: the placeholder is no Git row."""
+    return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def _placeholder_workspace(tmp_path: Path, parent: str | None, *, with_manifest: bool):
+    root = tmp_path / "wt"
+    (root / "src").mkdir(parents=True)
+    (root / PLACEHOLDER).write_bytes(b"")  # the hub's placeholder
+    workspace = ww.WorkerWorkspace(
+        request_id="req-nf03100", repo=root, path=root, home=root,
+        allowed_writes=(PLACEHOLDER,), parent_baseline={PLACEHOLDER: parent},
+        workspace_baseline={PLACEHOLDER: ww._hash_path(root / PLACEHOLDER)},
+    )
+    if with_manifest:
+        workspace = ww.WorkerWorkspace(
+            **{**_fields(workspace), "tree_baseline": ww._worktree_manifest(root)}
+        )
+    return workspace
+
+
+@pytest.fixture(params=("git", "manifest"))
+def _path_kind(request, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(ww, "_run", _timeout if request.param == "manifest" else _quiet_git)
+    return request.param
+
+
+def test_deleted_hub_placeholder_is_not_a_change(tmp_path: Path, _path_kind: str) -> None:
+    workspace = _placeholder_workspace(tmp_path, None, with_manifest=_path_kind == "manifest")
+    (workspace.path / PLACEHOLDER).unlink()
+
+    assert ww.changed_paths(workspace) == []
+    assert acceptance.changed_path_hashes(workspace, []) == {}
+
+
+def test_untouched_placeholder_is_not_a_change_and_filled_one_is(
+    tmp_path: Path, _path_kind: str
+) -> None:
+    workspace = _placeholder_workspace(tmp_path, None, with_manifest=_path_kind == "manifest")
+    assert ww.changed_paths(workspace) == []
+
+    (workspace.path / PLACEHOLDER).write_bytes(BODY)
+    assert ww.changed_paths(workspace) == [PLACEHOLDER]
+
+
+def test_parent_hash_path_deleted_by_candidate_is_still_a_deletion(
+    tmp_path: Path, _path_kind: str
+) -> None:
+    workspace = _placeholder_workspace(tmp_path, "f" * 64, with_manifest=_path_kind == "manifest")
+    (workspace.path / PLACEHOLDER).unlink()
+
+    changed = ww.changed_paths(workspace)
+    assert changed == [PLACEHOLDER]
+    assert acceptance.changed_path_hashes(workspace, changed) == {PLACEHOLDER: None}

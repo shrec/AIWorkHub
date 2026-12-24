@@ -5021,11 +5021,11 @@ def assert_gc_safe_workspace_shape(
 
 
 def _reconcile_workspace_baseline(workspace: WorkerWorkspace, rows: set[str]) -> None:
-    # Shared by git path and manifest fallback: judge workspace_baseline paths by hash;
-    # inherited rework paths against canonical parent_baseline (NF-2026-01618).
+    # Shared by git path and manifest fallback: judge workspace_baseline paths by hash; inherited rework
+    # paths and ABSENT paths with a parent_baseline entry against it (a deleted hub placeholder is no change).
     for relative, initial_hash in workspace.workspace_baseline.items():
         current_hash = _hash_path(workspace.path / relative)
-        if relative in workspace.inherited_rework_paths:
+        if relative in workspace.inherited_rework_paths or (current_hash is None and relative in workspace.parent_baseline):
             changed = current_hash != workspace.parent_baseline.get(relative)
         else:
             changed = current_hash != initial_hash
