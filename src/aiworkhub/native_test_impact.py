@@ -38,7 +38,6 @@ commands, so it survives the neighbour lane's string selections and the post-acc
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import posixpath
@@ -687,81 +686,6 @@ def _full(
 ) -> NativePlan:
     commands = (*declaration.prepare_commands, declaration.full_test_command)
     return NativePlan(METHOD_FULL_FALLBACK, reason, tuple(rows), ((FULL_LABEL, commands),))
-
-
-# --- NF-2026-02797: a declared full native row narrowed by the plan --------------------
-
-NATIVE_ROW_SCHEMA_ID = "aiworkhub.native_row_selection.v1"
-
-
-def declared_full_forms(declaration: Declaration) -> tuple[str, ...]:
-    """The declared rows that ARE the full test command: bare, or after its prepare chain."""
-    forms = [declaration.full_test_command]
-    if declaration.prepare_commands:
-        forms.append(" && ".join((*declaration.prepare_commands, declaration.full_test_command)))
-    return tuple(forms)
-
-
-def native_row_proof(
-    root: Path,
-    commands: Iterable[str],
-    paths: Iterable[str],
-    deleted: Iterable[str] = (),
-    *,
-    path_limit: int,
-    refusal: str = "",
-) -> dict[str, Any]:
-    """Which declared rows are the full native command, and the plan narrowing them.
-
-    Never raises. ``commands`` names the declared rows equal to a form of the declared
-    ``full_test_command``; every other row is not this proof's to decide. ``ok`` only
-    when :func:`plan_native` maps every changed path -- ``.py`` included, since nothing
-    here counts as recorded -- without refusing or falling back to the full command.
-    ``executed_commands`` then holds the plan's commands in order, empty when the plan
-    proves that no test is affected. ``refusal`` names a cause the caller already knows.
-    """
-    record: dict[str, Any] = {
-        "schema_id": NATIVE_ROW_SCHEMA_ID, "ok": False, "commands": [], "executed_commands": [],
-    }
-    try:
-        declaration = load_declaration(root)
-    except Exception as exc:  # malformed: no row is known to be the full command
-        detail = str(exc) if isinstance(exc, DeclarationError) else type(exc).__name__
-        return {**record, "reason": f"declaration_invalid:{detail}"}
-    if declaration is None:
-        return {**record, "reason": UNDECLARED_REASON}
-    forms = declared_full_forms(declaration)
-    rows = sorted({str(command) for command in commands if command in forms})
-    if not rows:
-        return {**record, "reason": "no_full_test_command_row"}
-    record["commands"] = rows
-    try:
-        changed = sorted({str(path).replace("\\", "/") for path in paths})
-        if refusal:
-            return {**record, "reason": refusal}
-        if not changed:
-            return {**record, "reason": "no_changed_paths"}
-        if len(changed) > path_limit:
-            return {**record, "reason": f"changed_paths_over_limit:{len(changed)}"}
-        plan = plan_native(root, changed, (), sorted({str(path) for path in deleted}))
-        record["selection_method"] = plan.method
-        record["native_test_impact"] = plan.evidence()
-        if (
-            plan.refused
-            or plan.reason
-            or plan.method in (METHOD_FULL_FALLBACK, METHOD_PYTHON_RECORDER)
-        ):
-            detail = plan.reason or "no_native_method"
-            return {**record, "reason": f"native_plan_unproven:{plan.method}:{detail}"}
-        executed = list(
-            dict.fromkeys(command for _label, entry in plan.entries for command in entry)
-        )
-        record.update(ok=True, reason="native_plan_proved", executed_commands=executed)
-        blob = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
-        record["digest"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()
-        return record
-    except Exception as exc:  # any doubt runs the full row
-        return {**record, "ok": False, "reason": f"selector_error:{type(exc).__name__}"}
 
 
 class _Resolver:

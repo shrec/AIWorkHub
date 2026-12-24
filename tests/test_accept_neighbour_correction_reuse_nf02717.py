@@ -315,14 +315,17 @@ def _terminal(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 def test_a_correction_hands_the_neighbour_stage_the_finalizer_record(tree: Path) -> None:
     snapshot = _finalizer_snapshot(tree)
-    semantic = {"semantic_row_reuse": {"rows": []}}  # no full_validation_snapshot
+    terminal = _terminal(snapshot)
     record = {"paths": [_CAND, _NEW], "created_paths": [_NEW]}
-    handed = accept_review._neighbour_finalization_reuse(_terminal(snapshot), semantic, record)
+    # Across a correction the accept's own validation reuse is None: every row runs.
+    corrected = accept_review._finalizer_validation_reuse(terminal, correction_record=record)
+    assert corrected is None
+    handed = accept_review._neighbour_finalization_reuse(terminal, corrected, record)
     assert handed is not None and handed["full_validation_snapshot"] == snapshot
     # Without a correction the accept's own validation reuse is handed on unchanged.
-    assert accept_review._neighbour_finalization_reuse(_terminal(snapshot), semantic, None) is (
-        semantic
-    )
+    own = accept_review._finalizer_validation_reuse(terminal, correction_record=None)
+    assert own is not None
+    assert accept_review._neighbour_finalization_reuse(terminal, own, None) is own
 
 
 def test_correction_paths_union_every_touched_path() -> None:

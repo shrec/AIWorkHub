@@ -2998,10 +2998,9 @@ def _neighbour_finalization_reuse(
 ) -> Mapping[str, Any] | None:
     """NF-2026-02717: the finalizer record the accept's neighbour partial reuse reads.
 
-    ``validation_reuse`` without a correction (unchanged). Across one, that holds no
-    ``full_validation_snapshot`` (only per-row semantic reuse), so the finalizer's
-    own record is handed to the neighbour stage alone; its partial reuse re-runs the
-    tests the corrected paths reach. Exact reuse and the red refusal never see it.
+    ``validation_reuse`` without a correction. Across one, the finalizer's own record
+    is handed to the neighbour stage alone; its partial reuse re-runs the tests the
+    corrected paths reach. Exact reuse and the red refusal never see it.
     """
     if correction_record is None:
         return validation_reuse
@@ -3012,59 +3011,14 @@ def _finalizer_validation_reuse(
     terminal_review: Mapping[str, Any],
     *,
     correction_record: Mapping[str, Any] | None,
-    workspace: Any = None,
-    card: Mapping[str, Any] | None = None,
-    changed: Sequence[str] | None = None,
-    pre_correction_identity: Any = None,
-    correction_originals: Mapping[str, Any] | None = None,
-    canonical_root: Any = None,
 ) -> dict[str, Any] | None:
     """The finalizer's recorded combined-tree run, or ``None`` when unusable.
 
-    A manager correction changes the validated bytes, so the whole record never
-    stands in for it.  NF-2026-02586: given the combined-tree identity measured
-    before the corrected bytes were written, a correction instead yields the
-    per-row ``semantic_row_reuse`` mapping, which keeps exactly the finalizer
-    rows the test-impact selector proves the correction's lines cannot reach.
-    NF-2026-02826: when canonical also moved since finalization, that identity no
-    longer matches and one proof over drift, correction and candidate decides.
-    Without those inputs, or on any doubt, it is ``None`` as before.
+    A manager correction changes the validated bytes, so the record never stands
+    in for it: every declared row runs again.
     """
     if correction_record is not None:
-        if (
-            workspace is None
-            or card is None
-            or changed is None
-            or pre_correction_identity is None
-            or correction_originals is None
-            or canonical_root is None
-        ):
-            return None
-        recorded = _finalizer_validation_reuse(terminal_review, correction_record=None)
-        if recorded is None:
-            return None
-        from . import process_launcher_validation as _validation
-
-        try:
-            for semantic_reuse in (
-                _validation.correction_semantic_reuse,
-                _validation.drift_correction_semantic_reuse,
-            ):
-                reuse = semantic_reuse(
-                    workspace,
-                    card,
-                    recorded,
-                    identity=pre_correction_identity,
-                    candidate=changed,
-                    correction_paths=_correction_paths(correction_record) or (),
-                    originals=correction_originals,
-                    canonical_root=canonical_root,
-                )
-                if reuse is not None:
-                    return reuse
-            return None
-        except Exception:  # noqa: BLE001 -- any doubt runs every row
-            return None
+        return None
     evidence = terminal_review.get("evidence")
     if not isinstance(evidence, Mapping):
         return None
@@ -7052,20 +7006,6 @@ def accept_review(
                     reviewers, reviewer_request_ids, correction_cleared_gate_checks
                 ),
             )
-            # NF-2026-02586: the identity of the exact tree the finalizer
-            # validated, measured before any corrected byte lands, so a
-            # correction keeps the finalizer rows its lines provably miss.
-            pre_correction_identity = None
-            if correction_record is not None:
-                from . import process_launcher_validation as _semantic_validation
-
-                pre_correction_identity = _semantic_validation.combined_tree_identity(
-                    workspace,
-                    card,
-                    latest,
-                    changed,
-                    route_resolver=_pl._validation_route_kwargs,
-                )
             # Nothing cheap refuses any more, so the manager's already-validated
             # bytes go onto the accept tree HERE -- before the combined tree is
             # materialized, before the declared validations run and before the
@@ -7218,19 +7158,10 @@ def accept_review(
             combined_tree: dict[str, Any] | None = None
             combined_tree_checks: list[dict[str, Any]] = []
             # One identity decision per accept: the finalizer receipt (never
-            # whole across a manager correction) and, once the union below has
-            # run the declared commands, that run -- so they execute at most
-            # once.  NF-2026-02586: across a correction, the finalizer rows the
-            # selector proves the corrected lines cannot reach are kept per row.
+            # across a manager correction) and, once the union below has run
+            # the declared commands, that run -- so they execute at most once.
             validation_reuse = _finalizer_validation_reuse(
-                terminal_review,
-                correction_record=correction_record,
-                workspace=workspace,
-                card=card,
-                changed=changed,
-                pre_correction_identity=pre_correction_identity,
-                correction_originals=correction_originals,
-                canonical_root=self.repo,
+                terminal_review, correction_record=correction_record
             )
             union_validation_reuse: dict[str, Any] | None = None
             # NF-2026-02517: the latest combined tree's select_revalidation record.
@@ -8108,25 +8039,10 @@ def accept_review(
             ):
                 # Today's serial behaviour, confined to this rare case: the moved
                 # canonical tree is validated again while the lock keeps it still.
-                # Nothing recorded before the move may stand in for this run as a
-                # whole.  NF-2026-02586: when only drifted paths moved, the
-                # declared rows the selector proves the moved lines cannot reach
-                # keep the passing result measured just before the move; every
-                # other row (and any doubt) runs again.
+                # Nothing recorded before the move stands in for this run: every
+                # declared row runs again.
                 validation_reuse = None
                 union_validation_reuse = None
-                if not inputs_moved and canonical_drift is not None:
-                    from . import process_launcher_validation as _semantic_validation
-
-                    validation_reuse = _semantic_validation.head_move_semantic_reuse(
-                        self.repo,
-                        card,
-                        validations,
-                        pinned_head=pinned_head,
-                        drift=canonical_drift,
-                        workspace=workspace,
-                        changed=changed,
-                    )
                 combined_tree = None
                 combined_tree_checks = []
                 neighbour_selection = _select_neighbour_tests()

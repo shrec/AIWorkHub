@@ -24,6 +24,7 @@ from aiworkhub import (
     learning_commit_store,
     needfix_store,
     posix_card_replay as pcr,
+    process_launcher_validation as validation,
     sdlc_outcome_metrics,
     task_store,
     validation_auto_rework,
@@ -508,3 +509,18 @@ def test_a_pending_record_with_unknown_or_live_pid_reads_back_unchanged(
     record = _record(tmp_path, "T-UNKNOWN")
     assert record == json.loads(path.read_text(encoding="utf-8"))
     assert record["state"] == "running" and "reason" not in record
+
+
+@pytest.mark.parametrize(
+    ("command", "targets"),
+    [
+        ("python -m pytest -q tests/test_f.py", ("tests/test_f.py",)),
+        ("pytest tests", ("tests",)),
+        ("python -m pytest -q", None),
+        ("python -m pytest -k f tests/test_f.py", None),
+        ("python tools/run.py pytest tests/test_f.py", None),
+        ("python -m pytest --pyargs aiworkhub", None),
+    ],
+)
+def test_only_plain_pytest_rows_have_targets(command, targets) -> None:
+    assert validation.semantic_row_targets(command) == targets
