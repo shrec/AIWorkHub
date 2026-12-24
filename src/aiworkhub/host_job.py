@@ -1339,6 +1339,9 @@ def _run_recipe_step(
     row: dict[str, Any] = {"recipe": dict(pin)}
     for index, (validated, argv) in enumerate(zip(resolved.steps, argvs)):
         started_wall, started = _utcnow_iso(), time.monotonic()
+        if argv[0] == "python":
+            # The repository's interpreter, as in a direct recipe run: PATH may hold another or none.
+            argv = [str(recipe_runner.resolve_executable(root, argv[0])), *argv[1:]]
         sub = _run_step(step, tree, log_path, record, path, role, argv=argv, append=index > 0)
         spawned = not sub.get("spawn_error")
         receipt, persisted, error = recipe_runner.record_receipt(

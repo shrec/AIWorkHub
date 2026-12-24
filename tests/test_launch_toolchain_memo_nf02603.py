@@ -456,7 +456,8 @@ def test_warm_hit_seconds_on_this_repository() -> None:
     )
     print(report)
     warnings.warn(report, stacklevel=1)
-    assert cold.available
+    if not cold.available:
+        pytest.skip(f"this host lacks a repository requirement: {cold.missing}")
     if entries is None:
         # Unknown worktree state must recompute every time (fail closed) ...
         assert all(calls == 1 for _cold, _warm, calls in measured), report

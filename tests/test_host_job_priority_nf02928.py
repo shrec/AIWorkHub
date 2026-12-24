@@ -91,6 +91,7 @@ def test_posix_priority_failure_never_fails_the_job_start(
 
 
 def test_platform_launch_kwargs_helper_stays_priority_free() -> None:
-    windows = platform_io.background_process_launch_kwargs("nt")
-    assert not int(windows.get("creationflags") or 0) & validation_stall.BELOW_NORMAL_PRIORITY_CLASS
+    if platform_io.is_windows():  # the Windows branch needs subprocess.STARTUPINFO
+        windows = platform_io.background_process_launch_kwargs("nt")
+        assert not int(windows.get("creationflags") or 0) & validation_stall.BELOW_NORMAL_PRIORITY_CLASS
     assert "creationflags" not in platform_io.background_process_launch_kwargs("posix")

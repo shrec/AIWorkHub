@@ -61,6 +61,8 @@ def windows_scratch(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     monkeypatch.setattr(
         worker_workspace, "_probe_exec_capable_dir", lambda d: probed.append(d) or True
     )
+    # On POSIX the probe needs a real fchmod, which the imported ``_mute_chmod`` stubs out.
+    monkeypatch.setattr(worker_workspace, "_probe_metadata_capable_dir", lambda d: True)
     return probed
 
 

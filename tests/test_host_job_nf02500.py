@@ -833,6 +833,8 @@ def test_recipe_pipeline_step_executes_fail_fast_without_git(tmp_path: Path) -> 
     row = host_job._execute(step, record, path, root, tree, "step")
 
     assert row["rc"] == 3, (row.get("error"), row.get("log_tail"))
+    # ``python`` is the repository's interpreter (here the hub's own), not PATH's.
+    assert {item["argv"][0] for item in row["recipe_steps"]} == {sys.executable}
     assert [item["rc"] for item in row["recipe_steps"]] == [0, 3]
     assert json.loads((tree / "counts.json").read_text()) == {"build": 1, "fail": 1}
     assert "build broke" in row["log_tail"]

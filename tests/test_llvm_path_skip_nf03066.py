@@ -260,6 +260,7 @@ def test_off_windows_nothing_changes(monkeypatch):
     )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-letter entries split on ':' off Windows")
 def test_only_the_named_path_entry_is_removed():
     env = {"PATH": os.pathsep.join(["C:\\A", '"c:/b/"', "C:\\C"]), "X": "1"}
     pruned = wbe._without_path_entry(env, "C:\\B")
