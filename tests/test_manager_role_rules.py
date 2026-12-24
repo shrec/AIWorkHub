@@ -42,9 +42,10 @@ ROLE_STATEMENTS = (
     "the production call sites it must wire",
     "it is never a requirement that one vendor review another",
     "Record obstacles as NeedFix with measured evidence",
-    # NF-2026-02103: the auto-accept lane and the manager's remaining duty.
-    "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane",
-    "the manager reviews every candidate with findings or high risk and may revert an auto-accept",
+    # NF-2026-02103: the auto-accept lane and the manager's remaining duty;
+    # NF-2026-03128: clean high-risk candidates too, only under the repository opt-in.
+    "Clean low/medium candidates (all gates green, zero reviewer defects), and high ones on repo opt-in, are auto-accepted",
+    "the manager reviews any candidate with findings, critical risk, or high risk without opt-in and may revert one",
 )
 
 

@@ -38,9 +38,9 @@ from aiworkhub import (  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RULE = (
-    "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by "
-    "the auto-accept lane; the manager reviews every candidate with findings or high risk "
-    "and may revert an auto-accept."
+    "Clean low/medium candidates (all gates green, zero reviewer defects), and high ones on "
+    "repo opt-in, are auto-accepted; the manager reviews any candidate with findings, "
+    "critical risk, or high risk without opt-in and may revert one."
 )
 
 
@@ -260,7 +260,9 @@ def _write_config(repo: Path, text: str) -> None:
 )
 def test_unreadable_or_non_boolean_config_is_disabled(tmp_path: Path, text, reason) -> None:
     _write_config(tmp_path, text)
-    assert auto_accept_lane.load_config(tmp_path) == {"enabled": False, "reason": reason}
+    assert auto_accept_lane.load_config(tmp_path) == {
+        "enabled": False, "widen_high": False, "reason": reason,
+    }
 
 
 def test_missing_config_is_disabled_and_explicit_true_enables(tmp_path: Path) -> None:
@@ -394,6 +396,24 @@ def _stub_accept_pipeline(monkeypatch) -> None:
 class _AcceptMgr:
     def accept_review(self, request_id, task_id, **kwargs):
         return {"ok": True, "promoted_paths": ["src/a.py"]}
+
+
+def test_run_accept_confirms_high_risk_only_when_asked(monkeypatch, tmp_path) -> None:
+    # NF-2026-03128: only a widened high class's accept carries confirm_high_risk;
+    # every other accept is today's call with no such keyword.
+    _stub_accept_pipeline(monkeypatch)
+    seen: list[dict[str, Any]] = []
+
+    class _Mgr:
+        def accept_review(self, request_id, task_id, **kwargs):
+            seen.append(kwargs)
+            return {"ok": True, "promoted_paths": ["src/a.py"]}
+
+    auto_accept_lane.run_accept(_Mgr(), repo=tmp_path, task_id="T", request_id="R")
+    auto_accept_lane.run_accept(
+        _Mgr(), repo=tmp_path, task_id="T", request_id="R", confirm_high_risk=True
+    )
+    assert seen == [{}, {"confirm_high_risk": True}]
 
 
 class _KeepOpen:

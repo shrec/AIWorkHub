@@ -347,7 +347,9 @@ POLICY = ToolPolicy(
         "Every card that reaches review is closed the same turn: accepted into the canonical tree, returned with concrete code-level findings, or blocked with a reason; nothing accumulates.",
         "Acceptance is decided by measurement; the manager does not ask the owner to approve a production accept.",
         # NF-2026-02103: the auto-accept lane (src/aiworkhub/auto_accept_lane.py).
-        "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane; the manager reviews every candidate with findings or high risk and may revert an auto-accept.",
+        # NF-2026-03128 (owner decision 2026-12-24): clean high-risk candidates
+        # too when the repository opts in (auto_accept.json widen_high).
+        "Clean low/medium candidates (all gates green, zero reviewer defects), and high ones on repo opt-in, are auto-accepted; the manager reviews any candidate with findings, critical risk, or high risk without opt-in and may revert one.",
         # NF-2026-03019 (replacing the NF-2026-01126 parallel-despite-overlap
         # rule): overlapping source writes failed at accept (promotion_conflict
         # three times, 1713 s / 747 s accept phases), so launch serializes a

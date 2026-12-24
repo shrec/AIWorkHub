@@ -19,12 +19,16 @@ from data the hub already stores, never from a new table:
   reverted or caused defects above :data:`NARROW_MAX_BAD_FRACTION` is
   ``demoted`` -- the lane then hands the candidate to manager review with
   ``auto_accept_lane.REASON_EARNED_AUTONOMY_DEMOTED``.
-* Widening (opt-in, :data:`ENV_WIDEN_HIGH`, default off because the manager
-  policy routes high risk to the manager): a high class is ``widened`` only
-  with at least :data:`HIGH_MIN_CLEAN_SAMPLES` accepted outcomes and zero
-  reverts, caused defects and manager rejects. The lane never accepts high
-  today, so a high class's samples are its accepted outcomes, whoever
-  accepted them. ``critical`` is never widened.
+* Widening (opt-in, NF-2026-03128): only when the repository's own
+  ``.aiworkhub/config/auto_accept.json`` sets ``widen_high: true``
+  (``auto_accept_lane.load_config``; missing means off). A high class is then
+  ``widened`` with at least :data:`HIGH_MIN_CLEAN_SAMPLES` accepted outcomes
+  in its last :data:`HIGH_WINDOW` and reverted-or-defect accepts at or below
+  :data:`NARROW_MAX_BAD_FRACTION` of them -- the same rule that demotes
+  low/medium. A manager reject is the review working, not a bad accept: it is
+  counted and reported in the verdict but never refuses widening. A high
+  class's samples are its accepted outcomes, whoever accepted them.
+  ``critical`` is never widened.
 
 Unknown is never clean: an unreadable card, store or class yields
 ``unavailable``, under which low/medium keep today's rule and nothing widens.
@@ -36,15 +40,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA_ID = "aiworkhub.auto_accept_earned_autonomy.v1"
-
-# Opt-in for widening to high; only these literal values switch it on.
-ENV_WIDEN_HIGH = "AIWORKHUB_AUTO_ACCEPT_WIDEN_HIGH"
-_ENV_TRUE = ("1", "true", "yes", "on")
 
 NARROWABLE_TIERS = ("low", "medium")
 WIDENABLE_TIER = "high"
@@ -78,10 +77,9 @@ def _tier(value: Any) -> str:
     return _text(value).lower()
 
 
-def widen_high_opt_in(env: Mapping[str, str] | None = None) -> bool:
-    """True only when :data:`ENV_WIDEN_HIGH` is literally switched on."""
-    source = os.environ if env is None else env
-    return _tier(source.get(ENV_WIDEN_HIGH)) in _ENV_TRUE
+def _over_bad_fraction(bad: int, samples: int) -> bool:
+    """The one bad-fraction rule: demotes low/medium and refuses to widen high."""
+    return bool(bad) and bad > NARROW_MAX_BAD_FRACTION * samples
 
 
 def unavailable(reason: str, cls: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -135,7 +133,7 @@ def decide(
     }
     if tier in NARROWABLE_TIERS:
         count, worst = verdict["auto_accept_samples"], verdict["auto_accept_bad"]
-        if worst and worst > NARROW_MAX_BAD_FRACTION * count:
+        if _over_bad_fraction(worst, count):
             return {
                 **verdict,
                 "state": STATE_DEMOTED,
@@ -154,8 +152,11 @@ def decide(
             "state": STATE_UNCHANGED,
             "reason": f"too_few_samples_{verdict['accepted_samples']}_of_{HIGH_MIN_CLEAN_SAMPLES}",
         }
-    if verdict["accepted_bad"] or rejected:
-        return {**verdict, "state": STATE_UNCHANGED, "reason": "high_class_not_clean"}
+    # The same bad-fraction rule that demotes low/medium; a manager reject is the
+    # review working, not a bad accept, so it is reported above but never refuses.
+    count, worst = verdict["accepted_samples"], verdict["accepted_bad"]
+    if _over_bad_fraction(worst, count):
+        return {**verdict, "state": STATE_UNCHANGED, "reason": f"bad_accepts_{worst}_of_{count}"}
     return {**verdict, "state": STATE_WIDENED, "reason": "clean_high_class"}
 
 
@@ -321,10 +322,14 @@ def packet_verdict(
     *,
     task_id: str,
     tier: Any,
-    env: Mapping[str, str] | None = None,
+    widen_high: bool = False,
     history_fn: Callable[[str | Path, Mapping[str, Any]], Mapping[str, Any]] = load_class_history,
 ) -> dict[str, Any]:
-    """The class verdict for one candidate; never raises (unknown is ``unavailable``)."""
+    """The class verdict for one candidate; never raises (unknown is ``unavailable``).
+
+    ``widen_high`` is the repository's opt-in, ``auto_accept_lane.load_config``'s
+    ``widen_high``; only a literal True widens.
+    """
     from . import task_store
 
     try:
@@ -340,6 +345,6 @@ def packet_verdict(
         if not all(cls.values()):
             return unavailable("class_unknown", cls)
         history = history_fn(repo, cls)
-        return decide(cls, history, widen_high=widen_high_opt_in(env))
+        return decide(cls, history, widen_high=widen_high is True)
     except Exception as exc:  # noqa: BLE001 -- unreadable history keeps today's rule
         return unavailable(f"history_unreadable:{type(exc).__name__}")

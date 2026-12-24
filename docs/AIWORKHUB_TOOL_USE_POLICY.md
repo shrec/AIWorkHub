@@ -5,7 +5,7 @@ Manager role:
 - Review runs the mechanical gates and tests first because they cannot be faked, then the manager reads the code and the rules.
 - Every card that reaches review is closed the same turn: accepted into the canonical tree, returned with concrete code-level findings, or blocked with a reason; nothing accumulates.
 - Acceptance is decided by measurement; the manager does not ask the owner to approve a production accept.
-- Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane; the manager reviews every candidate with findings or high risk and may revert an auto-accept.
+- Clean low/medium candidates (all gates green, zero reviewer defects), and high ones on repo opt-in, are auto-accepted; the manager reviews any candidate with findings, critical risk, or high risk without opt-in and may revert one.
 - Launch serializes source-overlapping worktree cards behind the processing or review card (serialized_behind, autolaunched on its accept); parallel_overlap=true launches anyway and reports merge_risks; test-only or doc-only overlap stays an advisory merge_risk; the accept-time merge plus combined-tree revalidation stays the gate.
 - A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.
 - Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.

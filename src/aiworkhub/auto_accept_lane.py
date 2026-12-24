@@ -177,28 +177,59 @@ def config_path(repo: str | Path) -> Path:
     return Path(repo).joinpath(*CONFIG_REL)
 
 
+def _disabled(reason: str) -> dict[str, Any]:
+    # A disabled config never widens.
+    return {"enabled": False, "widen_high": False, "reason": reason}
+
+
 def load_config(repo: str | Path) -> dict[str, Any]:
-    """``{"enabled": bool, "reason": str}``; missing or unreadable means disabled."""
+    """``{"enabled": bool, "widen_high": bool, "reason": str}``.
+
+    Missing or unreadable means disabled. ``widen_high`` (NF-2026-03128) is the
+    repository's opt-in for auto-accepting clean high-risk candidates: missing
+    is False, a present non-boolean disables the whole config, and a disabled
+    config never widens.
+    """
 
     path = config_path(repo)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return {"enabled": False, "reason": "config_missing"}
+        return _disabled("config_missing")
     except OSError as exc:
-        return {"enabled": False, "reason": f"config_unreadable:{type(exc).__name__}"}
+        return _disabled(f"config_unreadable:{type(exc).__name__}")
     if len(raw) > CONFIG_MAX_BYTES:
-        return {"enabled": False, "reason": "config_too_large"}
+        return _disabled("config_too_large")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return {"enabled": False, "reason": "config_invalid_json"}
+        return _disabled("config_invalid_json")
     if not isinstance(data, dict):
-        return {"enabled": False, "reason": "config_not_an_object"}
+        return _disabled("config_not_an_object")
     enabled = data.get("enabled")
     if not isinstance(enabled, bool):
-        return {"enabled": False, "reason": "config_enabled_not_boolean"}
-    return {"enabled": enabled, "reason": "config_enabled" if enabled else "config_disabled"}
+        return _disabled("config_enabled_not_boolean")
+    widen_high = data.get("widen_high", False)
+    if not isinstance(widen_high, bool):
+        # Present but not a boolean (null included): unknown is never an opt-in.
+        return _disabled("config_widen_high_not_boolean")
+    return {
+        "enabled": enabled,
+        "widen_high": enabled and widen_high,
+        "reason": "config_enabled" if enabled else "config_disabled",
+    }
+
+
+def _widen_high_opted_in(manager: Any) -> bool:
+    """The repository's ``widen_high`` opt-in for ``manager.repo``; False on any doubt."""
+    repo = getattr(manager, "repo", None)
+    if not isinstance(repo, (str, Path)) or not str(repo):
+        return False
+    try:
+        config = load_config(repo)
+    except Exception:  # noqa: BLE001 -- an unreadable opt-in is no opt-in
+        return False
+    return config.get("enabled") is True and config.get("widen_high") is True
 
 
 # ---------------------------------------------------------------------------
@@ -356,14 +387,14 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     if edited:
         reasons.append(f"{REASON_AUTO_SCOPE_TEST_EDITED}:{edited}")
 
-    tier = _eligibility_tier(_mapping(packet.get("risk")), quality_evidence.RISK_TIERS)
+    tier = _decided_tier(packet)
     # NF-2026-02751: the class verdict narrows low/medium and (opt-in) widens high.
     earned = packet.get(PACKET_EARNED_AUTONOMY)
     if tier in ELIGIBLE_RISK_TIERS:
         demoted = auto_accept_earned_autonomy.demoted_reason(tier, earned)
         if demoted:
             reasons.append(f"{REASON_EARNED_AUTONOMY_DEMOTED}:{demoted}")
-    elif not auto_accept_earned_autonomy.widened_for(tier, earned):
+    elif not widened_high(packet):
         reasons.append(f"{REASON_RISK_TIER}:{tier or 'unknown'}")
 
     unique = list(dict.fromkeys(reason[:300] for reason in reasons))[:MAX_REASONS]
@@ -387,6 +418,27 @@ def _eligibility_tier(risk: Mapping[str, Any], ranked_tiers: tuple[str, ...]) ->
         if ranked_tiers.index(declared) > ranked_tiers.index(effective):
             return declared
     return effective
+
+
+def _decided_tier(packet: Mapping[str, Any]) -> str:
+    """The packet's decided tier: :func:`_eligibility_tier` over its risk section."""
+    from . import quality_evidence
+
+    return _eligibility_tier(_mapping(packet.get("risk")), quality_evidence.RISK_TIERS)
+
+
+def widened_high(packet: Mapping[str, Any] | None) -> bool:
+    """True only when the packet's decided tier is high and its own class verdict
+    widened it under the repository opt-in (NF-2026-03128).
+
+    The one predicate :func:`eligibility` admits a high candidate by and
+    :func:`run_attempt` confirms the high-risk accept by.
+    """
+    if not isinstance(packet, Mapping):
+        return False
+    return auto_accept_earned_autonomy.widened_for(
+        _decided_tier(packet), packet.get(PACKET_EARNED_AUTONOMY)
+    )
 
 
 def eligibility_facts(packet: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -430,7 +482,12 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     """
     from . import completion_inbox, process_launcher_accept_review
 
-    preview = manager.accept_preview(request_id, task_id)
+    # NF-2026-03128: read once; it drives the preview's high-risk confirmation
+    # and the class verdict alike. Without the opt-in the preview call is
+    # exactly today's (no keyword), so its high-risk blocker stays in place.
+    widen_high = _widen_high_opted_in(manager)
+    confirm = {"confirm_high_risk": True} if widen_high else {}
+    preview = manager.accept_preview(request_id, task_id, **confirm)
     preview = preview if isinstance(preview, dict) else None
     reviewer_ids = preview.get("reviewer_request_ids") if preview is not None else None
     reports = (
@@ -456,10 +513,13 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
         if clobber_section is not None:
             packet[PACKET_RECENT_ACCEPT_CLOBBER] = clobber_section
         # NF-2026-02751: read the class history here so eligibility stays pure.
+        # NF-2026-03128: looked up with the tier eligibility decides on, so a
+        # declared-high card measured lower is judged by its high class.
         packet[PACKET_EARNED_AUTONOMY] = auto_accept_earned_autonomy.packet_verdict(
             manager,
             task_id=task_id,
-            tier=_mapping(packet.get("risk")).get("effective_tier"),
+            tier=_decided_tier(packet),
+            widen_high=widen_high,
         )
     return packet
 
@@ -538,20 +598,33 @@ def _schedule_posix_replay(
         return {"scheduled": False, "reason": f"schedule_failed:{type(exc).__name__}"}
 
 
-def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str) -> dict[str, Any]:
+def run_accept(
+    manager: Any,
+    *,
+    repo: str | Path,
+    task_id: str,
+    request_id: str,
+    confirm_high_risk: bool = False,
+) -> dict[str, Any]:
     """``aiworkhub_agent_accept_review`` with its defaults, as the lane actor.
 
     ``accept_review`` with every override at its default (measured tier,
-    every verified bound reviewer, no destructive or high-risk confirmation),
-    then ``auto_commit`` of exactly the promoted paths with the Resolves
+    every verified bound reviewer, no destructive confirmation), then
+    ``auto_commit`` of exactly the promoted paths with the Resolves
     trailer, then ``no_new_lesson_reason=mechanical_change_only``. A commit or
     disposition failure never undoes an accept that landed.
+
+    ``confirm_high_risk`` (NF-2026-03128) is True only when :func:`run_attempt`
+    found the packet's high class widened under the repository opt-in; only
+    then does ``accept_review`` receive ``confirm_high_risk=True``, otherwise
+    the call carries no such keyword at all.
     """
     from . import accept_commit, accept_overlap_steer, learning_commit_store, task_store
 
     with _accept_scope(task_id):
         snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
-        result = manager.accept_review(request_id, task_id)
+        confirm = {"confirm_high_risk": True} if confirm_high_risk is True else {}
+        result = manager.accept_review(request_id, task_id, **confirm)
         if not isinstance(result, dict) or result.get("ok") is not True:
             error = result.get("error") if isinstance(result, Mapping) else None
             return {"ok": False, "error": str(error or "accept_review_invalid_reply")[:400]}
@@ -660,8 +733,13 @@ def run_attempt(
         }
         if not eligible:
             return {**outcome, "state": STATE_REFUSED, "reasons": reasons}
+        # NF-2026-03128: only an accept whose high class widened carries the
+        # manager's high-risk confirmation; every other accept is today's call.
+        confirm = {"confirm_high_risk": True} if widened_high(packet) else {}
         accepted = host_validation_stage.wait_out_host_pending(
-            lambda: accept_fn(manager, repo=repo, task_id=task_id, request_id=request_id),
+            lambda: accept_fn(
+                manager, repo=repo, task_id=task_id, request_id=request_id, **confirm
+            ),
             sleep_fn=sleep_fn,
             clock_fn=clock_fn,
         )
