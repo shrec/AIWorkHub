@@ -453,8 +453,12 @@ def _watchdog_scan_once() -> None:
 
 
 def _watchdog_loop() -> None:
+    # An event wait, not time.sleep: this thread outlives whoever took the first
+    # lease, and code that replaces the process-wide time.sleep (a fake clock)
+    # would otherwise turn the poll into a hot loop driving that clock.
+    pause = threading.Event()
     while True:
-        time.sleep(_watchdog_interval_s())
+        pause.wait(_watchdog_interval_s())
         try:
             _watchdog_scan_once()
         except Exception:  # noqa: BLE001 -- the watchdog must outlive one bad scan

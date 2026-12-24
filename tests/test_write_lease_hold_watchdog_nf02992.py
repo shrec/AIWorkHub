@@ -202,3 +202,25 @@ def test_holder_record_carries_thread_facts_and_optional_operation(tmp_path: Pat
         record = db_writer._read_holder(db)
         assert record is not None
         assert "operation" not in record
+
+
+def test_watchdog_never_runs_on_a_replaced_time_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The thread outlives its first holder, so a later fake clock must not feel it."""
+    monkeypatch.setattr(db_writer, "WRITE_LEASE_HOLD_BUDGET_S", 0.04)
+    scans = threading.Semaphore(0)
+    monkeypatch.setattr(db_writer, "_watchdog_scan_once", scans.release)
+    slept: list[object] = []
+
+    def fake_sleep(seconds: float) -> None:
+        if threading.current_thread().name == "aiworkhub-write-lease-watchdog":
+            slept.append(seconds)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    with db_writer.write_lease(tmp_path / "task_queue.sqlite"):
+        pass
+    # An earlier test's watchdog may still be in a poll of up to one second.
+    for _ in range(3):
+        assert scans.acquire(timeout=30)
+    assert slept == []
