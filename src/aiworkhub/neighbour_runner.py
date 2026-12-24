@@ -326,7 +326,7 @@ def _run_selection(
     serially; an all-green rerun is recorded as ``neighbour_flaky_rerun`` and does
     not refuse. NF-2026-02101: nodes still red after that rerun (at most
     ``MAX_BASE_RED_NODES``) run once more on
-    a full checkout of canonical HEAD as it is now (``base_workspace``, default
+    a full checkout of the canonical HEAD the judged tree was built on (``base_workspace``, default
     :func:`base_commit_workspace`); when every one of them fails there too the
     failure is not the candidate's and is recorded as ``base_red`` instead of
     refusing. A base that cannot be built or judged refuses as before.
@@ -515,7 +515,7 @@ def _base_red(
         return None, "base_green:" + ",".join(green)
     return {
         "nodes": list(nodes),
-        # The commit the base run actually checked out: canonical HEAD at this run.
+        # The commit the base run actually checked out: the HEAD the judged tree was built on.
         "base_oid": getattr(base, "base_oid", None),
         "base_source": "canonical_head",
         "command": command,

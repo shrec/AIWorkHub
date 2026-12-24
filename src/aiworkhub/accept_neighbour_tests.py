@@ -1257,17 +1257,19 @@ def _red_totals(rows: Sequence[Mapping[str, Any]]) -> int | None:
 
 @contextmanager
 def base_commit_workspace(workspace: Any, card: Mapping[str, Any]) -> Iterator[Any]:
-    """A full, write-free checkout of the canonical HEAD, removed on exit.
+    """A full, write-free checkout of the commit ``workspace`` was built on, removed on exit.
 
-    The combined tree is built from ``workspace.repo``'s canonical HEAD plus the
-    candidate, so HEAD is pinned as it is now, at the neighbour run -- never the
-    worker's original ``base_oid``, which would excuse a node canonical already
-    fixed and the candidate broke again. No repository or HEAD raises.
+    ``workspace`` is the combined tree whose red nodes are judged: its ``base_oid``
+    is the canonical HEAD that tree was built from (never the worker's original
+    base, which would excuse a node canonical already fixed). HEAD as it is now may
+    hold a fix the tree never had, and judging on it charged the candidate with
+    main's own red test. A tree naming no commit is judged on HEAD. No repository
+    or HEAD raises.
     """
     repo = getattr(workspace, "repo", None)
     if not isinstance(repo, (str, os.PathLike)) or not str(repo):
         raise WorkspaceError("neighbour_canonical_head_unavailable")
-    head_oid = _workspace._repository_head_oid(Path(repo))
+    head_oid = getattr(workspace, "base_oid", None) or _workspace._repository_head_oid(Path(repo))
     base_card = {key: value for key, value in card.items() if key not in ("rework_predecessor", "required_outputs")}
     base_card.setdefault("allowed_writes", list(getattr(workspace, "allowed_writes", ())))
     base = replace(

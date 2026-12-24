@@ -432,7 +432,7 @@ def test_the_default_base_needs_a_canonical_head(tmp_path: Path) -> None:
 def _moved_canonical_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[SimpleNamespace, str, str, list[str | None]]:
-    """A worker workspace on ``old`` whose repository's HEAD has moved to ``head``.
+    """A combined tree built on ``old`` whose repository's HEAD has since moved to ``head``.
 
     Provisioning is faked: the base checkout records the oid it was pinned to.
     """
@@ -481,9 +481,10 @@ def _red_at(union: SimpleNamespace, red_oid: str):
 def test_a_node_canonical_fixed_and_the_candidate_breaks_again_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Red at the worker's original base, green at canonical HEAD: the candidate
+    # Red at an older commit, green at the HEAD the tree was built on: the candidate
     # re-broke what canonical fixed, so this is not base_red.
     union, old, head, pinned = _moved_canonical_head(tmp_path, monkeypatch)
+    union.base_oid = head
     selection = neighbours.NeighbourSelection(tests=(TEST_FILE,), reason="", limit=12)
 
     with pytest.raises(worker_workspace.WorkspaceError) as refused:
@@ -495,12 +496,31 @@ def test_a_node_canonical_fixed_and_the_candidate_breaks_again_refuses(
     assert _base_red_refused(refused) == f"base_green:{NODE_A}"
 
 
+def test_main_fixing_a_red_node_after_the_tree_was_built_is_not_the_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The tree was built on ``old``; main fixed its own red test while the neighbours
+    # ran. The node is judged where the tree came from, so it is base_red.
+    union, old, _head, pinned = _moved_canonical_head(tmp_path, monkeypatch)
+    selection = neighbours.NeighbourSelection(tests=(TEST_FILE,), reason="", limit=12)
+
+    evidence = neighbours.run_neighbour_tests(
+        selection, CARD, run=_red_at(union, old), workspace=union, route_metadata={}
+    )
+
+    assert pinned == [old]
+    assert evidence["base_red"]["nodes"] == [NODE_A]
+    assert evidence["base_red"]["base_oid"] == old
+    assert evidence["base_red"]["base_source"] == "canonical_head"
+
+
 def test_base_red_records_the_canonical_head_it_ran_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     union, _old, head, pinned = _moved_canonical_head(tmp_path, monkeypatch)
     selection = neighbours.NeighbourSelection(tests=(TEST_FILE,), reason="", limit=12)
 
+    union.base_oid = head
     evidence = neighbours.run_neighbour_tests(
         selection, CARD, run=_red_at(union, head), workspace=union, route_metadata={}
     )
@@ -512,23 +532,23 @@ def test_base_red_records_the_canonical_head_it_ran_on(
 
 
 def test_base_commit_workspace_is_the_full_base_tree_and_is_removed(tmp_path: Path) -> None:
-    # The default base: a real, non-sparse checkout of the repository's canonical
-    # HEAD -- not the union's older worker base_oid -- removed when judged.
+    # The default base: a real, non-sparse checkout of the commit the judged tree was
+    # built on -- not a HEAD that moved since -- removed when judged.
     repo = _git_repo(
         tmp_path / "repo",
         {"src/pkg/mod.py": b"VALUE = 1\n", "tests/test_mod.py": b"def test_x():\n    pass\n"},
     )
-    worker_base = _git(repo, "rev-parse", "HEAD")
-    head = _commit(repo, {"src/pkg/mod.py": b"VALUE = 2\n", "docs/new.md": b"new\n"}, "canonical")
-    union = SimpleNamespace(repo=repo, base_oid=worker_base)
+    built_on = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"src/pkg/mod.py": b"VALUE = 2\n", "docs/new.md": b"new\n"}, "canonical")
+    union = SimpleNamespace(repo=repo, base_oid=built_on)
 
     card = {"task_id": "nf02101", "validation": [], "allowed_writes": []}
     with neighbours.base_commit_workspace(union, card) as base:
         path = base.path
-        assert _git(path, "rev-parse", "HEAD") == head == base.base_oid
-        assert b"VALUE = 2" in (path / "src" / "pkg" / "mod.py").read_bytes()
+        assert _git(path, "rev-parse", "HEAD") == built_on == base.base_oid
+        assert b"VALUE = 1" in (path / "src" / "pkg" / "mod.py").read_bytes()
         assert (path / "tests" / "test_mod.py").is_file()
-        assert (path / "docs" / "new.md").is_file()
+        assert not (path / "docs" / "new.md").exists()
 
     assert not path.exists()
 
