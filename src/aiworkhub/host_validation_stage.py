@@ -2262,11 +2262,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def stage_state_root(repo_root: str | os.PathLike[str]) -> Path:
+    return Path(repo_root) / ".aiworkhub" / "runtime" / "host_stage"
+
+
 def stage_dir(repo_root: str | os.PathLike[str], request_id: str) -> Path:
-    return (
-        Path(repo_root) / ".aiworkhub" / "runtime" / "host_stage"
-        / _validated_request_id(request_id)
-    )
+    return stage_state_root(repo_root) / _validated_request_id(request_id)
 
 
 def _validated_request_id(request_id: str) -> str:
@@ -2306,6 +2307,98 @@ def legacy_scratch_root(repo_root: str | os.PathLike[str], request_id: str) -> P
         Path(repo_root) / ".aiworkhub" / "temp" / LEGACY_HOST_STAGE_SCRATCH
         / _validated_request_id(request_id)
     )
+
+
+# NF-2026-03132: a scratch root whose stage died is never removed by the stage;
+# the janitor collects it once nothing under it changed for this long, at most
+# this many per pass (oldest first), so a large backlog drains over a few passes.
+SCRATCH_ABANDONED_SECONDS = 24 * 3600
+SCRATCH_GC_MAX_PER_PASS = 40
+
+
+def _scratch_newest_mtime(path: Path) -> float:
+    """Newest mtime of ``path`` and its direct children; ``OSError`` when unreadable."""
+    newest = os.lstat(path).st_mtime
+    with os.scandir(path) as entries:
+        for entry in entries:
+            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    return newest
+
+
+def _live_scratch_keys(repo_root: str | os.PathLike[str]) -> set[str] | None:
+    """Scratch keys of every request whose running marker is live; ``None`` = unknown.
+
+    The key is a hash of the request id, so it is computed forwards from each
+    request directory of the stage state root. A state root that cannot be
+    listed (a missing one holds no run) or a marker that cannot be read leaves
+    the protected set unknown, never empty.
+    """
+    state_root = stage_state_root(repo_root)
+    try:
+        names = sorted(os.listdir(state_root))
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    keys: set[str] = set()
+    for name in names:
+        if not _REQUEST_ID.fullmatch(name):
+            continue  # cannot be a request directory, so no scratch key derives from it
+        directory = state_root / name
+        marker = _read_json(directory / RUNNING_FILE)
+        if marker is None:
+            continue
+        if marker.get("state") == "unreadable":
+            return None
+        if running_marker_live(directory):
+            keys.add(neutral_scratch_root(repo_root, name).name)
+    return keys
+
+
+def abandoned_scratch_roots(
+    repo_root: str | os.PathLike[str], *, now: float | None = None
+) -> list[Path]:
+    """Scratch roots under ``<repo>/.aiworkhub/temp`` that no stage can still use.
+
+    A real directory (never a symlink or junction) named by exactly
+    ``SCRATCH_KEY_CHARS`` base36 characters that is not the scratch root of a
+    request with a live running marker and whose own mtime and that of every
+    direct child are older than ``SCRATCH_ABANDONED_SECONDS``. Oldest first, at
+    most ``SCRATCH_GC_MAX_PER_PASS``. Empty (fail closed) when the live set is
+    unknown.
+    """
+    from .dependency_trees import is_link
+
+    temp = Path(repo_root) / ".aiworkhub" / "temp"
+    if is_link(temp) or is_link(temp.parent):
+        return []
+    protected = _live_scratch_keys(repo_root)
+    if protected is None:
+        return []
+    try:
+        names = os.listdir(temp)
+    except OSError:
+        return []
+    cutoff = (time.time() if now is None else now) - SCRATCH_ABANDONED_SECONDS
+    found: list[tuple[float, str]] = []
+    for name in names:
+        if (
+            len(name) != SCRATCH_KEY_CHARS
+            or any(char not in _LEAF_ALPHABET for char in name)
+            or name in protected
+        ):
+            continue
+        path = temp / name
+        try:
+            if is_link(path) or not path.is_dir():
+                continue
+            newest = _scratch_newest_mtime(path)
+        except OSError:
+            continue  # unreadable: kept
+        if newest < cutoff:
+            found.append((newest, name))
+    found.sort()
+    return [temp / name for _newest, name in found[:SCRATCH_GC_MAX_PER_PASS]]
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:

@@ -645,16 +645,34 @@ def unlink(
 
 
 def rmtree_after_unlink(path: str | os.PathLike[str]) -> None:
-    """``shutil.rmtree(path, ignore_errors=True)`` that first removes recorded links.
+    """``shutil.rmtree`` that first removes recorded links and never raises.
 
     A link that cannot be removed keeps the whole tree, as ``ignore_errors``
-    would keep an undeletable file.
+    would keep an undeletable file.  An entry that cannot be removed gets its
+    read-only bit cleared and one retry (``runtime_temp``'s repair handler, so
+    git's read-only object files on Windows go too); what still fails is left.
     """
     try:
         unlink(path)
     except OSError:
         return
-    shutil.rmtree(path, ignore_errors=True)
+    from .runtime_temp import _rmtree_repair_and_retry  # local import: cycle-safe
+
+    def repair_once(function: Callable[[str], Any], target: str, exc: Any) -> None:
+        try:
+            _rmtree_repair_and_retry(function, target, exc)
+        except OSError:
+            pass  # still undeletable: kept, as ignore_errors always did
+
+    try:
+        shutil.rmtree(path, onexc=repair_once)
+    except TypeError:  # pragma: no cover - Python <3.12 compatibility
+        try:
+            shutil.rmtree(path, onerror=repair_once)
+        except OSError:
+            pass
+    except OSError:
+        pass
 
 
 # ------------------------------------------------- observation and sandboxes

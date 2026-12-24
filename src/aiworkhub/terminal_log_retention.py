@@ -1951,7 +1951,7 @@ def enforce_process_log_bounds(repo_root: Path | str, *, confirm: bool = True) -
     }
 
 
-def _dead_owner_temp_gc(root: Path) -> tuple[int, int, list[str]]:
+def _dead_owner_temp_gc(root: Path, *, now: float | None = None) -> tuple[int, int, list[str]]:
     """Remove only exact dead-owner request dirs under ``<repo>/.aiworkhub/temp``.
 
     Identification (PID/start-time owner identity) is delegated to the
@@ -1989,6 +1989,20 @@ def _dead_owner_temp_gc(root: Path) -> tuple[int, int, list[str]]:
             continue
         count += 1
         released += int(entry.get("bytes") or 0)
+    # NF-2026-03132: host-stage scratch roots (<temp>/<5 base36 characters>)
+    # have no owner manifest; the stage module names the abandoned ones, at
+    # most one bounded batch per pass, and the same removal helper deletes them.
+    from . import host_validation_stage  # local import: cycle-safe
+
+    for path in host_validation_stage.abandoned_scratch_roots(root, now=now):
+        try:
+            size = runtime_temp._dir_size(path)
+            worker_workspace._rmtree_workspace_owned(path)
+        except Exception as exc:
+            failures.append(f"{path.name}: {type(exc).__name__}: {exc}"[:300])
+            continue
+        count += 1
+        released += size
     return count, released, failures
 
 
