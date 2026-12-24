@@ -933,7 +933,7 @@ def test_cache_written_without_state_key_hits_by_stat_then_full_parses_on_growth
     for entry in document["entries"].values():
         entry.pop("state", None)
     cache_path.write_text(json.dumps(document), encoding="utf-8")
-    assert _persisted_document(repo_root)["version"] == 1
+    assert _persisted_document(repo_root)["version"] == claude_code_usage._CACHE_VERSION
 
     claude_code_usage._FILE_CACHE.clear()
     parsed = _parse_recorder(monkeypatch)

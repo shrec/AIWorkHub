@@ -2,7 +2,7 @@
 
 Prices stored Claude Code session usage per model/token-class with a
 declared manager-seat rate table, matching a normalized model id (date and
-bracket-suffix stripped) by family prefix, never by exact string equality.
+bracket-suffix stripped) exactly, so an unlisted minor version is UNKNOWN.
 An unpriceable model never gets a guessed price, and the manager_seat total
 is never silently merged into worker/reviewer totals.
 """

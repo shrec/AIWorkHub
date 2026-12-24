@@ -1617,11 +1617,12 @@ def _assemble_cost_ledger(
 
 
 def _normalize_claude_code_model_id(model: str) -> str:
-    """Normalize a raw Claude Code model id to its pricing-family prefix.
+    """Normalize a raw Claude Code model id to its pricing-family id.
 
     Strips a trailing ``[1m]``-style bracket suffix and a trailing
     ``-YYYYMMDD`` date suffix, leaving the bare family id that the rate
-    table below is matched against by prefix, never by exact equality.
+    table below is matched against by exact equality, so an unlisted minor
+    version (``claude-opus-5-7``) is never priced as its major family.
     """
     raw = str(model or "").strip()
     raw = re.sub(r"\[[^\]]*\]\s*$", "", raw).strip()
@@ -1629,47 +1630,151 @@ def _normalize_claude_code_model_id(model: str) -> str:
     return raw
 
 
-# The declared manager-seat rate table. This is the only token-price table
-# in this file: worker/reviewer costs are never computed from a rate table,
-# they are reported cost_usd observed at the provider, so there is nothing
-# here to duplicate or reuse from that path.
+def _mtok_rates(
+    input_: float, cache_write: float, cache_write_1h: float, cache_read: float, output: float
+) -> dict[str, float]:
+    return {
+        "input": input_,
+        "cache_write": cache_write,
+        "cache_write_1h": cache_write_1h,
+        "cache_read": cache_read,
+        "output": output,
+    }
+
+
+# The declared manager-seat rate table (USD per million tokens), read
+# 2026-12-25 from platform.claude.com/docs/en/about-claude/pricing. This is
+# the only token-price table in this file: worker/reviewer costs are never
+# computed from a rate table, they are reported cost_usd observed at the
+# provider. ``cache_write`` is the 5-minute write price. claude-haiku-5 has no
+# published price, so it is deliberately absent (UNKNOWN).
 _CLAUDE_CODE_MODEL_RATES_USD_PER_MTOK: dict[str, dict[str, float]] = {
-    "claude-sonnet-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
-    "claude-opus-5": {"input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75},
-    "claude-haiku-5": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
-    "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
-    "claude-haiku-4.5": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
+    "claude-opus-5": _mtok_rates(5.0, 6.25, 10.0, 0.5, 25.0),
+    "claude-opus-5-5": _mtok_rates(4.0, 5.0, 8.0, 0.2, 20.0),
+    "claude-opus-5-6": _mtok_rates(4.0, 5.0, 8.0, 0.2, 20.0),
+    "claude-sonnet-5": _mtok_rates(2.0, 2.5, 4.0, 0.2, 10.0),
+    "claude-sonnet-5-5": _mtok_rates(2.0, 2.5, 4.0, 0.1, 10.0),
+    "claude-sonnet-5-6": _mtok_rates(2.0, 2.5, 4.0, 0.1, 10.0),
+    "claude-haiku-4-5": _mtok_rates(1.0, 1.25, 2.0, 0.1, 5.0),
+    "claude-haiku-4.5": _mtok_rates(1.0, 1.25, 2.0, 0.1, 5.0),
+    "claude-haiku-5-5": _mtok_rates(0.1, 0.125, 0.2, 0.01, 0.5),
+    "claude-fable-5": _mtok_rates(10.0, 12.5, 20.0, 1.0, 50.0),
+    "claude-fable-5-1": _mtok_rates(10.0, 12.5, 20.0, 0.25, 50.0),
+    "claude-fable-5-2": _mtok_rates(8.0, 10.0, 16.0, 0.2, 40.0),
+}
+
+# A call whose prompt (input + cache read + cache writes) exceeds
+# claude_code_usage.LONG_PROMPT_TOKENS is priced at these rates instead.
+_CLAUDE_CODE_LONG_PROMPT_RATES_USD_PER_MTOK: dict[str, dict[str, float]] = {
+    "claude-haiku-5-5": _mtok_rates(0.5, 0.625, 1.0, 0.05, 2.5),
+}
+
+# Token class in a by_model entry -> the rate key that prices it.
+_CLAUDE_CODE_TOKEN_RATE_KEYS: dict[str, str] = {
+    "input": "input",
+    "cache_read": "cache_read",
+    "cache_write_5m": "cache_write",
+    "cache_write_1h": "cache_write_1h",
+    "output": "output",
 }
 
 
 def _claude_code_model_rates(model: str) -> dict[str, float] | None:
-    """Match one normalized Claude Code model id to its rate row by prefix."""
-    normalized = _normalize_claude_code_model_id(model)
-    for prefix, rates in _CLAUDE_CODE_MODEL_RATES_USD_PER_MTOK.items():
-        if normalized.startswith(prefix):
-            return rates
-    return None
+    """Match one normalized Claude Code model id to its rate row exactly."""
+    return _CLAUDE_CODE_MODEL_RATES_USD_PER_MTOK.get(_normalize_claude_code_model_id(model))
+
+
+def _claude_code_token_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def _claude_code_mtok_usd(rates: dict[str, float], tokens: dict[str, int]) -> float:
+    return sum(
+        tokens[token_class] * rates[rate_key]
+        for token_class, rate_key in _CLAUDE_CODE_TOKEN_RATE_KEYS.items()
+    )
+
+
+def _claude_code_model_usd(
+    model: str, usage: dict[str, Any]
+) -> tuple[float, dict[str, Any]] | None:
+    """Price one model's token classes (USD * 1e6) with the rates used, or None."""
+    rates = _claude_code_model_rates(model)
+    if rates is None:
+        return None
+    tokens = {name: _claude_code_token_count(usage.get(name)) for name in _CLAUDE_CODE_TOKEN_RATE_KEYS}
+    long_rates = _CLAUDE_CODE_LONG_PROMPT_RATES_USD_PER_MTOK.get(
+        _normalize_claude_code_model_id(model)
+    )
+    if long_rates is None:
+        return _claude_code_mtok_usd(rates, tokens), dict(rates)
+    raw_long = usage.get("long_prompt")
+    long_tokens = {
+        name: min(
+            _claude_code_token_count(raw_long.get(name)) if isinstance(raw_long, dict) else 0,
+            tokens[name],
+        )
+        for name in tokens
+    }
+    short_tokens = {name: tokens[name] - long_tokens[name] for name in tokens}
+    total = _claude_code_mtok_usd(rates, short_tokens) + _claude_code_mtok_usd(
+        long_rates, long_tokens
+    )
+    return total, {**rates, "long_prompt": dict(long_rates)}
+
+
+def _price_claude_code_session(session: dict[str, Any]) -> tuple[float | str, dict[str, Any]]:
+    """Price one Claude Code session from its stored usage, or ``"UNKNOWN"``.
+
+    With ``by_model`` the price is the sum over the models used, and the
+    session is UNKNOWN only when a model that has tokens has no price. A row
+    without ``by_model`` (an older caller) keeps the single-model path: more
+    than one model, or an unlisted one, is never guessed. The second item
+    maps every model used to the rates that priced it.
+    """
+    by_model = session.get("by_model")
+    if isinstance(by_model, dict) and by_model:
+        usages = list(by_model.items())
+        skip_empty = True
+    else:
+        models = session.get("models") or []
+        if len(models) != 1:
+            return "UNKNOWN", {}
+        usages = [
+            (
+                models[0],
+                {
+                    "input": session.get("input_tokens"),
+                    "cache_read": session.get("cache_read_input_tokens"),
+                    "cache_write_5m": session.get("cache_creation_input_tokens"),
+                    "cache_write_1h": 0,
+                    "output": session.get("output_tokens"),
+                },
+            )
+        ]
+        skip_empty = False
+    total = 0.0
+    rates_used: dict[str, Any] = {}
+    for model, usage in usages:
+        if not isinstance(usage, dict):
+            return "UNKNOWN", {}
+        if skip_empty and not any(
+            _claude_code_token_count(usage.get(name)) for name in _CLAUDE_CODE_TOKEN_RATE_KEYS
+        ):
+            continue
+        priced = _claude_code_model_usd(model, usage)
+        if priced is None:
+            return "UNKNOWN", {}
+        total += priced[0]
+        rates_used[str(model)] = priced[1]
+    return round(total / 1_000_000.0, 6), rates_used
 
 
 def _claude_code_session_usd(session: dict[str, Any]) -> float | str:
-    """Price one Claude Code session from its stored usage, or ``"UNKNOWN"``.
-
-    A session that touched more than one model, or a model whose normalized
-    family is absent from the rate table above, never gets a guessed price.
-    """
-    models = session.get("models") or []
-    if len(models) != 1:
-        return "UNKNOWN"
-    rates = _claude_code_model_rates(models[0])
-    if rates is None:
-        return "UNKNOWN"
-    usd = (
-        int(session.get("input_tokens") or 0) * rates["input"]
-        + int(session.get("output_tokens") or 0) * rates["output"]
-        + int(session.get("cache_read_input_tokens") or 0) * rates["cache_read"]
-        + int(session.get("cache_creation_input_tokens") or 0) * rates["cache_write"]
-    ) / 1_000_000.0
-    return round(usd, 6)
+    """Price one Claude Code session from its stored usage, or ``"UNKNOWN"``."""
+    return _price_claude_code_session(session)[0]
 
 
 def _price_claude_code_sessions(section: dict[str, Any]) -> dict[str, Any]:
@@ -1687,9 +1792,12 @@ def _price_claude_code_sessions(section: dict[str, Any]) -> dict[str, Any]:
     by_day: dict[str, float] = defaultdict(float)
     by_day_unknown: dict[str, int] = defaultdict(int)
     for row in sessions:
-        usd = _claude_code_session_usd(row)
+        usd, rates_used = _price_claude_code_session(row)
         priced = dict(row)
         priced["usd"] = usd
+        if isinstance(usd, (int, float)):
+            # Names every model the price was computed from, with its rates.
+            priced["rates_usd_per_mtok"] = rates_used
         priced_sessions.append(priced)
         day = str(row.get("last_at") or "")[:10]
         if isinstance(usd, (int, float)):

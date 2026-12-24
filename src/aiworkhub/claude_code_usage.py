@@ -66,7 +66,17 @@ CACHE_STATS: dict[str, int] = {
 
 # Bump whenever _parse_transcript_file's output changes: a persisted cache with
 # any other version is ignored and rebuilt by a full parse.
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
+
+# A call whose prompt (input + cache read + cache writes) exceeds this many
+# tokens is summed separately under ``long_prompt`` in by_model, because some
+# models price such a call at a higher tier. This module holds no prices; the
+# cost ledger decides which model uses the split.
+LONG_PROMPT_TOKENS = 100_000
+# Token classes of one by_model entry, in the order of its persisted tuples.
+_BY_MODEL_FIELDS = ("input", "cache_read", "cache_write_5m", "cache_write_1h", "output")
+# One model: (model, totals, subset of totals from long-prompt calls).
+_ByModel = tuple[tuple[str, tuple[int, ...], tuple[int, ...]], ...]
 _USAGE_INT_FIELDS = (
     "api_calls",
     "input_tokens",
@@ -91,6 +101,7 @@ class _FileUsage:
     max_context: int
     malformed_lines: int
     models: tuple[str, ...]
+    by_model: _ByModel
     first_at: str
     last_at: str
 
@@ -105,13 +116,15 @@ _EMPTY_FILE_USAGE = _FileUsage(
     max_context=0,
     malformed_lines=0,
     models=(),
+    by_model=(),
     first_at="",
     last_at="",
 )
 
 
-# One billed call: (input, cache_read, cache_creation, output, model).
-_CallSnapshot = tuple[int, int, int, int, str]
+# One billed call: (input, cache_read, cache_creation, output, model,
+# cache_creation_1h) where cache_creation_1h is the 1-hour part of cache_creation.
+_CallSnapshot = tuple[int, int, int, int, str, int]
 
 
 @dataclass(slots=True)
@@ -249,12 +262,22 @@ def _parse_line(raw_line: bytes, state: _ParseState) -> None:
         # A local placeholder assistant message Claude Code writes for
         # itself, never a billed API call.
         return
+    cache_creation_tokens = _as_int(usage.get("cache_creation_input_tokens"))
+    cache_creation = usage.get("cache_creation")
+    # The 1-hour part of the cache write; absent or malformed means the whole
+    # write is 5-minute, and it can never exceed the total write.
+    write_1h = (
+        _as_int(cache_creation.get("ephemeral_1h_input_tokens"))
+        if isinstance(cache_creation, dict)
+        else 0
+    )
     snapshot: _CallSnapshot = (
         _as_int(usage.get("input_tokens")),
         _as_int(usage.get("cache_read_input_tokens")),
-        _as_int(usage.get("cache_creation_input_tokens")),
+        cache_creation_tokens,
         _as_int(usage.get("output_tokens")),
         model if isinstance(model, str) else "",
+        min(max(write_1h, 0), max(cache_creation_tokens, 0)),
     )
 
     message_id = message.get("id")
@@ -271,6 +294,19 @@ def _summarise(state: _ParseState) -> _FileUsage:
     all_calls = list(state.calls_by_id.values()) + state.anonymous_calls
     per_call_context = [call[0] + call[1] + call[2] for call in all_calls]
     models = tuple(sorted({call[4] for call in all_calls if call[4]}))
+    totals: dict[str, list[int]] = {}
+    long_totals: dict[str, list[int]] = {}
+    for call, context in zip(all_calls, per_call_context):
+        parts = (call[0], call[1], call[2] - call[5], call[5], call[3])
+        total_acc = totals.setdefault(call[4], [0] * len(_BY_MODEL_FIELDS))
+        long_acc = long_totals.setdefault(call[4], [0] * len(_BY_MODEL_FIELDS))
+        for index, value in enumerate(parts):
+            total_acc[index] += value
+            if context > LONG_PROMPT_TOKENS:
+                long_acc[index] += value
+    by_model: _ByModel = tuple(
+        (model, tuple(totals[model]), tuple(long_totals[model])) for model in sorted(totals)
+    )
     return _FileUsage(
         api_calls=len(all_calls),
         input_tokens=sum(call[0] for call in all_calls),
@@ -281,6 +317,7 @@ def _summarise(state: _ParseState) -> _FileUsage:
         max_context=max(per_call_context, default=0),
         malformed_lines=state.malformed_lines,
         models=models,
+        by_model=by_model,
         first_at=state.first_at,
         last_at=state.last_at,
     )
@@ -363,11 +400,31 @@ def _call_to_json(call: _CallSnapshot) -> list[Any]:
 
 
 def _call_from_json(raw: Any) -> _CallSnapshot | None:
-    if not isinstance(raw, list) or len(raw) != 5:
+    if not isinstance(raw, list) or len(raw) != 6:
         return None
-    if not all(type(value) is int for value in raw[:4]) or not isinstance(raw[4], str):
+    if not all(type(value) is int for value in (*raw[:4], raw[5])) or not isinstance(raw[4], str):
         return None
-    return (raw[0], raw[1], raw[2], raw[3], raw[4])
+    if not 0 <= raw[5] <= max(raw[2], 0):
+        return None
+    return (raw[0], raw[1], raw[2], raw[3], raw[4], raw[5])
+
+
+def _by_model_from_json(raw: Any) -> _ByModel | None:
+    """Validate a persisted per-model breakdown; None rejects the whole entry."""
+
+    if not isinstance(raw, list):
+        return None
+    rows: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) != 3 or not isinstance(row[0], str):
+            return None
+        for part in row[1:]:
+            if not isinstance(part, list) or len(part) != len(_BY_MODEL_FIELDS):
+                return None
+            if not all(type(value) is int for value in part):
+                return None
+        rows.append((row[0], tuple(row[1]), tuple(row[2])))
+    return tuple(rows)
 
 
 def _state_to_json(state: _ParseState) -> dict[str, Any]:
@@ -441,6 +498,9 @@ def _entry_to_json(entry: _CacheEntry) -> dict[str, Any]:
     for name in _USAGE_INT_FIELDS:
         payload[name] = getattr(entry.usage, name)
     payload["models"] = list(entry.usage.models)
+    payload["by_model"] = [
+        [model, list(totals), list(long_totals)] for model, totals, long_totals in entry.usage.by_model
+    ]
     for name in _USAGE_STR_FIELDS:
         payload[name] = getattr(entry.usage, name)
     if entry.state is not None:
@@ -462,9 +522,13 @@ def _entry_from_json(raw: Any) -> _CacheEntry | None:
         return None
     if not isinstance(models, list) or not all(isinstance(model, str) for model in models):
         return None
+    by_model = _by_model_from_json(raw.get("by_model"))
+    if by_model is None:
+        return None
     usage = _FileUsage(
         **{name: ints[name] for name in _USAGE_INT_FIELDS},
         models=tuple(models),
+        by_model=by_model,
         **strs,
     )
     state = _state_from_json(raw.get("state"), ints["size"])
@@ -600,6 +664,31 @@ def _accumulate(bucket: dict[str, int], usage: _FileUsage) -> None:
     bucket["malformed_lines"] += usage.malformed_lines
 
 
+def _merge_by_model(usages: list[_FileUsage]) -> dict[str, dict[str, Any]]:
+    """Sum per-model token classes over several files into one session ``by_model``.
+
+    ``long_prompt`` (the subset from calls whose prompt exceeds
+    ``LONG_PROMPT_TOKENS``) is present on a model's entry only when non-zero.
+    """
+
+    totals_by_model: dict[str, list[int]] = {}
+    long_by_model: dict[str, list[int]] = {}
+    for usage in usages:
+        for model, totals, long_totals in usage.by_model:
+            acc = totals_by_model.setdefault(model, [0] * len(_BY_MODEL_FIELDS))
+            long_acc = long_by_model.setdefault(model, [0] * len(_BY_MODEL_FIELDS))
+            for index in range(len(_BY_MODEL_FIELDS)):
+                acc[index] += totals[index]
+                long_acc[index] += long_totals[index]
+    merged: dict[str, dict[str, Any]] = {}
+    for model in sorted(totals_by_model):
+        entry: dict[str, Any] = dict(zip(_BY_MODEL_FIELDS, totals_by_model[model]))
+        if any(long_by_model[model]):
+            entry["long_prompt"] = dict(zip(_BY_MODEL_FIELDS, long_by_model[model]))
+        merged[model] = entry
+    return merged
+
+
 def _discover_sessions(project_dirs: list[Path]) -> list[tuple[str, Path, list[Path]]]:
     sessions: list[tuple[str, Path, list[Path]]] = []
     for project_dir in project_dirs:
@@ -642,7 +731,7 @@ def collect_claude_code_usage(repo_root: Path | str) -> dict[str, Any]:
     price table of its own; ``src/aiworkhub/cost_ledger.py`` prices each
     session's stored usage against its own declared manager-seat rate table
     (normalizing the model id by stripping date/bracket suffixes and
-    matching the family by prefix) under the separately labelled
+    matching the family exactly, per model of each session's ``by_model``) under the separately labelled
     ``manager_seat`` role, so cost here stays measured, never guessed.
 
     A result younger than _COLLECT_MEMO_TTL_SECONDS for the same repository
@@ -726,6 +815,7 @@ def _collect_uncached(root: Path) -> dict[str, Any]:
             "max_context": max_context,
             "models": models,
             "last_at": last_at,
+            "by_model": _merge_by_model([main_usage, *sub_usages]),
         })
 
     rows.sort(key=lambda row: row["context_tokens"], reverse=True)
