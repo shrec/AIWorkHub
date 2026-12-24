@@ -475,6 +475,8 @@ const SHARED_REPO_ROUTE_TTL_MS = 15 * 60 * 1000;
 // before the lease would lapse.
 const WINDOW_ROUTE_RENEWAL_INTERVAL_MS = 4 * 60 * 1000;
 const DISPATCHER_WATCHDOG_INTERVAL_MS = 15 * 1000;
+// NF-2026-03133: the ceiling both background timers back off to after consecutive healthy ticks.
+const BACKGROUND_SERVICES_MAX_INTERVAL_MS = 60 * 1000;
 
 // VS Code Language Model bridge.  Custom models contributed to Copilot Chat
 // (for example customendpoint/glm-5.2) are available only inside the
@@ -2191,7 +2193,6 @@ function removeWindowRouteRecord(repoInfo) {
 // skips a tick instead of writing a bogus record.
 let windowRouteRenewalTimer = null;
 let startupRouteConvergenceTimer = null;
-let dispatcherWatchdogTimer = null;
 let dispatcherWatchdogInFlight = false;
 const STARTUP_ROUTE_CONVERGENCE_INTERVAL_MS = 250;
 const STARTUP_ROUTE_CONVERGENCE_MAX_ATTEMPTS = 40;
@@ -2265,23 +2266,85 @@ async function runDispatcherWatchdogTick() {
   }
 }
 
-function startDispatcherWatchdog() {
-  stopDispatcherWatchdog();
-  dispatcherWatchdogTimer = setInterval(() => {
-    runDispatcherWatchdogTick().catch((err) => {
-      outputChannel.appendLine(`[mcp] callback dispatcher watchdog tick failed: ${sanitizeErrorMessage(err)}`);
-    });
-  }, DISPATCHER_WATCHDOG_INTERVAL_MS);
-  if (dispatcherWatchdogTimer && typeof dispatcherWatchdogTimer.unref === "function") {
-    dispatcherWatchdogTimer.unref();
+// NF-2026-03133: one self re-arming setTimeout chain shared by the dispatcher
+// watchdog and the background convergence timer. `tick` resolves to true for a
+// healthy run: the next delay doubles from baseMs up to maxMs; anything else
+// (false, a throw, nothing to do) returns it to baseMs. One tick runs at a time,
+// the timer is unref'd, and a tick that finishes after stop() never re-arms.
+function createRearmingTimer(tick, baseMs, maxMs) {
+  let timer = null;
+  let running = false;
+  let generation = 0; // bumped by stop(): a tick still in flight belongs to a dead chain
+  let epoch = 0; // bumped by reset(): a tick that began before it cannot extend the delay
+  let delayMs = baseMs;
+  const arm = (chain) => {
+    timer = setTimeout(async () => {
+      timer = null;
+      const tickEpoch = epoch;
+      let healthy = false;
+      try {
+        healthy = (await tick()) === true;
+      } catch (_err) {
+        healthy = false;
+      }
+      if (chain !== generation) return;
+      delayMs = healthy && tickEpoch === epoch ? Math.min(delayMs * 2, maxMs) : baseMs;
+      arm(chain);
+    }, delayMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  };
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      generation += 1;
+      delayMs = baseMs;
+      arm(generation);
+    },
+    stop() {
+      running = false;
+      generation += 1;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+    // Back to baseMs at once; a pending longer wait is re-armed at the short one.
+    reset() {
+      epoch += 1;
+      const backedOff = delayMs > baseMs;
+      delayMs = baseMs;
+      if (running && timer && backedOff) {
+        clearTimeout(timer);
+        arm(generation);
+      }
+    },
+    isActive: () => running,
+    currentDelayMs: () => delayMs,
+  };
+}
+
+async function runDispatcherWatchdogTimerTick() {
+  try {
+    const health = await runDispatcherWatchdogTick();
+    return Boolean(health) && health.ok === true;
+  } catch (err) {
+    outputChannel.appendLine(`[mcp] callback dispatcher watchdog tick failed: ${sanitizeErrorMessage(err)}`);
+    return false;
   }
 }
 
+const dispatcherWatchdogTimer = createRearmingTimer(
+  runDispatcherWatchdogTimerTick,
+  DISPATCHER_WATCHDOG_INTERVAL_MS,
+  BACKGROUND_SERVICES_MAX_INTERVAL_MS,
+);
+
+function startDispatcherWatchdog() {
+  stopDispatcherWatchdog();
+  dispatcherWatchdogTimer.start();
+}
+
 function stopDispatcherWatchdog() {
-  if (dispatcherWatchdogTimer) {
-    clearInterval(dispatcherWatchdogTimer);
-    dispatcherWatchdogTimer = null;
-  }
+  dispatcherWatchdogTimer.stop();
 }
 
 // The mux descriptor becomes ready before its first thread/start event is
@@ -3327,7 +3390,7 @@ class DashboardProcessClient {
   // Once the dashboard has painted, routing services may converge on the
   // MCP child exactly as before -- never carrying a dashboard tool.
   _convergeBackgroundServices() {
-    convergeRoutingServicesInBackground();
+    return convergeRoutingServicesInBackground();
   }
 
   // A live child that has answered before, recorded no process-level failure
@@ -3841,19 +3904,26 @@ class McpStdioClient {
     return operation;
   }
 
+  // Resolves true only when BOTH services replied ok === true; false on a throw
+  // or any other reply. It never rejects because of a service.
   _convergeBackgroundServices() {
     if (this.backgroundConvergencePromise) return this.backgroundConvergencePromise;
     const run = async () => {
+      let dispatcherOk = false;
+      let sourceGraphOk = false;
       try {
-        await this.ensureDispatcherStarted(5000);
+        const reply = await this.ensureDispatcherStarted(5000);
+        dispatcherOk = Boolean(reply) && reply.ok === true;
       } catch (err) {
         this.outputChannel.appendLine(`[mcp] callback dispatcher background convergence failed: ${sanitizeErrorMessage(err)}`);
       }
       try {
-        await this._callToolRaw(SOURCE_GRAPH_DAEMON_TOOLS.ensureStarted, {}, 5000);
+        const reply = await this._callToolRaw(SOURCE_GRAPH_DAEMON_TOOLS.ensureStarted, {}, 5000);
+        sourceGraphOk = Boolean(reply) && reply.ok === true;
       } catch (err) {
         this.outputChannel.appendLine(`[mcp] source graph background convergence failed: ${sanitizeErrorMessage(err)}`);
       }
+      return dispatcherOk && sourceGraphOk;
     };
     const operation = run();
     this.backgroundConvergencePromise = operation;
@@ -12832,11 +12902,11 @@ function noteDashboardViewDisposed(view) {
 // MCP child and its dispatcher/Source Graph services converging, as the first
 // dashboard snapshot always triggered. No dashboard tool is sent to it.
 function convergeRoutingServicesInBackground() {
-  if (!extensionContext) return;
-  runBackgroundTask("routing service convergence", async () => {
+  if (!extensionContext) return undefined;
+  return runBackgroundTask("routing service convergence", async () => {
     const client = getMcpClient();
     await client.ensureStarted();
-    await client._convergeBackgroundServices();
+    return client._convergeBackgroundServices();
   });
 }
 
@@ -13630,24 +13700,38 @@ function paintLateSnapshotReply(view, client, err, requestSeq, options = {}) {
 // graph) runs from this one timer, never from a snapshot push. A tick does
 // work only once a dashboard snapshot has painted, so the first snapshot still
 // owns the serialized transport; the converge call coalesces while one runs.
+// NF-2026-03133: the delay is 15 s after a tick that was not healthy or did
+// nothing and doubles to BACKGROUND_SERVICES_MAX_INTERVAL_MS after consecutive
+// healthy ticks; a newly painted client starts over at 15 s.
 const BACKGROUND_CONVERGENCE_INTERVAL_MS = 15000;
-let backgroundConvergenceTimer = null;
 let backgroundConvergenceClient = null;
 
 function noteDashboardSnapshotPainted(client) {
+  if (client !== backgroundConvergenceClient) backgroundConvergenceTimer.reset();
   backgroundConvergenceClient = client;
 }
 
 // One converge call on `client`; a throw or rejection is traced, never raised.
-function convergeBackgroundServicesOnce(client) {
+// `settle`, when given, receives true only for a converge call that resolved to
+// true (both services replied ok); false for anything else.
+function convergeBackgroundServicesOnce(client, settle) {
   if (!client || typeof client._convergeBackgroundServices !== "function") return false;
+  const done = (healthy) => {
+    if (typeof settle === "function") settle(healthy === true);
+  };
   try {
     const pending = client._convergeBackgroundServices();
-    if (pending && typeof pending.catch === "function") {
-      pending.catch((err) => debugTrace("background.convergence.error", debugErrorFields(err)));
+    if (pending && typeof pending.then === "function") {
+      pending.then(done, (err) => {
+        debugTrace("background.convergence.error", debugErrorFields(err));
+        done(false);
+      });
+    } else {
+      done(false);
     }
   } catch (err) {
     debugTrace("background.convergence.error", debugErrorFields(err));
+    done(false);
   }
   return true;
 }
@@ -13656,15 +13740,25 @@ function runBackgroundConvergenceTick() {
   return convergeBackgroundServicesOnce(backgroundConvergenceClient);
 }
 
+// The timer's tick: resolves to whether both services answered healthy.
+function runBackgroundConvergenceTimerTick() {
+  return new Promise((resolve) => {
+    if (!convergeBackgroundServicesOnce(backgroundConvergenceClient, resolve)) resolve(false);
+  });
+}
+
+const backgroundConvergenceTimer = createRearmingTimer(
+  runBackgroundConvergenceTimerTick,
+  BACKGROUND_CONVERGENCE_INTERVAL_MS,
+  BACKGROUND_SERVICES_MAX_INTERVAL_MS,
+);
+
 function startBackgroundConvergenceTimer() {
-  if (backgroundConvergenceTimer) return;
-  backgroundConvergenceTimer = setInterval(runBackgroundConvergenceTick, BACKGROUND_CONVERGENCE_INTERVAL_MS);
-  if (typeof backgroundConvergenceTimer.unref === "function") backgroundConvergenceTimer.unref();
+  backgroundConvergenceTimer.start();
 }
 
 function stopBackgroundConvergenceTimer() {
-  if (backgroundConvergenceTimer) clearInterval(backgroundConvergenceTimer);
-  backgroundConvergenceTimer = null;
+  backgroundConvergenceTimer.stop();
   backgroundConvergenceClient = null;
 }
 
@@ -19125,6 +19219,7 @@ module.exports = {
       return extensionContext;
     },
     McpStdioClient,
+    runDispatcherWatchdogTimerTick,
     liveOwnedMcpChildCount,
     terminateAllOwnedMcpChildren,
     getManagerLoopMcpClient,
@@ -19161,7 +19256,10 @@ module.exports = {
     runBackgroundConvergenceTick,
     startBackgroundConvergenceTimer,
     stopBackgroundConvergenceTimer,
-    isBackgroundConvergenceTimerActive: () => Boolean(backgroundConvergenceTimer),
+    isBackgroundConvergenceTimerActive: () => backgroundConvergenceTimer.isActive(),
+    backgroundConvergenceTimer,
+    noteDashboardSnapshotPainted,
+    createRearmingTimer,
     callFullSnapshot,
     pushSettings,
     pushRuntimeInfo,
@@ -19267,7 +19365,8 @@ module.exports = {
     runDispatcherWatchdogTick,
     startDispatcherWatchdog,
     stopDispatcherWatchdog,
-    isDispatcherWatchdogTimerActive: () => Boolean(dispatcherWatchdogTimer),
+    isDispatcherWatchdogTimerActive: () => dispatcherWatchdogTimer.isActive(),
+    dispatcherWatchdogTimer,
     startStartupRouteConvergence,
     stopStartupRouteConvergence,
     isWindowRouteRenewalTimerActive: () => Boolean(windowRouteRenewalTimer),

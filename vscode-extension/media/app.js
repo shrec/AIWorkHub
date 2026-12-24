@@ -8671,10 +8671,26 @@ function requestManagerChatEvents() {
 const MANAGER_CHAT_MAX_BACKOFF_MS = 30000;
 const MANAGER_CHAT_STOP_RETRY_MS = 10000;
 const MANAGER_CHAT_NOT_FOUND_BASE_MS = 1000;
+// NF-2026-03133: an idle panel's poll doubles from MANAGER_CHAT_POLL_MS per quiet events reply up to this cap.
+const MANAGER_CHAT_IDLE_MAX_POLL_MS = 10000;
+const MANAGER_CHAT_QUIET_REPLIES_CAP = 8;
 
-// The next poll's delay: a running turn polls fast, an idle one slower, and each consecutive failed reply doubles it.
+// A successful events reply with no new event and no running turn: the next idle poll waits longer.
+function managerChatPollQuiet() {
+  state.managerChatQuietReplies = Math.min((state.managerChatQuietReplies || 0) + 1, MANAGER_CHAT_QUIET_REPLIES_CAP);
+}
+
+// Any sign of life (new event, running turn, action reply, session switch, visible edge) returns the idle poll to its fast delay.
+function managerChatPollWake() {
+  state.managerChatQuietReplies = 0;
+}
+
+// The next poll's delay: a running turn polls fast, an idle one slower (and slower still while quiet), and each consecutive failed reply doubles it.
 function managerChatPollDelay() {
-  const base = state.managerChatRunning ? 400 : MANAGER_CHAT_POLL_MS;
+  const quiet = state.managerChatRunning ? 0 : state.managerChatQuietReplies || 0;
+  const base = state.managerChatRunning
+    ? 400
+    : Math.min(MANAGER_CHAT_POLL_MS * Math.pow(2, quiet), MANAGER_CHAT_IDLE_MAX_POLL_MS);
   return Math.min(base * Math.pow(2, state.managerChatPollErrors || 0), MANAGER_CHAT_MAX_BACKOFF_MS);
 }
 
@@ -8713,6 +8729,7 @@ function scheduleManagerChatPoll(overrideMs) {
 function resumeManagerChatPoll() {
   if (webviewHidden() || !state.managerChatPollSuspended) return;
   state.managerChatPollSuspended = false;
+  managerChatPollWake();
   state.managerChatStatusAgeMs = 6000; // the hidden panel may have missed a server-side session rotation
   scheduleManagerChatPoll(1);
 }
@@ -8730,6 +8747,7 @@ function managerChatConnectionLost(error) {
     if (state.managerChatTickFailureCounted === false) state.managerChatTickFailureCounted = true;
   }
   state.managerChatStale = String(error || "unavailable");
+  managerChatPollWake(); // a failed reply is not a quiet one: the failure back-off alone governs the delay
   state.managerChatRunning = false;
   state.managerChatRunningOptimistic = false;
   state.managerChatThinkingSince = 0;
@@ -9149,6 +9167,7 @@ function managerChatAdoptSession(sessionId, options = {}) {
   const first = restored[0];
   state.managerChatTrimmedTurn = first && numberValue(first.seq) > 1 && Number.isInteger(first.turn) ? first.turn : 0;
   state.managerChatNotFoundStreak = 0;
+  managerChatPollWake();
   managerConsoleReset();
   // Restored history was already announced before the reload.
   state.managerChatAnnouncedSeq = state.managerChatLastSeq;
@@ -9320,6 +9339,7 @@ function renderManagerChatEventsResponse(payload) {
   const priorSeq = state.managerChatLastSeq;
   const events = asArray(payload.events).filter((event) => numberValue(event.seq) > priorSeq);
   if (events.length > 0) {
+    managerChatPollWake();
     state.managerChatEvents = managerChatMergeEvents(managerChatWithThinkingNotes(events));
     state.managerChatLastSeq = events.reduce((max, event) => Math.max(max, numberValue(event.seq)), state.managerChatLastSeq);
     state.managerChatCheckpointDirty = true;
@@ -9372,6 +9392,9 @@ function renderManagerChatEventsResponse(payload) {
     requestManagerChatEvents();
     return;
   }
+  // A quiet reply (no new event, no running turn) slows the next idle poll; anything else is a sign of life.
+  if (events.length === 0 && !state.managerChatRunning) managerChatPollQuiet();
+  else managerChatPollWake();
   if (state.managerChatSession) {
     scheduleManagerChatPoll();
   }
@@ -9382,6 +9405,7 @@ function renderManagerChatEventsResponse(payload) {
 // pull is never a resend, and it goes out first so the reply's own events request, if any, is the
 // last thing posted.
 function renderManagerChatAction(action, payload) {
+  managerChatPollWake();
   vscode.postMessage({ type: "managerLoopStatus" });
   managerChatApplyActionReply(action, payload);
 }
@@ -9416,6 +9440,7 @@ function managerChatBindReply(payload, adopt = {}) {
     if (!running) state.managerChatThinkingSince = 0;
   }
   applyManagerChatSessionUi();
+  managerChatPollWake();
   requestManagerChatEvents();
   scheduleManagerChatPoll();
   return true;
@@ -10444,6 +10469,9 @@ elements.managerChatComposer.addEventListener("submit", (event) => {
   if (!state.managerChatRunning) state.managerChatRunningOptimistic = true;
   state.managerChatRunning = true;
   applyManagerChatSessionUi();
+  // The send posted above at once; the poll that picks up its turn never waits for the idle timer (NF-2026-03133).
+  managerChatPollWake();
+  if (state.managerChatSession) scheduleManagerChatPoll();
 });
 
 // Scroll listener: show the "latest" button when scrolled away from the bottom.

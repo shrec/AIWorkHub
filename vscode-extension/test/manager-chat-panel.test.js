@@ -1360,11 +1360,13 @@ test("the poll loop refreshes status every few seconds so a server-side rotation
     harness.api.renderManagerChatEventsResponse({ ok: true, events: [] });
   };
 
+  // NF-2026-03133: quiet replies slow the idle poll (1.5 s, then 3 s, then 6 s), but the status
+  // rule is unchanged: a tick pulls status once 6 s of waiting have been counted since the last pull.
   harness.api.scheduleManagerChatPoll();
-  for (let n = 0; n < 3; n += 1) tick();
+  for (let n = 0; n < 2; n += 1) tick();
   assert.equal(statusPosts(), 0, "4.5s of idle polls is still events only");
   tick();
-  assert.equal(statusPosts(), 1, "the 6s idle poll also pulls status");
+  assert.equal(statusPosts(), 1, "the tick that takes the waited time past 6s also pulls status");
   assert.equal(harness.posts.at(-1).type, "managerLoopEvents", "events keep flowing even if the status reply is lost");
 
   harness.api.renderManagerChatStatus({
@@ -1374,7 +1376,7 @@ test("the poll loop refreshes status every few seconds so a server-side rotation
     send_queue: [],
   });
   assert.equal(harness.state.managerChatSession, "mls-cccc3333dddd4444", "the status reply follows the rotation");
-  for (let n = 0; n < 3; n += 1) tick();
+  for (let n = 0; n < 2; n += 1) tick(); // adopting the rotated session wakes the poll: 1.5 s, then 3 s
   assert.equal(statusPosts(), 1, "a status reply restarts the refresh clock");
 });
 

@@ -149,6 +149,13 @@ function loadExtensionHost(repoRoot) {
 
 (async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-lease-"));
+  // The shared route record is written under os.homedir(); point it at a
+  // private directory so the test never writes into the real user home.
+  const fakeHome = path.join(tmp, "home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const originalHomeEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
   const repoA = path.join(tmp, "alpha");
   fs.mkdirSync(repoA);
   const repoId = "repo_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -250,6 +257,10 @@ function loadExtensionHost(repoRoot) {
     await host.extension.deactivate();
     await new Promise((resolve) => setImmediate(resolve));
   } finally {
+    for (const [name, value] of Object.entries(originalHomeEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     if (originalMuxDir === undefined) delete process.env[muxEnvName];
     else process.env[muxEnvName] = originalMuxDir;
     childProcess.execFile = originalExecFile;
