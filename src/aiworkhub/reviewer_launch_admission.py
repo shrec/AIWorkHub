@@ -205,9 +205,21 @@ def _publish_reviewer_launch_timeout_evidence(
     """
 
     latest = self._latest_by_request().get(request_id) or {}
+    last_phase = latest.get("preparation_phase")
+    if last_phase == "launch_timeout_extended":
+        # The load extension's own event hides the phase the owner is stuck in.
+        last_phase = next(
+            (
+                phase
+                for event in reversed(self._request_events(request_id))
+                if (phase := event.get("preparation_phase"))
+                and phase != "launch_timeout_extended"
+            ),
+            last_phase,
+        )
     evidence = {
         "adapter_id": (adapter_id or str(latest.get("adapter_id") or ""))[:80],
-        "last_phase": str(latest.get("preparation_phase") or "")[:80],
+        "last_phase": str(last_phase or "")[:80],
         "owner_ceiling_seconds": self._QUALITY_REVIEW_LAUNCH_OWNER_SECONDS,
         "provider_spawn_committed": False,
         "retryable": True,

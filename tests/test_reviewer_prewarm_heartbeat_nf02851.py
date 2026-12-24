@@ -52,6 +52,8 @@ def _launch(manager, monkeypatch, request_id, build):
     # Beats and owner polls are quick in real time; the ceilings they are judged
     # against keep production size and are only crossed by moving the clock.
     monkeypatch.setattr(rpc, "HEARTBEAT_SECONDS", 0.05)
+    # A host busier than its cores would grant one more production-size ceiling.
+    monkeypatch.setattr(rla.timeout_settings, "host_load", lambda: {"exceeded": False})
     monkeypatch.setattr(process_launcher, "preparation_stall_seconds", lambda: _STALL)
     monkeypatch.setattr(
         process_launcher, "reviewer_prewarm_max_seconds", lambda: _OUTER

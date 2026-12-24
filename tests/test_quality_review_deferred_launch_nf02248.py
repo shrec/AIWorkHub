@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from aiworkhub import process_launcher, quality_review
+from aiworkhub import process_launcher, quality_review, reviewer_launch_admission
 
 REVIEWER_TASK = "TASK_REVIEWER_NF02248"
 TARGET_TASK = "TASK_TARGET_NF02248"
@@ -169,16 +169,26 @@ def test_capacity_deferred_reviewer_spawns_instead_of_pid_null_timeout(
     assert process_launcher.ProcessManager._REVIEWER_ADMISSION_ENDED_AT == {}
 
 
+@pytest.mark.parametrize("host_overloaded", [False, True])
 def test_stalled_reviewer_timeout_carries_adapter_and_attempt_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_overloaded: bool
 ) -> None:
-    """A real pre-provider stall is still terminalized, but diagnosably."""
+    """A real pre-provider stall is still terminalized, but diagnosably.
+
+    On an overloaded host the owner is extended once first; the evidence still
+    names the phase the launch is stuck in, not the extension.
+    """
 
     manager = _manager(tmp_path)
     request_id = "c" * 32
     _reserve(manager, request_id)
     _stub_preparation(manager, monkeypatch)
     terminal = _capture_terminal(manager, monkeypatch)
+    monkeypatch.setattr(
+        reviewer_launch_admission.timeout_settings,
+        "host_load",
+        lambda: {"exceeded": host_overloaded},
+    )
     monkeypatch.setattr(
         process_launcher.ProcessManager, "_QUALITY_REVIEW_LAUNCH_OWNER_SECONDS", 0.05
     )
