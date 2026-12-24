@@ -468,14 +468,10 @@ def test_accept_review_tool_gains_hand_promotion_without_a_new_tool() -> None:
     assert inspect.signature(tool).parameters["hand_promotion"].default is None
     doc = inspect.getdoc(tool) or ""
     assert "hand_promotion:" in doc
-    for refusal in (
-        "hand_promotion_reason_required",
-        "hand_promotion_with_manager_correction",
-        "hand_promotion_commit_not_on_canonical",
-        "hand_promotion_path_outside_allowed_writes",
-        "hand_promotion_canonical_dirty",
-    ):
-        assert refusal in doc
+    # NF-2026-03148: the entry names the shape and the exclusivity; a refused call
+    # reports its own hand_promotion_* code.
+    for fragment in ("commit_sha", "exclusive with manager_correction"):
+        assert fragment in doc
     assert not [
         name for name in dir(server)
         if name.startswith("aiworkhub_") and "hand_promotion" in name

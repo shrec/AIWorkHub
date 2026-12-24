@@ -7039,75 +7039,39 @@ def aiworkhub_task_reject_review(
     host_commands_amendment: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """Write-gated Codex action: reject a reviewed task with exact feedback and
-    an explicit disposition. ``to`` = pending (rework, default) | blocked |
-    archived | superseded -- so a task whose real next step is a dependency-
-    gated replacement is not silently requeued to pending.
+    an explicit disposition (``to``). Use it when a review_ready candidate needs
+    rework, or must be blocked, archived or superseded instead of requeued.
 
-    ``predecessor_request_id`` selects an exact retained review request as
-    the rework workspace authority.  Omitted (None) defaults to the current
-    review request.  An empty string fails closed.
-
-    ``failure_category`` is a verified-manager escape hatch for a mechanical
-    review failure, accepted only from the closed infrastructure taxonomy, so it
-    cannot relabel candidate code. ``allowed_writes_amendment``,
-    ``read_first_amendment``, ``immutable_inputs_amendment`` (NF-2026-02528) and
-    ``host_commands_amendment`` amend the card and are accepted only with
-    ``to=pending``; their rules are in their parameter entries.
-
-    ``reason`` is capped at 8000 UTF-8 bytes after strip; over it the call is
-    refused with ``reject_reason_too_large:<bytes>><cap>`` and nothing changes.
-
-    Replies with a receipt (``aiworkhub.reject_review_receipt.v1``): task_id,
-    to, status, request_id, claim_epoch, prior_episode, failure_category,
-    reason_identity (sha256 + bytes, never the text), predecessor changed-path
-    and residual counts, rework_delta_recovery, reviewer_finalization,
-    learning_commit_owed, card_sha256/card_bytes. The reason and the argv are
-    never echoed; ``include_card`` = none (default) | summary | full.
-
-    A base_drift or validation_environment reject -- or any ``to=pending``
-    reject with ``validation_only`` true (NF-2026-01107) -- also starts one
-    provider-free replay of the retained candidate and adds
-    ``automatic_validation_replay`` {attempted, succeeded, reason, request_id};
-    a replay that cannot start leaves the reject and the card as they were, and
-    no other reject has the key.
-    A validation_environment replay runs at most once per candidate and failure
-    signature: a repeat is skipped with ``attempted`` false and reason
-    ``environment_failure_repeated:validation_environment``.  After the replay
-    the receipt's status/worker_status/card identity are re-read from the live
-    card (the same view as aiworkhub_task_show); the status the reject itself
-    left is kept under ``status_at_reject`` when it differs.
-
-    ``lesson_candidate`` / ``no_new_lesson_reason`` -- both unset by default, and
-    the reply is then exactly as before -- close this decision's learning out in
-    the same call, AFTER the reject landed, and never undo the reject (see those
-    parameters' entries). ``relaunch`` (default false, and the reply is then
-    unchanged) launches the card's retry after the reject landed and returns the
-    launch reply under ``relaunch``; the reject-depth-cap continuation, the
-    ``continued_capped`` reply and ``continuation_next`` are in its entry.
+    The reply is a receipt (aiworkhub.reject_review_receipt.v1): status,
+    request_id, failure_category, reason_identity (sha256 + bytes, never the
+    text), learning_commit_owed. A base_drift or validation_environment reject,
+    or to=pending with validation_only, also starts a provider-free replay of
+    the candidate, reported under automatic_validation_replay. A reason over
+    8000 bytes is refused as reject_reason_too_large.
 
     Args:
         task_id: Id of the reviewed task card to reject.
-        reason: Exact feedback for the rework, at most 8000 UTF-8 bytes after trimming (longer is refused with reject_reason_too_large); it is never echoed back.
-        to: Disposition after the reject: pending (rework, default), blocked, archived or superseded; anything else is refused as an invalid reject-review disposition.
-        residual_identities: Residual artifact items that remain in scope for the rework, 1-256 objects like {"path": "data/residual.json", "pointer": "/rows/7"} (path = repo-relative file inside the card's allowed_writes, pointer = JSON pointer starting with /); only with to=pending.
-        predecessor_request_id: Exact retained review request to use as the rework workspace authority; omit to use the current review request. An empty string fails closed.
-        failure_category: A verified-manager escape hatch for a mechanical review failure, from the closed infrastructure taxonomy only, so it cannot relabel candidate code: the infrastructure cause when the review machinery failed rather than the candidate code (validation_environment, provider_runtime, dependency_or_route, cancellation_or_timeout or base_drift); used with to=blocked, and to=pending is also accepted. base_drift means canonical main moved under a sound candidate (rebase needed): it is accepted only when git proves the card's recorded base oid is an ancestor of HEAD and a path the candidate changed differs between them, else refused with base_drift_unproven; it never counts toward the reject-depth cap.
-        validation_amendment: Validation commands to amend the reworked card with, checked by the same rules as validation on aiworkhub_task_create, e.g. pytest -q tests/test_target.py; omit for no amendment.
-        allowed_writes_amendment: Repo-relative paths to add to the card's allowed_writes (add-only); only with to=pending, otherwise refused with allowed_writes_amendment_requires_pending.
-        read_first_amendment: Existing repo files, each optionally suffixed :N or :N-M, to add to the card's read_first (add-only, deduplicated); only with to=pending, otherwise refused with read_first_amendment_requires_pending; an absolute, .., .git, .aiworkhub/runtime or missing path is refused with read_first_amendment_invalid.
-        validation_amendment_mode: How validation_amendment changes the card's validation: append (default, add new deduplicated commands), replace (the amendment becomes the whole list) or remove (drop each listed command, which must exactly equal an existing one, else validation_amendment_remove_unknown, plus its role); replace and remove only with to=pending (else validation_amendment_mode_requires_pending), and the result must keep the work_kind role gate (e.g. bugfix needs reproduction and regression) and not be empty; anything else is refused with validation_amendment_mode_invalid.
-        validation_roles_amendment: Roles for a replace, one per validation_amendment command in the same order (each a quality_evidence validation role such as reproduction, regression or generic); required when the card carries validation_roles and refused with validation_amendment_roles_invalid outside replace or when misaligned.
-        include_card: Card view to attach to the receipt: none (default), summary (baselines and evidence folded) or full (the exact post-transition card).
-        lesson_candidate: Lesson text to commit for this decision in the same call, AFTER the reject landed; omit (the default) to commit the lesson separately and leave the reply exactly as before. With optional promote_ai_memory and extra_evidence_ids it runs aiworkhub_manager_learning_commit for the rejected request and returns its reply under learning_commit. A failed close-out never undoes the reject: ok stays true, the failure is reported under its own key, and learning_commit_owed stays in the reply. None of the lesson parameters reaches the core rejection call.
-        promote_ai_memory: Set true together with lesson_candidate to also promote the lesson to AI memory; refused without a lesson, before anything changes. Default false.
-        extra_evidence_ids: Additional evidence ids to cite with the lesson; only used together with lesson_candidate.
-        no_new_lesson_reason: Instead of a lesson, record why none is owed (one of learning_commit_store.NO_NEW_LESSON_REASONS: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code); the disposition is returned under learning_disposition. An unknown reason, or one passed together with lesson_candidate (learning_inline_conflict), is refused before anything changes.
-        request_id: Optional identity assertion: the review request you are rejecting. It must equal the card's current review request, else the call is refused with request_id_mismatch (or request_id_unverifiable when the card names none) and nothing changes; omit to skip the check.
-        relaunch: Set true to launch the rework worker for this card in the same call, after the reject has landed (the same launch aiworkhub_agent_launch_task would do with the card's own runner and topic); unset (the default) leaves the reply unchanged. Only with to=pending (else refused with relaunch_requires_pending) and not with failure_category base_drift or validation_environment, which start their own automatic validation replay (refused with relaunch_conflicts_with_automatic_replay). The launch reply is returned under relaunch; a failed or raising launch never undoes the reject: ok stays true and the failure is reported under relaunch. At the reject depth cap (NF-2026-02368) the refused launch is followed in the same call by the capped continuation aiworkhub_task_supersede(continue_capped=true) performs, with the stored reject reason as the successor's feedback, and the successor <task_id>-c<N> is launched with the same adapter: relaunch then carries continued_capped {predecessor_task_id, successor_task_id, delta_digest} plus the successor's launch reply (ok true only when it launched); a refused continuation reports ok false, the refusal under error and next_action naming that supersede call. Without relaunch, a to=pending reject that leaves the counted rejects at the cap (NF-2026-01111) adds continuation_next {reject_count, reject_cap, next_action} naming that same supersede call. A launch still running after 20 seconds is not waited for: relaunch is then {ok: null, state: dispatching, next_action: aiworkhub_agent_task_status(task_id=...)} and the launch finishes in the background (never launch again). Default false.
-        relaunch_adapter_id: Adapter for the relaunch; empty (default) derives it from the card's runner. Only used with relaunch=true.
-        validation_only: Set true to re-validate the same retained candidate after a canonical/base fix, without picking a failure_category: once the reject lands it starts the provider-free validation-only replay a base_drift or validation_environment reject starts, whatever the category, reported under automatic_validation_replay (with validation_only true on the receipt); only with to=pending (else refused with validation_only_requires_pending) and not with relaunch (refused with validation_only_conflicts_with_relaunch), both before anything changes. Default false.
-        immutable_inputs_amendment: The NEW full immutable_inputs list for the card (NF-2026-02528; it REPLACES the old list, so a renamed input drops its old path and no longer strands a launched card), each an existing repo-relative file with no :N suffix, e.g. ["src/new_name.py"]; only with to=pending, otherwise refused with immutable_inputs_amendment_requires_pending; an absolute, .., .git, .aiworkhub/runtime or missing path is refused with immutable_inputs_amendment_invalid naming immutable_inputs_entry. Allowed with validation_only; validated before anything changes, recorded as an immutable_inputs_amendments history entry and reported as immutable_inputs_amendment_applied. Omit or pass an empty list for no change.
-        host_commands_amendment: Host-lane commands (argv lists, run without a shell by the coordinator host validation stage, parsed by the same host-spec parser as task creation, so a build moves to the host lane without a new card) to append to the card's host_commands, deduplicated by exact argv, e.g. [["cmake", "--build", "build"]]; only with to=pending, otherwise refused with host_commands_amendment_requires_pending; a shell-operator token, more than 16 commands in the merged list or an argv over its limits is refused with host_commands_amendment_invalid and the parser reason. Allowed with validation_only; validated before anything changes, recorded as a host_commands_amendments history entry and reported as host_commands_amendment_applied; accept then refuses with host_validation_pending until the next request's host stage has passed. The argv is never echoed. Omit or pass an empty list for no change.
+        reason: Exact feedback for the rework, at most 8000 UTF-8 bytes after trimming; never echoed back.
+        to: Disposition: pending (rework, default) | blocked | archived | superseded.
+        residual_identities: Residual items still in scope for the rework, 1-256 objects like [{"path": "data/residual.json", "pointer": "/rows/7"}] (path inside the card's allowed_writes, pointer a JSON pointer); only with to=pending. Default none.
+        predecessor_request_id: Retained review request to use as the rework workspace; default (omit) is the current review request; an empty string is refused.
+        failure_category: Verified manager only; the infrastructure cause when the review machinery failed, not the candidate: validation_environment | provider_runtime | dependency_or_route | cancellation_or_timeout | base_drift (= main moved under a sound candidate; git must prove it). With to=blocked or pending. Default none.
+        validation_amendment: Validation commands to amend the card with, same rules as aiworkhub_task_create, e.g. ["pytest -q tests/test_target.py"]. Default none.
+        allowed_writes_amendment: Repo-relative paths to add to the card's allowed_writes (add-only); only with to=pending. Default none.
+        read_first_amendment: Existing repo files, each optionally :N or :N-M, to add to the card's read_first (add-only); only with to=pending. Default none.
+        validation_amendment_mode: append (default, add new commands) | replace (the amendment becomes the whole list) | remove (drop each listed command, which must equal an existing one); replace and remove only with to=pending, and the result must not be empty.
+        validation_roles_amendment: With replace, one role per validation_amendment command in the same order (e.g. reproduction, regression, generic); required when the card has validation_roles. Default none.
+        include_card: none (default) | summary | full; card view attached to the receipt.
+        lesson_candidate: Lesson text to commit for this decision after the reject landed (runs aiworkhub_manager_learning_commit, reply under learning_commit); default none. A failed close-out never undoes the reject.
+        promote_ai_memory: true with lesson_candidate also promotes the lesson to AI memory. Default false.
+        extra_evidence_ids: Extra evidence ids to cite; only with lesson_candidate.
+        no_new_lesson_reason: Instead of a lesson, why none is owed: duplicate_of_recorded_lesson | no_generalizable_cause | mechanical_change_only | evidence_insufficient | decision_not_about_code; not with lesson_candidate. Default none.
+        request_id: The review request you are rejecting; the call is refused if it is not the card's current one. Default none (no check).
+        relaunch: true launches the rework worker in the same call after the reject; only with to=pending, and not combined with failure_category base_drift / validation_environment or with validation_only. A reply {ok: null, state: dispatching} means check aiworkhub_agent_task_status and never launch again. Default false.
+        relaunch_adapter_id: Adapter for the relaunch; default "" derives it from the card's runner. Only with relaunch=true.
+        validation_only: true re-validates the same retained candidate after a base fix, without a failure_category; only with to=pending and not with relaunch. Default false.
+        immutable_inputs_amendment: The NEW full immutable_inputs list; it replaces the old one. Existing repo-relative files without :N suffix, e.g. ["src/new_name.py"]; only with to=pending. Default none (empty list = no change).
+        host_commands_amendment: Host-lane commands as argv lists (run without a shell) appended to the card's host_commands, deduplicated, e.g. [["cmake", "--build", "build"]]; at most 16 in total; only with to=pending. Default none.
     """
 
     refusal = _include_card_refusal(include_card) or _learning_closeout_refusal(
@@ -10807,68 +10771,36 @@ def aiworkhub_agent_accept_review(
     detach: bool = False,
     detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
-    """COORDINATOR/WRITE-GATED: accept one ``review_ready`` request, phase 2.
+    """COORDINATOR/WRITE-GATED: accept one ``review_ready`` request. Use it
+    after review to promote the candidate into the canonical repo and finish
+    the task; a failed gate leaves canonical untouched and the task in review.
+    ``manager_correction`` accepts the candidate PLUS a manager patch;
+    ``hand_promotion`` finishes a card you already committed by hand.
 
-    Re-runs scope, required-output, and validation gates against the
-    retained isolated worktree, compares every changed path's hash against
-    the ones recorded when the request first reached review, and only then
-    promotes into the canonical repo and finalizes the task as done. Any
-    precondition or revalidation failure leaves the canonical repo untouched
-    and the task in review. Idempotent: accepting the same already-finished
-    request again returns ``already_accepted`` instead of re-promoting.
-    Medium-and-higher risk profiles also validate a fresh canonical+candidate
-    combined tree and require strict reviewer findings; high/critical review
-    requires an explicit ``confirm_high_risk`` decision.
-
-    ``manager_correction`` -- unset by default -- accepts the sealed candidate
-    PLUS a manager patch instead of rejecting it; the patch shape, the
-    ``finding_ids`` kinds, ``manager_measured``, ``allowed_writes_amendment``,
-    the correctable lens/severity policy and every
-    ``manager_correction_invalid:<reason>`` refusal are in that parameter's
-    entry. The patch is validated before any promotion or state change; the
-    declared validations and the mechanical gate then run on the CORRECTED
-    bytes, those are the bytes promoted, and the accepted-outcome receipt
-    binds the patch digest with the candidate and corrected hashes.
-
-    ``hand_promotion`` -- unset by default -- finishes a review-first card
-    whose candidate the manager already committed by hand (NF-2026-02524), so
-    its dependents become ready; no commit is made and the receipt carries
-    ``hand_promotion``. Its commit rules and ``hand_promotion_*`` refusals are
-    in that parameter's entry.
-
-    A successful reply is the receipt (``aiworkhub.accept_review_receipt.v1``):
-    promoted_paths, reviewer_finalization, acceptance_evidence_record,
-    accepted_outcome_receipt, needfix_closure, learning_commit_owed, plus the
-    finalized card's status and card_sha256/card_bytes. ``include_card`` =
-    none (default) | summary | full adds the card view. Errors are unchanged.
-
-    ``lesson_candidate`` / ``no_new_lesson_reason`` -- both unset by default,
-    and the reply is then exactly as before -- close this decision's learning
-    out in the same call, AFTER the accept landed, and never undo the accept
-    (see those parameters' entries). ``commit`` (``accept_commit``) is the
-    auto_commit result; a skip or failure never undoes the accept.
+    The reply is a receipt (aiworkhub.accept_review_receipt.v1): promoted_paths,
+    the finalized card status, commit (accept_commit), learning_commit_owed.
 
     Args:
-        request_id: Id of the worker request to accept; it must be in review_ready state.
+        request_id: Id of the worker request to accept; it must be review_ready.
         task_id: Id of the task card that request belongs to.
-        confirm_destructive_change: Set true to accept a candidate whose diff failed a destructive-change check; otherwise accept is refused with destructive_diff_requires_manager_confirmation. Default false.
-        requested_risk_tier: Risk tier to review at; omit to use the tier the finalizer measured for this candidate. An explicit value can only raise the tier, never lower it.
-        risk_signals: Extra risk signals to add to those derived from the candidate diff; they can only tighten review.
-        reviewer_reports: Optional reviewer report objects; normally omitted because acceptance verifies reviewer receipts by request id (see reviewer_request_ids).
-        reviewer_request_ids: Reviewer request ids to verify; omit to use every verified reviewer bound to this request and task, and pass [] to exclude all reviewers.
-        confirm_high_risk: Set true to give the explicit human approval that high or critical risk tiers require; default false.
-        manager_correction: Accept the sealed candidate PLUS a manager patch instead of rejecting it; unset (the default) means a plain accept with every other behaviour unchanged. Shape {"patch": <unified diff>, "finding_ids": [<id>, ...], "reason": str, "allowed_writes_amendment": [<exact repo-relative path>, ...], "manager_measured": {...}}; allowed_writes_amendment and manager_measured are optional. Each finding_ids entry is one of: reviewer:<lens>:<id> lifts the refinement_required blocker of a correctable reviewer finding (no separate dispose call: naming an undisposed finding confirms it, recorded with reason confirmed_by_manager_correction; a dismissed one is refused); manager:<repo-relative path>@<sha256> is evidence the manager's own gate or test run measured, in .scratch/ or .aiworkhub/runtime/ of the canonical repo, which lifts no finding and only lets the correction ride instead of a rework round; validation:<index>, for a validation_failed candidate, is the failed declared-validation row it repairs (a row that did not fail is refused by name). manager_measured is {"command": str, "failing_output": str}, both non-empty and capped at 1000 and 4000 characters, for a failure the manager measured itself, such as a red neighbour or validation test no reviewer flagged; it lifts no reviewer blocker, lets finding_ids be empty, and its canonical-JSON sha256 is recorded as manager_measured_sha256; any other shape refuses manager_measured_invalid. The patch is validated before any promotion or state change and refuses with manager_correction_invalid:<reason> when the manager is unverified, the patch does not apply to the sealed candidate bytes, a touched path is outside the card's allowed_writes or not part of the candidate, no finding is named and no manager_measured is given, or a named finding is dismissed (finding_dismissed:<id>), critical (finding_blocking_severity) or not correctable. Correctable confirmed reviewer findings, by lens and severity: @@MANAGER_CORRECTION_LENS_POLICY@@. Any other pair refuses finding_lens_not_correctable:<id>:lens=<lens>:severity=<severity>:policy=<id>, plus :requires=confirm_high_risk when only that confirmation is missing. allowed_writes_amendment (NF-2026-02241) lets the patch also touch those exact repo-relative paths, e.g. a neighbour test the accept revalidation showed red (a red neighbour can also be corrected via manager_measured): every amended path must be touched by the patch and obey the allowed_writes path rules (allowed_writes_amendment_* refusals otherwise); a path outside the candidate is patched against its canonical bytes and promoted with it; after the accept lands the paths are added to the card's allowed_writes, add-only, and the reply names them under allowed_writes_amendment; without the key a path outside allowed_writes is refused as before.
-        hand_promotion: Finish a review-first candidate you already committed to canonical by hand (NF-2026-02524), so its dependents become ready: {"commit_sha": <sha>, "reason": str}; unset (the default) is a normal accept, and it is exclusive with manager_correction. Under the same lock, in-flight marker, request/claim/review-state checks and the same reviewer/risk fold (confirm_high_risk, confirm_destructive_change, blocking findings, required lenses) as a normal accept, a verified manager's commit must be an ancestor of HEAD newer than the request's base, every path it changed against its first parent must be inside allowed_writes, and every such path clean against HEAD by git's own filters, so canonical bytes equal HEAD; nothing is promoted or committed, and the receipt carries hand_promotion {commit_sha, reason, actor, commit_paths}. Refusals: hand_promotion_reason_required, hand_promotion_with_manager_correction, hand_promotion_commit_not_on_canonical, hand_promotion_commit_not_after_base, hand_promotion_base_oid_unreadable, hand_promotion_manager_unverified:<reason>, hand_promotion_path_outside_allowed_writes:<path>, hand_promotion_canonical_dirty:<path>.
-        include_card: none (default), summary or full; adds that view of the finalized card to the reply.
-        lesson_candidate: Lesson text to commit for this decision in the same call, AFTER the accept landed; omit (the default) to commit the lesson separately and leave the reply exactly as before. With optional promote_ai_memory and extra_evidence_ids it runs aiworkhub_manager_learning_commit for this request and returns its reply under learning_commit. Passed together with no_new_lesson_reason it is refused (learning_inline_conflict). A failed close-out never undoes the accept: ok stays true, the failure is reported under its own key, and learning_commit_owed stays in the reply.
-        promote_ai_memory: Set true together with lesson_candidate to also promote the lesson to AI memory; refused without a lesson, before anything changes. Default false.
-        extra_evidence_ids: Additional evidence ids to cite with the lesson; only used together with lesson_candidate.
-        no_new_lesson_reason: Instead of a lesson, record why none is owed (one of learning_commit_store.NO_NEW_LESSON_REASONS: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code); the disposition is returned under learning_disposition. An unknown reason, or one passed together with lesson_candidate (learning_inline_conflict), is refused before anything changes.
-        auto_commit: Default true: after a successful accept, git-commit exactly the receipt's promoted_paths (hooks run; never amend, push or --no-verify) and report it under commit (accept_commit), {state: committed|skipped|failed, sha?, reason?, paths, message_subject}; a skip or failure never undoes the accept. False leaves the commit to you.
-        commit_message: Commit message to use instead of the generated "<fix|feat>(<topic>): <title>"; the Resolves/AIWorkHub-Task/AIWorkHub-Request and aiworkhub.commitTrailer trailers are still appended.
-        restart_accept_job_id: Restart a detached accept after its refusal with the parameters stored under this accept_job_id: pass only request_id and task_id with it, any other non-default parameter is refused (accept_job_restart_params_conflict). A stored success or a validating job is reported, never re-run. Omit for a normal accept.
-        detach: Default false: the call returns when the accept is done. True starts (or reports) one background accept job per request/task and replies at once with {accept_job_id, state: validating|done, outcome?}; the outcome also arrives as a callback wake, and an identical re-call returns the job state or the stored receipt. Refusals that need no validation, hand_promotion and inline reviewer_reports still answer synchronously.
-        detail: summary (default) folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt of a successful receipt to their id fields, each listed under folded_sections as {bytes, sha256}; full returns the whole receipt. Refusals and errors are identical under both; any other value is refused before the accept runs.
+        confirm_destructive_change: true accepts a candidate whose diff failed a destructive-change check. Default false.
+        requested_risk_tier: Risk tier to review at; default is the tier measured for the candidate; an explicit value can only raise it.
+        risk_signals: Extra risk signals; they can only tighten review. Default none.
+        reviewer_reports: Inline reviewer report objects; normally omitted (reviewer receipts are verified by reviewer_request_ids).
+        reviewer_request_ids: Reviewer request ids to verify; default (omit) is every verified reviewer bound to this request; [] excludes all.
+        confirm_high_risk: true gives the explicit approval high or critical risk tiers require. Default false.
+        manager_correction: Accept the sealed candidate PLUS a manager patch; default none (plain accept). Shape {"patch": <unified diff>, "finding_ids": ["reviewer:<lens>:<id>"], "reason": str, "allowed_writes_amendment": ["<path>"], "manager_measured": {"command": str, "failing_output": str}}; the last two are optional. finding_ids entries: reviewer:<lens>:<id> (confirms and lifts a correctable reviewer finding; a dismissed one is refused) | manager:<repo-relative path>@<sha256> (evidence from your own gate run, kept in .scratch/ or .aiworkhub/runtime/ of the canonical repo; lifts no finding) | validation:<index> (the failed declared-validation row the patch repairs). manager_measured is for a failure you measured yourself (e.g. a red neighbour test): command and failing_output are non-empty, capped at 1000 and 4000 characters; it allows empty finding_ids and is recorded as manager_measured_sha256. Correctable findings by lens and severity: @@MANAGER_CORRECTION_LENS_POLICY@@; any other pair is refused with finding_lens_not_correctable. A path outside the card's allowed_writes needs allowed_writes_amendment and must be touched by the patch; amended paths are added to allowed_writes after the accept. The patch must apply to the candidate bytes; validation then runs on the corrected bytes.
+        hand_promotion: Finish a review-first candidate you already committed to canonical by hand so its dependents become ready: {"commit_sha": "<sha>", "reason": str}; default none; exclusive with manager_correction. The commit must be on canonical HEAD, newer than the request's base, and touch only allowed_writes paths; nothing is committed.
+        include_card: none (default) | summary | full; adds that view of the finalized card.
+        lesson_candidate: Lesson text to commit for this decision after the accept landed (runs aiworkhub_manager_learning_commit, reply under learning_commit); default none. A failed close-out never undoes the accept.
+        promote_ai_memory: true with lesson_candidate also promotes the lesson to AI memory. Default false.
+        extra_evidence_ids: Extra evidence ids to cite; only with lesson_candidate.
+        no_new_lesson_reason: Instead of a lesson, why none is owed: duplicate_of_recorded_lesson | no_generalizable_cause | mechanical_change_only | evidence_insufficient | decision_not_about_code; not with lesson_candidate. Default none.
+        auto_commit: Default true: git-commit the receipt's promoted_paths after the accept (never amend, push or --no-verify), reported under commit {state: committed|skipped|failed, sha?, reason?}; a skip or failure never undoes the accept. False leaves the commit to you.
+        commit_message: Commit message to use instead of the generated one; default generated.
+        restart_accept_job_id: accept_job_id of a refused detached accept to restart; pass only request_id and task_id with it. Default "" (normal accept).
+        detach: true starts a background accept job and replies at once with {accept_job_id, state}; the outcome arrives as a callback and an identical re-call returns the job state. Default false.
+        detail: summary (default, folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt to ids) | full (whole receipt).
     """
 
     if restart_accept_job_id:
