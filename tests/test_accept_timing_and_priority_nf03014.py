@@ -119,7 +119,6 @@ def test_an_executed_snapshot_run_carries_a_non_empty_refusal_reason(
     monkeypatch.setattr(
         pv, "_run_declared_incrementally", lambda *a, **k: [dict(_PASSING[0])]
     )
-    monkeypatch.setattr(neighbours, "prior_neighbour_reuse", lambda reuse: None)
     monkeypatch.setattr(neighbours, "run_finalization_neighbours", lambda *a, **k: None)
     workspace = SimpleNamespace(
         request_id="r1", base_oid="b" * 40, repo="repo", path="p", home="h"

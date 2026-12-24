@@ -315,13 +315,6 @@ def _fit_detail(detail: dict[str, Any]) -> str:
     def _trimmable() -> bool:
         return len(detail["failed"]) > 1 or len(detail.get("environment_suspect_nodes") or ()) > 1
 
-    # NF-2026-02757: the deferred node list shrinks from its end; ``deferred_node_count``
-    # keeps every dropped id counted.
-    deferred = detail.get("deferred_nodes")
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(deferred, list) and deferred:
-        deferred = deferred[:-1]
-        detail["deferred_nodes"] = deferred
-        text = json.dumps(detail)
     # NF-2026-02558: per-node reasons shrink before any failed node is dropped:
     # halve the texts down to a short head, then drop reasons from the end.
     reasons = detail.get("failure_reasons")
@@ -366,7 +359,6 @@ def _refusal(
     base_red_refused: str = "",
     *,
     tree: str | None = None,
-    deferred: Sequence[str] = (),
 ) -> WorkspaceError:
     """The ``neighbour_tests_failed:`` refusal naming every red node it can.
 
@@ -423,11 +415,6 @@ def _refusal(
         # NF-2026-02101: why the still-red nodes were not excused as base_red.
         detail["base_red"] = False
         detail["base_red_refused"] = base_red_refused[:_FIRST_FAILURE_CHARS]
-    if deferred:
-        # NF-2026-02757: the nodes left to the post-accept sweep, capped like ``failed``;
-        # the count keeps the omitted ones visible.
-        detail["deferred_nodes"] = list(deferred)[:MAX_REPORTED_FAILURES]
-        detail["deferred_node_count"] = len(deferred)
     # NF-2026-02558: each reported node's own first error line.
     reasons = _node_reasons(rows, failed)
     if reasons:

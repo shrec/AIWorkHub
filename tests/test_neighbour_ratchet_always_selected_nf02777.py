@@ -190,10 +190,6 @@ def test_a_pin_already_in_another_tier_is_recorded_not_duplicated(
     assert selection.structural_reference == (ratchet,)
 
 
-def test_partial_reuse_always_reruns_pinned_tests_on_a_change() -> None:
-    assert "structural_reference" in neighbours._ALWAYS_FORCED_TIERS
-
-
 def test_a_failed_pin_scan_leaves_the_selection_uncut(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

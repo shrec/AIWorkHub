@@ -46,7 +46,6 @@ RUNNER_NAMES = (
     "_rerun_nodes",
     "_rerun_plan",
     "_run_selection",
-    "_stage_budget_spent",
     "neighbour_command",
     "neighbour_width",
     "run_neighbour_tests",

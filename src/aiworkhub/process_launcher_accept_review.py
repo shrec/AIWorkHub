@@ -2977,36 +2977,6 @@ def _validation_neighbourhood_touched(
     return any(card_contract_advice._covers(entries, path) for path in drift)
 
 
-def _correction_paths(correction_record: Mapping[str, Any] | None) -> list[str] | None:
-    """Every path a manager correction touched (modified, created, deleted); ``None``
-    without a correction. The one definition the semantic row reuse and the
-    NF-2026-02717 neighbour partial reuse both read.
-    """
-    if correction_record is None:
-        return None
-    return sorted({
-        str(path)
-        for key in ("paths", CREATED_PATHS_KEY, DELETED_PATHS_KEY)
-        for path in (correction_record.get(key) or ())
-    })
-
-
-def _neighbour_finalization_reuse(
-    terminal_review: Mapping[str, Any],
-    validation_reuse: Mapping[str, Any] | None,
-    correction_record: Mapping[str, Any] | None,
-) -> Mapping[str, Any] | None:
-    """NF-2026-02717: the finalizer record the accept's neighbour partial reuse reads.
-
-    ``validation_reuse`` without a correction. Across one, the finalizer's own record
-    is handed to the neighbour stage alone; its partial reuse re-runs the tests the
-    corrected paths reach. Exact reuse and the red refusal never see it.
-    """
-    if correction_record is None:
-        return validation_reuse
-    return _finalizer_validation_reuse(terminal_review, correction_record=None)
-
-
 def _finalizer_validation_reuse(
     terminal_review: Mapping[str, Any],
     *,
@@ -5282,10 +5252,6 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     # NF-2026-03020: promotion's conflict decision, before any validation.
     "_promotion_conflict_refusal",
     "_finalizer_validation_reuse",
-    # NF-2026-02717: the corrected-path set and the finalizer record handed to the
-    # neighbour stage's partial reuse across a manager correction.
-    "_correction_paths",
-    "_neighbour_finalization_reuse",
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
     # NF-2026-02667: the certain blind-lens refusal that skips the neighbour stage.
     "certain_blind_refusal",
@@ -7340,9 +7306,8 @@ def accept_review(
                     # same runner as the declared commands; a red run raises
                     # ``neighbour_tests_failed:`` and the card stays in review.
                     # NF-2026-02069: green finalization evidence on this same
-                    # reused tree and selection is reused instead.
-                    # NF-2026-02582: else, once canonical moved, only the tests whose
-                    # input closure touches a path changed since finalization re-run.
+                    # reused tree and selection is reused instead; anything else
+                    # runs the whole selection once (NF-2026-03124).
                     # NF-2026-02667: skipped when the gate's refusal is already certain;
                     # never green, and a passing gate refuses on it below.
                     if neighbour_skip_reason:
@@ -7371,16 +7336,6 @@ def accept_review(
                                     run=_run_declared_validations,
                                     workspace=union_workspace,
                                     route_metadata=latest,
-                                    # NF-2026-02717: across a correction, the finalizer's
-                                    # own record; its corrected paths count as changed.
-                                    finalization_reuse=_neighbour_finalization_reuse(
-                                        terminal_review, validation_reuse, correction_record
-                                    ),
-                                    combined_tree=combined_tree,
-                                    request_id=getattr(workspace, "request_id", None),
-                                    # Compared with the finalization record's candidate digests.
-                                    candidate_paths=changed,
-                                    corrected_paths=_correction_paths(correction_record),
                                 )
                                 neighbour_tests = {**dict(inline), "neighbour_stage_path": "inline"}
                     combined_tree["validation"] = union_validations

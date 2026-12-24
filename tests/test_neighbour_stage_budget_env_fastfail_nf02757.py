@@ -1,4 +1,4 @@
-"""NF-2026-02757: the neighbour stage has one wall-clock budget and fast-fails on environment faults.
+"""NF-2026-02757: the neighbour stage fast-fails on environment faults after one run.
 
 A stubbed runner and a fake clock stand in for pytest: no real subprocess runs.
 """
@@ -22,7 +22,6 @@ _SELECTION = neighbours.NeighbourSelection(
 )
 _WORKSPACE = SimpleNamespace(name="candidate")
 _ENV_MESSAGE = "PermissionError: forbidden_component stat C:\\"
-_PAST = neighbours.NEIGHBOUR_STAGE_BUDGET_SECONDS + 1.0
 
 
 def _node(index: int) -> str:
@@ -72,30 +71,24 @@ class _Stage:
         return neighbours._refusal_detail(str(caught.value))
 
 
-def test_budget_constant() -> None:
-    assert neighbours.NEIGHBOUR_STAGE_BUDGET_SECONDS == 300
-
-
-def test_budget_spent_after_candidate_run_defers_the_failed_nodes() -> None:
+def test_a_real_red_reruns_serially_then_runs_base_red_once() -> None:
     nodes = [_node(0), _node(1)]
-    stage = _Stage([([_row([(node, "boom") for node in nodes])], _PAST)])
+    stage = _Stage([([_row([(node, "boom") for node in nodes])], 0.0)])
     detail = stage.refusal()
-    # NF-2026-02868: one bounded serial rerun runs even with the budget spent.
+    # NF-2026-02868: one bounded serial rerun runs first.
     assert len(stage.commands) == 2 and "-n 0" in stage.commands[1]
-    # NF-2026-02946: base-red still runs once; the stub base fails only node 0.
+    # NF-2026-02946: base-red runs once; the stub base fails only node 0.
     assert len(stage.base_runs) == 1
-    assert detail["base_red_refused"] == f"neighbour_stage_budget_exhausted;base_green:{_node(1)}"
-    assert detail["deferred_nodes"] == nodes
-    assert detail["deferred_node_count"] == 2
+    assert detail["base_red_refused"] == f"base_green:{_node(1)}"
     assert detail["failed"] == nodes  # the red nodes stay charged: fail closed
 
 
-def test_budget_spent_after_the_rerun_still_runs_base_red() -> None:
+def test_a_red_rerun_still_runs_base_red() -> None:
     red = [_row([(_node(0), "boom")])]
-    stage = _Stage([(red, 10.0), (red, _PAST)])
+    stage = _Stage([(red, 10.0), (red, 20.0)])
     evidence = stage.call()
     assert len(stage.commands) == 2  # the candidate run and one rerun
-    assert len(stage.base_runs) == 1  # NF-2026-02946: base-red still runs once
+    assert len(stage.base_runs) == 1  # NF-2026-02946: base-red runs once
     assert evidence["base_red"]["nodes"] == [_node(0)]
     assert evidence["neighbour_rerun"]["nodes"] == [_node(0)]
 
@@ -109,7 +102,6 @@ def test_environment_only_failure_runs_the_candidate_once() -> None:
     assert detail["base_red_refused"] == neighbours.ENVIRONMENT_FAILURE_NOT_RERUN
     assert detail["environment_suspect"] is True
     assert sorted(detail["environment_suspect_nodes"]) == nodes
-    assert "deferred_nodes" not in detail
 
 
 def test_environment_plus_real_failure_keeps_the_rerun_and_base_red_path() -> None:
@@ -120,7 +112,6 @@ def test_environment_plus_real_failure_keeps_the_rerun_and_base_red_path() -> No
     except WorkspaceError as exc:
         reason = neighbours._refusal_detail(str(exc)).get("base_red_refused")
         assert reason != neighbours.ENVIRONMENT_FAILURE_NOT_RERUN
-        assert reason != "neighbour_stage_budget_exhausted"
     assert len(stage.commands) >= 2  # the candidate run and the serial rerun
     assert stage.base_runs  # the rerun stayed red, so base-red ran
 

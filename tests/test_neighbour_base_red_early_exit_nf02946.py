@@ -1,7 +1,7 @@
 """NF-2026-02946: the base-red comparison still runs after the neighbour early exits.
 
-A spent stage budget (NF-2026-02757) still gets one bounded serial ``-n 0`` rerun of at
-most ``MAX_FLAKY_RERUN_NODES`` nodes before base-red (NF-2026-02868), and a red set the
+A small red set gets one bounded serial ``-n 0`` rerun of at most
+``MAX_FLAKY_RERUN_NODES`` nodes before base-red (NF-2026-02868), and a red set the
 rerun planner declines as ``not_rerunnable`` (NF-2026-02558/02583) with every
 red node parsed goes straight to the same base-red run: nodes red on canonical HEAD are
 excused as ``base_red``, a node green there stays charged and is named. A collection
@@ -28,8 +28,6 @@ _SELECTION = neighbours.NeighbourSelection(
     related_count=1,
 )
 _WORKSPACE = SimpleNamespace(name="candidate")
-_PAST = neighbours.NEIGHBOUR_STAGE_BUDGET_SECONDS + 1.0
-_BUDGET = neighbours.NEIGHBOUR_STAGE_BUDGET_EXHAUSTED
 _NOT_RERUNNABLE = neighbours.RERUN_NOT_ATTEMPTED + "not_rerunnable"
 
 
@@ -106,11 +104,11 @@ class _Stage:
         return neighbours._refusal_detail(str(caught.value))
 
 
-def test_budget_spent_and_every_node_red_on_base_is_base_red() -> None:
+def test_every_node_red_on_base_after_the_rerun_is_base_red() -> None:
     nodes = [_node(0), _node(1)]
-    stage = _Stage([_row(nodes)], base_red=nodes, now_after_candidate=_PAST)
+    stage = _Stage([_row(nodes)], base_red=nodes)
     evidence = stage.call()
-    # NF-2026-02868: a small red gets one serial rerun even with the budget spent.
+    # NF-2026-02868: a small red gets one serial rerun before base-red.
     assert len(stage.commands) == 2
     assert "-n 0" in stage.commands[1]
     assert len(stage.base_runs) == 1  # base-red ran once, after the rerun
@@ -120,9 +118,9 @@ def test_budget_spent_and_every_node_red_on_base_is_base_red() -> None:
     assert evidence["neighbour_rerun"]["nodes"] == nodes
 
 
-def test_budget_spent_and_the_serial_rerun_green_is_flaky_not_base_red() -> None:
+def test_the_serial_rerun_green_is_flaky_not_base_red() -> None:
     nodes = [_node(0), _node(1)]
-    stage = _Stage([_row(nodes)], base_red=nodes, now_after_candidate=_PAST)
+    stage = _Stage([_row(nodes)], base_red=nodes)
     green = [{"returncode": 0, "timed_out": False, "stdout_tail": ""}]
     candidate_run = stage.run
 
@@ -140,10 +138,10 @@ def test_budget_spent_and_the_serial_rerun_green_is_flaky_not_base_red() -> None
     assert "base_red" not in evidence
 
 
-def test_budget_spent_over_the_flaky_cap_gets_no_rerun() -> None:
+def test_over_the_flaky_cap_gets_no_rerun() -> None:
     count = neighbours.MAX_FLAKY_RERUN_NODES + 1
     nodes = [_node(index) for index in range(count)]
-    stage = _Stage([_row(nodes)], base_red=nodes, now_after_candidate=_PAST)
+    stage = _Stage([_row(nodes)], base_red=nodes)
     detail = stage.refusal()
     assert len(stage.commands) == 1  # past the cap the serial rerun is refused
     assert stage.base_runs == []
@@ -161,37 +159,32 @@ def test_collection_error_of_a_file_with_selected_nodes_is_inside_the_selection(
     )
 
 
-def test_budget_spent_and_a_node_green_on_base_refuses_naming_it() -> None:
+def test_a_node_green_on_base_refuses_naming_it() -> None:
     nodes = [_node(0), _node(1)]
-    stage = _Stage([_row(nodes)], base_red=[_node(0)], now_after_candidate=_PAST)
+    stage = _Stage([_row(nodes)], base_red=[_node(0)])
     detail = stage.refusal()
     assert len(stage.commands) == 2  # the candidate run and one serial rerun
     assert len(stage.base_runs) == 1
     assert detail["base_red"] is False
-    assert detail["base_red_refused"] == f"{_BUDGET};base_green:{_node(1)}"
-    assert detail["deferred_nodes"] == nodes
+    assert detail["base_red_refused"] == f"base_green:{_node(1)}"
     assert detail["failed"] == nodes  # still charged: fail closed
 
 
-def test_budget_spent_and_an_unbuildable_base_refuses_as_before() -> None:
+def test_an_unbuildable_base_refuses_as_before() -> None:
     nodes = [_node(0)]
-    stage = _Stage([_row(nodes)], base_red=nodes, now_after_candidate=_PAST,
-                   base_unbuildable=True)
+    stage = _Stage([_row(nodes)], base_red=nodes, base_unbuildable=True)
     detail = stage.refusal()
     assert stage.base_built == 1 and stage.base_runs == []
-    assert detail["base_red_refused"] == (
-        f"{_BUDGET};base_unavailable:WorkspaceError:base_unbuildable"
-    )
-    assert detail["deferred_nodes"] == nodes
+    assert detail["base_red_refused"] == "base_unavailable:WorkspaceError:base_unbuildable"
 
 
-def test_budget_spent_over_the_base_red_cap_refuses_without_a_base() -> None:
+def test_over_the_base_red_cap_refuses_without_a_base() -> None:
     count = neighbours.MAX_BASE_RED_NODES + 1
     nodes = [_node(index) for index in range(count)]
-    stage = _Stage([_row(nodes)], base_red=nodes, now_after_candidate=_PAST)
+    stage = _Stage([_row(nodes)], base_red=nodes)
     detail = stage.refusal()
     assert stage.base_built == 0 and stage.base_runs == []
-    assert detail["base_red_refused"] == f"{_BUDGET};over_max_base_red_nodes:{count}"
+    assert detail["base_red_refused"] == f"over_max_base_red_nodes:{count}"
 
 
 def test_rerun_not_attempted_and_red_on_base_is_excused() -> None:
@@ -208,7 +201,6 @@ def test_rerun_not_attempted_and_green_on_base_refuses_naming_it() -> None:
     stage = _Stage([_row(nodes)], base_red=[], verdict=False)
     detail = stage.refusal()
     assert detail["base_red_refused"] == f"{_NOT_RERUNNABLE};base_green:{_node(0)}"
-    assert "deferred_nodes" not in detail
 
 
 @pytest.mark.parametrize("totals", [None, "5 failed, 3 passed in 1s"])

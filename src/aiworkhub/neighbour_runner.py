@@ -2,9 +2,8 @@
 
 Phase 2.2 of the ``accept_neighbour_tests`` split: the code that runs a neighbour
 selection once on the combined tree -- the ``python -m pytest`` command and its
-xdist width, the stage's host slot, the serial rerun of failed nodes, the
-stage budget and the base-red run on canonical HEAD. Behaviour is unchanged:
-every body below was moved verbatim from :mod:`aiworkhub.accept_neighbour_tests`.
+xdist width, the stage's host slot, the serial rerun of failed nodes and the
+base-red run on canonical HEAD. A run is never narrowed to a subset (NF-2026-03124).
 
 :mod:`aiworkhub.accept_neighbour_tests` stays the public facade and re-exports
 every name defined here, so no caller changes.
@@ -30,7 +29,6 @@ import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -227,21 +225,6 @@ def _rerun_nodes(
     return _rerun_plan(selection, rows, rerunnable)[0]
 
 
-def _stage_budget_spent(now: float, stage_started: float) -> bool:
-    """Whether the neighbour stage has used ``NEIGHBOUR_STAGE_BUDGET_SECONDS``.
-
-    NF-2026-02757: the budget is one wall-clock ceiling over the candidate run, the
-    flaky rerun and the base-red run. ``now`` is a clock reading the stage already
-    took (no extra tick); an unreadable reading counts as spent.
-    """
-    from .accept_neighbour_tests import NEIGHBOUR_STAGE_BUDGET_SECONDS
-
-    try:
-        return float(now) - stage_started >= NEIGHBOUR_STAGE_BUDGET_SECONDS
-    except (TypeError, ValueError):
-        return True
-
-
 def _environment_only_failure(rows: Sequence[Mapping[str, Any]], tree: str | None) -> bool:
     """Whether every failed node of a red run is an environment fault.
 
@@ -273,13 +256,6 @@ def _environment_only_failure(rows: Sequence[Mapping[str, Any]], tree: str | Non
 def run_neighbour_tests(
     selection: NeighbourSelection,
     card: Mapping[str, Any],
-    *,
-    finalization_reuse: Mapping[str, Any] | None = None,
-    combined_tree: Mapping[str, Any] | None = None,
-    request_id: str | None = None,
-    candidate_paths: Iterable[Any] | None = None,
-    red_resume: Mapping[str, Any] | None = None,
-    corrected_paths: Iterable[Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """:func:`_run_selection` holding one host slot for the whole stage.
@@ -290,59 +266,12 @@ def run_neighbour_tests(
     own, so their rows report ``host_slot_wait_seconds`` 0.0 and time only their
     commands. The stage's single wait still counts in the stage-level
     ``duration_seconds``, as it did when it happened inside the first run.
-    NF-2026-02582: given the accept's ``combined_tree``, a green finalization
-    record of ``request_id`` whose candidate digests equal ``candidate_paths``'
-    in this tree narrows the run to the tests whose inputs changed since
-    finalization (:func:`_partial_reuse_plan`); any doubt runs them all and names
-    why under ``partial_reuse_declined``. A red subset refuses as usual.
-    NF-2026-02607: ``red_resume`` (a finalization replay's prior reuse) narrows the
-    run the same way from a prior red record (:func:`_red_resume_plan`) and never
-    from a green one. A red run's
-    exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
-    NF-2026-02717: ``corrected_paths`` (an accept's manager correction) lets that
-    green record narrow a corrected candidate: the corrected paths count as changed.
+    The whole selection runs once; nothing narrows it to a subset.
     """
-    from .accept_neighbour_tests import (
-        NEIGHBOUR_RESUME_ATTR,
-        PARTIAL_REUSE_DECLINED_KEY,
-        _partial_evidence,
-        _partial_reuse_plan,
-        _PartialReuseDeclined,
-        _plan_fields,
-        _red_resume_plan,
-        _run_selection,
-    )
+    from .accept_neighbour_tests import _run_selection
 
     if not selection.tests:
         return selection.evidence()
-    plan: dict[str, Any] | None = None
-    declined = ""
-    if red_resume is not None or combined_tree is not None:
-        try:
-            if red_resume is not None:
-                plan = _red_resume_plan(
-                    selection, red_resume, combined_tree,
-                    workspace=kwargs.get("workspace"), request_id=request_id,
-                    candidate_paths=candidate_paths,
-                )
-            else:
-                plan = _partial_reuse_plan(
-                    selection, finalization_reuse, combined_tree or {},
-                    workspace=kwargs.get("workspace"), request_id=request_id,
-                    candidate_paths=candidate_paths, corrected_paths=corrected_paths,
-                )
-        except _PartialReuseDeclined as exc:
-            declined = str(exc)
-    if plan is not None and not plan["rerun"]:
-        return _partial_evidence(selection, plan, None)
-    subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
-    # NF-2026-02541: a red-resumed stage reruns only the failed nodes, so it waits
-    # under the rerun class; every other stage (partial reuse too) stays finalization.
-    # The class only rises: inside an accept it is the accept class either way.
-    stage_class = (
-        host_heavy_slots.RERUN if plan is not None and red_resume is not None
-        else host_heavy_slots.FINALIZATION
-    )
     # NF-2026-02604: a finalizer publishes that it queues for a host slot (and, via
     # on_wait, that every slot was held), then that it runs; no-ops off a finalizer,
     # where hold is called exactly as before.
@@ -356,41 +285,23 @@ def run_neighbour_tests(
 
     queued_at = time.monotonic()
     try:
-        with host_heavy_slots.slot_priority(stage_class), host_heavy_slots.hold(
+        with host_heavy_slots.slot_priority(host_heavy_slots.FINALIZATION), host_heavy_slots.hold(
             _workspace.MAX_VALIDATION_SECONDS, **hold_kwargs
         ) as slot_wait:
             accept_phase_credit("neighbour_slot_wait", time.monotonic() - queued_at)
             _finalizer.note_stage(
                 _finalizer.FINALIZER_STAGE_NEIGHBOURS_RUNNING,
-                len(subset.tests),
+                len(selection.tests),
                 slot_wait_seconds=0.0 if slot_wait is None else slot_wait["waited_seconds"],
             )
             with accept_phase("neighbour_run"):
-                evidence = _run_selection(subset, card, **kwargs)
-    except Exception as exc:
-        note = (
-            _plan_fields(plan) if plan is not None
-            else {PARTIAL_REUSE_DECLINED_KEY: declined} if declined else {}
-        )
-        if note:
-            try:
-                setattr(exc, NEIGHBOUR_RESUME_ATTR, note)
-            except AttributeError:  # an exception without a __dict__ keeps its text
-                pass
-        raise
+                evidence = _run_selection(selection, card, **kwargs)
     finally:
         _finalizer.note_stage("")
     if slot_wait is not None and "duration_seconds" in evidence:
         evidence["duration_seconds"] = round(
             evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
         )
-    if plan is not None:
-        # A red subset raised inside _run_selection; one that returned is green --
-        # the rule run_finalization_neighbours stamps ``passed`` by, too.
-        evidence["passed"] = True
-        return _partial_evidence(selection, plan, evidence)
-    if declined:
-        evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
     return evidence
 
 
@@ -422,14 +333,12 @@ def _run_selection(
     NF-2026-02946: a red set the rerun planner declines as ``not_rerunnable`` but whose
     every red node parses goes straight to the same base-red run; the refusal names its
     early exit, then ``;`` and the base-red reason (``base_green:<nodes>`` and so on).
-    NF-2026-02868: a spent stage budget (NF-2026-02757) no longer skips the serial rerun:
-    at most ``MAX_FLAKY_RERUN_NODES`` nodes rerun once with ``-n 0`` before base-red, and
-    a refusal after that still names the budget and defers the still-red nodes.
+    NF-2026-02757: a red run whose every failed node is an environment fault refuses
+    after that one candidate run, with neither rerun nor base-red.
     """
     from .accept_neighbour_tests import (
         ENV_SKIPPED_KEY,
         ENVIRONMENT_FAILURE_NOT_RERUN,
-        NEIGHBOUR_STAGE_BUDGET_EXHAUSTED,
         RERUN_NOT_ATTEMPTED,
         _attempt,
         _base_red,
@@ -440,7 +349,6 @@ def _run_selection(
         _refusal,
         _rerun_nodes,
         _rerun_plan,
-        _stage_budget_spent,
         _tree_root,
         _with_unexecuted,
         base_commit_workspace,
@@ -454,7 +362,7 @@ def _run_selection(
     tree = _tree_root(workspace)
     command = neighbour_command(selection.tests, tree=tree)
     evidence["command"] = command
-    started = stage_started = clock()  # NF-2026-02757: the stage budget runs from here
+    started = clock()
     rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
     if rows and rerunnable and _red(rows) and _environment_only_failure(rows, tree):
         # NF-2026-02757: every failed node is an environment fault, which a rerun or a
@@ -463,7 +371,7 @@ def _run_selection(
             selection.tests, rows, error, base_red_refused=ENVIRONMENT_FAILURE_NOT_RERUN,
             tree=tree,
         )
-    candidate_ended = clock()  # one reading serves the duration and the budget check
+    candidate_ended = clock()
     evidence["duration_seconds"] = round(max(0.0, candidate_ended - started), 3)
     if rows and not error and not _red(rows):
         evidence["validation"] = rows
@@ -494,9 +402,6 @@ def _run_selection(
                 tree=tree,
             )
         early_exit = RERUN_NOT_ATTEMPTED + no_rerun_reason
-    # NF-2026-02868: a spent stage budget (NF-2026-02757) no longer skips the serial rerun:
-    # ``nodes`` is at most MAX_FLAKY_RERUN_NODES here (the planner refuses more), so the
-    # bounded ``-n 0`` rerun below runs first and only a still-red set reaches base-red.
     if early_exit:
         # NF-2026-02946: the base-red comparison still runs once for the failed nodes
         # (bounded by MAX_BASE_RED_NODES and the base run's own timeout): all red on
@@ -507,10 +412,9 @@ def _run_selection(
                 clock=clock, base_workspace=base_workspace or base_commit_workspace,
             )
         if not base_red:
-            budget = early_exit == NEIGHBOUR_STAGE_BUDGET_EXHAUSTED
             raise _refusal(
                 selection.tests, rows, error, base_red_refused=f"{early_exit};{refused}",
-                tree=tree, deferred=nodes if budget else (),
+                tree=tree,
             )
         evidence["validation"] = rows
         evidence["base_red"] = base_red
@@ -522,7 +426,7 @@ def _run_selection(
         rerun_rows, rerun_error, rerun_verdict = _attempt(
             run, workspace, card, rerun_command, route_metadata
         )
-    rerun_ended = clock()  # one reading serves the duration and the budget check
+    rerun_ended = clock()
     rerun = {
         "nodes": nodes,
         "command": rerun_command,
@@ -534,10 +438,7 @@ def _run_selection(
         evidence["neighbour_flaky_rerun"] = rerun
         return _with_unexecuted(evidence, selection, rows, tree)
     still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
-    # NF-2026-02757/02946: a spent stage budget no longer skips base-red -- the base run
-    # is bounded by MAX_BASE_RED_NODES and its own timeout; a refusal still names the
-    # budget and the still-red nodes as deferred.
-    budget_spent = bool(still_red) and _stage_budget_spent(rerun_ended, stage_started)
+    # NF-2026-02101/02946: the base run is bounded by MAX_BASE_RED_NODES and its own timeout.
     if still_red:
         with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
             base_red, refused = _base_red(
@@ -549,10 +450,7 @@ def _run_selection(
     if not base_red:
         raise _refusal(
             selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=(
-                f"{NEIGHBOUR_STAGE_BUDGET_EXHAUSTED};{refused}" if budget_spent else refused
-            ),
-            tree=_tree_root(workspace), deferred=still_red if budget_spent else (),
+            base_red_refused=refused, tree=_tree_root(workspace),
         )
     evidence["neighbour_rerun"] = rerun
     evidence["base_red"] = base_red
