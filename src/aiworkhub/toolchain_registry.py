@@ -614,9 +614,15 @@ def registry_digest(root: Path | LaunchBoundRegistry | None = None) -> str:
 
 
 REGISTRY_DOC_RELPATH = "docs/GETTING_STARTED.md#toolchain-registry"
-REGISTRY_ABSENT_HINT = (  # <= 160 chars: the bootstrap block caps hint/reason text there
-    f"Register compilers in {REGISTRY_RELATIVE_PATH.as_posix()} or {MACHINE_REGISTRY_DISPLAY} "
-    f"(schema {REGISTRY_SCHEMA_ID}); see {REGISTRY_DOC_RELPATH.partition('#')[0]}."
+# Shown only while no registry exists, so the setup duty costs no permanent
+# context.  It carries the format itself: a hosted repository has no copy of the
+# AIWorkHub docs, and nothing here may assume which SDKs a project or host has.
+REGISTRY_ABSENT_HINT = (
+    "Project setup duty, before the first card: declare the SDKs this project needs in"
+    f' {REGISTRY_RELATIVE_PATH.as_posix()}: {{"schema_id":"{REGISTRY_SCHEMA_ID}","toolchains":'
+    '{"<id>":{"executables":["<name>"],"roots":["<absolute directory>"]}}}, or "toolchains":{}'
+    f" for none. Machine-wide: {MACHINE_REGISTRY_DISPLAY}."
+    f" AIWorkHub {REGISTRY_DOC_RELPATH.partition('#')[0]}."
 )
 
 

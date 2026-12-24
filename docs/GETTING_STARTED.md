@@ -99,8 +99,13 @@ Validation commands run inside the worker sandbox, which only reaches
 compilers in system trees. To let validation use a compiler installed
 anywhere else (an SDK, a vendored LLVM, a CUDA toolkit), register it in the
 canonical repository's `.aiworkhub/config/toolchains.json` with schema
-`aiworkhub.toolchains.v1`. Init Repo does not create this file; an absent
-registry is normal and simply means no extra toolchains. Each entry names
+`aiworkhub.toolchains.v1`. Init Repo does not create this file, because
+AIWorkHub cannot know which SDKs a project needs or where a machine keeps
+them: writing it is part of setting up the project, and the project's
+manager does it before the first card. While no registry exists the manager
+bootstrap says so; a project that needs no extra toolchain records that with
+an empty `"toolchains": {}`. An entry is also the sandbox permission: its
+directories become readable to validation at launch. Each entry names
 the bare `executables` it provides and the absolute `roots` they live
 under (outside the repository); `path_prepend` (absolute directories put
 in front of `PATH` for that command only) and `env` (extra variables;

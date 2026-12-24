@@ -241,8 +241,25 @@ def test_bootstrap_absent_carries_hint(bootstrap_root):
     assert entry["path"] == _REL
     assert entry["schema"] == "aiworkhub.toolchains.v1"
     assert entry["hint"] == toolchain_registry.REGISTRY_ABSENT_HINT
-    assert len(entry["hint"]) <= server._BOOTSTRAP_RULES_REASON_MAX_CHARS
+    # The duty and the format reach the manager whole: a hosted repository has no docs copy.
+    assert "before the first card" in entry["hint"] and len(entry["hint"]) <= 700
+    example = re.search(r"\{.*\}\}\}", entry["hint"])
+    assert example, entry["hint"]
+    document = json.loads(example.group(0).replace("<absolute directory>", bootstrap_root.parent.as_posix()))
+    parsed = toolchain_registry.parse_registry(
+        json.dumps(document).replace("<id>", "sdk").replace("<name>", "cc").encode(), bootstrap_root
+    )
+    assert [toolchain.executables for toolchain in parsed.toolchains] == [("cc",)]
     assert "docs/GETTING_STARTED.md" in entry["hint"]
+
+
+def test_bootstrap_stops_asking_once_the_project_declares_it_needs_no_sdk(bootstrap_root):
+    _write_registry(bootstrap_root, {"schema_id": "aiworkhub.toolchains.v1", "toolchains": {}})
+
+    entry = server._bootstrap_repository_rules()["toolchain_registry"]
+
+    assert entry["state"] == "valid" and entry["toolchain_count"] == 0
+    assert "hint" not in entry
 
 
 def test_bootstrap_valid_reachable(bootstrap_root, tmp_path):

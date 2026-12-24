@@ -106,7 +106,7 @@ def test_no_file_anywhere_is_absent_and_the_hint_names_both_files(repo: Path, ma
     status = toolchain_registry.registry_status(repo)
     hint = status["hint"]
     assert status["state"] == "absent"
-    assert len(hint) <= 160
+    assert len(hint) <= 700
     assert ".aiworkhub/config/toolchains.json" in hint and "toolchains.json" in hint
     assert toolchain_registry.MACHINE_REGISTRY_DISPLAY in hint
     assert _SCHEMA in hint and "docs/GETTING_STARTED.md" in hint

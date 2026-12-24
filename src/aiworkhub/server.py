@@ -2733,9 +2733,10 @@ def _bootstrap_toolchain_registry_entry(repo_root: Path) -> dict[str, Any]:
 
     status = toolchain_registry.registry_status(repo_root)
     entry: dict[str, Any] = {key: status[key] for key in ("state", "path", "schema") if key in status}
-    for key in ("reason", "hint"):
-        if isinstance(status.get(key), str):
-            entry[key] = status[key][:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+    if isinstance(status.get("reason"), str):
+        entry["reason"] = status["reason"][:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+    if isinstance(status.get("hint"), str):  # a fixed text of ours, not host text: never cut
+        entry["hint"] = status["hint"]
     rows = status.get("toolchains")
     if isinstance(rows, list):
         entry["toolchain_count"] = len(rows)
