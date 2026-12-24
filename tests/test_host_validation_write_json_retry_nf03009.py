@@ -47,6 +47,27 @@ def test_write_json_retries_one_transient_denial(
     assert _leftovers(tmp_path, target) == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the bounded retry only runs on Windows")
+def test_read_json_rides_out_one_transient_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A reader that hits the owner's replace must not see an "unreadable" record.
+    target = tmp_path / "job.json"
+    host_validation_stage._write_json(target, PAYLOAD)
+    calls: list[int] = []
+
+    def flaky_open(path: object, mode: str) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise PermissionError(13, "denied")
+        return open(path, mode)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(platform_io, "open", flaky_open, raising=False)
+
+    assert host_validation_stage._read_json(target) == PAYLOAD
+    assert len(calls) == 2
+
+
 def test_write_json_exhaustion_raises_and_cleans_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

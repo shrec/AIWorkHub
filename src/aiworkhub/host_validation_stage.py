@@ -2325,8 +2325,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read(MAX_STATE_FILE_BYTES + 1)
+        # A state file replaced by its owner right now denies the open on Windows.
+        raw = platform_io.retrying_read_bytes(path, MAX_STATE_FILE_BYTES + 1)
         if len(raw) > MAX_STATE_FILE_BYTES:
             return {"state": "unreadable", "reason": "too_large"}
         payload = json.loads(raw.decode("utf-8"))

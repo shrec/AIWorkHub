@@ -3293,7 +3293,7 @@ def retrying_unlink(path: str | os.PathLike[str], *, missing_ok: bool = False) -
     _retry_windows_sharing_denial("runtime_unlink_denied", path, unlink)
 
 
-def retrying_read_bytes(path: str | os.PathLike[str]) -> bytes:
+def retrying_read_bytes(path: str | os.PathLike[str], limit: int = -1) -> bytes:
     """Read a just-written runtime artifact with :func:`atomic_replace`'s retry.
 
     NF-2026-01351: on Windows an antivirus/indexer scan or a lingering reader of
@@ -3306,7 +3306,7 @@ def retrying_read_bytes(path: str | os.PathLike[str]) -> bytes:
 
     def read() -> bytes:
         with open(path, "rb") as stream:
-            return stream.read()
+            return stream.read(limit)
 
     return _retry_windows_sharing_denial("runtime_read_denied", path, read)
 
