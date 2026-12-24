@@ -165,8 +165,16 @@ def test_seam_tuple_is_the_complete_free_name_set_of_the_moved_body() -> None:
     free = loads - local_names - _module_globals(tree) - builtin_names
     assert free <= seams, sorted(free - seams)
     # Stronger: every runtime (non-annotation) load that is not a body local
-    # or a builtin must be a seam.
-    runtime_free = _runtime_free(fn, seams)
+    # or a builtin must be a seam.  A helper defined at module level in
+    # core_task_create itself (``immutable_input_violations``) that core does
+    # not hold is a plain global of this module, not a seam; a name core
+    # holds is still a seam.
+    module_local_helpers = {
+        node.name for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and not hasattr(core, node.name)
+    }
+    runtime_free = _runtime_free(fn, seams) - module_local_helpers
     assert runtime_free <= seams, sorted(runtime_free - seams)
     # No stale seam: every declared name is actually used by the body.
     assert seams <= loads | {"_core"}, sorted(seams - loads)

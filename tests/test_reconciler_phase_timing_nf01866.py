@@ -19,11 +19,12 @@ if str(_SRC) not in sys.path:
 from aiworkhub import core, manager_callback_wait  # noqa: E402
 from aiworkhub import task_reconciler as tr  # noqa: E402
 
-GC_PHASES = ["callback_prune", "task_hygiene"]
+GC_PHASES = ["callback_prune", "task_hygiene", "review_chain_audit"]
 ALL_PHASES = [
     "reconcile",
     "callback_prune",
     "task_hygiene",
+    "review_chain_audit",
     "review_recovery",
     "wave_goal_bindings",
     "wave_completion",
@@ -54,6 +55,7 @@ def _patch_phases(monkeypatch, on_call=None):
 
     monkeypatch.setattr(core, "_prune_stale_callbacks", _wrap("callback_prune", {"state": "ok"}))
     monkeypatch.setattr(core, "_schedule_task_hygiene", _wrap("task_hygiene", {"state": "ok"}))
+    monkeypatch.setattr(tr, "_audit_review_chains", _wrap("review_chain_audit", {"state": "ok"}))
     monkeypatch.setattr(tr, "_scan_review_ready_recovery", _wrap("review_recovery", {}))
     monkeypatch.setattr(tr, "_scan_wave_goal_bindings", _wrap("wave_goal_bindings", {}))
     monkeypatch.setattr(tr, "_scan_wave_completion", _wrap("wave_completion", {}))
@@ -71,7 +73,7 @@ def _patch_phases(monkeypatch, on_call=None):
     monkeypatch.setattr(tr.sdlc_sync, "sync_once", _wrap("sdlc_sync", {"state": "ok"}))
 
 
-def test_durations_cover_all_nine_phases_with_gc(monkeypatch, tmp_path):
+def test_durations_cover_every_phase_with_gc(monkeypatch, tmp_path):
     _patch_phases(monkeypatch)
     result = tr.run_scan(_Mgr(tmp_path), include_gc=True)
     assert result["ok"] is True
