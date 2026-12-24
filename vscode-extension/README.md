@@ -94,26 +94,17 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.51
+## What's new in 0.13.52
 
 **Fixed**
 
-- A deleted path that has no bytes in the base counts as "reviewer could not inspect" and blocks the accept (NF-2026-03100)
-- Dashboard freezes for 100-130 s every few minutes: the storage scan runs inline on the reader's only thread (NF-2026-03131)
-- Host validation scratch trees are left in .aiworkhub/temp forever when one file cannot be deleted (NF-2026-03132)
-- release_cut: a rerun deletes the previous attempt's test basetemp inside pytest startup, close to the 1200 s stall limit (NF-2026-03135)
-- Accept starts serialized dependents before its own commit, so their worktrees are seeded from the old HEAD (NF-2026-03139)
-- Accept refuses a sound candidate when an outside git diff cleared the sparse worktree's skip-worktree bits (NF-2026-03141)
+- On a mature repository the full dashboard snapshot is over its byte bound, so usage, returns, runs, warnings and statistics are all empty (NF-2026-03144)
 
 **Changed**
 
-- Auto-accept clean high-risk candidates when the repository opts in; keep the bad-outcome brake (NF-2026-03128)
-- Exchange server: show a small status preview of every connected hub (NF-2026-03129)
-- Exchange server: per-version cost history on the problem page, short windows labelled insufficient (NF-2026-03130)
-- Idle dashboard polls the MCP server about 50 times a minute and small reads queue behind the full snapshot (NF-2026-03133)
-- Dashboard: add a modern view without pop-ups beside the current one (NF-2026-03134)
-- release_cut: one untracked --allow-dirty document makes every retry run the whole host suite, and the 22+ minute first-contact replays repeat before each attempt (NF-2026-03138)
-- Extension test gate stops at the first red file and runs one file at a time; a gate naming several files skips the flake check (NF-2026-03140)
+- Modern dashboard view: replace the first layout with the polished one (panel on demand, compact overview, no cut columns or badges) (NF-2026-03142)
+- Dashboard texts are hard to read: odd counters, ungrouped money, raw state words, raw JSON entries, accepted runs in warning colour (NF-2026-03143)
+- Dashboard refresh reads every task row once per status and recounts unchanged decisions (NF-2026-03145)
 
 ## Get started
 

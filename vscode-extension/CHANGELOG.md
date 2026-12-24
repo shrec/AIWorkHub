@@ -1,5 +1,18 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.52 — 2026-12-25
+
+### Fixed
+
+- On a mature repository the full dashboard snapshot is over its byte bound, so usage, returns, runs, warnings and statistics are all empty (NF-2026-03144)
+
+### Changed
+
+- Modern dashboard view: replace the first layout with the polished one (panel on demand, compact overview, no cut columns or badges) (NF-2026-03142)
+- Dashboard texts are hard to read: odd counters, ungrouped money, raw state words, raw JSON entries, accepted runs in warning colour (NF-2026-03143)
+- Dashboard refresh reads every task row once per status and recounts unchanged decisions (NF-2026-03145)
+- A manager is told to declare a project's SDKs when it sets the project up, with the file format in the message
+
 ## 0.13.51 — 2026-12-24
 
 ### Fixed
