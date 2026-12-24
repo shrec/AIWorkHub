@@ -760,6 +760,8 @@ LAUNCH_IDENTITY_HOLD = "launch_identity_missing"
 # NF-2026-02986: the gate failed again in the same untouched test file after its
 # one validation-only replay: the manager decides, the worker is not relaunched.
 GATE_FLAKE_REPLAY_RED_HOLD = "base_red_or_flake_replay_red"
+# More distinct failing files than this in one gate blocker set are not judged: the auto-return stands.
+GATE_FLAKE_MAX_FILES = 5
 # NF-2026-03011: the only blocking gate checks are not_available (the validation
 # sandbox could not launch them): nothing for a worker to fix, the manager decides.
 GATE_CHECK_NOT_AVAILABLE_HOLD = "quality_gate_check_not_available"
@@ -1037,17 +1039,19 @@ def _with_gate_flake(
     repo: Path, metadata: Mapping[str, Any], evidence: Mapping[str, Any],
     record: dict[str, Any], reject_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """NF-2026-02986: a gate-only auto-return whose failing test file the candidate never touched.
+    """NF-2026-02986: a gate-only auto-return whose failing test files the candidate never touched.
 
     Applies only to an auto-return carrying ``quality_gate_blockers``. Every
-    blocker must name exactly one failing test file outside the candidate's
-    changed paths (``validation_replay_policy.gate_flake_verdict``), else the
-    auto-return stands unchanged (fail closed). A replay request that is red
-    again, or a candidate+signature that already spent its replay, is held for
-    the manager. Otherwise each file must be changed in canonical since the
-    candidate's base or pass one isolated rerun alone; then the record becomes a
-    ``base_red_or_flake`` replay that :func:`after_finalize` executes like a
-    load-flake replay: reject as ``validation_environment``, no worker relaunch.
+    blocker must name at least one failing test file, at most
+    ``GATE_FLAKE_MAX_FILES`` distinct files in total, and none inside the
+    candidate's changed paths (``validation_replay_policy.gate_flake_verdict``),
+    else the auto-return stands unchanged (fail closed) without any isolated
+    rerun. A replay request that is red again, or a candidate+signature that
+    already spent its replay, is held for the manager. Otherwise each file must
+    be changed in canonical since the candidate's base or pass one isolated rerun
+    alone; then the record becomes a ``base_red_or_flake`` replay that
+    :func:`after_finalize` executes like a load-flake replay: reject as
+    ``validation_environment``, no worker relaunch.
     """
     from .finalize_retry_dispatch import FinalizationCancelled
 
@@ -1073,7 +1077,14 @@ def _gate_flake_record(
     files: list[str] = []
     changed: list[str] = []
     if not timed_out:
-        files = [validation_base_triage.gate_failing_test_file(rows.get(str(check_id))) for check_id in blockers]
+        named = [validation_base_triage.gate_failing_test_files(rows.get(str(check_id))) for check_id in blockers]
+        # A blocker naming no file, or more than GATE_FLAKE_MAX_FILES in total, keeps today's
+        # auto-return before any isolated rerun.
+        if not all(named):
+            return record
+        files = sorted({path for group in named for path in group})
+        if len(files) > GATE_FLAKE_MAX_FILES:
+            return record
         hashes = evidence.get("changed_path_hashes")
         changed = sorted({_scope_path(path) for path in hashes}) if isinstance(hashes, Mapping) else []
         for path in files:

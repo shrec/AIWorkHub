@@ -484,7 +484,7 @@ def needfix_dedupe_identity(command: str, base_tree_hash: str) -> tuple[str, str
 
 
 # NF-2026-02986: a quality-gate check is never base-run as a whole command here;
-# its failing test file is judged on its own (gate_failing_test_file below).
+# its failing test files are each judged on their own (gate_failing_test_files below).
 GATE_COMMAND_PREFIX = "quality_gate:"
 
 
@@ -499,7 +499,7 @@ def never_base_run(entry: Mapping[str, Any]) -> bool:
     return bool(entry.get("source")) or not command or command.startswith(GATE_COMMAND_PREFIX)
 
 
-# vscode-extension/test/run-all.js stops at the first failing file and names it.
+# vscode-extension/test/run-all.js runs every file, names each failing one, and repeats them in a closing block.
 _RUN_ALL_FILE = r"([A-Za-z0-9_][A-Za-z0-9_.-]*\.test\.js)"
 _RUN_ALL_FAIL_RE = re.compile(
     rf"(?m)^\s*(?:Failed to start {_RUN_ALL_FILE}:"
@@ -528,23 +528,23 @@ def _prefix_dir(command: Any) -> str:
     return "" if any(part in ("", ".", "..") for part in text.split("/")) else text
 
 
-def gate_failing_test_file(row: Any) -> str:
-    """The one repository-relative test file a failed gate check row names, or ``""``.
+def gate_failing_test_files(row: Any) -> list[str]:
+    """Every repository-relative test file a failed gate check row names, sorted.
 
-    Read from the row's ``summary`` and ``error`` (run-all's FAIL lines) and its
-    ``command`` (``npm --prefix <dir> test`` runs ``<dir>/test/*.test.js``).
-    No file, several distinct files, or an unresolvable directory is ``""``:
-    the caller keeps today's auto-return.
+    Read from the row's ``summary`` and ``error`` (run-all's FAIL lines, also repeated
+    in its closing block) and its ``command`` (``npm --prefix <dir> test`` runs
+    ``<dir>/test/*.test.js``). No file named, or an unresolvable directory, is
+    ``[]``: the caller keeps today's auto-return.
     """
     if not isinstance(row, Mapping):
-        return ""
+        return []
     text = "\n".join(str(row.get(key) or "") for key in ("summary", "error"))[-_GATE_TEXT_MAX_CHARS:]
     names = {a or b for a, b in _RUN_ALL_FAIL_RE.findall(text)}
     # EvidenceCheck.to_dict(): the declared ``command`` list, else the resolved ``executed_command``.
     directory = _prefix_dir(row.get("command")) or _prefix_dir(row.get("executed_command"))
-    if len(names) != 1 or not directory:
-        return ""
-    return f"{directory}/test/{next(iter(names))}"
+    if not names or not directory:
+        return []
+    return [f"{directory}/test/{name}" for name in sorted(names)]
 
 
 def canonical_changed_since(repo: str | Path, base_oid: str, path: str) -> bool | None:

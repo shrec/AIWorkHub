@@ -122,10 +122,18 @@ function hungChildIsBoundedAndNamed() {
   assert.strictEqual(bounded.status, null);
   assert.ok(!fs.existsSync(bounded.scratchRoot), "timed-out child scratch cleaned");
 
+  // A failing file no longer stops the run: both discovered files run, and every failure line is
+  // printed once while running and once more in the closing block.
+  const twice = (...lines) => [...lines, ...lines];
+  const onlyHung = (behaviour) => (args, options) => (
+    path.basename(args[0]) === "hung-probe.test.js" ? behaviour(args, options) : { status: 0 });
   const timedOut = runRunner({ [timeoutEnv]: "1000" },
-    (_args, options) => isolation.runIsolatedTest(hung, { ...options, stdio: "ignore" }));
-  assert.deepStrictEqual(timedOut.runs, [{ file: "hung-probe.test.js", timeoutMs: 1000 }], "the runner stops at the hung file");
-  assert.deepStrictEqual(timedOut.errors, ["hung-probe.test.js timed out after 1000ms"]);
+    onlyHung((_args, options) => isolation.runIsolatedTest(hung, { ...options, stdio: "ignore" })));
+  assert.deepStrictEqual(timedOut.runs, [
+    { file: "hung-probe.test.js", timeoutMs: 1000 },
+    { file: "package-vsix-scratch.test.js", timeoutMs: 1000 },
+  ], "the runner goes on after the hung file");
+  assert.deepStrictEqual(timedOut.errors, twice("hung-probe.test.js timed out after 1000ms"));
   assert.strictEqual(timedOut.exitCode, 1);
 
   const passed = runRunner({}, () => ({ status: 0 }));
@@ -140,28 +148,28 @@ function hungChildIsBoundedAndNamed() {
     assert.match(refused.errors[0], /^AIWORKHUB_EXTENSION_TEST_TIMEOUT_MS must be a positive integer/, invalid);
   }
 
-  const notStarted = runRunner({}, () => ({ error: Object.assign(new Error("spawn EACCES"), { code: "EACCES" }), status: null }));
-  assert.deepStrictEqual(notStarted.errors, ["Failed to start hung-probe.test.js: spawn EACCES"]);
+  const notStarted = runRunner({}, onlyHung(() => ({ error: Object.assign(new Error("spawn EACCES"), { code: "EACCES" }), status: null })));
+  assert.deepStrictEqual(notStarted.errors, twice("Failed to start hung-probe.test.js: spawn EACCES"));
   assert.strictEqual(notStarted.exitCode, 1);
 
-  const notIsolated = runRunner({}, () => { throw new Error("test_scratch_symlink_or_non_directory"); });
+  const notIsolated = runRunner({}, onlyHung(() => { throw new Error("test_scratch_symlink_or_non_directory"); }));
   assert.deepStrictEqual(notIsolated.errors,
-    ["hung-probe.test.js could not run in isolation: test_scratch_symlink_or_non_directory"]);
+    twice("hung-probe.test.js could not run in isolation: test_scratch_symlink_or_non_directory"));
   assert.strictEqual(notIsolated.exitCode, 1);
 
   // A descendant that outlived the killed child keeps the scratch busy, so the removal fails after the
   // spawn. The child's own ETIMEDOUT outcome must still name the file, not a generic isolation failure.
   const cleanupFailure = (outcome) => Object.assign(
     new Error("EBUSY: resource busy or locked"), { code: "EBUSY", result: outcome });
-  const lateTimeout = runRunner({ [timeoutEnv]: "1000" }, () => {
+  const lateTimeout = runRunner({ [timeoutEnv]: "1000" }, onlyHung(() => {
     throw cleanupFailure({ error: Object.assign(new Error("spawnSync ETIMEDOUT"), { code: "ETIMEDOUT" }), status: null });
-  });
+  }));
   assert.deepStrictEqual(lateTimeout.errors,
-    ["hung-probe.test.js timed out after 1000ms (scratch cleanup failed: EBUSY: resource busy or locked)"]);
+    twice("hung-probe.test.js timed out after 1000ms (scratch cleanup failed: EBUSY: resource busy or locked)"));
   assert.strictEqual(lateTimeout.exitCode, 1);
-  const lateExit = runRunner({}, () => { throw cleanupFailure({ status: 0 }); });
+  const lateExit = runRunner({}, onlyHung(() => { throw cleanupFailure({ status: 0 }); }));
   assert.deepStrictEqual(lateExit.errors,
-    ["hung-probe.test.js could not run in isolation: EBUSY: resource busy or locked"]);
+    twice("hung-probe.test.js could not run in isolation: EBUSY: resource busy or locked"));
   assert.strictEqual(lateExit.exitCode, 1);
 
   const originalRmSync = fs.rmSync;

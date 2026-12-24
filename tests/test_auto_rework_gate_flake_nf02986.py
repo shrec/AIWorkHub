@@ -242,7 +242,6 @@ def test_unproven_untouched_file_keeps_todays_auto_return(
     {"changed_path_hashes": None},
     {"quality_gate": _gate(summary="npm ERR! Test failed. See above for more details.\n")},
     {"quality_gate": _gate(summary="[run-all] start x.test.js\n")},
-    {"quality_gate": _gate(summary=_summary() + _summary("other.test.js"))},
     {"quality_gate": _gate(command=["npm", "test"])},
     {"quality_gate": _gate(command=["npm", "--prefix", "../outside", "test"])},
 ])
@@ -262,6 +261,63 @@ def test_a_second_blocker_naming_no_file_fails_closed(
     gate["checks"].append({"check_id": "lint:ruff", "status": "failed", "summary": "E501 line too long"})
     _assert_today(monkeypatch, tmp_path, {**_evidence(tmp_path), "quality_gate": gate})
     assert probes["canonical_calls"] == []
+
+
+# --- several named files: each is judged by the same loops, one replay for all ---
+
+_OTHER = "other.test.js"
+_OTHER_FILE = f"vscode-extension/test/{_OTHER}"
+
+
+def _named(root: Path, *names: str, **extra: Any) -> dict[str, Any]:
+    summary = "".join(_summary(name) for name in names)
+    return {**_evidence(root, **extra), "quality_gate": _gate(summary=summary)}
+
+
+def test_two_untouched_files_both_green_alone_become_one_replay(probes: dict, tmp_path: Path) -> None:
+    probes.update(canonical=False, isolated=True)
+    record = _plan(tmp_path, _named(tmp_path, _NAME, _OTHER))["validation_auto_rework"]
+    assert record["decision"] == "base_red_or_flake"
+    assert record["gate_flake"]["files"] == [_OTHER_FILE, _FILE]  # sorted
+    assert [entry["file"] for entry in record["gate_flake"]["verdicts"]] == [_OTHER_FILE, _FILE]
+    assert probes["isolated_calls"] == [_OTHER_FILE, _FILE]
+
+
+def test_two_untouched_files_changed_in_canonical_become_one_replay(probes: dict, tmp_path: Path) -> None:
+    record = _plan(tmp_path, _named(tmp_path, _NAME, _OTHER))["validation_auto_rework"]
+    assert record["decision"] == "base_red_or_flake"
+    assert [entry["reason"] for entry in record["gate_flake"]["verdicts"]] == [policy.GATE_FLAKE_CANONICAL_CHANGED] * 2
+    assert probes["isolated_calls"] == []
+
+
+def test_one_of_two_files_being_the_candidates_own_keeps_the_auto_return(
+    monkeypatch: pytest.MonkeyPatch, probes: dict, tmp_path: Path
+) -> None:
+    evidence = _named(tmp_path, _NAME, _OTHER, changed={_OWN: "a" * 64, _OTHER_FILE: "b" * 64})
+    _assert_today(monkeypatch, tmp_path, evidence)
+    assert probes["canonical_calls"] == [] and probes["isolated_calls"] == []
+
+
+def test_one_of_two_files_staying_red_alone_keeps_the_auto_return(
+    monkeypatch: pytest.MonkeyPatch, probes: dict, tmp_path: Path
+) -> None:
+    probes.update(canonical=False)
+    monkeypatch.setattr(vbt, "isolated_file_rerun", lambda card_, metadata, evidence, path: path != _FILE)
+    _assert_today(monkeypatch, tmp_path, _named(tmp_path, _NAME, _OTHER))
+
+
+def test_five_files_are_judged_and_six_keep_the_auto_return_without_any_rerun(
+    monkeypatch: pytest.MonkeyPatch, probes: dict, tmp_path: Path
+) -> None:
+    names = [f"f{index}.test.js" for index in range(6)]
+    probes.update(canonical=False, isolated=True)
+    five = _plan(tmp_path, _named(tmp_path, *names[:5]))["validation_auto_rework"]
+    assert five["decision"] == "base_red_or_flake"
+    assert len(five["gate_flake"]["files"]) == auto.GATE_FLAKE_MAX_FILES == 5
+    probes["canonical_calls"].clear()
+    probes["isolated_calls"].clear()
+    _assert_today(monkeypatch, tmp_path, _named(tmp_path, *names))
+    assert probes["canonical_calls"] == [] and probes["isolated_calls"] == []
 
 
 def test_a_candidate_whose_replay_could_not_start_keeps_the_auto_return(
@@ -322,25 +378,30 @@ def test_base_triage_skips_gate_entries(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.parametrize(("summary", "expected"), [
-    (_summary(), _FILE),
-    (f"{_NAME} timed out after 300000ms\n", _FILE),
-    (f"{_NAME} could not run in isolation: EBUSY\n", _FILE),
-    (f"Failed to start {_NAME}: spawn ENOENT\n", _FILE),
-    ("../evil.test.js failed with exit code 1\n", ""),
-    ("sub/dir.test.js failed with exit code 1\n", ""),
-    ("", ""),
+    (_summary(), [_FILE]),
+    # run-all repeats every failure line in one closing block: still one file.
+    (_summary() + f"{_NAME} failed with exit code 1\n", [_FILE]),
+    (f"{_NAME} timed out after 300000ms\n", [_FILE]),
+    (f"{_NAME} could not run in isolation: EBUSY\n", [_FILE]),
+    (f"Failed to start {_NAME}: spawn ENOENT\n", [_FILE]),
+    (_summary("zeta.test.js") + _summary("alpha.test.js"),
+     ["vscode-extension/test/alpha.test.js", "vscode-extension/test/zeta.test.js"]),
+    ("../evil.test.js failed with exit code 1\n", []),
+    ("sub/dir.test.js failed with exit code 1\n", []),
+    ("", []),
 ])
-def test_gate_failing_test_file_reads_run_all_fail_lines(summary: str, expected: str) -> None:
+def test_gate_failing_test_files_reads_run_all_fail_lines(summary: str, expected: list[str]) -> None:
     row = {"check_id": "extension-regression", "command": list(_GATE_CMD), "summary": summary}
-    assert vbt.gate_failing_test_file(row) == expected
-    assert vbt.gate_failing_test_file({**row, "command": "npm --prefix=vscode-extension test"}) == expected
+    assert vbt.gate_failing_test_files(row) == expected
+    assert vbt.gate_failing_test_files({**row, "command": "npm --prefix=vscode-extension test"}) == expected
+    assert vbt.gate_failing_test_files("not a row") == []
 
 
 @pytest.mark.parametrize("prefix", ["--require=x", "-x", "a.js b", "a;b", "a'b"])
-def test_gate_failing_test_file_refuses_an_unsafe_prefix_dir(prefix: str) -> None:
+def test_gate_failing_test_files_refuse_an_unsafe_prefix_dir(prefix: str) -> None:
     # The directory is spliced into `node <dir>/test/<file>`: never an option or a split token.
     row = {"check_id": "extension-regression", "command": ["npm", "--prefix", prefix, "test"], "summary": _summary()}
-    assert vbt.gate_failing_test_file(row) == ""
+    assert vbt.gate_failing_test_files(row) == []
 
 
 def test_gate_flake_verdict_never_treats_unknown_as_yes() -> None:
@@ -400,7 +461,7 @@ def test_a_real_gate_row_with_a_long_run_all_log_still_names_the_file() -> None:
     )
     row = check.to_dict()
     assert len(row["summary"]) < len(log)  # the stored summary really is cut
-    assert vbt.gate_failing_test_file(row) == f"vscode-extension/test/zz-{_NAME}"
+    assert vbt.gate_failing_test_files(row) == [f"vscode-extension/test/zz-{_NAME}"]
 
 
 @dataclasses.dataclass(frozen=True)
