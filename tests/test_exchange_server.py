@@ -556,6 +556,81 @@ def test_problem_detail_api_shows_evidence_opinion_and_related(client: Client) -
     assert client.request("GET", f"/api/v1/problems/{problem_id}", auth=None)[0] == 401
 
 
+def test_problem_version_history_groups_reports_per_version(client: Client) -> None:
+    signature = sig("vh")
+    measured = {"occurrences": 3, "window_seconds": 60, "lost_seconds": 7, "lost_tokens": 70}
+    plan = [
+        report("h1", signature, aiworkhub_version="0.13.10"),
+        report("h2", signature, aiworkhub_version="0.13.9", measured=measured),
+        report("h3", signature, aiworkhub_version="0.13.9", measured=measured),
+        unmeasured("h4", signature, aiworkhub_version="0.13.8"),
+        report("h5", signature, aiworkhub_version="dev-build"),
+        unmeasured("h6", signature, aiworkhub_version="0.13.8"),
+    ]
+    problem_id = 0
+    for payload in plan:
+        problem_id = client.call("POST", "/api/v1/reports", payload)["problem_id"]
+    detail = client.call("GET", f"/api/v1/problems/{problem_id}")
+    history = {row["version"]: row for row in detail["version_history"]}
+    # 0.13.8 < 0.13.9 < 0.13.10 numerically, then the non-X.Y.Z string.
+    assert [row["version"] for row in detail["version_history"]] == [
+        "0.13.8",
+        "0.13.9",
+        "0.13.10",
+        "dev-build",
+    ]
+    assert detail["version_history_truncated"] is False
+    assert exchange.MIN_VERSION_OCCURRENCES == 5
+
+    both = history["0.13.9"]
+    assert both["reports"] == 2 and both["measured_reports"] == 2
+    assert both["unmeasured_reports"] == 0 and both["occurrences"] == 6
+    assert both["lost_seconds"] == 14.0 and both["lost_tokens"] == 140
+    assert both["sample"] == "sufficient"
+
+    one = history["0.13.10"]
+    assert one["reports"] == 1 and one["occurrences"] == 2
+    assert one["lost_seconds"] == 10.0 and one["lost_tokens"] == 100
+    assert one["sample"] == "insufficient"
+
+    none = history["0.13.8"]
+    assert none["reports"] == 2 and none["measured_reports"] == 0
+    assert none["unmeasured_reports"] == 2
+    assert none["occurrences"] is None and none["lost_seconds"] is None
+    assert none["lost_tokens"] is None and none["sample"] == "insufficient"
+
+    # The problem fields stay as they were.
+    assert detail["problem"]["evidence_count"] == 6 and detail["problem"]["unmeasured_count"] == 2
+
+    status, _headers, body = client.request(
+        "GET", f"/problems/{problem_id}", auth=None, cookie=client.session_cookie()
+    )
+    assert status == 200
+    page = body.decode("utf-8")
+    assert "Cost by AIWorkHub version" in page and "dev-build" in page
+    # The evidence table above lists the versions too: check the order in the history table.
+    table = page[page.index("Cost by AIWorkHub version") :]
+    assert table.count("unmeasured</td>") == 3 and "insufficient" in table
+    assert table.index("<td>0.13.8</td>") < table.index("<td>0.13.9</td>")
+    assert table.index("<td>0.13.9</td>") < table.index("<td>0.13.10</td>")
+    assert table.index("<td>0.13.10</td>") < table.index("<td>dev-build</td>")
+    assert "<td>14</td><td>140</td><td>sufficient</td>" in table
+
+
+def test_problem_version_history_is_bounded_and_keeps_the_newest(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(exchange, "MAX_VERSION_HISTORY_ROWS", 2)
+    signature = sig("vhb")
+    problem_id = 0
+    for index, version in enumerate(("1.0.0", "1.0.1", "1.0.2", "dev-build")):
+        payload = report(f"hb{index}", signature, aiworkhub_version=version)
+        problem_id = client.call("POST", "/api/v1/reports", payload)["problem_id"]
+    detail = client.call("GET", f"/api/v1/problems/{problem_id}")
+    assert [row["version"] for row in detail["version_history"]] == ["1.0.1", "1.0.2"]
+    assert detail["version_history_truncated"] is True
+
+
 def test_problem_detail_page_needs_a_session_and_escapes_values(client: Client) -> None:
     other = client.call(
         "POST", "/api/v1/reports", report("hub-a", sig("rel"), title=f"rel {HOSTILE}")

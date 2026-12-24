@@ -67,6 +67,9 @@ CONFIRMATION_QUERY_CHUNK = 500
 MAX_EVIDENCE_CASES = 200
 MAX_RELATED_PROBLEMS = 100
 MAX_VERSION_ROWS = 5000
+MAX_VERSION_HISTORY_ROWS = 200
+# A version whose summed measured occurrences are below this is shown as insufficient.
+MIN_VERSION_OCCURRENCES = 5
 # Connection cap: request threads are IO-bound, so the default scales with the core count.
 CONNECTIONS_PER_CPU = 4
 MIN_MAX_CONNECTIONS = 8
@@ -285,6 +288,14 @@ PAGE_CSS = (
     ".hubs td:nth-child(2)::before{content:'Hub'}"
     ".hubs td:nth-child(3)::before{content:'Version'}"
     ".hubs td:nth-child(4)::before{content:'Last seen'}"
+    ".versionhist td:nth-child(1)::before{content:'Version'}"
+    ".versionhist td:nth-child(2)::before{content:'Reports'}"
+    ".versionhist td:nth-child(3)::before{content:'Measured'}"
+    ".versionhist td:nth-child(4)::before{content:'Unmeasured'}"
+    ".versionhist td:nth-child(5)::before{content:'Occurrences'}"
+    ".versionhist td:nth-child(6)::before{content:'Lost seconds'}"
+    ".versionhist td:nth-child(7)::before{content:'Lost tokens'}"
+    ".versionhist td:nth-child(8)::before{content:'Sample'}"
     ".grid-table td[colspan]::before{content:none}}"
 )
 
@@ -985,14 +996,72 @@ class ExchangeStore:
                 )
                 related_signatures.update(dict.fromkeys(json.loads(case["related_signatures_json"])))
             related = self._related_problems(conn, problem_id, list(related_signatures))
+            history, history_truncated = self._version_history(conn, problem_id)
         return {
             "problem": problems[problem_id],
             "evidence_cases": cases,
             "evidence_truncated": len(case_rows) > MAX_EVIDENCE_CASES,
+            "version_history": history,
+            "version_history_truncated": history_truncated,
             "opinion_note": "opinion is the reporting model's suggestion, not evidence",
             "related_problems": related[:MAX_RELATED_PROBLEMS],
             "related_truncated": len(related) > MAX_RELATED_PROBLEMS,
         }
+
+    @staticmethod
+    def _version_history(
+        conn: sqlite3.Connection, problem_id: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One row per reporting version over ALL reports of the problem, oldest first.
+
+        X.Y.Z versions come first, numerically; any other string follows alphabetically.
+        Past MAX_VERSION_HISTORY_ROWS the newest rows are kept (the tail) and the flag is set.
+        """
+        # TOTAL, not SUM, for the same reason as in list_problems: it never raises on
+        # integer overflow. It yields 0.0 for no measured value, so "unmeasured" is keyed on
+        # n_measured == 0 below, never on a NULL sum.
+        rows = conn.execute(
+            "SELECT version, COUNT(*) AS n_reports, "
+            "COALESCE(SUM(unmeasured = 0), 0) AS n_measured, "
+            "COALESCE(SUM(unmeasured = 1), 0) AS n_unmeasured, "
+            "TOTAL(json_extract(measured_json, '$.occurrences')) AS sum_occurrences, "
+            "TOTAL(lost_seconds) AS sum_lost_seconds, TOTAL(lost_tokens) AS sum_lost_tokens "
+            "FROM reports WHERE problem_id = ? GROUP BY version",
+            (problem_id,),
+        ).fetchall()
+        history: list[dict[str, Any]] = []
+        for row in rows:
+            measured = int(row["n_measured"]) > 0
+            occurrences = int(round(row["sum_occurrences"])) if measured else None
+            history.append(
+                {
+                    "version": row["version"],
+                    "reports": int(row["n_reports"]),
+                    "measured_reports": int(row["n_measured"]),
+                    "unmeasured_reports": int(row["n_unmeasured"]),
+                    # No measured report: None, never TOTAL's 0 (see _problem_dict).
+                    "occurrences": occurrences,
+                    "lost_seconds": float(row["sum_lost_seconds"]) if measured else None,
+                    "lost_tokens": int(round(row["sum_lost_tokens"])) if measured else None,
+                    "sample": (
+                        "sufficient"
+                        if occurrences is not None and occurrences >= MIN_VERSION_OCCURRENCES
+                        else "insufficient"
+                    ),
+                }
+            )
+
+        def order(item: Mapping[str, Any]) -> tuple[int, tuple[int, int, int], str]:
+            parsed = _version_tuple(item["version"])
+            return (0, parsed, "") if parsed is not None else (1, (0, 0, 0), item["version"])
+
+        history.sort(key=order)
+        truncated = len(history) > MAX_VERSION_HISTORY_ROWS
+        # The newest X.Y.Z rows take the limit first; other strings only fill what is left.
+        numbered = [item for item in history if order(item)[0] == 0][-MAX_VERSION_HISTORY_ROWS:]
+        others = [item for item in history if order(item)[0] == 1]
+        others = others[: MAX_VERSION_HISTORY_ROWS - len(numbered)]
+        return numbered + others, truncated
 
     @staticmethod
     def _related_problems(
@@ -1595,6 +1664,28 @@ def _evidence_row(case: Mapping[str, Any]) -> str:
     )
 
 
+def _version_history_row(item: Mapping[str, Any]) -> str:
+    # A version with no measured report shows "unmeasured", never a 0.
+    def measured(value: float | int | None) -> str:
+        return "unmeasured" if value is None else _format_number(value)
+
+    sample = (
+        "sufficient"
+        if item["sample"] == "sufficient"
+        else '<span class="muted">insufficient</span>'
+    )
+    return (
+        "<tr>"
+        f"<td>{_esc(item['version'])}</td><td>{_esc(item['reports'])}</td>"
+        f"<td>{_esc(item['measured_reports'])}</td><td>{_esc(item['unmeasured_reports'])}</td>"
+        f"<td>{_esc(measured(item['occurrences']))}</td>"
+        f"<td>{_esc(measured(item['lost_seconds']))}</td>"
+        f"<td>{_esc(measured(item['lost_tokens']))}</td>"
+        f"<td>{sample}</td>"
+        "</tr>"
+    )
+
+
 def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> str:
     problem = detail["problem"]
     cases = detail["evidence_cases"]
@@ -1613,6 +1704,11 @@ def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> st
         for item in detail["related_problems"]
     ) or '<li class="muted">No known related problems.</li>'
     cases_note = ", list truncated" if detail["evidence_truncated"] else ""
+    history = detail["version_history"]
+    history_rows = "".join(_version_history_row(item) for item in history) or (
+        '<tr><td colspan="8" class="muted">No reports.</td></tr>'
+    )
+    history_note = ", oldest versions omitted" if detail["version_history_truncated"] else ""
     body = (
         _top_bar(user)
         + "<main>"
@@ -1633,6 +1729,16 @@ def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> st
         "<th>Hub</th><th>Version</th><th>Conditions</th><th>Occurrences</th>"
         "<th>Cost</th><th>Reported</th>"
         f"</tr></thead><tbody>{case_rows}</tbody></table></div></section>"
+        '<section class="panel" aria-labelledby="version-history-heading">'
+        f'<h2 id="version-history-heading">Cost by AIWorkHub version <span class="muted">'
+        f"({len(history)}{history_note})</span></h2>"
+        '<p class="muted small">Over all reports of this problem. Compare rows marked '
+        f"sufficient only; fewer than {MIN_VERSION_OCCURRENCES} measured occurrences are "
+        "insufficient.</p>"
+        '<div class="table-wrap"><table class="grid-table versionhist"><thead><tr>'
+        "<th>Version</th><th>Reports</th><th>Measured</th><th>Unmeasured</th>"
+        "<th>Occurrences</th><th>Lost seconds</th><th>Lost tokens</th><th>Sample</th>"
+        f"</tr></thead><tbody>{history_rows}</tbody></table></div></section>"
         '<section class="panel" aria-labelledby="opinion-heading">'
         '<h2 id="opinion-heading">Opinion <span class="muted">'
         "(the reporting model&rsquo;s suggestion, not evidence)</span></h2>"

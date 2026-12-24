@@ -229,6 +229,20 @@ has never seen is skipped. The reply is bounded: at most 200 evidence cases
 the page is HTML-escaped and the CSP is the one above. A non-integer or unknown id
 answers `404`.
 
+The reply also has `version_history`, one row per reporting AIWorkHub version over
+**all** reports of the problem (not only the listed evidence cases), and the page shows
+it as the table "Cost by AIWorkHub version" under the evidence cases. Each row has
+`version`, `reports`, `measured_reports`, `unmeasured_reports`, `occurrences`,
+`lost_seconds`, `lost_tokens` and `sample`. `occurrences`, `lost_seconds` and
+`lost_tokens` are summed over the measured reports of that version; a version with only
+unmeasured reports has them as `null` (`unmeasured` on the page), never `0`, and its
+reports are counted in `unmeasured_reports`. `sample` is `insufficient` when the summed
+`occurrences` are below `MIN_VERSION_OCCURRENCES` (5) or `null`, otherwise
+`sufficient`; compare `sufficient` rows only. The table draws no trend, arrow or
+percentage. Rows are ordered by version: `X.Y.Z` numerically (`0.13.9` before
+`0.13.10`), then any other version string alphabetically. At most 200 rows are returned;
+past that the newest versions are kept and `version_history_truncated` is `true`.
+
 ### Fixed needs evidence
 
 `fixed` is set only with proof from the confirmations. Versions are compared as
