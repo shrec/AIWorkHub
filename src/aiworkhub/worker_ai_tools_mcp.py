@@ -127,6 +127,17 @@ from . import output_spill_store
 from . import quality_reviewer
 from . import semantic_edit
 from . import semantic_edit_applier
+class _LazyLeanBodygrep:
+    """NF-2026-03146: import ``source_graph_lean_bodygrep`` at first use, so importing this
+    module still loads no Source Graph module (NF-2026-02050) and the minimal copied
+    worker package stays importable."""
+
+    def __getattr__(self, name: str) -> Any:
+        from . import source_graph_lean_bodygrep as owner
+        return getattr(owner, name)
+
+
+lean_bodygrep = _LazyLeanBodygrep()
 # The codex ``config.toml`` block below quotes with the package's single TOML
 # basic-string owner rather than a copy of it.  ``runtime_adapters`` is a pure
 # planner whose own package imports are ``platform_io`` and
@@ -5592,15 +5603,19 @@ def _elide_default_fields_in_rows(rows: object) -> object:
     ]
 
 
-def _compact_source_graph_content(payload: Any) -> Any:
+def _compact_source_graph_content(payload: Any, envelope: Mapping[str, Any] | None = None) -> Any:
     """Presentation view of one canonical single-page payload: the same
     object with per-row default fields elided. ``canonical_bytes`` and
     ``content_sha256`` are always computed from the full, unelided payload
     and never from this view. The most common non-empty elision code is
     stored once under ``_ELIDED_DEFAULT_KEY``; a row carries its own marker
-    only when its code differs (``""`` when nothing was elided)."""
+    only when its code differs (``""`` when nothing was elided). A standard
+    bodygrep payload takes the lean form instead (NF-2026-03146)."""
     if not isinstance(payload, dict):
         return payload
+    lean = lean_bodygrep.lean(payload, *lean_bodygrep.envelope_pair(envelope))
+    if lean is not None:
+        return lean
     compact = dict(payload)
     row_lists: list[list[Any]] = []
     for key in ("matches", "symbols"):
@@ -5774,7 +5789,7 @@ def _source_graph_payload(result: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict):
         return None
-    return _reapply_elided_defaults_in_payload(payload)
+    return _reapply_elided_defaults_in_payload(payload, result)
 
 
 def _reapply_elided_row_defaults(
@@ -5871,10 +5886,14 @@ def _reapply_elided_defaults_in_rows(rows: object, default_code: str = "") -> ob
     ]
 
 
-def _reapply_elided_defaults_in_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _reapply_elided_defaults_in_payload(
+    payload: dict[str, Any], envelope: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Invert the single-page elision for every row-bearing key, so a
-    decoded payload matches the engine's unelided canonical shape."""
-    restored = dict(payload)
+    decoded payload matches the engine's unelided canonical shape; a lean
+    bodygrep view (``hits``) is rebuilt into the engine's ``matches`` first."""
+    rebuilt = lean_bodygrep.unlean(payload, *lean_bodygrep.envelope_pair(envelope))
+    restored = dict(rebuilt or payload)
     default_code = restored.pop(_ELIDED_DEFAULT_KEY, "")
     if not isinstance(default_code, str):
         default_code = ""
@@ -7795,11 +7814,16 @@ def source_graph_query(
     # and page below.
     _source_graph_phase("compact")
     fit_dropped: list[str] = []
-    if mode not in SOURCE_GRAPH_EXACT_CONTENT_MODES and isinstance(payload, dict):
+    # NF-2026-03146: a bodygrep reply whose lean form fits the cap is neither fit nor spilled.
+    lean_view = lean_bodygrep.lean(payload, requested_query, scope)
+    if mode not in SOURCE_GRAPH_EXACT_CONTENT_MODES and isinstance(payload, dict) and not (
+        lean_bodygrep.fits(meta, payload, lean_view, output_cap_bytes, _serialized_response_bytes)
+    ):
         payload, fit_dropped = _fit_response_payload(
             _source_graph_mod, payload, meta, output_cap_bytes,
             repo=_source_graph_spill_repo(binding, ctx.authority_repo),
         )
+        lean_view = lean_bodygrep.lean(payload, requested_query, scope)
     raw_text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     try:
         canonical_bytes = _canonical_json_bytes(tool, raw_text)
@@ -7853,7 +7877,7 @@ def source_graph_query(
         "content_sha256": full_content_sha256,
     }
     page_sha256 = ""
-    if _serialized_response_bytes(result) > output_cap_bytes:
+    if _serialized_response_bytes({**result, "content": lean_view or payload}) > output_cap_bytes:
         # Exact-content modes (and the pathological analytic reply the fit
         # could not bring under the cap) page their exact bytes through the
         # signed continuation store.
@@ -7914,7 +7938,7 @@ def source_graph_query(
         # A paginated page is a partial view of the response; never cache it.
         cacheable = False
     else:
-        result["content"] = _compact_source_graph_content(payload)
+        result["content"] = _compact_source_graph_content(payload, result)
 
     if cacheable:
         _source_graph_cache_store(cache_key, {

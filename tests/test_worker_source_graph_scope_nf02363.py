@@ -113,6 +113,9 @@ def _query(ctx: w.WorkerToolContext, mode: str, query: str, **kwargs) -> dict:
     reply = w.source_graph_query(ctx, mode=mode, query=query, budget=16, **kwargs)
     assert reply["ok"] is True, reply
     content = reply["content"]
+    if isinstance(content, dict) and "hits" in content:
+        # NF-2026-03146: a lean bodygrep view; rebuild the engine rows from it.
+        return w._reapply_elided_defaults_in_payload(content, reply)
     return content if isinstance(content, dict) else json.loads(content)
 
 
