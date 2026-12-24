@@ -241,12 +241,14 @@ def test_default_ref_is_the_upstream_commit_not_head(tmp_path, monkeypatch, caps
         )
         return proc.stdout.strip()
 
-    git(tmp_path, "init", "--bare", str(bare))
     git(work, "init")
     git(work, "remote", "add", "origin", str(bare))
     git(work, "commit", "--allow-empty", "-m", "pushed")
     pushed = git(work, "rev-parse", "HEAD")
-    git(work, "push", "-u", "origin", "HEAD")
+    # What a push leaves behind; the validation lane cannot run git's local transport.
+    branch = git(work, "rev-parse", "--abbrev-ref", "HEAD")
+    git(work, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+    git(work, "branch", f"--set-upstream-to=origin/{branch}")
     git(work, "commit", "--allow-empty", "-m", "local only")
     head = git(work, "rev-parse", "HEAD")
     assert pushed != head
