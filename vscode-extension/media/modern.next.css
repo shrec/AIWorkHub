@@ -1,0 +1,1930 @@
+/* NF-2026-03134: the modern dashboard view. Linked by getHtmlForWebview after
+   app.css and manager_console.css, only when the owner chose "modern".
+   media/modern.js moved today's nodes into .modern-shell; these rules restyle
+   them. Colours come only from the app.css :root theme variables, so light
+   and dark VS Code themes both work. Flat on purpose: one line
+   colour, one surface step, and a 120ms background change on hover. The full
+   window is used: no max-width. */
+
+.modern-view #dashboard-shell,
+.modern-view #header-insights-toggle,
+.modern-view #manager-chat-collapse {
+  display: none;
+}
+
+.modern-shell {
+  --hover: color-mix(in oklab, var(--ink) 6%, transparent);
+  --chosen: color-mix(in oklab, var(--ink) 11%, transparent);
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.modern-shell :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* app.css sets no element-level button colours, so an unclassed button would
+   keep the browser's white face. (0,0,1): every class rule still wins. */
+:where(.modern-view) button {
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+
+.modern-shell button {
+  border-radius: 6px;
+  box-shadow: none;
+  transition: background-color 120ms;
+}
+
+/* Quiet controls: one look for every secondary button of the shell. */
+.modern-topbar .header-actions button,
+.modern-tabs button,
+.modern-subtabs button,
+.modern-bottom button {
+  height: 28px;
+  min-height: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-topbar .header-actions button:hover,
+.modern-tabs button:hover,
+.modern-subtabs button:hover,
+.modern-bottom button:hover {
+  background: var(--hover);
+}
+
+.modern-topbar .header-actions button[aria-pressed="true"] {
+  background: var(--chosen);
+}
+
+/* Top bar: brand and live state on the left, controls on the right. */
+.modern-topbar {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-topbar .header-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 32px;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.modern-topbar .brand-block {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.modern-topbar .brand-block > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.modern-topbar .brand-logo {
+  width: 24px;
+  height: 24px;
+}
+
+.modern-topbar .brand-block h1 {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+.modern-topbar .repo-label {
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.modern-topbar .header-actions {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.modern-topbar .connection-state {
+  border: 0;
+  background: transparent;
+}
+
+.modern-topbar .last-sync {
+  max-width: none;
+}
+
+.modern-topbar .switch-control {
+  margin-left: auto;
+}
+
+.modern-topbar .header-actions #dashboard-view-toggle {
+  border-color: transparent;
+  color: var(--muted);
+}
+
+/* Notice bar: app.js still shows and hides each alert. */
+.modern-notices {
+  display: grid;
+  gap: 4px;
+  padding: 0 16px;
+}
+
+.modern-notices > :not([hidden]) {
+  margin: 6px 0;
+}
+
+/* Body: nav | page area, and the right panel only while it is open. */
+.modern-body {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.modern-shell.has-panel .modern-body {
+  grid-template-columns: 224px minmax(0, 1fr) clamp(360px, 30vw, 600px);
+}
+
+.modern-shell.has-panel.is-wide .modern-body {
+  grid-template-columns: 224px minmax(0, 1fr) 50vw;
+}
+
+.modern-shell:not(.has-panel) .modern-right {
+  display: none;
+}
+
+.modern-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 8px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.modern-nav-heading {
+  padding: 2px 8px;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+}
+
+/* Nav rows: a 16px icon, the label, the live value at the right edge. */
+.modern-view .modern-nav .modern-nav-entry,
+.modern-view .modern-nav .header-insight-card,
+.modern-view .modern-nav .diagnostic-icon-button,
+.modern-view .modern-nav-twin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  transition: background-color 120ms;
+}
+
+.modern-view .modern-nav button {
+  cursor: pointer;
+}
+
+.modern-view .modern-nav-group:not(.modern-health) > :not(.modern-nav-heading):hover {
+  background: var(--hover);
+}
+
+.modern-view .modern-nav-group > [aria-current="page"],
+.modern-view .modern-nav-group > .modern-nav-twin:has([aria-current="page"]) {
+  background: var(--chosen);
+  font-weight: 600;
+}
+
+.modern-view .modern-nav svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.modern-view .modern-nav [aria-current="page"] svg {
+  stroke: var(--ink);
+}
+
+.modern-view .modern-nav .diagnostic-icon-button span {
+  display: inline;
+}
+
+.modern-view .modern-nav .header-insight-card > .header-storage-label {
+  flex: 1 0 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modern-view .modern-nav-group:not(.modern-health) .header-storage-label::before {
+  content: none;
+}
+
+.modern-view .modern-nav .header-insight-card > strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modern-view .modern-nav .header-insight-card[data-health="warn"] > strong { color: var(--pending-ink); }
+.modern-view .modern-nav .header-insight-card[data-health="error"] > strong { color: var(--blocked-ink); }
+
+.modern-view .modern-nav-group:not(.modern-health) .header-insight-card > span:not(.header-storage-label) {
+  display: none;
+}
+
+/* A twin row: the clickable button plus the live value of its header div. */
+.modern-view .modern-nav-twin {
+  padding: 0 8px 0 0;
+}
+
+.modern-view .modern-nav-twin > .diagnostic-icon-button {
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.modern-view .modern-nav-twin > .header-insight-card {
+  flex: none;
+  width: auto;
+  min-height: 0;
+  padding: 0;
+}
+
+.modern-view .modern-nav-twin > .header-insight-card > :not(strong) {
+  display: none;
+}
+
+/* Health: a state dot in the icon column, value right, detail below. */
+.modern-view .modern-health .header-insight-card {
+  display: grid;
+  grid-template: auto auto / minmax(0, 1fr) auto;
+  gap: 0 8px;
+  align-items: center;
+  justify-items: start;
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-health .header-storage-label {
+  display: flex;
+  align-items: center;
+}
+
+.modern-view .modern-health .header-storage-label::before {
+  flex: none;
+  margin: 0 7px 0 4px;
+}
+
+.modern-view .modern-health .header-insight-card > span:not(.header-storage-label) {
+  display: -webkit-box;
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  padding-left: 23px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Page area: the Tasks page or exactly one dialog shown as a page. */
+.modern-pages {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container: modern-page / inline-size;
+}
+
+.modern-tasks-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 12px 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.modern-tasks-page[hidden] {
+  display: none;
+}
+
+/* Overview: the pipeline in big numbers, the trend, the totals as one line. */
+.modern-overview {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view .modern-overview .summary-group {
+  display: block;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-overview .summary-group-label {
+  display: none;
+}
+
+.modern-view .modern-overview .summary-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-overview .summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.modern-view .modern-overview .summary-item::before {
+  content: none;
+}
+
+.modern-view .modern-overview .modern-tile {
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+
+.modern-view .modern-overview .modern-tile:hover {
+  background: var(--hover);
+}
+
+.modern-view .modern-overview .modern-tile strong {
+  order: -1;
+  font-size: 24px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.modern-view .modern-overview .modern-tile .summary-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-overview .modern-tile .summary-label::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tile-tone, var(--muted));
+  content: "";
+}
+
+.modern-view .modern-tile.status-pending { --tile-tone: var(--pending); }
+.modern-view .modern-tile.status-processing { --tile-tone: var(--processing); }
+.modern-view .modern-tile.status-review { --tile-tone: var(--review); }
+.modern-view .modern-tile.status-blocked { --tile-tone: var(--blocked); }
+.modern-view .modern-tile.status-stale { --tile-tone: var(--stale); }
+.modern-view .modern-tile.is-zero { --tile-tone: var(--line-strong); }
+
+/* The totals: small inline pairs under the pipeline. */
+.modern-overview > [aria-label="Task outcomes"] {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+}
+
+.modern-view .modern-overview [aria-label="Task outcomes"] .summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 20px;
+  padding: 7px 16px;
+}
+
+.modern-view .modern-overview [aria-label="Task outcomes"] .summary-item {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+}
+
+.modern-view .modern-overview [aria-label="Task outcomes"] :is(.summary-label, .summary-note, strong) {
+  position: static;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view .modern-overview [aria-label="Task outcomes"] strong {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.modern-trend {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 6px;
+  width: 260px;
+  padding: 10px 16px 8px;
+  border-left: 1px solid var(--line);
+}
+
+.modern-trend[hidden] {
+  display: none;
+}
+
+.modern-trend-label {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+}
+
+.modern-trend-label strong {
+  font-weight: 400;
+}
+
+.modern-trend-bars {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 2px;
+  min-height: 32px;
+}
+
+.modern-trend-day {
+  display: flex;
+  align-items: flex-end;
+  border-bottom: 1px solid var(--line);
+}
+
+.modern-trend-day:hover {
+  background: var(--hover);
+}
+
+.modern-trend-bar {
+  flex: 1 1 auto;
+  margin: 0 1px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+
+/* Manager coordination: one quiet line while healthy, a band when it is not. */
+.modern-coordination {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 20px;
+}
+
+.modern-view .modern-coordination .identity-alert:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-coordination .identity-alert.identity-warn {
+  flex: 1 1 auto;
+  padding: 6px 16px;
+  border-radius: 6px;
+  background: var(--pending-soft);
+}
+
+.modern-view .modern-coordination .identity-alert > strong {
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-coordination .identity-status-list {
+  gap: 4px 12px;
+}
+
+.modern-view .modern-coordination :is(.identity-check, .identity-badge) {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view .modern-coordination .identity-check-warn {
+  color: var(--pending-ink);
+  font-weight: 600;
+}
+
+.modern-view .modern-coordination .identity-status-list {
+  flex: 0 1 auto;
+}
+
+/* Opened details take their own row instead of floating over the page. */
+.modern-view .modern-coordination details {
+  margin: 0;
+}
+
+.modern-view .modern-coordination details[open] {
+  flex: 1 1 100%;
+  order: 1;
+}
+
+.modern-view .modern-coordination details > summary + * {
+  position: static;
+  width: auto;
+  max-height: none;
+  margin-top: 6px;
+  border-color: var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+/* "i" and the wave glyph become words; the summary keeps its aria-label. */
+.modern-view .modern-coordination details > summary {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0;
+}
+
+.modern-view .modern-coordination details > summary::after {
+  font-size: var(--fs-xs);
+  content: "Route details";
+}
+
+.modern-view .modern-coordination .wave-mini-roadmap-info > summary::after {
+  content: "Wave plan";
+}
+
+.modern-view .modern-coordination details > summary:hover {
+  text-decoration: underline;
+}
+
+.modern-view .modern-coordination .callback-observability {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-coordination .callback-observability > span {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+}
+
+.modern-view .modern-coordination .callback-observability :is(small, strong) {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+/* Tasks: heading with status tabs, one filter line, a table without scroll. */
+.modern-view .modern-tasks-page .task-workspace {
+  flex: 1 0 auto;
+  width: 100%;
+  max-width: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view .modern-tasks-page .section-heading {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: 44px;
+  padding: 6px 8px 6px 16px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-tasks-page .section-heading h2 {
+  font-size: var(--fs-md);
+}
+
+.modern-view .modern-tasks-page .status-filters {
+  gap: 2px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-tasks-page .status-filter {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.modern-view .modern-tasks-page .status-filter:hover {
+  background: var(--hover);
+}
+
+.modern-view .modern-tasks-page .status-filter.is-active {
+  background: var(--chosen);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.modern-view .modern-tasks-page .filter-bar {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) repeat(3, minmax(0, 150px));
+  gap: 8px;
+  padding: 0 16px 10px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-tasks-page .table-shell {
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  border: 0;
+}
+
+.modern-view #task-table table {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+}
+
+.modern-view #task-table th {
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
+  text-transform: none;
+}
+
+.modern-view #task-table :is(th, td) {
+  height: 32px;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modern-view #task-table td {
+  height: 46px;
+}
+
+.modern-view #task-table :is(th, td):first-child {
+  padding-left: 16px;
+}
+
+.modern-view #task-table th:nth-child(1) { width: 104px; }
+.modern-view #task-table th:nth-child(2) { width: auto; }
+.modern-view #task-table th:nth-child(3) { width: 104px; }
+.modern-view #task-table th:nth-child(4) { width: 130px; }
+.modern-view #task-table th:nth-child(5) { width: 130px; }
+.modern-view #task-table th:nth-child(6) { width: 64px; }
+.modern-view #task-table th:nth-child(7) { width: 72px; }
+.modern-view #task-table th:nth-child(8) { width: 140px; }
+
+.modern-view #task-table tbody tr {
+  cursor: pointer;
+}
+
+.modern-view #task-table tbody tr:hover > td {
+  background: var(--hover);
+}
+
+.modern-view #task-table tbody tr.is-selected > td {
+  background: var(--chosen);
+  box-shadow: none;
+}
+
+/* The human title is what one reads; the id is the small line under it. */
+.modern-view #task-table tbody td:nth-child(2) {
+  display: grid;
+  align-content: center;
+}
+
+.modern-view #task-table .task-link {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+
+.modern-view #task-table .task-link + .cell-secondary {
+  order: -1;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--fs-sm);
+}
+
+.modern-view #task-table .cell-primary {
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+/* State: a coloured dot and the word, no pill. */
+.modern-view #task-table :is(.status-badge, .signal-badge) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: auto;
+  max-width: none;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  text-transform: none;
+}
+
+.modern-view #task-table .status-badge {
+  text-transform: capitalize;
+}
+
+.modern-view #task-table .status-badge::before {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.modern-view #task-table :is(.table-empty, .table-loading) {
+  min-height: 96px;
+  color: var(--muted);
+}
+
+/* The title keeps the width: the least useful column leaves first. */
+@container modern-page (width < 1200px) {
+  .modern-view #task-table :is(th, td):nth-child(5) { display: none; }
+}
+
+@container modern-page (width < 1000px) {
+  .modern-view #task-table :is(th, td):nth-child(6) { display: none; }
+}
+
+@container modern-page (width < 875px) {
+  .modern-view #task-table :is(th, td):nth-child(3) { display: none; }
+  .modern-trend { display: none; }
+}
+
+@container modern-page (width < 770px) {
+  .modern-view #task-table :is(th, td):nth-child(4) { display: none; }
+  .modern-view .modern-tasks-page .filter-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .modern-view .modern-tasks-page .search-field { grid-column: 1 / -1; }
+}
+
+@container modern-page (width < 600px) {
+  .modern-view #task-table :is(th, td):nth-child(7) { display: none; }
+  .modern-view .modern-overview .summary-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .modern-view #modern-pages .needfix-workspace { grid-template-columns: minmax(0, 1fr); }
+  .modern-view #modern-pages .needfix-detail { position: static; }
+  .modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row, .coding-foundation-rules-row) { grid-template-columns: minmax(0, 1fr); }
+  .modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row, .coding-foundation-rules-row) > :is(th, td) { grid-area: auto !important; }
+}
+
+@container modern-page (width < 440px) {
+  .modern-view #task-table :is(th, td):nth-child(8) { display: none; }
+}
+
+/* A dialog as a page fills the page area; the id beats every class rule. */
+.modern-view #modern-pages > dialog {
+  position: static;
+  inset: auto;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+  padding: 0 16px 16px;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: var(--canvas);
+  box-shadow: none;
+  color: var(--ink);
+}
+
+.modern-view #modern-pages > dialog:not([open]) {
+  display: none;
+}
+
+/* A page is left through the nav (or Escape); its Close button stays bound. */
+.modern-view #modern-pages .dialog-close {
+  display: none;
+}
+
+.modern-view #modern-pages :is(.dialog-heading, .operations-heading-row) {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  min-height: 56px;
+  margin: 0;
+  padding: 10px 0;
+  border: 0;
+  background: var(--canvas);
+}
+
+.modern-view #modern-pages :is(.dialog-heading, .operations-heading-row) h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  line-height: 1.3;
+}
+
+.modern-view #modern-pages :is(.dialog-heading, .operations-heading-row) h2 + span {
+  display: block;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+/* Inner lists and frames grow with their text instead of scrolling apart. */
+.modern-view #modern-pages :is(.memory-list, .coding-foundation-dialog-body, .history-frame, .history-body, .settings-frame, .settings-list, .operations-panel, .tab-panel:not([hidden])) {
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  padding: 0;
+  overflow: visible;
+  contain: none;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view #modern-pages > .settings-dialog[open] {
+  display: block;
+}
+
+.modern-view #modern-pages .settings-footnote {
+  padding: 8px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* Operations and Settings: the same quiet tabs as the task filters. */
+.modern-view #modern-pages .tabs-heading {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view #modern-pages :is(.tab-list, .settings-tabs) {
+  position: static;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view #modern-pages :is(.tab-list button, .settings-tab) {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view #modern-pages :is(.tab-list button, .settings-tab):hover {
+  background: var(--hover);
+}
+
+.modern-view #modern-pages :is(.tab-list button[aria-selected="true"], .settings-tab.is-active) {
+  background: var(--chosen);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* History: a stat keeps its own border, so a short last row has no filler. */
+.modern-view #modern-pages .history-stat-strip {
+  gap: 8px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view #modern-pages .history-stat {
+  align-content: start;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.modern-view #modern-pages .history-panel {
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view #modern-pages .history-heading-actions {
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+/* Skills, recipes and rules are records to read: each row is a small card.
+   The windows set their table styles inline, so these rules need !important. */
+.modern-view :is(.coding-foundation-skills-scroll, .coding-foundation-recipes-scroll, .coding-foundation-rules-scroll) :is(table, tbody, caption) {
+  display: block;
+  min-width: 0 !important;
+}
+
+.modern-view :is(.coding-foundation-skills-scroll, .coding-foundation-recipes-scroll, .coding-foundation-rules-scroll) thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row, .coding-foundation-rules-row) {
+  display: grid;
+  grid-template-columns: minmax(180px, 26%) minmax(0, 1fr) 190px;
+  grid-template-rows: auto auto auto 1fr auto;
+  gap: 2px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view .coding-foundation-rules-row {
+  margin-bottom: 6px;
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row) {
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+}
+
+.modern-view :is(.coding-foundation-skills-detail-row, .coding-foundation-recipes-detail-row) {
+  display: block;
+  margin-bottom: 6px;
+  padding: 0 12px 8px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+  background: var(--surface);
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row, .coding-foundation-rules-row, .coding-foundation-skills-detail-row, .coding-foundation-recipes-detail-row) > :is(th, td) {
+  display: block;
+  width: auto !important;
+  min-width: 0;
+  max-width: none !important;
+  height: auto !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: visible !important;
+  overflow-wrap: anywhere;
+  white-space: normal !important;
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row) > th {
+  grid-area: 1 / 1 / 6 / 2;
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row) > td:nth-child(2) {
+  grid-area: 1 / 2 / 5 / 3;
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row) > td:nth-child(3) {
+  grid-area: 5 / 2 / 6 / 3;
+  color: var(--muted) !important;
+  font-size: var(--fs-xs);
+}
+
+.modern-view :is(.coding-foundation-skills-row, .coding-foundation-recipes-row) > td:nth-child(n + 4),
+.modern-view .coding-foundation-rules-row > td:nth-child(n + 3) {
+  grid-column: 3;
+  color: var(--muted) !important;
+  font-size: var(--fs-xs);
+}
+
+.modern-view .coding-foundation-recipes-row > td:nth-child(6)::before { content: "Last run "; }
+
+/* A rule: id and title, where it applies, then kind, severity, applicable. */
+.modern-view .coding-foundation-rules-row > th { grid-area: 1 / 1 / 6 / 2; }
+.modern-view .coding-foundation-rules-row > td:nth-child(2) { grid-area: 1 / 2 / 2 / 3; }
+.modern-view .coding-foundation-rules-row > td:nth-child(5) { grid-area: 2 / 2 / 5 / 3; }
+.modern-view .coding-foundation-rules-row > td:nth-child(4)::before { content: "Severity "; }
+.modern-view .coding-foundation-rules-row > td:nth-child(6)::before { content: "Applicable: "; }
+
+.modern-view :is(.coding-foundation-skills-pill, .coding-foundation-recipes-pill) {
+  margin-right: 6px;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--ink) !important;
+  font-size: inherit !important;
+}
+
+.modern-view :is(.coding-foundation-skills-pill, .coding-foundation-recipes-pill) + span {
+  display: inline !important;
+  color: inherit !important;
+}
+
+/* One short line per row; the full text stays the summary's accessible name. */
+.modern-view :is(.coding-foundation-skills-details, .coding-foundation-recipes-details) > summary {
+  width: max-content;
+  color: var(--muted) !important;
+  font-size: 0;
+}
+
+.modern-view :is(.coding-foundation-skills-details, .coding-foundation-recipes-details) > summary::after {
+  font-size: var(--fs-xs);
+  content: "Steps, vocabulary, evidence";
+}
+
+.modern-view .coding-foundation-recipes-details > summary::after {
+  content: "Contract, platforms, exits";
+}
+
+.modern-view :is(.coding-foundation-skills-details, .coding-foundation-recipes-details) > summary:hover {
+  color: var(--ink) !important;
+}
+
+.modern-view :is(.coding-foundation-skills-kpi, .coding-foundation-recipes-kpi, .coding-foundation-semantic-stat, .coding-foundation-semantic-headline) {
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  background: var(--surface) !important;
+}
+
+.modern-view :is(.coding-foundation-skills-scroll, .coding-foundation-recipes-scroll, .coding-foundation-rules-scroll, .coding-foundation-semantic-scroll) {
+  overflow: visible !important;
+}
+
+.modern-view #modern-pages .dialog-search {
+  width: 100%;
+  margin: 0 0 10px;
+}
+
+/* NeedFix, Roadmap and Mail share the toolbar and the list | detail split. */
+.modern-capture {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-capture > summary {
+  padding: 7px 12px;
+  cursor: pointer;
+}
+
+.modern-view .modern-capture .needfix-capture-form {
+  grid-template-columns: minmax(0, 1fr) 180px 140px;
+  align-items: end;
+  padding: 4px 12px 12px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-capture .needfix-capture-form .needfix-wide {
+  grid-column: 1 / -1;
+}
+
+.modern-view .modern-capture .needfix-capture-form button {
+  grid-column: 3;
+  height: 32px;
+}
+
+.modern-view #modern-pages .needfix-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 10px;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view #modern-pages .needfix-toolbar > input[type="search"] {
+  flex: 1 1 220px;
+  width: auto;
+}
+
+.modern-view #modern-pages .needfix-toolbar > select {
+  flex: 0 1 auto;
+  width: auto;
+}
+
+.modern-view #modern-pages :is(.needfix-toolbar, .needfix-controls, .needfix-capture-form, .needfix-conversion) button:not(.primary-button, .danger-button) {
+  min-height: 32px;
+  padding: 0 12px;
+  border-color: var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-weight: 400;
+}
+
+.modern-view #modern-pages :is(.needfix-toolbar, .needfix-controls, .needfix-capture-form, .needfix-conversion) button:not(.primary-button, .danger-button):hover {
+  background: var(--hover);
+}
+
+.modern-view #modern-pages .needfix-work-state-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+.modern-view #modern-pages .needfix-work-state-chip:hover {
+  background: var(--hover);
+}
+
+.modern-view #modern-pages .needfix-work-state-chip.active {
+  background: var(--chosen);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.modern-view #modern-pages .needfix-workspace {
+  grid-template-columns: minmax(280px, 40%) minmax(0, 1fr);
+  grid-template-rows: auto;
+  gap: 10px 16px;
+  height: auto;
+  min-height: 0;
+  border: 0;
+}
+
+.modern-view #modern-pages .needfix-work-state-filter {
+  grid-column: 1 / -1;
+  align-items: start;
+}
+
+.modern-view #modern-pages .needfix-list {
+  height: auto;
+  padding: 0;
+  overflow: visible;
+  contain: none;
+  border: 0;
+}
+
+.modern-view #modern-pages .needfix-list-item {
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view #modern-pages .needfix-list-item:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+}
+
+.modern-view #modern-pages .needfix-detail {
+  position: sticky;
+  top: 64px;
+  align-self: start;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view .needfix-list-heading {
+  flex-wrap: wrap;
+}
+
+.modern-view .needfix-list-heading > strong {
+  flex: 1 1 100%;
+}
+
+.modern-view .needfix-list-heading .status-badge {
+  flex: none;
+  width: auto;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 400;
+  text-transform: none;
+}
+
+.modern-view .signal-badge {
+  display: inline-block;
+}
+
+.modern-view .needfix-list-heading .status-badge {
+  overflow: visible;
+}
+
+.modern-view .needfix-list-heading .status-badge:is(.status-in_progress, .status-converted, .status-active) { color: var(--processing); }
+.modern-view .needfix-list-heading .status-badge:is(.status-blocked, .status-failed) { color: var(--blocked-ink); }
+.modern-view .needfix-list-heading .status-badge:is(.status-completed, .status-resolved, .status-verified) { color: var(--review-ink); }
+
+.modern-view #modern-pages .mail-column {
+  gap: 4px;
+  overflow: visible;
+  contain: none;
+}
+
+.modern-view #modern-pages .mail-column-title:not(:first-child) {
+  margin-top: 12px;
+}
+
+.modern-view #modern-pages .mail-column .panel-list-empty {
+  min-height: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  text-align: left;
+  place-items: start;
+}
+
+.modern-view #modern-pages .mail-field {
+  gap: 8px;
+  white-space: nowrap;
+}
+
+/* Right panel: Details | Manager chat, Widen and Close. */
+.modern-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modern-tabs,
+.modern-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+
+.modern-tabs {
+  min-height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.modern-subtabs {
+  margin: 8px 10px;
+}
+
+.modern-tabs button,
+.modern-subtabs button {
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.modern-tabs button[aria-selected="true"],
+.modern-subtabs button[aria-selected="true"] {
+  background: var(--chosen);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.modern-widen {
+  margin-left: auto;
+}
+
+.modern-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.modern-pane[data-pane="chat"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modern-pane:not(.is-active) {
+  display: none;
+}
+
+.modern-view .modern-pane .inspector {
+  display: block;
+  grid-column: auto;
+}
+
+.modern-view .modern-pane .detail-panel {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.modern-view .modern-pane .panel-heading {
+  border: 0;
+  background: transparent;
+}
+
+/* The human title leads; the id under it is what one copies. */
+.modern-view .modern-pane .panel-heading .eyebrow {
+  display: none;
+}
+
+.modern-view .modern-pane #detail-heading {
+  overflow: visible;
+  white-space: normal;
+}
+
+.modern-view .modern-pane #detail-heading[data-title] {
+  color: var(--muted);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view .modern-pane #detail-heading[data-title]::before {
+  content: attr(data-title);
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink);
+  font-family: var(--vscode-font-family);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.modern-view .modern-pane .panel-heading {
+  min-height: 0;
+  padding: 10px 10px 0;
+  border: 0;
+}
+
+.modern-view .modern-pane .panel-heading > div {
+  flex: 1 1 100%;
+}
+
+.modern-view .modern-pane .panel-heading .status-badge {
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+/* The actions share the sub-tab row while both fit. */
+.modern-view .modern-pane #detail-task-actions {
+  float: right;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px 0 0;
+  border: 0;
+}
+
+.modern-view .modern-pane #detail-task-actions button {
+  height: 28px;
+  min-height: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  background: transparent;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view .modern-pane #detail-task-actions button:hover {
+  background: var(--hover);
+}
+
+/* Transcript: a timeline to read, not a stack of cards. */
+.modern-view .modern-pane .live-output-timeline {
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.modern-view .modern-pane .live-output-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  padding: 6px 0 6px 10px;
+  border-width: 0 0 1px 2px;
+  border-radius: 0;
+  border-bottom-color: var(--line);
+  background: transparent;
+}
+
+.modern-view .modern-pane .live-output-row > * {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.modern-view .modern-pane .live-output-row > .live-output-row-head {
+  grid-column: 1;
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-pane .live-output-row-state {
+  font-size: var(--fs-2xs);
+}
+
+.modern-view .modern-pane .live-output-row :is(.live-output-row-label, .live-output-row-message, .live-output-row-meta) {
+  font-size: var(--fs-xs);
+}
+
+.modern-view .modern-pane .live-output-row > .live-output-row-raw:not([open]) {
+  grid-row: 1;
+  grid-column: 2;
+}
+
+.modern-view .modern-pane .live-output-row-raw > summary {
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+}
+
+/* Every transcript block shares one text column and one gap. */
+.modern-view .modern-pane #detail-live-output-container {
+  gap: 10px;
+}
+
+.modern-view .modern-pane #detail-live-output-container :is(.mc-block, .mc-activity-group, .manager-chat-bubble, .manager-chat-thinking-block, .manager-chat-tool-row) {
+  margin-block: 0;
+}
+
+.modern-view .modern-pane #detail-live-output-container :is(.manager-chat-bubble, .mc-list) > :last-child {
+  margin-bottom: 0;
+}
+
+.modern-view .modern-pane #detail-live-output-container > .mc-activity-group {
+  margin-left: calc(2ch + 6px);
+}
+
+.modern-view .modern-pane #detail-live-output-container :is(.mc-activity-group, .manager-chat-thinking-block, .manager-chat-tool-row) {
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-pane #detail-live-output-container :is(.mc-activity-group, .manager-chat-thinking-block, .manager-chat-tool-row) > summary {
+  padding: 2px 0;
+  color: var(--muted);
+}
+
+.modern-view .modern-pane #detail-live-output-container :is(.mc-activity-group, .manager-chat-thinking-block, .manager-chat-tool-row) > summary:hover {
+  color: var(--ink);
+}
+
+.modern-view .modern-pane #detail-live-output-container .mc-activity-group.has-failed > summary {
+  color: var(--blocked-ink);
+}
+
+.modern-view .modern-pane #detail-live-output-container .mc-activity-body {
+  display: grid;
+  gap: 6px;
+  padding: 6px 0 2px 12px;
+  border-left: 1px solid var(--line);
+}
+
+.modern-view .modern-pane #detail-live-output-container .manager-chat-tool-row-body {
+  padding: 4px 0;
+}
+
+.modern-view .modern-pane #detail-live-output-container .mc-gutter {
+  color: var(--muted);
+}
+
+.modern-view .modern-pane .mc-timeline-row > .live-output-row {
+  padding: 0;
+  border: 0;
+}
+
+.modern-view .modern-pane #detail-content {
+  max-height: none;
+  overflow: visible;
+}
+
+/* Sub-tab hiding is a class: app.js owns the hidden attribute of each block. */
+.modern-view .is-modern-off {
+  display: none !important;
+}
+
+/* The chat sidebar, moved whole: the panel decides, so no collapse rail. */
+.modern-view #manager-chat-sidebar,
+.modern-view #manager-chat-sidebar.is-collapsed {
+  position: static;
+  flex: 1 1 auto;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  border: 0;
+}
+
+/* Bottom line: the last system log, Open logs, versions, read-only. */
+.modern-bottom {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+}
+
+.modern-bottom .modern-open-logs {
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+}
+
+.modern-view .modern-bottom .activity-peek {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.modern-view .modern-bottom #last-system-log {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--fs-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modern-view .modern-bottom .release-metadata {
+  display: flex;
+  flex: none;
+  gap: 12px;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+.modern-view .modern-bottom .readonly-badge {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  text-transform: none;
+}
+
+/* The header buttons are the nav entries; their duplicates stay bound. */
+.modern-view .modern-bottom .context-view-actions {
+  display: none;
+}
+
+/* Below 1000px the nav is an icon rail; its titles name each entry. */
+@media (max-width: 1000px) {
+  .modern-body {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+
+  .modern-shell.has-panel .modern-body,
+  .modern-shell.has-panel.is-wide .modern-body {
+    grid-template-columns: 48px minmax(0, 1fr) minmax(320px, 42vw);
+  }
+
+  .modern-nav {
+    padding: 8px 6px;
+  }
+
+  .modern-nav-heading {
+    display: none;
+  }
+
+  .modern-nav-group + .modern-nav-group {
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+
+  .modern-view .modern-nav .modern-nav-entry,
+  .modern-view .modern-nav .header-insight-card,
+  .modern-view .modern-nav .diagnostic-icon-button {
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 0;
+  }
+
+  .modern-view .modern-nav-twin > .header-insight-card,
+  .modern-view .modern-nav .header-insight-card > strong,
+  .modern-view .modern-health .header-insight-card > span:not(.header-storage-label) {
+    display: none;
+  }
+
+  .modern-view .modern-nav-twin {
+    padding: 0;
+  }
+
+  .modern-view .modern-nav .header-insight-card > .header-storage-label,
+  .modern-view .modern-nav .diagnostic-icon-button > span {
+    flex: none;
+    font-size: 0;
+  }
+
+  .modern-view .modern-health .header-insight-card {
+    grid-template: auto / auto;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .modern-view .modern-health .header-storage-label::before {
+    margin: 0;
+  }
+
+  /* app.css falls back to page scroll here; the shell keeps its own scroll. */
+  .modern-view body {
+    display: flex;
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+
+/* Below 760px an open panel takes the page's place; Close brings it back. */
+@media (max-width: 760px) {
+  .modern-shell.has-panel .modern-pages {
+    display: none;
+  }
+
+  .modern-shell.has-panel .modern-body,
+  .modern-shell.has-panel.is-wide .modern-body {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+
+  .modern-topbar,
+  .modern-topbar .header-main,
+  .modern-topbar .brand-block {
+    min-width: 0;
+  }
+
+  .modern-topbar .header-main,
+  .modern-topbar .header-actions {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .modern-topbar .header-actions > * {
+    flex: none;
+  }
+
+  .modern-topbar .brand-block {
+    flex: 0 1 auto;
+  }
+
+  .modern-topbar .brand-block > div {
+    min-width: 0;
+  }
+
+  .modern-topbar .brand-block h1 {
+    position: absolute;
+    width: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .modern-topbar .last-sync {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .modern-topbar .header-actions > .last-sync {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .modern-topbar .repo-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.modern-view #task-table td:nth-child(8) {
+  overflow: visible;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+/* Every page keeps the scrollbar's width free, so their edges line up. */
+.modern-view #modern-pages > dialog[open] {
+  scrollbar-gutter: stable;
+}
+
+/* A panel opened from the menu lands below the sticky heading and its tabs. */
+.modern-view #modern-pages .tab-panel {
+  scroll-margin-top: 240px;
+}
+
+.modern-view .coding-foundation-semantic-scroll table {
+  width: 100%;
+  min-width: 0 !important;
+}
+
+.modern-view #modern-pages .usage-overview {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 2px 0;
+  margin-bottom: 10px;
+  padding: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view #modern-pages .usage-metric {
+  padding: 6px 12px;
+  border: 0;
+}
+
+.modern-view #modern-pages .telemetry-note {
+  padding: 0 0 8px;
+  font-size: var(--fs-xs);
+}
+
+.modern-view #modern-pages .telemetry-section-title {
+  margin: 16px 0 6px;
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.modern-view #modern-pages .stat-row {
+  padding-inline: 12px;
+}
+
+.modern-view #modern-pages .telemetry-mode-badge {
+  border-color: var(--line);
+  background: transparent;
+}
+
+.modern-view #modern-pages :is(.settings-row, .memory-entry) {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modern-view #modern-pages .memory-entry {
+  margin-bottom: 6px;
+  padding: 10px 12px;
+}
+
+.modern-view .work-state-badge {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+.modern-view #task-table td:nth-child(8) .signal-badge {
+  display: inline;
+  overflow: visible;
+  white-space: normal;
+}
+
+.modern-view .modern-coordination .callback-observability {
+  padding-inline: 16px;
+}
+
+/* Runs, returns and warnings: the state is a word, never cut. */
+.modern-view #modern-pages .signal-badge {
+  flex: none;
+  width: auto;
+  max-width: none;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  text-transform: none;
+}
+
+.modern-view #modern-pages .usage-transcript {
+  margin-bottom: 12px;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+.modern-view #modern-pages .usage-transcript strong {
+  color: var(--ink);
+  font-size: var(--fs-sm);
+}
