@@ -771,7 +771,7 @@
 .modern-view #task-table th:nth-child(5) { width: 130px; }
 .modern-view #task-table th:nth-child(6) { width: 64px; }
 .modern-view #task-table th:nth-child(7) { width: 72px; }
-.modern-view #task-table th:nth-child(8) { width: 140px; }
+.modern-view #task-table th:nth-child(8) { width: 156px; }
 
 .modern-view #task-table tbody tr {
   cursor: pointer;
