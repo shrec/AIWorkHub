@@ -222,7 +222,7 @@ def test_a_tail_without_an_excerpt_is_cut_exactly_as_before():
 
 
 _LONG_CAUSE = (
-    'CMake Error: The source directory "D:/Dev/AIWorkHub/.aiworkhub/runtime/worktrees/'
+    'CMake Error: The source directory "D:/Src/AIWorkHub/.aiworkhub/runtime/worktrees/'
     + "9" * 32
     + '/worktree/native/build/cmake_project_root_with_a_long_name" does not exist.'
 )

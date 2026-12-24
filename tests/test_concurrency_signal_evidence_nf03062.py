@@ -124,9 +124,6 @@ def _clean_evidence(*paths: str) -> dict[str, Any]:
     }
 
 
-_PLAIN_CARD = {"task_type": "code", "validation": ["python -m pytest -q"]}
-
-
 # ---- the clearing case, three tiers equal ----------------------------------
 
 
@@ -257,42 +254,51 @@ def test_ordinary_words_are_not_primitives(line: str) -> None:
     ids=["deleted", "new_from_rename", "binary", "unreadable"],
 )
 def test_unmeasurable_change_keeps_the_marker(
-    tmp_path: Path, before: Any, after: Any, reason: str
+    tmp_path: Path, before: Any, after: Any, reason: str, production_cards  # noqa: F811
 ) -> None:
+    plain = production_cards.card()
     repo, candidate = _trees(tmp_path, before, after)
     evidence = qe.measure_concurrency_evidence(repo, candidate, changed_paths=[PATH])
     record = evidence["paths"][PATH]
     assert record["touches_primitive"] is None
     assert record["error"].startswith(reason)
     assert "concurrency" in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH], concurrency_evidence=evidence
+        plain, [PATH], concurrency_evidence=evidence
     )
 
 
 @pytest.mark.parametrize("cap", ["CONCURRENCY_EVIDENCE_MAX_BYTES", "CONCURRENCY_EVIDENCE_MAX_LINES"])
 def test_truncated_diff_keeps_the_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str, production_cards  # noqa: F811
 ) -> None:
+    plain = production_cards.card()
     monkeypatch.setattr(qe, cap, 3)
     repo, candidate = _trees(tmp_path, PLAIN_BEFORE, PLAIN_AFTER)
     evidence = qe.measure_concurrency_evidence(repo, candidate, changed_paths=[PATH])
     assert evidence["paths"][PATH]["error"].startswith("diff_truncated")
     assert "concurrency" in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH], concurrency_evidence=evidence
+        plain, [PATH], concurrency_evidence=evidence
     )
 
 
-def test_path_leaving_the_root_is_never_measured(tmp_path: Path) -> None:
+def test_path_leaving_the_root_is_never_measured(
+    tmp_path: Path, production_cards  # noqa: F811
+) -> None:
+    plain = production_cards.card()
     repo, candidate = _trees(tmp_path, PLAIN_BEFORE, PLAIN_AFTER)
     for root in (repo, candidate):
         (root.parent / "thread_outside.py").write_text("x = 1\n", encoding="utf-8")
     outside = "../thread_outside.py"
     with pytest.raises(qe.ConcurrencyEvidenceError, match="path_outside_root"):
         qe._concurrency_side_text(repo, outside)
-    assert "concurrency" in qe.derive_risk_signals(_PLAIN_CARD, [f"src/{outside}"])
+    assert "concurrency" in qe.derive_risk_signals(plain, [f"src/{outside}"])
 
 
-def test_helper_error_keeps_the_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_helper_error_keeps_the_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, production_cards  # noqa: F811
+) -> None:
+    plain = production_cards.card()
+
     def _boom(*_args: Any, **_kwargs: Any) -> bool:
         raise RuntimeError("boom")
 
@@ -301,7 +307,7 @@ def test_helper_error_keeps_the_marker(tmp_path: Path, monkeypatch: pytest.Monke
     evidence = qe.measure_concurrency_evidence(repo, candidate, changed_paths=[PATH])
     assert evidence["paths"][PATH]["error"] == "helper_error:RuntimeError"
     assert "concurrency" in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH], concurrency_evidence=evidence
+        plain, [PATH], concurrency_evidence=evidence
     )
 
 
@@ -412,7 +418,8 @@ def test_declared_lower_tier_is_stored_with_the_create_time_path_marker(
     assert run["observation"]["effective_tier"] == qe.RISK_HIGH
 
 
-def test_evidence_changes_no_other_signal() -> None:
+def test_evidence_changes_no_other_signal(production_cards) -> None:  # noqa: F811
+    plain = production_cards.card()
     paths = [
         PATH,
         "src/x/authority_check.py",
@@ -422,9 +429,9 @@ def test_evidence_changes_no_other_signal() -> None:
         "pyproject.toml",
     ]
     destructive = [{"status": qe.STATUS_FAILED}]
-    without = qe.derive_risk_signals(_PLAIN_CARD, paths, destructive_checks=destructive)
+    without = qe.derive_risk_signals(plain, paths, destructive_checks=destructive)
     cleared = qe.derive_risk_signals(
-        _PLAIN_CARD, paths, destructive_checks=destructive,
+        plain, paths, destructive_checks=destructive,
         concurrency_evidence=_clean_evidence(PATH),
     )
     assert "concurrency" in without
@@ -435,17 +442,18 @@ def test_evidence_changes_no_other_signal() -> None:
     } <= set(cleared)
 
 
-def test_every_marked_path_needs_clean_evidence() -> None:
+def test_every_marked_path_needs_clean_evidence(production_cards) -> None:  # noqa: F811
+    plain = production_cards.card()
     other = "src/widgets/queue_runner.py"
     assert "concurrency" in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH, other], concurrency_evidence=_clean_evidence(PATH)
+        plain, [PATH, other], concurrency_evidence=_clean_evidence(PATH)
     )
     assert "concurrency" not in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH, other], concurrency_evidence=_clean_evidence(PATH, other)
+        plain, [PATH, other], concurrency_evidence=_clean_evidence(PATH, other)
     )
     foreign = {**_clean_evidence(PATH), "schema_id": "other"}
     assert "concurrency" in qe.derive_risk_signals(
-        _PLAIN_CARD, [PATH], concurrency_evidence=foreign
+        plain, [PATH], concurrency_evidence=foreign
     )
     assert qe.CONCURRENCY_PATH_MARKERS == (
         "thread", "concurr", "callback", "queue", "process_launcher", "worker_workspace",

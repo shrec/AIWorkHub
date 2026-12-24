@@ -39,9 +39,13 @@ class _FakeApi:
 
     def __init__(self, userenv):
         self._userenv = userenv
+        self.released_profiles = []
 
     def _sid_to_string(self, sid):
         return "S-1-15-2-fake"
+
+    def _release_launch_profile(self, *args, **kwargs):
+        self.released_profiles.append((args, kwargs))
 
 
 def _patch_sleep(monkeypatch):

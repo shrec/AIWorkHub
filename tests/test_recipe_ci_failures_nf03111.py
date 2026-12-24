@@ -241,12 +241,16 @@ def test_default_ref_is_the_upstream_commit_not_head(tmp_path, monkeypatch, caps
         )
         return proc.stdout.strip()
 
-    git(tmp_path, "init", "--bare", str(bare))
+    # No local transport (clone/push/fetch): the worker validation sandbox denies it
+    # (NF-2026-01116), as tests/support/retention.py:repository() records. The pushed
+    # commit is marked with update-ref, which is all ``@{upstream}`` reads.
     git(work, "init")
+    git(work, "symbolic-ref", "HEAD", "refs/heads/main")
     git(work, "remote", "add", "origin", str(bare))
     git(work, "commit", "--allow-empty", "-m", "pushed")
     pushed = git(work, "rev-parse", "HEAD")
-    git(work, "push", "-u", "origin", "HEAD")
+    git(work, "update-ref", "refs/remotes/origin/main", pushed)
+    git(work, "branch", "--set-upstream-to=origin/main", "main")
     git(work, "commit", "--allow-empty", "-m", "local only")
     head = git(work, "rev-parse", "HEAD")
     assert pushed != head

@@ -2,7 +2,7 @@
 
 On Windows CreateProcess never returns while TMP/TEMP is longer than 260
 characters, so a subprocess timeout cannot fire.  The worker lane's private
-validation HOME (``<request_id>/home/vhXXXXXXXX``) fell to the long
+validation HOME (``vhXXXXXXXX`` inside the request's ``home`` directory) fell to the long
 ``aiworkhub_validation_exec_<request_id>`` leaf; it now takes the short
 AppContainer leaf, the first-contact canary refuses such a TEMP, and the worker
 lane's default row limit sits below the client's own 1800 s idle limit.
@@ -174,7 +174,7 @@ def _canary_main(
 
     with monkeypatch.context() as patch:
         patch.setattr(canary, "room_base", lambda: base)
-        patch.setattr(canary, "_plan", lambda _args: plan)
+        patch.setattr(canary, "_plan", lambda _args, _replay: plan)
         patch.setattr(canary, "run_steps", _run_steps)
         # A 260-character directory needs LongPathsEnabled to exist; only the
         # length decision is under test, so mkdir records instead of creating.

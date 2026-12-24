@@ -100,9 +100,10 @@ def test_windows_env_passes_appdata_for_gh_login_and_still_drops_the_rest(
     windows_host, tmp_path
 ):
     """NF-2026-03111: gh keeps its login pointer under APPDATA (a path, not a secret)."""
-    windows_host.setenv("APPDATA", r"C:\Users\someone\AppData\Roaming")
+    appdata = r"C:\Users\user\AppData\Roaming"
+    windows_host.setenv("APPDATA", appdata)
     env = rr.build_environment(tmp_path)
-    assert env["APPDATA"] == r"C:\Users\someone\AppData\Roaming"
+    assert env["APPDATA"] == appdata
     assert "AIWORKHUB_FAKE_API_KEY" not in env
 
 

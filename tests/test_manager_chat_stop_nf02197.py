@@ -121,15 +121,76 @@ def test_a_failed_bind_clears_the_running_turn_and_the_armed_stop(monkeypatch: A
         assert entry.turn_running is True
         # No turn number exists until the bind, so the previous turn's must not linger.
         assert entry.running_turn is None
-        # A message queued here would be stranded when the bind fails.
-        assert manager_loop_service.send(tmp_path, "three") == {"ok": False, "error": "manager_turn_in_progress"}
+        # A send typed while the turn binds queues behind it (a turn still binding counts as running).
+        queued = manager_loop_service.send(tmp_path, "three")
+        assert queued["ok"] is True and queued["queued"] is True and queued["position"] == 1
+        assert [item.text for item in entry.send_queue] == ["three"]
+        # Stop drops what is queued behind the turn and counts it; it arms the stop for the turn that binds.
+        stopped = manager_loop_service.stop(tmp_path)
+        assert stopped == {"ok": True, "stopped": False, "armed": True, "dropped_queued": 1}
+        # A stop that drops the queue leaves nothing stranded: the queue is empty at once.
         assert list(entry.send_queue) == []
-        assert manager_loop_service.stop(tmp_path)["armed"] is True
     finally:
         release.set()
         sender.join(timeout=_WAIT)
     try:
         assert not sender.is_alive() and sent == [refusal]
+        assert manager_loop_service.wait_for_idle(tmp_path, timeout=_WAIT) is True
+        assert entry.turn_running is False
+        assert entry.turn_lock.locked() is False
+        assert list(entry.send_queue) == []
+        assert entry.orchestrator._stop_armed is False
+
+        monkeypatch.setattr(manager_loop_service, "_bind_turn_session", real_bind)
+        _run_turn(tmp_path, "next")
+
+        # "three" was dropped by the stop, not delivered; the armed stop did not reach "next".
+        assert backends[0].messages == ["first", "next"]
+        last = [
+            event["type"] for event in entry.orchestrator.store.events(session_id)
+            if event["type"] in {"turn_end", "turn_stopped", "error"}
+        ]
+        assert last == ["turn_end", "turn_end"]
+    finally:
+        manager_loop_service.close(tmp_path)
+
+
+def test_a_message_queued_during_a_failed_bind_is_delivered_not_stranded(monkeypatch: Any, tmp_path: Path) -> None:
+    backends = _install_fakes(monkeypatch)
+    manager_loop_service.start(tmp_path, "fake", "model-a")
+    entry = manager_loop_service._entry_for(tmp_path)
+    _run_turn(tmp_path, "first")
+    refusal = {"ok": False, "error": "bind_failed"}
+    # Only the held send's bind fails; the queued message binds its own session for real.
+    entered, release = threading.Event(), threading.Event()
+    real_bind = manager_loop_service._bind_turn_session
+    binds: list[str] = []
+
+    def bind_once_then_real(bound_entry: Any, bound_repo: Any, **options: Any) -> Any:
+        if binds:
+            return real_bind(bound_entry, bound_repo, **options)
+        binds.append("refused")
+        entered.set()
+        assert release.wait(timeout=_WAIT)
+        return None, refusal
+
+    monkeypatch.setattr(manager_loop_service, "_bind_turn_session", bind_once_then_real)
+    sender, sent = _send_in_background(tmp_path, "two")
+    try:
+        assert entered.wait(timeout=_WAIT)
+        assert entry.turn_running is True and entry.running_turn is None
+        queued = manager_loop_service.send(tmp_path, "three")
+        assert queued["ok"] is True and queued["queued"] is True and queued["position"] == 1
+        assert [item.text for item in entry.send_queue] == ["three"]
+    finally:
+        release.set()
+        sender.join(timeout=_WAIT)
+    try:
+        # The refused send's caller still gets the bind error; the queued message runs regardless.
+        assert not sender.is_alive() and sent == [refusal]
+        assert manager_loop_service.wait_for_idle(tmp_path, timeout=_WAIT) is True
+        assert backends[0].messages == ["first", "three"]
+        assert list(entry.send_queue) == []
         assert entry.turn_running is False
         assert entry.turn_lock.locked() is False
         assert entry.orchestrator._stop_armed is False
@@ -137,12 +198,7 @@ def test_a_failed_bind_clears_the_running_turn_and_the_armed_stop(monkeypatch: A
         monkeypatch.setattr(manager_loop_service, "_bind_turn_session", real_bind)
         _run_turn(tmp_path, "next")
 
-        assert backends[0].messages == ["first", "next"]
-        last = [
-            event["type"] for event in entry.orchestrator.store.events(session_id)
-            if event["type"] in {"turn_end", "turn_stopped", "error"}
-        ]
-        assert last == ["turn_end", "turn_end"]
+        assert backends[0].messages == ["first", "three", "next"]
     finally:
         manager_loop_service.close(tmp_path)
 

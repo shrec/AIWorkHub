@@ -183,7 +183,7 @@ def test_snapshot_counts_superseded_link_with_finished_successor_as_accepted(
 
     row = _row(item["id"])
 
-    assert row["tasks"] == [{"task_id": "r1", "status": "superseded->r2:finished"}]
+    assert row["tasks"] == [{"task_id": "r1", "status": "superseded->r2:finished", "outcome": "finished"}]
     assert (row["accepted"], row["unresolved"], row["missing"]) == (1, 0, 0)
     assert row["progress_unmeasurable"] is False
 

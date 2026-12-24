@@ -87,7 +87,7 @@ def test_lost_link_with_verified_commit_completes_and_shows_purged_finished(
     )
 
     assert done["status"] == "completed"
-    assert {"task_id": "lost-1", "status": "purged:finished"} in _row(item["id"])["tasks"]
+    assert {"task_id": "lost-1", "status": "purged:finished", "outcome": "finished"} in _row(item["id"])["tasks"]
     assert roadmap_store.retired_task_statuses(repo, ["lost-1"]) == {"lost-1": "finished"}
 
 

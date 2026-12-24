@@ -150,19 +150,22 @@ def test_status_after_publish_reports_new_current_and_old_superseded(tmp_path, m
     storage = tmp_path / "gs"
     old_module = _install(storage)
     repo = _repo(tmp_path)
-    assert runtime_generation.status(old_module) == {"serving": _OLD, "current": _OLD, "stale": False}
+    before = runtime_generation.status(old_module, repo)
+    # ``source_lag`` (NF-2026-03015) is measured against the test's own repo; only its shape is pinned.
+    assert before.pop("source_lag")["count"] > 0
+    assert before == {"serving": _OLD, "current": _OLD, "stale": False}
 
     reply = runtime_publish.publish(repo, own_path=old_module, python=sys.executable)
     assert reply["ok"] is True, reply
     generation = reply["generation"]
 
-    old = runtime_generation.status(old_module)
+    old = runtime_generation.status(old_module, repo)
     assert {key: old[key] for key in ("serving", "current", "stale")} == {
         "serving": _OLD, "current": generation, "stale": True,
     }
     assert runtime_generation.superseded(old_module) is True
     new_module = Path(reply["runtime_dir"]) / "aiworkhub" / "runtime_generation.py"
-    assert runtime_generation.status(new_module) == {
+    assert runtime_generation.status(new_module, repo) == {  # just published: no source_lag
         "serving": generation, "current": generation, "stale": False,
     }
     assert runtime_generation.superseded(new_module) is False
