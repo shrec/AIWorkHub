@@ -277,11 +277,18 @@ test("a link under the exchange directory is never written through", async (t) =
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nf02841-outside-"));
     try {
       fs.mkdirSync(path.join(root, ".aiworkhub", "runtime"));
+      const link = path.join(root, ".aiworkhub", "runtime", "exchange");
       try {
         // A junction on win32 (no privilege needed), a directory symlink elsewhere.
-        fs.symlinkSync(outside, path.join(root, ".aiworkhub", "runtime", "exchange"), "junction");
+        fs.symlinkSync(outside, link, "junction");
       } catch (err) {
         t.skip(`sandbox_capability_denied:symlink:${err && err.code}`);
+        return;
+      }
+      // Inside the AppContainer lane neither lstat nor the lane's realpath
+      // preload reports the junction, so no process there can refuse it.
+      if (!fs.lstatSync(link).isSymbolicLink() && fs.realpathSync(link) === path.resolve(link)) {
+        t.skip("sandbox_capability_denied:link_not_visible");
         return;
       }
       const values = { url: SERVER_URL, label: "", token: TOKEN };
