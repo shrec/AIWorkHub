@@ -28,7 +28,6 @@ from typing import Any
 
 import pytest
 import test_appcontainer_native_build_canary_nf02670 as canary
-from conftest import wall_clock_scale
 from test_appcontainer_native_build_canary_nf02670 import short_root  # noqa: F401  (fixture)
 
 from aiworkhub import windows_appcontainer as wac, windows_build_env as wbe
@@ -652,7 +651,6 @@ test('a child with piped output finishes', () => {
 """
 
 
-@pytest.mark.wall_clock_bound
 def test_live_node_test_with_piped_children_passes_inside_the_appcontainer(
     short_root: Path,  # noqa: F811  (the canary's fixture)
 ) -> None:
@@ -678,7 +676,7 @@ def test_live_node_test_with_piped_children_passes_inside_the_appcontainer(
     elapsed = time.monotonic() - started
     evidence = (completed.returncode, completed.stdout[-4000:], completed.stderr[-4000:])
     assert completed.returncode == 0, evidence
-    assert elapsed < 60 * wall_clock_scale(), evidence
+    assert elapsed < 60, evidence
     copies = sorted(wbe.node_local_copy_root(request.repo).iterdir())
     assert len(copies) == 1, evidence  # the row really ran the copy
     assert sorted(p.name for p in copies[0].iterdir()) == ["node.exe", "realpath.cjs"]

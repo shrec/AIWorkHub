@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import wall_clock_scale
 
 from aiworkhub import fit_provenance_gate as fpg
 from aiworkhub import quality_evidence as qe
@@ -231,7 +230,6 @@ def test_stated_unproven_flag_requires_the_top_level_statement() -> None:
 # --- check_run: scale -------------------------------------------------------
 
 
-@pytest.mark.wall_clock_bound
 def test_identical_spans_worst_case_counts_without_enumerating_pairs() -> None:
     half = 50_000
     payload = _run(
@@ -244,10 +242,9 @@ def test_identical_spans_worst_case_counts_without_enumerating_pairs() -> None:
     assert result["verdict"] == fpg.VERDICT_OVERLAP
     assert result["overlap_count"] == half * half
     assert len(result["overlaps"]) == fpg.MAX_REPORTED_OVERLAPS
-    assert elapsed < 60 * wall_clock_scale(), elapsed
+    assert elapsed < 60, elapsed
 
 
-@pytest.mark.wall_clock_bound
 def test_hundred_thousand_disjoint_ranges_are_checked() -> None:
     count = 100_000
     fit_ranges = [[4 * i, 4 * i + 1] for i in range(count // 2)]
@@ -255,7 +252,7 @@ def test_hundred_thousand_disjoint_ranges_are_checked() -> None:
     payload = _run([_fit(fit_ranges, v=1)], [_held("TEST", test_ranges, c=0)])
     started = time.monotonic()
     result = fpg.check_run(payload)
-    assert time.monotonic() - started < 60 * wall_clock_scale()
+    assert time.monotonic() - started < 60
     assert result["verdict"] == fpg.VERDICT_DISJOINT
     assert result["span_count"] == count
     widened = _run([_fit(fit_ranges, v=2)], [_held("TEST", test_ranges, c=0)])
