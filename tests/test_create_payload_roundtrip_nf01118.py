@@ -26,7 +26,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aiworkhub import card_read_roots, core, quality_evidence, skill_registry  # noqa: E402
-from aiworkhub import task_store, task_templates  # noqa: E402
+from aiworkhub import host_heavy_slots, task_store, task_templates  # noqa: E402
 
 HOST_COMMANDS = [["python", "-m", "pytest", "-q", "tests/test_host_gpu.py"]]
 HOST_SWEEP = {"tests": ["tests/test_host_gpu.py"], "processes": 2}
@@ -51,6 +51,14 @@ NOT_ROUND_TRIPPED: dict[str, str] = {
     ),
     "review_target_task_id": (
         "internal system-reviewer routing (NF-2026-01095), never a card field"
+    ),
+    "validate_only": (
+        "a dry-run switch: create_task returns before any card is written, so "
+        "there is no stored value to read back"
+    ),
+    "windows_host": (
+        "a create-time check on the validation rows (NF-2026-03068); the card "
+        "stores no such field"
     ),
 }
 
@@ -187,6 +195,8 @@ def _writable_kwargs(task_id: str, repo: Path) -> dict[str, Any]:
         "materialize": ["data/**"],
         "checkout": "full",
         "evidence": "measured: REG_FIX_GPU_470_COMBINED_001-c1 accepted with no host stage",
+        "blind": True,  # NF-2026-03051: project_context.blind, read back as a bool
+        "resource_class": host_heavy_slots.RESOURCE_CLASSES[0],  # NF-2026-03041
     }
 
 

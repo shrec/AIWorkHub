@@ -168,7 +168,10 @@ def test_create_still_accepts_existing_paths_with_or_without_suffix(
     result = _create("RF_PRESENT", entries)
 
     assert result.get("ok") is True, json.dumps(result, default=str)[:1500]
-    assert _stored(manager_repo, "RF_PRESENT")["read_first"] == entries
+    # An omitted read_first is stored as the classified template's own list
+    # (core_task_create.py, NF-2026-03091): the card's production write path.
+    expected = entries or ["src/widget.py"]
+    assert _stored(manager_repo, "RF_PRESENT")["read_first"] == expected
 
 
 def test_missing_entries_exempt_paths_the_card_writes(manager_repo: Path) -> None:

@@ -4825,7 +4825,7 @@ def aiworkhub_manager_skill_retirement_report(
     whether the injection denominator exists in this repository -- and when it
     does not, says so with both counts instead of computing a rate against a
     zero denominator. Verdicts are recommendations; retirement stays
-    manager-gated through manager_skill_retire (reached by aiworkhub_manager_call)
+    manager-gated through the skill retire tool (reached by aiworkhub_manager_call)
     and this never writes.
 
     Summary mode (default) folds each skill's ``evidence_anchors`` list to

@@ -35,6 +35,7 @@ _HINTED_PARAMS = {
         "skill_triggers", "skill_applicability", "skill_path_scope", "custom_template_escape",
         "apply_contract_patch", "echo_card", "wave_goal_binding", "read_roots",
         "deny_read", "host_commands", "host_sweep", "materialize", "checkout", "evidence",
+        "resource_class", "blind",
     ),
     "aiworkhub_needfix_add": ("status", "kind", "severity"),
     "aiworkhub_needfix_update": ("kind", "severity"),

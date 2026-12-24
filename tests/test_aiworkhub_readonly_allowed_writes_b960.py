@@ -122,13 +122,20 @@ def test_task_card_path_contract_rejects_written_output_also_forbidden():
     assert {row["path"] for row in conflicts} == {"data/out.json"}
 
 
-def test_task_card_path_contract_detects_objective_and_validation_reference():
+def test_task_card_path_contract_detects_validation_reference_but_not_objective_prose():
     conflicts = core.task_card_path_conflicts({
         "forbidden": ["data/source.jsonl"],
         "objective": "Read data/source.jsonl and classify it",
         "validation": ["python verify.py data/source.jsonl"],
     })
+    # Only the validation command is a path contract; objective prose naming
+    # the path is no longer a violation (e9f128c0).
     assert conflicts == [
-        {"field": "objective", "path": "data/source.jsonl", "forbidden": "data/source.jsonl"},
         {"field": "validation", "path": "data/source.jsonl", "forbidden": "data/source.jsonl"},
     ]
+    prose_only = core.task_card_path_conflicts({
+        "forbidden": ["data/source.jsonl"],
+        "objective": "Read data/source.jsonl and classify it",
+        "validation": [],
+    })
+    assert prose_only == []

@@ -1287,9 +1287,10 @@ def test_task_create_schema_hints_publish_choices_without_constraints():
         field = fields[name]
         assert field["description"]
         assert field["examples"]
+        # The choices are published in the per-field hint (the parameter
+        # description), no longer in the tool docstring.
         for choice in choices:
             assert choice in field["description"]
-            assert choice in tool.description
         assert '"enum"' not in json.dumps(field)
         assert '"const"' not in json.dumps(field)
     assert fields["work_kind"]["type"] == "string"
@@ -1342,8 +1343,10 @@ def test_task_create_schema_hints_real_binding_keeps_normalization(tmp_path, mon
     ({"validation_roles": ["generic", "generic"]}, "validation_roles_length_mismatch"),
     ({"validation_roles": ["unknown"]}, "invalid_validation_role"),
     ({"validation": ["python3 -m json.tool research/difficulty.json && echo ok"]}, "shell"),
-    ({"custom_template_escape": None}, "unclassified"),
-    ({"custom_template_escape": "custom"}, "custom_escape_invalid"),
+    # A writable card with its own validation classifies by itself; without
+    # required outputs no template takes it.
+    ({"required_outputs": [], "custom_template_escape": None}, "unclassified"),
+    ({"required_outputs": [], "custom_template_escape": "custom"}, "custom_escape_invalid"),
 ])
 def test_task_create_schema_hints_real_binding_keeps_refusals(
     tmp_path, monkeypatch, overrides, reason,

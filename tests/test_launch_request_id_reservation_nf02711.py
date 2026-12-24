@@ -213,7 +213,7 @@ def test_a_launch_within_the_bound_replies_as_before_under_the_reserved_id(
     assert seen == [{
         "task_id": TASK_ID, "runner": RUNNER, "topic": TOPIC, "adapter_id": ADAPTER,
         "model": None, "owner_prompt": "", "timeout_seconds": 7200,
-        "request_id": request_id,
+        "parallel_overlap": False, "request_id": request_id,
     }]
     # The launch recorded its own row, so nothing settled the reservation over it.
     assert _latest(manager, request_id)["state"] == "running"

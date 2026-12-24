@@ -145,6 +145,9 @@ def test_task_create_flags_acceptance_item(coord) -> None:
 
 
 def test_task_create_url_only_in_read_first_or_evidence_is_clean(coord) -> None:
+    # create refuses a read_first path absent from the repository (NF-2026-02999).
+    (coord / "docs").mkdir()
+    (coord / "docs" / "fetch_policy.md").write_text("fetch policy\n", encoding="utf-8")
     reply = _create(
         task_id="T_NET_C",
         read_first=["docs/fetch_policy.md"],
