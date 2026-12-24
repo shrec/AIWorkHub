@@ -174,7 +174,7 @@ def test_hubs_are_counted_per_module_and_unbound_files_fail_closed() -> None:
     )
 
 
-def test_the_per_module_scan_is_identical_in_parallel_and_matches_the_flat_scan(
+def test_the_per_module_scan_is_identical_in_parallel(
     tmp_path: Path,
 ) -> None:
     root = _tree(tmp_path)
@@ -189,8 +189,6 @@ def test_the_per_module_scan_is_identical_in_parallel_and_matches_the_flat_scan(
     }
     for workers in (2, 4, 8, neighbours._scan_workers(len(candidates))):
         assert direct_mod.scan_direct_bindings(candidates, modules, workers=workers) == sequential
-    flat = direct_mod.scan_direct_importers(candidates, modules, workers=4)
-    assert flat == tuple(test for test, _bound in sequential)
 
 
 def test_an_unparseable_importer_binds_every_module_it_mentions(tmp_path: Path) -> None:

@@ -170,6 +170,9 @@ def test_no_host_paths_in_tracked_files() -> None:
         if text is None:
             continue
         scanned += 1
+        folded = text.casefold()  # every pattern needs one of these: skip the regexes
+        if not any(part in folded for part in ("users", "/home/", "/dev", "\\dev")):
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             hits.extend(f"{name}:{lineno}: {label}" for label in scan_text(line))
     assert scanned, "no tracked text file could be read"

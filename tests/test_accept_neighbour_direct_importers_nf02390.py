@@ -207,10 +207,10 @@ def test_parallel_scan_returns_exactly_the_sequential_result(tmp_path: Path) -> 
     candidates = neighbours._collected_tests(tmp_path, bounded=False)
     modules = direct_mod.changed_modules([MODULE])
     assert modules == ("aiworkhub.target_mod",)
-    sequential = direct_mod.scan_direct_importers(candidates, modules, workers=1)
-    assert sequential == IMPORTERS
+    sequential = direct_mod.scan_direct_bindings(candidates, modules, workers=1)
+    assert tuple(test for test, _bound in sequential) == IMPORTERS
     for workers in (2, 4, 8, neighbours._scan_workers(len(candidates))):
-        assert direct_mod.scan_direct_importers(candidates, modules, workers=workers) == sequential
+        assert direct_mod.scan_direct_bindings(candidates, modules, workers=workers) == sequential
 
 
 def test_unparseable_file_that_names_the_module_counts_fail_closed(tmp_path: Path) -> None:

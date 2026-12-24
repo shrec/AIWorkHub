@@ -1021,29 +1021,19 @@ def _direct_importers(
         for test, path in _collected_tests(root, bounded=False)
         if test not in INVARIANT_TESTS and not _advice._covers(named, test)
     ]
-    found = _direct.scan_direct_importers(
+    bindings = _direct.scan_direct_bindings(
         candidates, modules, workers=_scan_workers(len(candidates))
     )
-    if not found:
+    if not bindings:
         return (), 0, ""
+    found = tuple(test for test, _bound in bindings)
     if len(found) <= _direct.DIRECT_IMPORTER_CAP:
         return _direct.cap_direct(found)
     scores, why, _complete = _testmap_scores(root, production, named)
     ranked, unranked = _overflow_order(found, scores, why)
     # NF-2026-02971: the overflow is a hub's; the importers of every other changed module
-    # stay outside the cap. Only the overflowing files are rescanned per module.
-    paths = dict(candidates)
-    bound = dict(
-        _direct.scan_direct_bindings(
-            [(test, paths.get(test, root / test)) for test in found],
-            modules,
-            workers=_scan_workers(len(found)),
-        )
-    )
-    # A found file the rescan no longer binds has no known binding: kept (fail closed).
-    protected = _direct.non_hub_importers(
-        [(test, bound.get(test, frozenset())) for test in found]
-    )
+    # stay outside the cap.
+    protected = _direct.non_hub_importers(bindings)
     # NF-2026-02976: a pinned ratchet test of a changed module stays outside the cap too.
     protected = protected.union(test for test in found if test in pinned)
     kept, omitted, reason = _direct.cap_direct(ranked, protected)

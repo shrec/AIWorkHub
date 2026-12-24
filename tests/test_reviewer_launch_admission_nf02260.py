@@ -160,6 +160,8 @@ def test_owner_join_dispatches_admission_through_the_owner(
     """The owner's (monkeypatchable) wait accessor explains a live owner once."""
 
     monkeypatch.setattr(rla.launch_admission, "configured_wait_seconds", lambda: 60.0)
+    # A host busier than its cores would grant the load extension and record a second event.
+    monkeypatch.setattr(rla.timeout_settings, "host_load", lambda: {"exceeded": False})
     waits = iter([1.0])
     owner = _owner(_reviewer_admission_wait_seconds=lambda _launcher: next(waits, None))
     assert rla._reviewer_launch_owner_join(owner, _Launcher(-2264), "rid") == "timeout"

@@ -98,6 +98,8 @@ def bound_modules(tree: ast.AST, modules: Sequence[str]) -> frozenset[str]:
     wanted = frozenset(modules)
     found: set[str] = set()
     for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Constant)):
+            continue  # most nodes: skip the generator and the set update
         found.update(_bound_by(node, wanted))
         if len(found) == len(wanted):
             break
@@ -154,15 +156,6 @@ def scan_direct_bindings(
         return ()
     found = _map(lambda item: direct_bindings(item[1], modules), candidates, workers)
     return tuple((test, bound) for (test, _path), bound in zip(candidates, found) if bound)
-
-
-def scan_direct_importers(
-    candidates: Sequence[tuple[str, Path]], modules: Sequence[str], *, workers: int
-) -> tuple[str, ...]:
-    """The repo-relative tests of ``candidates`` that directly import ``modules``, in
-    ``candidates`` order (:func:`scan_direct_bindings` without the modules)."""
-    found = scan_direct_bindings(candidates, modules, workers=workers)
-    return tuple(test for test, _bound in found)
 
 
 # NF-2026-02976: a test reading a changed module's ``__file__`` checks the module's own
