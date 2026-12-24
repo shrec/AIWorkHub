@@ -118,9 +118,9 @@ from typing import Any, Literal, Mapping, NamedTuple, Sequence
 try:
     # make_request_dir's owner is platform_io (NF-2026-02876): the minimal copied
     # worker package ships it, and this module imports no process_launcher*.
-    from .platform_io import chmod_fd, make_request_dir
+    from .platform_io import chmod_fd, detach_inheritable_stdin, make_request_dir
 except ImportError:  # minimal copied worker package / direct-script mode
-    from platform_io import chmod_fd, make_request_dir  # type: ignore[no-redef]
+    from platform_io import chmod_fd, detach_inheritable_stdin, make_request_dir  # type: ignore[no-redef]
 
 from .repository_state import RepositoryStateError
 from . import output_spill_store
@@ -13326,6 +13326,8 @@ def build_server(ctx: WorkerToolContext) -> Any:
 
 
 def main() -> None:
+    # Before anything can start a child: one that inherits the request pipe hangs.
+    detach_inheritable_stdin()
     ctx = load_context_from_env(os.environ)
     server = build_server(ctx)
     server.run()

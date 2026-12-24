@@ -428,6 +428,61 @@ def republish_standard_input_handle() -> bool:
         return False
 
 
+def detach_inheritable_stdin() -> None:
+    """Keep the JSON-RPC request pipe of a stdio MCP server out of every child.
+
+    NF-2026-00015, measured on Windows inside the manager server process: a child
+    that inherits the server's stdin handle hangs BEFORE it executes its own
+    first statement. ``git --version``, which opens no repository, timed out at
+    15 s, and so did a bare ``python -c`` whose only job was to append a marker
+    file -- the marker was never written. The identical commands with a detached
+    stdin returned in 0.03 s and 0.10 s. Every server child that does not
+    redirect stdin is therefore affected: ``git ls-files -z`` burned its entire
+    120 s budget inside ``toolchain_authority.repository_tracked_paths``, and in
+    the worker server no regex matcher process ever started. Linux does not
+    share the behaviour, which is why the same code is healthy there.
+
+    Rebinding descriptor 0 to the null device also removes a correctness hazard
+    that exists on EVERY platform: a child holding the request pipe can consume
+    JSON-RPC bytes addressed to the server. The reader keeps a private
+    duplicate, which PEP 446 makes non-inheritable, so the protocol stream
+    itself is untouched. Failing to detach is never fatal -- the server keeps
+    the original stdin and stays serviceable.
+    """
+
+    import io
+
+    try:
+        private = os.dup(0)
+    except OSError:
+        return
+    try:
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+    except OSError:
+        os.close(private)
+        return
+    try:
+        os.dup2(null_fd, 0)
+    except OSError:
+        os.close(private)
+        return
+    finally:
+        os.close(null_fd)
+    # The C runtime owns descriptor 0; a child is handed the PROCESS std handle.
+    republish_standard_input_handle()
+    try:
+        reader = io.TextIOWrapper(
+            io.BufferedReader(io.FileIO(private, mode="rb", closefd=True)),
+            encoding="utf-8",
+            errors="replace",
+            newline="",
+        )
+    except (OSError, ValueError):
+        os.close(private)
+        return
+    sys.stdin = reader
+
+
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _ACL_REVISION = 2
 _FILE_ALL_ACCESS = 0x1F01FF

@@ -148,3 +148,56 @@ def test_descriptor_zero_no_longer_names_the_request_pipe() -> None:
     # The null device is always at EOF: descriptor 0 can no longer consume a
     # single byte of the protocol stream.
     assert "READ0:b''" in err.decode("utf-8", "replace")
+
+
+# The worker server while its transport waits for the next request: exactly when
+# a tool call runs. The regex search is the call that starts processes there.
+_WORKER = r"""
+import sys, threading, time
+from aiworkhub import source_graph_bodygrep_regex as regex_search
+from aiworkhub import worker_ai_tools_mcp as worker
+
+
+class Server:
+    def run(self):
+        threading.Thread(target=lambda: sys.stdin.buffer.readline(), daemon=True).start()
+        time.sleep(0.5)
+        regex_search.BODYGREP_REGEX_POOL_START_SECONDS = 30.0
+        with regex_search._BodygrepRegexPool() as pool:
+            pool.configure(regex_search._bodygrep_regex_compile("ne+dle"), 5)
+            sys.stderr.write("ROWS:%r\n" % list(pool.match([(sys.argv[1], 0)])))
+        sys.stderr.flush()
+        import os
+
+        os._exit(0)
+
+
+worker.load_context_from_env = lambda env: None
+worker.build_server = lambda ctx: Server()
+worker.main()
+"""
+
+
+def test_a_worker_regex_search_starts_its_matchers_while_a_request_read_is_pending(
+    tmp_path: Path,
+) -> None:
+    """Measured 2026-12-24: every regex search of a worker waited 60 s and failed."""
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("hay\nneedle\n", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _WORKER, str(sample)],
+        stdin=subprocess.PIPE,  # held open and never written: the read stays pending
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        cwd=str(tmp_path),
+        env={**os.environ, "PYTHONPATH": str(_SRC)},
+    )
+    try:
+        report = proc.stderr.read().decode("utf-8", "replace")
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+        proc.stderr.close()
+    assert "needle" in report and "ROWS:[(0, [(2," in report, report
