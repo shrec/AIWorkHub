@@ -99,6 +99,7 @@ STEP_ORDER = [
     "package",
     "commit",
     "wsl_tests",
+    "first_contact_replay",
     "receipt",
     "tag",
     "store_check",
@@ -109,9 +110,10 @@ CUT = STEP_ORDER[len(PREFLIGHT) :]
 # The fixture repositories carry no private-name list (NF-2026-02512), so that preflight
 # step reports skipped, never ok, and is not among the completed steps.
 NO_LIST_STEP = "private_names"
-# Nor do they carry first-contact baselines (NF-2026-03112): that step is skipped as well.
+# Nor do they carry first-contact baselines (NF-2026-03112): both its steps are skipped as well.
 NO_BASELINE_STEP = "first_contact"
-SKIPPED_IN_A_FIXTURE = (NO_LIST_STEP, NO_BASELINE_STEP)
+NO_BASELINE_REPLAY_STEP = "first_contact_replay"  # NF-2026-03138
+SKIPPED_IN_A_FIXTURE = (NO_LIST_STEP, NO_BASELINE_STEP, NO_BASELINE_REPLAY_STEP)
 
 
 def _passed(steps: Sequence[str]) -> dict[str, str]:
@@ -2874,6 +2876,18 @@ def _expect_stopped_before_the_bump(root: Path, summary: dict[str, Any], runner:
     assert not {"git commit", "pytest", "npm package"} & set(runner.labels)
 
 
+def _expect_stopped_after_both_suites(summary: dict[str, Any], runner: FakeRunner) -> None:
+    """NF-2026-03138: a failed replay lies after both suites and the commit, before the receipt."""
+
+    statuses = _statuses(summary)
+    assert statuses["host_tests"] == statuses["wsl_tests"] == statuses["commit"] == "ok"
+    after = CUT[CUT.index("first_contact_replay") + 1 :]
+    assert {statuses[name] for name in after} == {"not_run"}
+    assert "git reset HEAD~1" in summary["recovery"]
+    assert not {"receipt record", "git tag", "git push"} & set(runner.labels)
+    assert runner.labels.index("first_contact") > runner.labels.index("wsl pytest")
+
+
 def test_first_contact_sits_directly_after_wsl_and_before_the_store_snapshot() -> None:
     assert tuple(STEP_ORDER) == release_cut.STEPS
     assert STEP_ORDER.index("first_contact") == STEP_ORDER.index("wsl") + 1
@@ -2890,6 +2904,7 @@ def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_
 
     assert code == 0, summary["reason"]
     assert _statuses(summary)["first_contact"] == "ok"
+    assert _statuses(summary)["first_contact_replay"] == "ok"
     expected = [
         (
             "python",
@@ -2904,15 +2919,18 @@ def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_
         for corpus_id in ("py-x", "sub-b")
     ]
     assert runner.argv_of("first_contact") == expected
-    # No --push: the cut ends before its last command.
-    assert runner.labels == READ_ONLY + ["first_contact"] * 2 + FULL_CUT[len(READ_ONLY) : -1]
+    # No --push: the cut ends before its last command. The replays run once, after both
+    # suites and before the receipt (NF-2026-03138).
+    cut = FULL_CUT[:-1]
+    at = cut.index("receipt record")
+    assert runner.labels == cut[:at] + ["first_contact"] * 2 + cut[at:]
     for call in runner.calls:
         assert "--with-card" not in call.argv
         if label(call.argv) == "first_contact":
             assert call.cwd == root and call.timeout == release_cut.FIRST_CONTACT_TIMEOUT_SECONDS
 
 
-def test_a_regressing_replay_fails_the_step_naming_it_before_the_bump_changes_anything(
+def test_a_regressing_replay_fails_the_replay_step_naming_it_after_both_suites(
     tmp_path: Path,
 ) -> None:
     root = _with_baselines(_repo(tmp_path), "py-x")
@@ -2921,9 +2939,9 @@ def test_a_regressing_replay_fails_the_step_naming_it_before_the_bump_changes_an
 
     code, summary, _, _ = _cut(root, runner=runner)
 
-    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert code == 1 and summary["failed_step"] == "first_contact_replay"
     assert "py-x" in summary["reason"] and regression in summary["reason"]
-    _expect_stopped_before_the_bump(root, summary, runner)
+    _expect_stopped_after_both_suites(summary, runner)
 
 
 def test_a_replay_that_fails_a_step_names_the_step_and_its_reason(tmp_path: Path) -> None:
@@ -2934,9 +2952,9 @@ def test_a_replay_that_fails_a_step_names_the_step_and_its_reason(tmp_path: Path
 
     code, summary, _, _ = _cut(root, runner=runner)
 
-    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert code == 1 and summary["failed_step"] == "first_contact_replay"
     assert "failed step(s): index_cold (ValueError: boom)" in summary["reason"]
-    _expect_stopped_before_the_bump(root, summary, runner)
+    _expect_stopped_after_both_suites(summary, runner)
 
 
 def test_a_replay_that_exits_non_zero_without_an_artifact_names_what_it_printed(tmp_path: Path) -> None:
@@ -2946,10 +2964,10 @@ def test_a_replay_that_exits_non_zero_without_an_artifact_names_what_it_printed(
 
     code, summary, _, _ = _cut(root, runner=runner)
 
-    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert code == 1 and summary["failed_step"] == "first_contact_replay"
     assert "py-x" in summary["reason"] and "exited 2" in summary["reason"]
     assert "refused: source_not_a_git_clone" in summary["reason"]
-    _expect_stopped_before_the_bump(root, summary, runner)
+    _expect_stopped_after_both_suites(summary, runner)
 
 
 def test_a_replay_artifact_that_names_a_regression_fails_even_when_the_exit_code_was_zero(
@@ -2961,9 +2979,9 @@ def test_a_replay_artifact_that_names_a_regression_fails_even_when_the_exit_code
 
     code, summary, _, _ = _cut(root, runner=runner)
 
-    assert code == 1 and summary["failed_step"] == "first_contact"
+    assert code == 1 and summary["failed_step"] == "first_contact_replay"
     assert regression in summary["reason"]
-    _expect_stopped_before_the_bump(root, summary, runner)
+    _expect_stopped_after_both_suites(summary, runner)
 
 
 @pytest.mark.parametrize("flags", [(), ("--dry-run",)])

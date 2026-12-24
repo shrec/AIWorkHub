@@ -54,20 +54,24 @@ def _rerun_after_failed_wsl_cut(
     """Fail the WSL suite of one cut, then rerun with DOC dirty under --allow-dirty.
 
     The rerun's selector names DOC and one mapped module as changed since the recorded
-    commit; no test names DOC. ``git ls-tree HEAD`` answers DOC when HEAD holds it.
+    commit; no test names DOC. ``git ls-tree HEAD`` answers DOC when HEAD holds it. DOC is
+    dirty with the same bytes in both cuts, so the host entry of an untracked DOC matches
+    (NF-2026-03138).
     """
 
     root = _repo(tmp_path)
-    runner = FakeRunner(root, {"wsl pytest": _full_then_alone(WSL_FAILURE, WSL_FAILURE)})
-    selector = Selector({IMPACT_BASE: _selection(full=FULL_REASON)})
-    code, summary = _cut(root, runner=runner, selector=selector)
-    assert code == 1 and summary["failed_step"] == "wsl_tests", summary["reason"]
-    _release_files(root)  # the recovery line's reset and checkout
     _write(root / DOC, "# plan\n")
     responses = {
         "git status": Completed(0, f"?? {DOC}\0"),
         "git ls-tree": Completed(0, f"{DOC}\0" if head_holds_doc else ""),
     }
+    runner = FakeRunner(
+        root, {**responses, "wsl pytest": _full_then_alone(WSL_FAILURE, WSL_FAILURE)}
+    )
+    selector = Selector({IMPACT_BASE: _selection(full=FULL_REASON)})
+    code, summary = _cut(root, "--allow-dirty", "docs", runner=runner, selector=selector)
+    assert code == 1 and summary["failed_step"] == "wsl_tests", summary["reason"]
+    _release_files(root)  # the recovery line's reset and checkout
     runner = FakeRunner(root, responses)
     selector = Selector(
         {

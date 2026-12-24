@@ -269,11 +269,17 @@ and the exit code is 1. The exit codes are otherwise those above.
 3. Read the artifact. A baseline that records a failed step bakes that failure in, so refresh it only from a run you accept.
 4. Replay it once (`--replay`) and commit the file. `tests/test_first_contact_replay_nf03112.py` parses every tracked baseline through the replay parser, so a broken file fails a test without a clone.
 
-## The release gate: `release_cut.py` step `first_contact`
+## The release gate: `release_cut.py` steps `first_contact` and `first_contact_replay`
 
-`scripts/release_cut.py` runs the replays as a preflight step, directly after
-`wsl` and before `store_snapshot`, so a regression stops the cut before the bump
-changes anything. For every `scripts/first_contact_baselines/*.json`, sorted, it runs
+`scripts/release_cut.py` checks the baselines in the preflight step `first_contact`, directly
+after `wsl` and before `store_snapshot`: each baseline parses and its clone exists, so a
+missing clone or an unreadable baseline stops the cut before the bump changes anything. That
+step replays nothing, in a real cut as in `--dry-run`.
+
+The replays run once, in the cut step `first_contact_replay`, directly after `wsl_tests` and
+before `receipt`, so they start only after the host and the WSL suite passed, and a cut whose
+suite fails runs none (NF-2026-03138). For every `scripts/first_contact_baselines/*.json`,
+sorted, it runs
 
 ```
 python scripts/first_contact_canary.py --replay <baseline> --source .aiworkhub/runtime/first_contact/sources/<corpus_id> --out .scratch/release/<version>/first_contact_<corpus_id>.json
@@ -281,9 +287,9 @@ python scripts/first_contact_canary.py --replay <baseline> --source .aiworkhub/r
 
 - The replays run one after another: each run's index already uses every core but the headroom.
 - The gate is token-free and never passes `--with-card`.
-- No baseline files: the step is skipped, with that reason.
-- A baseline that cannot be replayed, or names no usable `corpus_id`, fails the step.
-- A missing clone fails the step and names the corpus id, the clone URL the baseline recorded and the directory. Clone the repository there, or pass `--skip-first-contact`.
-- A replay that exits non-zero fails the step and names its regressions, or its failed steps, or what it printed last.
+- No baseline files: both steps are skipped, with that reason.
+- A baseline that cannot be replayed, or names no usable `corpus_id`, fails `first_contact`.
+- A missing clone fails `first_contact` and names the corpus id, the clone URL the baseline recorded and the directory. Clone the repository there, or pass `--skip-first-contact`.
+- A replay that exits non-zero fails `first_contact_replay` and names its regressions, or its failed steps, or what it printed last. The step lies after the release commit, so the recovery line restores that commit (`git reset HEAD~1` and the release files) before the receipt, the tag and the push, and the resume record already holds both suites' verdicts: the rerun runs only their failed and impacted tests.
 - `--dry-run` only checks that the baselines parse and the clones exist.
-- `--skip-first-contact` skips the step, as `--skip-wsl` does, and the JSON summary reports `skip_first_contact`.
+- `--skip-first-contact` skips both steps, as `--skip-wsl` does, and the JSON summary reports `skip_first_contact`.

@@ -847,6 +847,8 @@ def test_a_host_run_with_allow_dirty_paths_dirty_leaves_no_host_entry_to_resume_
     _failed_host_cut(root)
     responses = {
         "git status": Completed(0, "?? notes/todo.txt\0"),
+        # NF-2026-03138: HEAD holds the dirty path, so no commit holds the tree that ran.
+        "git ls-tree": Completed(0, "notes/todo.txt\0"),
         "pytest": _full_then_alone(HOST_FAILURE, FAILS_ALONE_TOO),
     }
     selector = Selector({IMPACT_BASE: _selection(full=FULL_REASON), SINCE: _selection()})

@@ -36,18 +36,15 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   POSIX path --wsl-python names) imports pytest, xdist and
                   pytest_timeout, whose wslpath -a names .scratch/release/VERSION
                   under /mnt/, and a readable --wsl-baseline
-  first_contact   scripts/first_contact_canary.py --replay of each
-                  scripts/first_contact_baselines/*.json, sorted, one after another
-                  (each run's index already uses every core but the headroom), against
-                  the clone in .aiworkhub/runtime/first_contact/sources/CORPUS_ID, its
-                  artifact in .scratch/release/VERSION/first_contact_CORPUS_ID.json.
-                  Token-free: --with-card is never passed. A baseline that does not
-                  parse, a missing clone (named with the corpus id, its clone URL and
-                  the directory), a replay that exits non-zero (named by its regressions
-                  or its failed steps) fails the step before the bump changes anything;
-                  no baseline files skips it. --dry-run only checks that the baselines
-                  parse and the clones exist; --skip-first-contact skips it, and the
-                  JSON summary's skip_first_contact says so
+  first_contact   each scripts/first_contact_baselines/*.json parses as a replayable
+                  baseline and its clone exists in
+                  .aiworkhub/runtime/first_contact/sources/CORPUS_ID; a baseline that
+                  does not parse or a missing clone (named with the corpus id, its clone
+                  URL and the directory) fails the step before the bump changes
+                  anything. It replays nothing: the cut step first_contact_replay does,
+                  after both suites (NF-2026-03138). No baseline files skips both steps;
+                  --skip-first-contact skips both, and the JSON summary's
+                  skip_first_contact says so
   store_snapshot  aiworkhub.shared_store_guard copies .aiworkhub's four tracked
                   stores (needfix, roadmap, memory, kb) and a sentinel of their
                   row counts to .aiworkhub/runtime/store_snapshots/; a store that
@@ -113,7 +110,9 @@ The cut:
                   runs the same targets without the plugin. A cut that fails
                   after the bump records what each suite run proved in
                   .scratch/release/VERSION/resume.json, but for a host run
-                  with --allow-dirty paths dirty; the rerun of VERSION
+                  with an --allow-dirty path dirty that HEAD holds (an
+                  untracked one keys the host entry by its bytes'
+                  sha256, NF-2026-03138); the rerun of VERSION
                   resumes a suite whose entry matches its inputs (version,
                   base tag, interpreter, per-test limit and, for WSL, the
                   baseline): it runs the node ids that failed there plus the
@@ -145,6 +144,19 @@ The cut:
                   (NF-2026-02900), written to
                   /tmp/aiworkhub-release-VERSION-shims, so no test starts a
                   real one
+  first_contact_replay
+                  scripts/first_contact_canary.py --replay of each
+                  scripts/first_contact_baselines/*.json, sorted, one after another
+                  (each run's index already uses every core but the headroom), against
+                  the clone in .aiworkhub/runtime/first_contact/sources/CORPUS_ID, its
+                  artifact in .scratch/release/VERSION/first_contact_CORPUS_ID.json,
+                  once, after both suites passed (NF-2026-03138), so a cut whose suite
+                  fails runs none. Token-free: --with-card is never passed. A replay
+                  that exits non-zero (named by its regressions or its failed steps)
+                  fails the step after the release commit: the recovery line restores
+                  it, and the resume record holds both suites' verdicts, so the rerun
+                  runs only their failed and impacted tests. No baseline files and
+                  --skip-first-contact skip it as they skip first_contact
   receipt         scripts/release_receipt.py record
   tag             git tag vVERSION
   store_check     the four tracked stores are not behind this cut's snapshot;
@@ -544,6 +556,7 @@ CUT_STEPS: tuple[str, ...] = (
     "package",
     "commit",
     "wsl_tests",
+    "first_contact_replay",
     "receipt",
     "tag",
     "store_check",
@@ -551,8 +564,8 @@ CUT_STEPS: tuple[str, ...] = (
 )
 STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS
 
-# The first_contact step: this checkout's canary replays each tracked baseline against a
-# local clone of its corpus (docs/FIRST_CONTACT_CANARY.md).
+# The first_contact_replay step: this checkout's canary replays each tracked baseline against
+# a local clone of its corpus (docs/FIRST_CONTACT_CANARY.md); first_contact checks both first.
 FIRST_CONTACT_SCRIPT = "scripts/first_contact_canary.py"
 FIRST_CONTACT_BASELINE_PARTS = ("scripts", "first_contact_baselines")
 FIRST_CONTACT_SOURCE_PARTS = (".aiworkhub", "runtime", "first_contact", "sources")
@@ -561,6 +574,8 @@ FIRST_CONTACT_CORPUS_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # One replay: a clean-room clone, a cold and a warm index of the corpus. The cold index of the
 # largest tracked corpus measured 154 s, so this only ends a hung run.
 FIRST_CONTACT_TIMEOUT_SECONDS = 3600.0
+# NF-2026-03138: an untracked --allow-dirty path is hashed in reads of at most this many bytes.
+UNTRACKED_HASH_CHUNK_BYTES = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -1901,6 +1916,10 @@ class ReleaseCut:
         self.wsl_scratch: PurePosixPath | None = None
         self._head: str | None = None
         self._head_asked = False
+        # NF-2026-03138: the dirty --allow-dirty paths HEAD does not hold (_untracked_once),
+        # and their bytes' digests, None inside when one cannot be read (_untracked_digests).
+        self._untracked: frozenset[str] | None = None
+        self._digests: tuple[dict[str, str] | None] | None = None
         # NF-2026-02429: earlier versions' host basetemps, removed on a daemon thread the
         # cut starts with its first cut step (_run_steps) and joins before it reports.
         self.basetemp_prune = BasetempPrune(self.root, self.version, rmtree=host.rmtree)
@@ -1922,6 +1941,7 @@ class ReleaseCut:
             "package": self._step_package,
             "commit": self._step_commit,
             "wsl_tests": self._step_wsl_tests,
+            "first_contact_replay": self._step_first_contact_replay,
             "receipt": self._step_receipt,
             "tag": self._step_tag,
             "store_check": self._step_store_check,
@@ -2284,7 +2304,7 @@ class ReleaseCut:
     def _plan(self, name: str) -> str:
         if self.options.skip_wsl and name in ("wsl", "wsl_tests"):
             return "skipped: --skip-wsl"
-        if self.options.skip_first_contact and name == "first_contact":
+        if self.options.skip_first_contact and name in ("first_contact", "first_contact_replay"):
             return "skipped: --skip-first-contact"
         if name == "push" and not self.options.push:
             return "skipped: --push not given"
@@ -2300,11 +2320,14 @@ class ReleaseCut:
             "tag_free": f"git rev-parse --quiet --verify refs/tags/{self.tag} finds nothing",
             "wsl": f"wsl -e {self.options.wsl_python} -c {shlex.quote(WSL_IMPORT_PROBE)}; "
             f"wslpath -a {scratch} must lie under {WSL_MOUNT_ROOT}; baseline {baseline}",
-            "first_contact": f"{FIRST_CONTACT_SCRIPT} --replay each {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}"
-            f"/*.json, one after another, against its clone in {'/'.join(FIRST_CONTACT_SOURCE_PARTS)}"
-            f"/CORPUS_ID, artifacts in {scratch}/first_contact_CORPUS_ID.json; token-free, never "
-            "--with-card; skipped without baselines; --dry-run only checks that they parse and the "
-            "clones exist",
+            "first_contact": f"each {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}/*.json parses and "
+            f"its clone in {'/'.join(FIRST_CONTACT_SOURCE_PARTS)}/CORPUS_ID exists; nothing "
+            "replayed here, the replays run in first_contact_replay; skipped without baselines",
+            "first_contact_replay": f"{FIRST_CONTACT_SCRIPT} --replay each "
+            f"{'/'.join(FIRST_CONTACT_BASELINE_PARTS)}/*.json, one after another, against its "
+            f"clone in {'/'.join(FIRST_CONTACT_SOURCE_PARTS)}/CORPUS_ID, artifacts in "
+            f"{scratch}/first_contact_CORPUS_ID.json, once the host and the WSL suite passed; "
+            "token-free, never --with-card; skipped without baselines",
             "bump": f"release_metadata.bump {self.version}",
             "metadata_check": f"release_metadata.check --tag {self.tag}",
             "host_tests": f"{shlex.join(self._host_test_argv())}; faulthandler dumps every "
@@ -2702,8 +2725,11 @@ class ReleaseCut:
 
         The version, the release tag the selection started from, the interpreter and the
         per-test limit, for the WSL suite also the baseline its verdict excuses failures
-        by, and the entry's own commit and failed node ids, so an edited entry matches no
-        cut either.
+        by, for the host suite the sha256 of each untracked --allow-dirty path's bytes
+        (NF-2026-03138: no key without one, so the entries of a cut without one keep their
+        digest; None for a path that cannot be read, which no written entry holds), and the
+        entry's own commit and failed node ids, so an edited entry matches no cut either.
+        The WSL suite tests git archive HEAD, which holds no untracked path.
         """
 
         wsl = step == "wsl_tests"
@@ -2719,6 +2745,8 @@ class ReleaseCut:
         if wsl:
             known = "\n".join(sorted(self.baseline)).encode("utf-8")
             inputs["baseline"] = hashlib.sha256(known).hexdigest()
+        elif self._untracked_once():
+            inputs["untracked"] = self._untracked_digests()
         return inputs
 
     def _verdict(self, step: str, nodes: Sequence[str]) -> None:
@@ -2739,8 +2767,10 @@ class ReleaseCut:
         its run is described by: a resumed run keeps its record's, any other names the
         release commit once the commit step made one, else HEAD (_head_commit), which is
         that run's tree but for the release files, all in the next selection's diff anyway.
-        A host run with --allow-dirty paths dirty tested a tree no commit holds, so it gets
-        no entry and its earlier one goes too: the rerun runs the normal selection. An entry
+        A host run with a dirty --allow-dirty path HEAD holds, or an untracked one it cannot
+        read (_dirty_unvouched), tested a tree no commit holds, so it gets
+        no entry and its earlier one goes too: the rerun runs the normal selection; the bytes
+        of an untracked one key the entry instead (_resume_inputs, NF-2026-03138). An entry
         git names no commit for is still written, and the rerun's reason names it; a suite
         this cut did not run to a verdict keeps its entry unless it was dropped as stale
         (_drop_resume_entry). A record that cannot be written takes the one there with it
@@ -2755,11 +2785,13 @@ class ReleaseCut:
         head = self.release_commit if _is_commit_id(self.release_commit) else None
         asked = head is not None
         for step, (since, failed) in sorted(self.verdicts.items()):
-            if step == "host_tests" and self.dirty_allowed:
+            unvouched = self._dirty_unvouched() if step == "host_tests" else ()
+            if unvouched:
                 entries.pop(step, None)
                 notes.append(
-                    f"the host suite ran with {len(self.dirty_allowed)} --allow-dirty path(s) "
-                    "dirty, so a rerun runs its normal selection"
+                    f"the host suite ran with {len(unvouched)} --allow-dirty path(s) "
+                    "dirty that HEAD holds or that cannot be read, so a rerun runs its "
+                    "normal selection"
                 )
                 continue
             if since is None:
@@ -2923,14 +2955,15 @@ class ReleaseCut:
         """Write the header of ``step``'s progress record, which its run then appends to.
 
         The header names the commit the run's tree is described by: for the host suite HEAD
-        (_head_once), but none with --allow-dirty paths dirty, as no commit holds them; for
+        (_head_once), but none with a dirty --allow-dirty path no commit and no digest
+        vouches for (_dirty_unvouched, NF-2026-03138); for
         the WSL suite the release commit it archived. It lists the nodes the run carries as
         passed (_carry). A header that cannot be written fails the step: the plugin would
         append to the record already there, whose commit and inputs this run does not share.
         """
 
         if step == "host_tests":
-            since = None if self.dirty_allowed else self._head_once()
+            since = None if self._dirty_unvouched() else self._head_once()
         else:
             since = self.release_commit if _is_commit_id(self.release_commit) else None
         inputs = self._progress_inputs(step, since, self.carried.get(step, ()))
@@ -3146,17 +3179,64 @@ class ReleaseCut:
         path counts as absent, so each stays a changed path the map must describe.
         """
 
-        candidates = sorted(set(paths) & set(self.dirty_allowed))
+        candidates = frozenset(paths) & frozenset(self.dirty_allowed)
         if not candidates:
             return frozenset()
-        try:
-            done = self._git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *candidates)
-        except (OSError, subprocess.SubprocessError):  # run_subprocess answers these itself
-            return frozenset()
-        if done.returncode != 0:
-            return frozenset()
-        held = {name for name in done.stdout.split("\0") if name}
-        return frozenset(candidates) - held
+        return candidates & self._untracked_once()
+
+    def _untracked_once(self) -> frozenset[str]:
+        """The dirty --allow-dirty paths HEAD does not hold, asked of git once a cut
+        (NF-2026-03138): the host run's header, its resume inputs, its resume record entry and
+        each selection since a recorded commit (_untracked_allowed) all read this one answer.
+        When git cannot say it is empty, so every path counts as held."""
+
+        if self._untracked is not None:
+            return self._untracked
+        candidates = sorted(set(self.dirty_allowed))
+        untracked: frozenset[str] = frozenset()
+        if candidates:
+            try:
+                done = self._git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *candidates)
+            except (OSError, subprocess.SubprocessError):  # run_subprocess answers these itself
+                done = None
+            if done is not None and done.returncode == 0:
+                held = {name for name in done.stdout.split("\0") if name}
+                untracked = frozenset(candidates) - held
+        self._untracked = untracked
+        return untracked
+
+    def _untracked_digests(self) -> dict[str, str] | None:
+        """``{path: sha256 of its bytes}`` of each untracked --allow-dirty path, hashed once a
+        cut, so every record names the bytes the run started with; None when one cannot be
+        read, which no record vouches for (NF-2026-03138)."""
+
+        if self._digests is not None:
+            return self._digests[0]
+        digests: dict[str, str] | None = {}
+        for path in sorted(self._untracked_once()):
+            digest = hashlib.sha256()
+            try:
+                with (self.root / path).open("rb") as handle:
+                    while chunk := handle.read(UNTRACKED_HASH_CHUNK_BYTES):
+                        digest.update(chunk)
+            except OSError:
+                digests = None
+                break
+            digests[path] = digest.hexdigest()
+        self._digests = (digests,)
+        return digests
+
+    def _dirty_unvouched(self) -> tuple[str, ...]:
+        """The dirty --allow-dirty paths no commit and no digest vouches for (NF-2026-03138).
+
+        Each HEAD holds, and, when an untracked one cannot be read, every one. A host run
+        with any of them gets no resume record entry and a header without a commit.
+        """
+
+        held = tuple(path for path in self.dirty_allowed if path not in self._untracked_once())
+        if not held and self.dirty_allowed and self._untracked_digests() is None:
+            return self.dirty_allowed
+        return held
 
     def _impact_targets(
         self, base: str, *, head_only: bool = False
@@ -3658,21 +3738,41 @@ class ReleaseCut:
             replays.append((baseline, corpus_id, clone))
         return replays
 
-    def _step_first_contact(self) -> str:
-        """Replay each tracked first-contact baseline; a regression or a failed step fails the cut.
+    def _first_contact_gate(self) -> list[tuple[Path, str, Path]]:
+        """The replays both first-contact steps act on (_first_contact_replays), or the skip.
 
-        Token-free: the replay never passes --with-card. ``--dry-run`` only checks that the
-        baselines parse and their clones exist.
+        --skip-first-contact and a repository without baselines skip both steps, each
+        with the same reason.
         """
 
         if self.options.skip_first_contact:
             raise StepSkipped("--skip-first-contact")
         if not self._first_contact_baselines():
             raise StepSkipped(f"no baselines under {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}")
-        replays = self._first_contact_replays()
+        return self._first_contact_replays()
+
+    def _step_first_contact(self) -> str:
+        """Check that each tracked first-contact baseline parses and its clone exists.
+
+        Preflight, so a missing clone or an unreadable baseline stops the cut before the
+        bump; the replays themselves run once both suites passed (NF-2026-03138,
+        _step_first_contact_replay), in this run and in --dry-run alike never here.
+        """
+
+        replays = self._first_contact_gate()
         names = ", ".join(corpus_id for _, corpus_id, _ in replays)
-        if self.options.dry_run:
-            return f"dry run, nothing replayed: {len(replays)} baseline(s) parse and their clones exist ({names})"
+        return f"nothing replayed yet: {len(replays)} baseline(s) parse and their clones exist ({names})"
+
+    def _step_first_contact_replay(self) -> str:
+        """Replay each tracked first-contact baseline; a regression or a failed step fails the cut.
+
+        Token-free: the replay never passes --with-card. It runs after wsl_tests, so a cut
+        whose suite fails runs none, and its failure lies after the commit step: the
+        recovery line restores the release commit and both suites' verdicts reach the
+        resume record (NF-2026-03138).
+        """
+
+        replays = self._first_contact_gate()
         # One after another, never together: each run's index already uses every core but
         # the headroom (parallelism rule), so two at once would only slow both.
         findings = [self._replay_first_contact(*replay) for replay in replays]
