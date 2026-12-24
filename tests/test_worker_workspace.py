@@ -27,7 +27,7 @@ if str(_SRC) not in sys.path:
 from aiworkhub import worker_workspace  # noqa: E402
 from aiworkhub import platform_io  # noqa: E402
 from aiworkhub import promotion_merge  # noqa: E402
-from aiworkhub.python_import_closure import resolve_local_python_imports  # noqa: E402
+from aiworkhub import python_import_closure  # noqa: E402
 
 # NF-2026-02428: create_workspace's pre-create toplevel guard runs this probe.
 _TOPLEVEL_PROBE = ["git", "rev-parse", "--show-toplevel"]
@@ -669,21 +669,27 @@ def _source_repo() -> Path:
 
 @functools.lru_cache(maxsize=1)
 def _worker_workspace_closure() -> frozenset[str]:
-    """worker_workspace.py's package-local import closure, function-local imports included.
+    """worker_workspace.py's package-local import closure, function-local imports included."""
+    return _source_closure((_WORKER_WORKSPACE_SEED,))
 
-    ``use_cache=False`` keeps the import-record cache out of the source tree; one
-    computation per session, since the source tree does not change under a run.
+
+def _source_closure(seeds: tuple[str, ...]) -> frozenset[str]:
+    """Closure of ``seeds`` in the source tree, one parse per file and process.
+
+    The records stay in memory: no cache file reaches the source tree, and the copies
+    ``create_workspace`` resolves next hold the same bytes, so they are not parsed again.
     """
-    return frozenset(
-        resolve_local_python_imports(_source_repo(), [_WORKER_WORKSPACE_SEED], use_cache=False)
-    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(python_import_closure, "_cache_path", lambda _repo: None)
+        return frozenset(
+            python_import_closure.resolve_local_python_imports(_source_repo(), seeds)
+        )
 
 
 @functools.lru_cache(maxsize=1)
 def _worker_package_files() -> tuple[str, ...]:
     """The closure plus ``_NON_IMPORT_SIBLINGS`` and their own closure, repo-relative."""
-    extras = resolve_local_python_imports(_source_repo(), _NON_IMPORT_SIBLINGS, use_cache=False)
-    return tuple(sorted(_worker_workspace_closure() | frozenset(extras)))
+    return tuple(sorted(_worker_workspace_closure() | _source_closure(_NON_IMPORT_SIBLINGS)))
 
 
 def test_worker_package_fixture_is_derived_from_the_import_closure() -> None:
