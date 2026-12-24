@@ -13,9 +13,11 @@ import json
 import math
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,16 @@ MEASURE_LOCK_STALE_SECONDS = 15 * 60.0
 MEASURE_LOCK_MAX_BYTES = 4096
 MEASURE_LOCK_ATTEMPTS = 3
 MEASURE_RETRY_SECONDS = 15.0
+# NF-2026-03131 adaptive age: a measurement that took D seconds is due again
+# at max(SCAN_TTL_SECONDS, SCAN_AGE_DURATION_FACTOR x D), capped (see _stale_after).
+SCAN_AGE_DURATION_FACTOR = 20.0
+SCAN_MAX_AGE_SECONDS = 3600.0
+# NF-2026-03131: the fenced reader's measure child (see _MeasureChild).
+MEASURE_CHILD_RUNTIME_PARTS: tuple[str, ...] = ("storage_measure",)
+MEASURE_CHILD_STATUSES = frozenset({"ready", "busy", "error"})
+MEASURE_CHILD_STATUS_MAX_BYTES = 1024
+MEASURE_CHILD_REMOVE_WAIT_SECONDS = 0.5
+MAX_ERROR_CHARS = 160
 PERSISTED_PAYLOAD_KEYS = frozenset({
     "scan_status", "scanned_at", "repo_data_bytes", "repo_data_files",
     "worker_tree_bytes", "worker_tree_count", "safe_reclaimable_bytes",
@@ -122,7 +134,44 @@ def _load_persisted(repo_root: Path) -> dict[str, Any]:
         loaded.get("terminal_log_retention")
     )
     loaded["_completed_monotonic"] = time.monotonic() - age
+    duration = _valid_duration(envelope.get("measure_seconds"))
+    if duration is not None:
+        # A file written before NF-2026-03131 has none and ages as before.
+        loaded["_measure_seconds"] = duration
     return loaded
+
+
+def _valid_duration(value: Any) -> float | None:
+    """A measurement duration in seconds, or None when absent or malformed."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    duration = float(value)
+    return duration if math.isfinite(duration) and duration >= 0.0 else None
+
+
+def _stale_after(entry: Mapping[str, Any]) -> float:
+    """Age at which a cached or persisted measurement is due again (NF-2026-03131).
+
+    A measurement that took D seconds is reused until max(SCAN_TTL_SECONDS,
+    SCAN_AGE_DURATION_FACTOR x D), never past SCAN_MAX_AGE_SECONDS; one without
+    a duration (an error, an older file) keeps SCAN_TTL_SECONDS. Invalidation
+    forces a new measurement whatever the age.
+    """
+    duration = _valid_duration(entry.get("_measure_seconds"))
+    if duration is None:
+        return SCAN_TTL_SECONDS
+    return min(SCAN_MAX_AGE_SECONDS, max(SCAN_TTL_SECONDS, SCAN_AGE_DURATION_FACTOR * duration))
+
+
+def _is_fresh(entry: Mapping[str, Any]) -> bool:
+    completed = float(entry.get("_completed_monotonic") or 0.0)
+    return bool(completed) and time.monotonic() - completed < _stale_after(entry)
+
+
+def _fresh_persisted(repo_root: Path) -> dict[str, Any]:
+    """The persisted measurement when it is younger than its age, else empty."""
+    adopted = _load_persisted(repo_root)
+    return adopted if adopted and _is_fresh(adopted) else {}
 
 
 def _persist(repo_root: Path, measured: dict[str, Any]) -> None:
@@ -142,6 +191,10 @@ def _persist(repo_root: Path, measured: dict[str, Any]) -> None:
             "completed_at_epoch": time.time(),
             "payload": payload,
         }
+        duration = _valid_duration(measured.get("_measure_seconds"))
+        if duration is not None:
+            # Outside the payload: it sets the adaptive age, it is never shown.
+            envelope["measure_seconds"] = duration
         encoded = json.dumps(
             envelope, ensure_ascii=True, separators=(",", ":"), sort_keys=True
         ).encode("utf-8")
@@ -506,14 +559,19 @@ TREE_COMPOSITION_LIMIT = 3
 
 
 def _orphan_and_composition(
-    repo_root: Path, worktrees: dict[str, Any], cleanup: dict[str, Any]
+    repo_root: Path,
+    worktrees: dict[str, Any],
+    cleanup: dict[str, Any],
+    *,
+    lineage: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The orphan-tree report and the largest trees' composition (NF-2026-02727).
 
     Tree totals come from the footprint scan already taken, so no tree is
     walked twice for its size. ``reclaimable_unplanned_bytes`` excludes trees
     the reclaim plan already counts as removable-safe, so adding it to the
-    safe total never counts a tree twice.
+    safe total never counts a tree twice. ``lineage`` is the card-lineage scan
+    :func:`_measure` already took (NF-2026-03131); None reads it afresh.
     """
     rows = [wt for wt in worktrees.get("worktrees") or [] if isinstance(wt, dict)]
     sizes = {
@@ -527,7 +585,7 @@ def _orphan_and_composition(
         if wt.get("class") == worktree_storage.CLASS_REMOVABLE_SAFE
     }
     report = storage_retention._orphan_tree_report_or_error(
-        repo_root, None, sizes=sizes, planned_ids=planned
+        repo_root, None, sizes=sizes, planned_ids=planned, lineage=lineage
     )
     largest = sorted(
         rows, key=lambda wt: (-int(wt.get("size_bytes") or 0), str(wt.get("id") or ""))
@@ -612,6 +670,9 @@ def _measure(repo_root: Path) -> dict[str, Any]:
     except (KeyError, TypeError, ValueError, repo_policy.RepoPolicyError):
         min_age_days = int(repo_policy.DEFAULT_POLICY["retention"]["terminal_runs_days"])
         worktree_max_bytes = int(repo_policy.DEFAULT_POLICY["retention"]["worktree_max_bytes"])
+    # NF-2026-03131: the card-lineage scan (~26 s of SQL on the live store)
+    # runs once here and feeds both read-only consumers below; neither deletes.
+    lineage = storage_retention._protected_attempt_ids(Path(repo_root).resolve())
     if isinstance(worktrees.get("worktrees"), list) and worktrees.get("base"):
         cleanup = storage_retention.plan_worktree_reclaim(
             repo_root,
@@ -619,6 +680,7 @@ def _measure(repo_root: Path) -> dict[str, Any]:
             min_age_days=min_age_days,
             max_bytes=worktree_max_bytes,
             current_bytes=observed_total_bytes,
+            lineage=lineage,
         )
         # "Safe" is the clean-and-fully-pushed planned removals plus (below,
         # NF-2026-02727) the orphan trees the janitor reclaims whole; the newer,
@@ -638,7 +700,9 @@ def _measure(repo_root: Path) -> dict[str, Any]:
         safe_reclaim_bytes = int(summary.get("removable_safe_bytes") or 0)
     quarantine_bytes = sum(int(item.get("bytes") or 0) for item in quarantine_batches)
     pinned_predecessor_bytes = int(cleanup.get("pinned_predecessor_bytes") or 0)
-    orphan_trees, tree_composition = _orphan_and_composition(repo_root, worktrees, cleanup)
+    orphan_trees, tree_composition = _orphan_and_composition(
+        repo_root, worktrees, cleanup, lineage=lineage
+    )
     # NF-2026-02727: orphan trees the janitor's orphan_trees step reclaims are
     # reclaimable bytes too, so "safe reclaimable 0 B" can no longer hide them.
     safe_reclaim_bytes += int(orphan_trees.get("reclaimable_unplanned_bytes") or 0)
@@ -738,17 +802,25 @@ def _publish(key: str, measured: dict[str, Any]) -> None:
         _deferred_until.pop(key, None)
 
 
-def _refresh(key: str, repo_root: Path) -> None:
-    """Refresh one repository's telemetry, measuring at most once per TTL per repo.
+def _refresh(key: str, repo_root: Path) -> _MeasureChild | None:
+    """Refresh one repository's telemetry, measuring at most once per age per repo.
 
     Every MCP server process bound to the repository shares the persisted cache
     and an in-repo measure lock, so the full walk in :func:`_measure` runs once
-    per :data:`SCAN_TTL_SECONDS` for the repository rather than once per process.
+    per :func:`_stale_after` age for the repository rather than once per process.
     An invalidation (a local retention write) never adopts an older persisted
     result: it must measure, or retry after the current holder finishes.
+
+    Inside the fenced dashboard reader (NF-2026-03131) the walk runs in a child
+    process instead: the returned :class:`_MeasureChild` is polled between
+    replies, and the key stays in ``_running`` until it ends.
     """
     with _lock:
         forced = key in _invalidated
+    if repo_policy._reader_fence_active() and _canonical_cache_dir(repo_root) is not None:
+        runtime_dir = repo_policy._reader_probe_dir(MEASURE_CHILD_RUNTIME_PARTS)
+        if runtime_dir is not None:
+            return _start_measure_child(key, repo_root, runtime_dir, forced=forced)
     try:
         try:
             may_measure, token = _acquire_measure_lock(repo_root)
@@ -756,29 +828,28 @@ def _refresh(key: str, repo_root: Path) -> None:
             failed = _scan_error(exc)
             failed["_completed_monotonic"] = time.monotonic()
             _publish(key, failed)
-            return
+            return None
         try:
             if not forced:
-                adopted = _load_persisted(repo_root)
-                if adopted and (
-                    time.monotonic() - float(adopted["_completed_monotonic"])
-                    < SCAN_TTL_SECONDS
-                ):
+                adopted = _fresh_persisted(repo_root)
+                if adopted:
                     _publish(key, adopted)
-                    return
+                    return None
             if not may_measure:
                 # Another live process is measuring: keep serving the in-process
                 # snapshot and retry (adopting its persisted result) after a backoff.
                 with _lock:
                     _running.discard(key)
                     _deferred_until[key] = time.monotonic() + MEASURE_RETRY_SECONDS
-                return
+                return None
+            started = time.monotonic()
             try:
                 measured = _measure(repo_root)
             except Exception as exc:  # noqa: BLE001 -- telemetry must never break the dashboard
                 measured = _scan_error(exc)
             measured["_completed_monotonic"] = time.monotonic()
             if measured.get("scan_status") == "ready":
+                measured["_measure_seconds"] = measured["_completed_monotonic"] - started
                 _persist(repo_root, measured)
             _publish(key, measured)
         finally:
@@ -787,14 +858,20 @@ def _refresh(key: str, repo_root: Path) -> None:
         # No exception path may strand the key and block every later refresh.
         with _lock:
             _running.discard(key)
+    return None
 
 
-def _scan_error(exc: BaseException) -> dict[str, Any]:
+def _scan_failure(reason: str) -> dict[str, Any]:
+    """The error entry every failed refresh publishes, naming ``reason``."""
     return {
         "scan_status": "error",
         "scanned_at": datetime.now(timezone.utc).isoformat(),
-        "errors": [f"storage_scan_failed:{type(exc).__name__}"],
+        "errors": [f"storage_scan_failed:{reason}"],
     }
+
+
+def _scan_error(exc: BaseException) -> dict[str, Any]:
+    return _scan_failure(type(exc).__name__)
 
 
 def snapshot(repo_root: Path | str) -> dict[str, Any]:
@@ -841,7 +918,7 @@ def snapshot(repo_root: Path | str) -> dict[str, Any]:
         completed = float(cached.get("_completed_monotonic") or 0.0)
         stale = (
             not completed
-            or now - completed >= SCAN_TTL_SECONDS
+            or now - completed >= _stale_after(cached)
             or key in _invalidated
         )
         # A refresh that lost the cross-process measure lock backs off briefly
@@ -858,6 +935,7 @@ def snapshot(repo_root: Path | str) -> dict[str, Any]:
         running = key in _running
 
     cached.pop("_completed_monotonic", None)
+    cached.pop("_measure_seconds", None)
     if not cached:
         cached = {
             "scan_status": "scanning" if running else "unavailable",
@@ -927,3 +1005,216 @@ def invalidate(repo_root: Path | str) -> None:
     with _lock:
         _invalidated.add(key)
         _loaded.discard(key)
+
+
+# NF-2026-03131: the dashboard reader is single-threaded (NF-2026-02287) and
+# runs queued refreshers inline after each reply, so the ~100 s ``_measure``
+# froze every request it overlapped. Inside the fenced reader the measurement
+# runs in a polled CHILD PROCESS (``main`` below, the same lock/measure/persist
+# path); the reader adopts its persisted result. The threaded MCP server and a
+# repository without the canonical cache directory keep the in-process path.
+class _MeasureChild(repo_policy._PolledChild):
+    """One ``--measure`` child of the fenced reader: polled, never waited on.
+
+    Every way the job ends -- published, busy, failed, timed out, cancelled --
+    clears the key from ``_running``, so the next due refresh can start. The
+    previous numbers stay in ``_cache`` while the child runs.
+    """
+
+    def __init__(self, key: str, repo_root: Path, runtime_dir: Path, *, forced: bool) -> None:
+        super().__init__(runtime_dir)
+        self._key = key
+        self._root = repo_root
+        self._forced = forced
+        self._started = time.monotonic()
+        self._done = False
+
+    def start(self) -> str | None:
+        """Start the child; None while it runs, else the spawn failure reason."""
+        self._started = time.monotonic()
+        return self._spawn(
+            _measure_child_argv(self._root, self._forced),
+            MEASURE_LOCK_STALE_SECONDS,
+            prefix="storage-measure-",
+            suffixes=(".out",),
+            # ``-m`` imports from the working directory first: start beside this
+            # package, so the child runs this code and never a shadowing module.
+            cwd=Path(__file__).resolve().parent.parent,
+            **repo_policy._probe_child_session_kwargs(),
+        )
+
+    def poll(self) -> bool:
+        if self._done:
+            return True
+        try:
+            process = self._process
+            if process is None:
+                self._finish(_scan_failure("measure_child_missing"))
+                return True
+            returncode = process.poll()
+            if returncode is None and time.monotonic() < self._deadline:
+                return False
+            if returncode is None:
+                # Past MEASURE_LOCK_STALE_SECONDS the measure lock is stale
+                # anyway: stop the child and name the cause.
+                self._stop_child()
+                self._finish(_scan_failure("measure_child_timeout"))
+            else:
+                self._finish(self._collect(returncode))
+        except Exception as exc:  # noqa: BLE001 -- a raising poll would orphan the child
+            try:
+                self._stop_child()
+            finally:
+                self._finish(_scan_failure(f"measure_child_{type(exc).__name__}"))
+        return True
+
+    def cancel(self) -> None:
+        """Kill a still-running child (the reader is ending); publishes nothing."""
+        try:
+            super().cancel()
+        finally:
+            self._done = True
+            with _lock:
+                _running.discard(self._key)
+
+    def _collect(self, returncode: int) -> dict[str, Any] | None:
+        """The entry to publish; None when another process holds the measure lock."""
+        if returncode != 0:
+            # A crashed root may leave its group behind: stop it while still owned.
+            self._stop_child()
+            return _scan_failure(f"measure_child_exit_{returncode}")
+        outputs = self._take_outputs()
+        try:
+            raw = repo_policy._read_probe_output(outputs[0], MEASURE_CHILD_STATUS_MAX_BYTES)
+        except (OSError, IndexError):
+            return _scan_failure("measure_child_output_unreadable")
+        finally:
+            repo_policy._remove_probe_outputs(outputs, MEASURE_CHILD_REMOVE_WAIT_SECONDS)
+        return self._result(raw)
+
+    def _result(self, raw: bytes) -> dict[str, Any] | None:
+        """What the child's one-line report publishes; None for a busy lock."""
+        status, detail = _child_status(raw)
+        if status == "busy":
+            return None
+        if status == "error":
+            return {**_scan_failure("measure_child_error"), "errors": [detail]}
+        if status != "ready":
+            return _scan_failure(detail)
+        adopted = _load_persisted(self._root)
+        if adopted and float(adopted["_completed_monotonic"]) >= self._started:
+            return adopted
+        if adopted and not self._forced and _is_fresh(adopted):
+            return adopted  # the child adopted a peer's fresh result
+        return _scan_failure("measure_child_result_missing")
+
+    def _finish(self, measured: dict[str, Any] | None) -> None:
+        self._done = True
+        if measured is None:
+            # Another live process is measuring: back off, then adopt its result.
+            with _lock:
+                _running.discard(self._key)
+                _deferred_until[self._key] = time.monotonic() + MEASURE_RETRY_SECONDS
+            return
+        measured.setdefault("_completed_monotonic", time.monotonic())
+        _publish(self._key, measured)
+
+
+def _measure_child_argv(repo_root: Path, forced: bool) -> list[str]:
+    argv = [sys.executable, "-m", "aiworkhub.storage_observability", "--measure", str(repo_root)]
+    if forced:
+        argv.append("--force")
+    return argv
+
+
+def _child_status(raw: bytes) -> tuple[str, str]:
+    """``(status, detail)`` of the child's one-line report; status "" when unusable."""
+    if len(raw) > MEASURE_CHILD_STATUS_MAX_BYTES:
+        return "", "measure_child_output_oversized"
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "", "measure_child_output_malformed"
+    status = record.get("status") if isinstance(record, dict) else None
+    if status not in MEASURE_CHILD_STATUSES:
+        return "", "measure_child_output_unrecognized"
+    detail = record.get("error")
+    if status == "error" and not (isinstance(detail, str) and detail):
+        detail = "storage_scan_failed:measure_child_error"
+    return str(status), str(detail or "")[:MAX_ERROR_CHARS]
+
+
+def _start_measure_child(
+    key: str, repo_root: Path, runtime_dir: Path, *, forced: bool
+) -> _MeasureChild | None:
+    """Adopt a fresh persisted result, else start the child; None when nothing polls."""
+    job: _MeasureChild | None = None
+    candidate: _MeasureChild | None = None
+    try:
+        if not forced:
+            adopted = _fresh_persisted(repo_root)
+            if adopted:
+                _publish(key, adopted)
+                return None
+        candidate = _MeasureChild(key, repo_root, runtime_dir, forced=forced)
+        reason = candidate.start()
+        if reason is not None:
+            failed = _scan_failure(f"measure_child_spawn_{reason}")
+            failed["_completed_monotonic"] = time.monotonic()
+            _publish(key, failed)
+            return None
+        job = candidate
+        return job
+    except Exception as exc:  # noqa: BLE001 -- telemetry must never break the dashboard
+        if candidate is not None:
+            candidate.cancel()
+        failed = _scan_error(exc)
+        failed["_completed_monotonic"] = time.monotonic()
+        _publish(key, failed)
+        return None
+    finally:
+        if job is None:
+            with _lock:
+                _running.discard(key)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """``--measure <repo> [--force]``: the fenced reader's measure child.
+
+    Runs the in-process refresh (measure lock, ``_measure``, persist) and
+    prints one JSON line: ``ready``, ``busy`` (another process holds the
+    measure lock) or ``error`` with the named failure.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    forced = "--force" in args
+    rest = [arg for arg in args if arg != "--force"]
+    if len(rest) != 2 or rest[0] != "--measure":
+        sys.stderr.write(
+            "usage: python -m aiworkhub.storage_observability --measure <repo> [--force]\n"
+        )
+        return 2
+    root = Path(rest[1]).resolve()
+    key = str(root)
+    with _lock:
+        _running.add(key)
+        if forced:
+            _invalidated.add(key)
+    _refresh(key, root)
+    with _lock:
+        busy = key in _deferred_until
+        entry = dict(_cache.get(key) or {})
+    record: dict[str, str]
+    if busy:
+        record = {"status": "busy"}
+    elif entry.get("scan_status") == "ready":
+        record = {"status": "ready"}
+    else:
+        errors = entry.get("errors") or ["storage_scan_failed:unknown"]
+        record = {"status": "error", "error": str(errors[0])[:MAX_ERROR_CHARS]}
+    sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

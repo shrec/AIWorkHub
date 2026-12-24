@@ -558,6 +558,7 @@ def plan_worktree_reclaim(
     max_bytes: int,
     current_bytes: int,
     now: float | None = None,
+    lineage: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """Lineage-aware split of a worktree scan into reclaim vs. keep.
 
@@ -587,10 +588,15 @@ def plan_worktree_reclaim(
     current time; callers (tests included) may inject a synthetic value so
     age can be exercised deterministically without mutating filesystem
     mtimes.
+
+    ``lineage`` is a :func:`_protected_attempt_ids` result the caller already
+    read (NF-2026-03131: the read-only storage status scans card lineage once
+    per measurement). This function deletes nothing; a destructive caller
+    never passes it and keeps its own fresh scan.
     """
     root = Path(repo_root).resolve()
     protected_ids, lineage_verified, pinned_by, terminal_tasks, unfinished_cards = (
-        _protected_attempt_ids(root)
+        _protected_attempt_ids(root) if lineage is None else _copy_lineage(lineage)
     )
     terminal_needfix_tasks, needfix_lineage_verified = _terminal_needfix_task_ids(root)
     minimum_age_seconds = max(0, min(int(min_age_days), 3650)) * 86400
@@ -4592,7 +4598,9 @@ def _janitor_base_pins(
     return result
 
 
-def _janitor_liveness(root: Path, manager: Any) -> dict[str, Any]:
+def _janitor_liveness(
+    root: Path, manager: Any, *, lineage: tuple[Any, ...] | None = None
+) -> dict[str, Any]:
     """The liveness and card inputs every pin/tree janitor decision shares.
 
     One projection read (``latest``), the launcher's liveness rule
@@ -4607,7 +4615,12 @@ def _janitor_liveness(root: Path, manager: Any) -> dict[str, Any]:
 
     latest = manager._latest_by_request()
     active = manager._active_request_ids(latest)
-    protected, verified, _pinned, _terminal, unfinished = _janitor_protected_attempt_ids(root)
+    # ``lineage``: a scan the read-only storage report already took
+    # (NF-2026-03131). The delete paths never pass one: a stale protection
+    # list must never authorise a deletion.
+    protected, verified, _pinned, _terminal, unfinished = (
+        _janitor_protected_attempt_ids(root) if lineage is None else _copy_lineage(lineage)
+    )
 
     def process_dead(event: Mapping[str, Any]) -> bool:
         return bool(process_launcher._process_proven_dead(
@@ -4827,8 +4840,13 @@ def _orphan_tree_plan(
     now: float,
     *,
     classify: Callable[..., tuple[list[dict[str, Any]], bool]] | None = None,
+    lineage: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
-    """``classify`` (default :func:`_orphan_tree_rows`) with its context, or why it has none."""
+    """``classify`` (default :func:`_orphan_tree_rows`) with its context, or why it has none.
+
+    ``lineage`` reaches :func:`_janitor_liveness` only from the read-only
+    report; the janitor steps that delete never pass it.
+    """
     from . import process_launcher  # local import: cycle-safe
 
     manager = process_launcher.ProcessManager(repo=root)
@@ -4836,7 +4854,8 @@ def _orphan_tree_plan(
         # Without a ledger nothing proves a tree dead; nothing is in scope.
         return {"trees": [], "scan_truncated": False, "refused": "process_log_absent"}
     rows = classify or _orphan_tree_rows
-    trees, truncated = rows(root, base, _janitor_liveness(root, manager), now)
+    extra: dict[str, Any] = {} if lineage is None else {"lineage": lineage}
+    trees, truncated = rows(root, base, _janitor_liveness(root, manager, **extra), now)
     if truncated:
         # A partial scan never deletes: every reclaimable row is kept, named.
         for row in trees:
@@ -5338,6 +5357,7 @@ def orphan_tree_report(
     sizes: Mapping[str, int] | None = None,
     planned_ids: frozenset[str] | set[str] = frozenset(),
     now: float | None = None,
+    lineage: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """Read-only count, bytes and reasons of the trees :func:`_janitor_orphan_trees` judges.
 
@@ -5347,11 +5367,14 @@ def orphan_tree_report(
     re-walking a tree already measured; a tree missing from it is measured.
     ``reclaimable_unplanned_bytes`` leaves out trees in ``planned_ids`` (ones
     another reclaim total already counts), over every row, not only listed ones.
+    ``lineage`` is a card-lineage scan the caller already took (see
+    :func:`plan_worktree_reclaim`); None reads it here.
     """
     root = Path(repo_root).resolve()
     worktree_base = (base or configured_worktree_root(root)).resolve()
     clock = time.time() if now is None else float(now)
-    plan = _orphan_tree_plan(root, worktree_base, clock)
+    extra: dict[str, Any] = {} if lineage is None else {"lineage": lineage}
+    plan = _orphan_tree_plan(root, worktree_base, clock, **extra)
     report: dict[str, Any] = {
         "count": 0,
         "bytes": 0,
@@ -5396,6 +5419,7 @@ def _orphan_tree_report_or_error(
     *,
     sizes: Mapping[str, int] | None = None,
     planned_ids: frozenset[str] | set[str] = frozenset(),
+    lineage: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """:func:`orphan_tree_report` for a status/recovery report, or its named failure.
 
@@ -5403,7 +5427,11 @@ def _orphan_tree_report_or_error(
     reclaimable) and names its cause; it never breaks the enclosing report.
     """
     try:
-        return orphan_tree_report(root, base=base, sizes=sizes, planned_ids=planned_ids)
+        # ``lineage`` is forwarded only when given: the default call is unchanged.
+        extra: dict[str, Any] = {} if lineage is None else {"lineage": lineage}
+        return orphan_tree_report(
+            root, base=base, sizes=sizes, planned_ids=planned_ids, **extra
+        )
     except Exception as exc:  # noqa: BLE001 -- the enclosing report must survive
         return {
             "error": f"orphan_tree_report_failed:{type(exc).__name__}",
