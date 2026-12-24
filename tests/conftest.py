@@ -97,6 +97,30 @@ def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
     return cores - max(1, cores // 8)
 
 
+_ONLY_NAMED_FILES_KEY = pytest.StashKey[bool]()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip a directory's other files when every argument names a file.
+
+    pytest re-collects the parent directory once per named file, and pays for every
+    entry of it each time: measured about 1 s per named file with ~1900 files in
+    ``tests/`` (41 files: 38 s of collection before this hook, 6.5 s after). pytest
+    never asks this hook about a path that is itself an argument, so no named file
+    can be dropped.
+    """
+
+    only_named = config.stash.get(_ONLY_NAMED_FILES_KEY, None)
+    if only_named is None:
+        base = config.invocation_params.dir
+        only_named = bool(config.args) and all(
+            (base / arg.split("::", 1)[0]).is_file() for arg in config.args
+        )
+        config.stash[_ONLY_NAMED_FILES_KEY] = only_named
+    return True if only_named else None
+
+
 # NF-2026-02548: a raw constant wall-clock bound measures host load as much as
 # the property it names -- measured, such bounds failed under 12-16 xdist
 # workers or concurrent accepts and passed alone. A test whose property IS real
