@@ -89,8 +89,9 @@ def test_aggregate_does_not_count_reviewer_cards_by_id_or_topic():
 
 def test_receipt_with_an_optional_object_is_verified_not_unverified():
     receipt = _signed_receipt("T1", "R1", manager_correction={"amended_paths": []})
-    # The store's strict field set refuses it: that was the miss.
-    assert not needfix_store.accepted_outcome_receipt_is_well_formed(
+    # The store's field set now accepts the optional object (it used to refuse it, which
+    # was the miss): the receipt is well formed and the aggregate counts it as verified.
+    assert needfix_store.accepted_outcome_receipt_is_well_formed(
         receipt, task_id="T1", request_id="R1"
     )
     result = sdlc_outcome_metrics.aggregate(

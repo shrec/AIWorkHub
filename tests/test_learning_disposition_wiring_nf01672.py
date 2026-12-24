@@ -12,6 +12,7 @@ import pytest
 
 from _taskdb_compat import upsert_card
 from aiworkhub import (
+    accept_overlap_steer,
     core,
     evidence_levels,
     feature_settings,
@@ -185,6 +186,10 @@ class _Decisions:
             )
         self.accept_result = result
         return dict(result)
+
+    def list_processes(self, limit: int = 0) -> dict[str, Any]:
+        # accept_overlap_steer._running_rows asks the default manager for the live rows.
+        return {"processes": []}
 
     def reject_review(self, **kwargs: Any) -> dict[str, Any]:
         self.rejects.append(kwargs)
@@ -557,6 +562,15 @@ def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
         # NF-2026-02703: the decision reply always names the leased callback
         # batches it settled; nothing was leased here, so the list is empty.
         "callback_settled": [],
+        # NF-2026-02998: the reply always carries the accept-overlap steering receipt.
+        # No worker process is running here, so nobody is steered: state "none".
+        "overlap_steering": {
+            "schema_id": accept_overlap_steer.SCHEMA_ID,
+            "state": "none",
+            "commit_sha": "",
+            "notified": [],
+            "failed": [],
+        },
     }
     assert json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True)
     assert receipt["status"] == "finished"

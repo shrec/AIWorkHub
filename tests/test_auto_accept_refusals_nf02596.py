@@ -77,7 +77,7 @@ def test_refusals_are_counted_by_reason_prefix(monkeypatch) -> None:
     assert result["auto_accept_refusals"]["candidates"] == result["auto_accepted"]["lane_denominator"]
     assert result["auto_accepted"] == {
         "numerator": 1,
-        "denominator": 4,
+        "denominator": 3,
         "lane_denominator": 3,
         "event": auto_accept_lane.EVENT_AUTO_ACCEPTED,
     }

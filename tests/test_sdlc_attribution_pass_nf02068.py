@@ -15,6 +15,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time as real_time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,7 +85,11 @@ def test_the_accepted_catalog_is_loaded_once_per_pass(repo, spies, monkeypatch):
 def test_attribution_stops_at_the_deadline_and_leaves_the_rest_pending(repo, spies, monkeypatch):
     _accept_fixes(repo.root)
     clock = {"now": 1000.0}
-    monkeypatch.setattr(sdlc_sync, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    monkeypatch.setattr(
+        sdlc_sync,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], time=real_time.time),
+    )
     monkeypatch.setattr(
         sdlc_sync.sdlc_attribution, "load_accepted_catalog",
         lambda r, i, deadline=None: "catalog",
@@ -120,7 +125,11 @@ def test_an_already_expired_pass_still_queues_the_window_for_the_next_pass(
 ):
     _accept_fixes(repo.root)
     clock = {"now": 1000.0}
-    monkeypatch.setattr(sdlc_sync, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    monkeypatch.setattr(
+        sdlc_sync,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], time=real_time.time),
+    )
     loads: list[str] = []
     monkeypatch.setattr(
         sdlc_sync.sdlc_attribution, "load_accepted_catalog",

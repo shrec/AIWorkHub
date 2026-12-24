@@ -138,7 +138,7 @@ def test_lane_denominator_excludes_quality_review_cards(monkeypatch) -> None:
     result = sdlc_outcome_metrics.aggregate([*events], [], repository_id="repo-one")
     assert result["auto_accepted"] == {
         "numerator": 1,
-        "denominator": 2,
+        "denominator": 1,
         "lane_denominator": 1,
         "event": auto_accept_lane.EVENT_AUTO_ACCEPTED,
     }

@@ -221,6 +221,14 @@ def test_the_accept_reply_is_unchanged_by_the_replay(monkeypatch, tmp_path, stor
     baseline = lane("T-ONE")
     replayed["commit"].pop("sha")
     baseline["commit"].pop("sha")
+    # NF-2026-02998: the reply also carries ``overlap_steering``, whose receipt names the
+    # accept commit sha. The sha differs per run exactly like ``commit.sha`` above, so
+    # compare the receipts without it; every other key must still be equal.
+    replayed_steer = dict(replayed.pop("overlap_steering"))
+    baseline_steer = dict(baseline.pop("overlap_steering"))
+    replayed_steer.pop("commit_sha", None)
+    baseline_steer.pop("commit_sha", None)
+    assert replayed_steer == baseline_steer
     assert replayed == baseline
 
 

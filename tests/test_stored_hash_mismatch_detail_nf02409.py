@@ -281,7 +281,7 @@ def test_accept_review_hashes_before_validation_and_raises_the_detail():
 
     hash_lines = [c.lineno for c in calls if c.func.id == "_changed_path_hashes"]
     validation_line = next(
-        c.lineno for c in calls if c.func.id == "_run_full_snapshot_validations"
+        c.lineno for c in calls if c.func.id == "_declared_validation_at_accept"
     )
     refusal_line = refusal_calls[0].lineno
     assert any(line < validation_line for line in hash_lines)

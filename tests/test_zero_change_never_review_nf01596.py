@@ -65,14 +65,17 @@ def _enclosing_block(root: ast.AST, target: ast.stmt) -> list[ast.stmt]:
 
 
 def _assign_index(block: list[ast.stmt], name: str) -> int:
+    # The assignment may sit inside a ``try:`` (or similar) statement of this block:
+    # return the index of the block statement that contains it.
     for index, stmt in enumerate(block):
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-            and stmt.targets[0].id == name
-        ):
-            return index
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == name
+            ):
+                return index
     raise AssertionError(f"{name} is not assigned beside the guard")
 
 
