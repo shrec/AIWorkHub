@@ -7,6 +7,7 @@ past empty truncated pages on its own, which would hide the cap under test.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -44,6 +45,7 @@ def _build_repo(tmp_path: Path) -> Path:
         path = repo / "src" / f"f_{index:03d}.py"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        os.utime(path, (1_700_000_000, 1_700_000_000))  # settled: a just-written file is never cached
     sg.build_index(repo, incremental=False)
     return repo
 
