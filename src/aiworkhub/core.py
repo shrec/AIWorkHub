@@ -7176,10 +7176,12 @@ def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
     return count
 
 
-# NF-2026-03002: ``launch_quality_reviewer`` passes this reason prefix when it
-# requeues an auth-failed reviewer card itself (reviewer_launch_refusal); that
-# caller relaunches with the binding, so only it is exempt from the refusal.
-_REVIEWER_INTERNAL_RETRY_REASON_PREFIX = "reviewer_auth_relaunch:"
+# NF-2026-03002: two internal owners requeue a reviewer card themselves and are
+# exempt: ``launch_quality_reviewer`` after an auth failure (it relaunches with the
+# binding) and the reservation reaper (the review chain relaunches the card).
+_REVIEWER_INTERNAL_RETRY_REASON_PREFIXES = (
+    "reviewer_auth_relaunch:", "reservation_expired", "reservation_process_false", "preparation_heartbeat_stalled:"
+)
 
 
 def _reviewer_card_retry_refusal(card: Mapping[str, Any], reason: str) -> str:
@@ -7195,7 +7197,7 @@ def _reviewer_card_retry_refusal(card: Mapping[str, Any], reason: str) -> str:
 
     if str(card.get("topic") or "") != "quality_review":
         return ""
-    if reason.startswith(_REVIEWER_INTERNAL_RETRY_REASON_PREFIX):
+    if reason.startswith(_REVIEWER_INTERNAL_RETRY_REASON_PREFIXES):
         return ""
     terminal_failure = card.get("terminal_failure")
     evidence = terminal_failure.get("evidence") if isinstance(terminal_failure, Mapping) else None
