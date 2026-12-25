@@ -9,6 +9,7 @@
 ### Changed
 
 - Finished cards store a digest and an entry count instead of their full tree baseline maps, so the task database stops growing by hundreds of megabytes; the maps are read back from the request file (NF-2026-03151)
+- The background cleanup of the task database reads the protected cards once per pass instead of once per batch: 25 s instead of 148 s on a 1.29 GB database (NF-2026-03153)
 
 ## 0.13.53 — 2026-12-25
 

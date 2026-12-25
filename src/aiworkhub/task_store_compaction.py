@@ -557,13 +557,13 @@ def _plan_batch(
     cache: dict[str, _Durable | None],
     counters: dict[str, int],
     artifact_root: Path,
+    lineage: tuple[set[str], set[str]],
 ) -> list[_Plan]:
     """Read one batch and compute its compaction; never writes."""
 
     placeholders = ",".join("?" for _ in task_ids)
     conn = task_store._connect(db_path, readonly=True)
     try:
-        lineage = _protected_lineage(conn)
         cards = conn.execute(
             f"SELECT task_id, status, worker_status, archived_at, card_json FROM tasks "
             f"WHERE task_id IN ({placeholders}) ORDER BY task_id",
@@ -772,8 +772,17 @@ def compact_finished_cards(
     # Converted before the first batch so every batch's incremental_vacuum
     # already returns its freed pages; a dry run never writes.
     vacuum: dict[str, Any] = {"converted": False, "skipped": "dry_run"} if dry_run else _ensure_incremental_vacuum(db_path)
+    # Read once per pass: planning only skips by it, and _apply_batch re-reads it
+    # under the write lease. Per batch it was 98 s of a 148 s pass (7,563 cards).
+    lineage: tuple[set[str], set[str]] = (set(), set())
+    if candidates:
+        conn = task_store._connect(db_path, readonly=True)
+        try:
+            lineage = _protected_lineage(conn)
+        finally:
+            conn.close()
     for start in range(0, len(candidates), batch_size):
-        plans = _plan_batch(db_path, candidates[start : start + batch_size], cache, counters, artifact_root)
+        plans = _plan_batch(db_path, candidates[start : start + batch_size], cache, counters, artifact_root, lineage)
         for plan in plans:
             if plan.card_after is not None:
                 planned_cards += 1

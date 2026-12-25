@@ -331,6 +331,38 @@ def test_second_apply_is_a_noop(tmp_path: Path) -> None:
     assert _snapshot(repo) == after_first
 
 
+def test_planning_reads_the_protected_set_once_and_the_write_rechecks_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    for number in (1, 2, 3):
+        _finished(repo, f"done-{number}", f"req-done-{number}")
+    real, calls = compaction._protected_lineage, []
+
+    def counted(conn: sqlite3.Connection) -> Any:
+        calls.append(1)
+        return real(conn)
+
+    monkeypatch.setattr(compaction, "_protected_lineage", counted)
+    assert _run(repo, batch_size=1)["planned"]["cards"] == 3
+    assert len(calls) == 1  # one read per pass, however many batches
+
+    calls.clear()
+
+    def protected_after_planning(conn: sqlite3.Connection) -> Any:
+        lineage = counted(conn)
+        if len(calls) == 1:
+            _insert(repo, "late", {"task_id": "late", "depends_on": ["done-2"]}, status="pending", worker_status="unclaimed")
+        return lineage
+
+    monkeypatch.setattr(compaction, "_protected_lineage", protected_after_planning)
+    before = _snapshot(repo, ["done-2"])
+    report = _run(repo, dry_run=False, batch_size=1)
+
+    assert (report["cards_compacted"], report["write_conflicts"]) == (2, 1)
+    assert _snapshot(repo, ["done-2"]) == before
+
+
 def test_invalid_bounds_are_refused_and_cli_defaults_to_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo = _repo(tmp_path)
     _finished(repo, "done-1", "req-done-1")
