@@ -366,6 +366,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "copySystemLogs",
   "copyText",
   "openRepoFile",
+  "managerChatPickReference",
   "requestMemory",
   "requestSessions",
   "requestKb",
@@ -457,6 +458,7 @@ const OUTBOUND_TYPES = Object.freeze({
   managerLoopStatus: "managerLoopStatus",
   managerLoopEvents: "managerLoopEvents",
   managerLoopAction: "managerLoopAction",
+  managerChatReference: "managerChatReference",
 });
 
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
@@ -15485,6 +15487,106 @@ function openRepoFile(view, message) {
   }
 }
 
+const MANAGER_CHAT_REFERENCE_GIT_ARGS = Object.freeze(["-c", "core.quotepath=off", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+const MANAGER_CHAT_REFERENCE_TIMEOUT_MS = 10000;
+const MANAGER_CHAT_REFERENCE_MAX_BUFFER = 64 * 1024 * 1024;
+
+// Tracked and untracked files git does not ignore, each once, as git prints them (forward slashes).
+function managerChatReferenceFiles(repoRoot) {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(
+      "git",
+      MANAGER_CHAT_REFERENCE_GIT_ARGS,
+      { cwd: repoRoot, windowsHide: true, shell: false, encoding: "utf8", timeout: MANAGER_CHAT_REFERENCE_TIMEOUT_MS, maxBuffer: MANAGER_CHAT_REFERENCE_MAX_BUFFER },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(Array.from(new Set(String(stdout).split("\0").filter((entry) => entry.length > 0))));
+      }
+    );
+  });
+}
+
+// The visible editor's file (and its selection) as repository-relative references; [] when the
+// editor shows nothing inside the repository. Never throws.
+function managerChatReferenceEditorEntries(root) {
+  try {
+    const editors = vscode.window.visibleTextEditors;
+    const editor = vscode.window.activeTextEditor || (Array.isArray(editors) ? editors[0] : undefined);
+    const uri = editor && editor.document && editor.document.uri;
+    if (!uri || uri.scheme !== "file" || typeof uri.fsPath !== "string") return [];
+    const realRoot = fs.realpathSync.native(root);
+    const real = fs.realpathSync.native(uri.fsPath);
+    const inside = path.relative(realRoot, real);
+    if (inside === "" || path.isAbsolute(inside) || inside.split(/[\\/]/)[0] === "..") return [];
+    if (!fs.statSync(real).isFile()) return [];
+    const relative = inside.split(path.sep).join("/");
+    const entries = [];
+    const selection = editor.selection;
+    if (selection && selection.start && selection.end) {
+      const empty = selection.start.line === selection.end.line && selection.start.character === selection.end.character;
+      if (!empty) {
+        const first = selection.start.line + 1;
+        // A selection that ends at column 0 of a later line does not include that line.
+        const last = selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line : selection.end.line + 1;
+        entries.push({ reference: last > first ? `${relative}:${first}-${last}` : `${relative}:${first}`, selection: true });
+      }
+    }
+    entries.push({ reference: relative, selection: false });
+    return entries;
+  } catch (error) {
+    return [];
+  }
+}
+
+function managerChatReferenceItem(entry) {
+  const slash = entry.reference.lastIndexOf("/");
+  const name = entry.reference.slice(slash + 1);
+  return { label: name, description: slash === -1 ? "" : entry.reference.slice(0, slash), reference: entry.reference };
+}
+
+// One native quick pick for the composer's "@": answers the picked reference, or null when cancelled
+// or when the list cannot be built. Every failure posts one short error code; nothing here throws
+// and no path is logged.
+async function pickManagerChatReference(view) {
+  const post = (message) => {
+    try {
+      view.postMessage(message);
+    } catch (error) {
+      // A closed view has nobody left to tell.
+    }
+  };
+  let source = null;
+  let reference = null;
+  let failed = false;
+  try {
+    const root = getDashboardClient().repositoryRoot;
+    if (typeof root !== "string" || root.length === 0) throw new Error("no_root");
+    source = new vscode.CancellationTokenSource();
+    const head = managerChatReferenceEditorEntries(root);
+    const taken = new Set(head.map((entry) => entry.reference));
+    // The promise goes to the picker at once, so the list opens with its own busy state.
+    const items = managerChatReferenceFiles(root).then(
+      (files) => head.concat(files.filter((file) => !taken.has(file)).map((file) => ({ reference: file }))).map(managerChatReferenceItem),
+      () => {
+        failed = true;
+        source.cancel(); // closes the picker; a rejected items promise is not relied on to do it
+        return [];
+      }
+    );
+    const picked = await vscode.window.showQuickPick(items, { placeHolder: "Pick a file or selection to reference", matchOnDescription: true }, source.token);
+    if (!failed && picked && typeof picked.reference === "string") reference = picked.reference;
+  } catch (error) {
+    failed = true;
+  } finally {
+    if (source) source.dispose();
+  }
+  if (failed) post({ type: OUTBOUND_TYPES.error, message: "reference_list_failed" });
+  post({ type: OUTBOUND_TYPES.managerChatReference, reference: failed ? null : reference });
+}
+
 function handleInboundMessage(view, message) {
   if (!message || typeof message !== "object" || !ALLOWED_INBOUND_MESSAGE_TYPES.has(message.type)) {
     return;
@@ -15619,6 +15721,9 @@ function handleInboundMessage(view, message) {
     }
     case "openRepoFile":
       openRepoFile(view, message);
+      break;
+    case "managerChatPickReference":
+      pickManagerChatReference(view);
       break;
     case "requestMemory":
       pushMemory(view);
@@ -18819,7 +18924,8 @@ async function openDashboardCommand(extensionUri) {
     PANEL_VIEW_TYPE,
     "AIWorkHub",
     vscode.ViewColumn.Active,
-    { retainContextWhenHidden: true }
+    // enableFindWidget lets Ctrl+F search the transcript; only the panel API has it.
+    { retainContextWhenHidden: true, enableFindWidget: true }
   );
   panel = ownedPanel;
   recordSystemLog("[webview] dashboard panel opened");

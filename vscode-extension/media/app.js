@@ -9743,6 +9743,9 @@ window.addEventListener("message", (event) => {
     case "managerLoopAction":
       renderManagerChatAction(message.action, message.payload);
       break;
+    case "managerChatReference":
+      applyManagerChatReference(message.reference);
+      break;
     default:
       break;
   }
@@ -10587,13 +10590,50 @@ if (elements.managerChatTranscript && typeof elements.managerChatTranscript.addE
   });
 }
 
+// Index of the typed "@" that waits for a picked reference; null when no pick is pending.
+let managerChatPendingReferenceIndex = null;
+
+// A real typed "@" at the start or after whitespace asks the host for one native quick pick.
+// A paste, an IME composition, user@host and every other character never do.
+function requestManagerChatReference(event) {
+  if (!event || event.inputType !== "insertText" || event.data !== "@" || event.isComposing) return;
+  const input = elements.managerChatInput;
+  const value = String(input.value || "");
+  const caret = input.selectionStart;
+  if (!Number.isInteger(caret) || caret < 1 || value[caret - 1] !== "@") return;
+  const index = caret - 1;
+  if (index > 0 && !/\s/.test(value[index - 1])) return;
+  managerChatPendingReferenceIndex = index; // one pending pick: a new trigger replaces the old index
+  vscode.postMessage({ type: "managerChatPickReference" });
+}
+
+// The host answered: replace exactly the typed "@" with the reference and one space. A null
+// reference (cancelled) keeps the text; an answer with no pending pick is ignored.
+function applyManagerChatReference(reference) {
+  const index = managerChatPendingReferenceIndex;
+  managerChatPendingReferenceIndex = null;
+  if (index === null) return;
+  const input = elements.managerChatInput;
+  if (typeof reference !== "string" || reference.length === 0) {
+    if (typeof input.focus === "function") input.focus();
+    return;
+  }
+  if (String(input.value || "")[index] === "@") {
+    if (typeof input.setSelectionRange === "function") input.setSelectionRange(index, index + 1);
+  } else if (typeof input.setSelectionRange === "function" && Number.isInteger(input.selectionEnd)) {
+    input.setSelectionRange(input.selectionEnd, input.selectionEnd); // the text moved: insert at the caret
+  }
+  insertManagerChatPasteText(`${reference} `);
+}
+
 // Draft persistence: save the composer text on every input change.
 if (elements.managerChatInput && typeof elements.managerChatInput.addEventListener === "function") {
-  elements.managerChatInput.addEventListener("input", () => {
+  elements.managerChatInput.addEventListener("input", (event) => {
     state.managerChatDraft = elements.managerChatInput.value;
     // Typing ends history browsing.
     state.managerChatHistoryIndex = -1;
     persistState();
+    requestManagerChatReference(event);
   });
   // Restore the draft saved by a previous webview lifecycle.
   if (state.managerChatDraft) elements.managerChatInput.value = state.managerChatDraft;
