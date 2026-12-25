@@ -34,9 +34,10 @@ listener on a host and port you name.
    first.
 4. **Reviewer lenses.** Independent correctness, security and code-quality
    reviewers read the candidate; one aggregate decision packet reaches the
-   manager. Review automation never accepts or rejects on its own.
-5. **Accept or reject.** The manager promotes verified work, or rejects it with
-   exact residual work.
+   manager.
+5. **Accept or reject.** Clean low/medium-risk candidates are accepted
+   automatically; the manager decides the rest: it promotes verified work, or
+   rejects it with exact residual work.
 6. **NeedFix ledger.** Findings are tracked as NeedFix records until a verified
    fix resolves them.
 
@@ -46,10 +47,11 @@ Automatic quality-review launch moves worker completion through a
 system-owned correctness, security, and code-quality chain without
 prematurely waking the manager. After every required lens passes, one
 authenticated aggregate binds the candidate and reviewer evidence and emits
-exactly one manager callback. Review automation never accepts or rejects the
-implementation target; the verified manager receives only the completed
-decision packet. Legacy review receipts remain compatible without blocking
-later chains.
+exactly one manager callback. A clean candidate (green gates, zero findings)
+of low or medium risk is accepted automatically, and a repository can opt in
+for high risk; the verified manager decides every other candidate from the
+completed decision packet. Legacy review receipts remain compatible without
+blocking later chains.
 
 ### Architecture at a glance
 
@@ -71,7 +73,7 @@ later chains.
   outcome, not by habit.
 - **Source Graph.** A repository-local code index (including Dart) covering
   exactly 35 language/file families, with
-  exactly 37 currently exposed bounded Source Graph query modes.
+  exactly 38 currently exposed bounded Source Graph query modes.
   Workers change hash-verified line ranges through semantic edit instead of
   rewriting whole files.
 - **Sandboxed workers.** Worker processes run in a Windows AppContainer or a

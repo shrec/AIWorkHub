@@ -12,9 +12,9 @@ Install
 [AIWorkHub from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=IvaneChkheidze.aiworkhub)
 or download a versioned VSIX from the
 [GitHub Releases page](https://github.com/shrec/AIWorkHub/releases) when those
-channels list a current build. The current source release in this repository
-is 0.11.29; Marketplace and GitHub Release publication of that exact version
-are separate channels this guide does not assert without measured evidence.
+channels list a current build. The version of the source in this repository is
+in `pyproject.toml`; the Marketplace and GitHub Releases are separate channels
+and can list an older build.
 To build a development VSIX locally:
 
 ```bash
@@ -269,9 +269,9 @@ touching code:
 - **Source Graph** -- repository-local code index queried by
   `aiworkhub_task_show`/worker context bundles instead of ad hoc `grep`.
   Python is AST-indexed. PHP, C/C++/CUDA/OpenCL/Metal, JavaScript/TypeScript,
-  Rust, Go, Java and C# have conservative semantic adapters; other registered
-  families have truthful file-level evidence. An empty source set reports
-  `empty`, not `ready`. See [Source Graph](SOURCE_GRAPH.md).
+  Rust, Go, Java, C#, Dart, SQL and CMake have conservative semantic adapters;
+  other registered families have truthful file-level evidence. An empty source
+  set reports `empty`, not `ready`. See [Source Graph](SOURCE_GRAPH.md).
 - **Session Manager** -- a running ledger of the current session so a
   worker (or the next one) can reconstruct exactly what happened.
 - **AI Memory** -- durable cross-session knowledge (decisions,

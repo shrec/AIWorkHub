@@ -17,24 +17,24 @@ The product remains local-first. Repository state belongs to that repository;
 model prompts, source text, credentials, and memories are not uploaded by
 AIWorkHub telemetry.
 
-## Current delivery checkpoint (0.11.29 source truth, 2026-09-13)
+## Current delivery checkpoint (0.13.55 source truth, 2026-12-25)
 
 This checkpoint is the current operational snapshot; the older baseline below
 remains useful history. It does not promote an unchecked roadmap item to
 shipped status.
 
-- `0.11.29` is the current source release in this repository. Marketplace and
-  GitHub Release publication of that exact version are separate channels this
-  roadmap does not assert without measured evidence; source truth lives in
-  the repository changelogs and extension package metadata.
+- `0.13.55` is the source release this checkpoint describes. The Marketplace
+  and GitHub Releases are separate channels; source truth lives in the
+  repository changelogs and extension package metadata.
 - The manager-worker lifecycle is evidence-first end to end: the manager plans
   and claims bounded tasks, isolated workers execute them with Source Graph
-  discovery and mandatory staged semantic edits, an automatic quality review
-  runs a system-owned correctness, security and code-quality chain whose
-  authenticated aggregate emits exactly one manager callback, and only the
-  verified manager accepts or rejects the result. Review automation never
-  decides the implementation target, and the same observed validation
-  receipts are rechecked at finalization and manager acceptance.
+  discovery and mandatory staged semantic edits, and an automatic quality
+  review runs a system-owned correctness, security and code-quality chain
+  whose authenticated aggregate emits exactly one manager callback. A clean
+  candidate (green gates, zero findings) of low or medium risk is accepted
+  automatically, a repository can opt in for high risk, and the verified
+  manager decides every other candidate. The same observed validation
+  receipts are rechecked at finalization and at acceptance.
 - Source Graph is the mandatory worker discovery surface, and semantic edit
   staging is the mandatory write path: workers replace focused hash-bound
   line ranges instead of regenerating whole files, and the local bridge

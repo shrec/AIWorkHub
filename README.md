@@ -122,51 +122,77 @@ flowchart LR
 
 ### Manager & task loop
 - ✅ **Task cards** — bounded cards with objective, acceptance criteria, dependencies, allowed writes and validation.
-- ✅ **Task DAG** — a card runs only after the cards it depends on are finished.
+- ✅ **Task templates and plans** — ready card shapes for common kinds of work, and a whole plan of linked cards in one call.
+- ✅ **Task DAG** — a card runs only after the cards it depends on are finished, then starts on its own.
 - ✅ **Isolated worktrees** — each worker runs in its own worktree under `.aiworkhub/runtime/`, never in your checkout.
+- ✅ **Parallel waves** — independent cards run at once; cards that write the same source files wait for each other.
+- ✅ **Concurrency cap** — `AIWORKHUB_MAX_PROCESSES` caps how many workers run at the same time.
+- ✅ **Live steering** — the manager can send a correction to a running worker without restarting it.
 - ✅ **Rework from retained work** — a returned card resumes from its hash-pinned predecessor workspace with bounded feedback.
-- ✅ **Concurrency cap** — several workers run at once; `AIWORKHUB_MAX_PROCESSES` caps how many.
+- ✅ **Automatic return of red checks** — a candidate that fails its declared validation goes back to the same worker once, without a manager decision.
+- ✅ **Recovery after a restart** — workers and reviewers killed by an editor reload or a power cut are found by process identity and relaunched once.
+- ✅ **Host jobs** — ordered command steps run detached on one pinned commit, for work that does not fit a worker card.
 
 ### Workers & routing
 - ✅ **Claude Code and Codex CLI workers** — logged-in Claude Code and Codex CLIs run cards as shell-free, cancellable processes.
 - ✅ **VS Code Language Model bridge** — Copilot-hosted and other models authorized in VS Code work credential-free, also over Remote-SSH.
 - ✅ **OpenCode workers** — OpenCode runs cards with only the AIWorkHub worker MCP tools permitted.
-- ✅ **DeepSeek and GLM routes** — dedicated adapters route cards to DeepSeek and GLM models.
+- ✅ **DeepSeek, GLM and Grok routes** — dedicated adapters route cards to DeepSeek, GLM and Grok models.
 - ✅ **Cost-aware routing** — cards go to models by cost and observed outcome; premium models get hard judgment and review.
+- ✅ **Workforce catalog** — every model has a repository-owned row: allowed risk, enabled or disabled, price and measured results.
 - ✅ **Claude advisor setting** — `aiworkhub.claudeAdvisorModel` (off, opus, sonnet) lets Claude workers consult a stronger model mid-task.
+- ✅ **Cost ledger** — tokens and cost per card, model and manager session, with unknown values shown as unknown.
 
 ### Review & acceptance
 - ✅ **Gates first** — mechanical quality gates and the card's declared tests run before any reviewer reads the change.
 - ✅ **Reviewer lenses** — independent correctness, security and code-quality reviewers feed one decision packet.
 - ✅ **No blind passes** — a reviewer report without inspection evidence leaves its lens blind, never verified.
 - ✅ **Auto-accept lane** — clean low/medium-risk candidates with green gates and zero findings are accepted automatically; a repository can opt in for high risk.
+- ✅ **Combined-tree check** — an accept merges into the current tree and validates the combined result before it lands.
 - ✅ **Manager correction** — the manager can land a small exact fix while accepting; a receipt mismatch restores the tree.
 - ✅ **Reject with findings** — a candidate goes back to its worker with concrete code-level findings and exact residual work.
+- ✅ **Blame the right side** — a failing check is also run on the commit the card started from, so an old failure is not charged to the worker.
 - ✅ **Incremental validation reuse** — an accept retry reruns only failed or changed validation rows, keyed by input digest.
 - ✅ **Neighbour-test reruns** — tests near the change run at finalization; a red result is compared against the base.
+- ✅ **Diff scanners** — known bug patterns (with SARIF output), hidden or bidirectional Unicode in added lines, destructive diffs and protected paths.
 
 ### Sandbox & security
 - ✅ **Windows AppContainer** — Windows workers run inside an AppContainer sandbox with explicit write scopes.
 - ✅ **Linux Landlock** — Linux workers run under a Landlock sandbox with explicit write scopes.
+- ✅ **Real builds inside the Windows sandbox** — pytest, Node test runners, CMake, Ninja, CTest and `dotnet` run there; Flutter and Dart checks go to the host lane.
+- ✅ **Toolchain registry** — name your compilers and SDKs once per machine or per repository (Qt, Android and Gradle, PlatformIO, Cargo and others); workers get read access and the right environment, with no paths in product code.
+- ✅ **Linked dependency folders** — `linked_dirs` gives every worktree your installed dependencies without a copy.
+- ✅ **Large local inputs** — model weights and datasets outside Git are stored by content hash and mounted read-only into worktrees.
 - ✅ **read_roots and deny_read** — `read_roots` turns the sandbox into a read allow-list; `deny_read` globs hide matching files.
 - ✅ **Write scopes** — a worker may change only its card's `allowed_writes`; other paths are refused.
+- ✅ **No network, no free shell** — workers get neither; checks run as shell-free argument lists.
 - ✅ **Gated mutations** — writes and launches stay off until `AIWORKHUB_ALLOW_WRITES=1` / `AIWORKHUB_ALLOW_LAUNCH=1`.
 
 ### Source Graph & semantic edit
 - ✅ **Source Graph index** — a repository-local, incrementally refreshed code index, including Dart and plain-text config files.
+- ✅ **35 language and file families** — symbols and calls for Python, C/C++, JavaScript/TypeScript, Rust, Go, Java, C#, PHP, Dart, SQL and CMake; exact file-level evidence for the others.
 - ✅ **38 query modes** — bounded focus, slice, context, calls, trace and more, plus exact `file`, `function`, `class`, `body`, `deps`.
-- ✅ **bodygrep** — exact literal search over indexed file bodies, with line numbers.
+- ✅ **bodygrep** — exact literal or bounded regular-expression search over indexed file bodies, with line numbers.
 - ✅ **Change-aware modes** — `diff`, `impact` and `testmap` relate a change to the symbols and tests it touches.
+- ✅ **Cross-language links** — configured rules connect call literals and SQL inside JSON templates to the files and tables they name.
+- ✅ **Files that are not UTF-8** — older encodings are indexed, searched and edited without being converted.
 - ✅ **Semantic edit** — workers replace one hash-verified line range at a time instead of rewriting whole files.
+- ✅ **Discovery guards** — raw search and whole-file reads of indexed code are refused and pointed to the Source Graph call that answers them.
 
-### Context
+### Context & learning
 - ✅ **Session Manager, AI Memory and KB** — repository-scoped current state, durable lessons and project docs for every seat.
 - ✅ **Write intents** — workers propose context changes; a verified manager accepts or rejects each one.
 - ✅ **Manager Context Graph** — opt-in search over prior manager conversations, with range and related lookups.
+- ✅ **Restart brief** — a compacted manager chat gets its open cards, last decisions and rules back automatically.
+- ✅ **Lessons reach the next worker** — a card's prompt carries the recorded lessons about the files it is going to change.
+- ✅ **Skills mined from corrections** — repeated corrections become skill proposals; a verified manager activates them, and unused ones are reported.
+- ✅ **Defect origin** — an accepted fix is traced through Git blame to the card that introduced the defect.
+- ✅ **Outcome metrics** — acceptance, rework, time and cost compared only between similar tasks.
 - ✅ **Two-machine sync** — KB and AI Memory journals merge between machines and converge on identical rows, deletes included.
 
 ### NeedFix & roadmap ledgers
 - ✅ **NeedFix ledger** — bugs, ideas and risks are tracked as NeedFix records until a verified fix resolves them.
+- ✅ **One step from problem to card** — a NeedFix record becomes a task card, and the accepted fix closes the record.
 - ✅ **Roadmap registry** — manager-approved outcomes, milestones and dependencies with an append-only event history.
 - ✅ **Wave mini-roadmaps** — open a wave per milestone, attach goals and tasks, and read its completion verdict.
 
@@ -175,16 +201,26 @@ flowchart LR
 - ✅ **Claude Code wake-up** — `aiworkhub_claude_callback_wait` / `_ack` long-poll; `manager_callback_watch --follow` streams callbacks.
 - ✅ **Manager mailbox** — an inbox-only manager, such as a Codex sidebar chat, reads its callbacks from a manager inbox.
 - ✅ **WorkHub Mail** — hubs exchange reports and threaded receipts, with an opt-in LAN transport and pairing.
+- ✅ **AIWorkHub Exchange** — a small self-hosted server in this repository where several hubs share problems and confirmed fixes, ranked by measured cost.
 
 ### VS Code dashboard
 - ✅ **Dashboard** — Activity Bar launcher and editor-tab dashboard over the repository's own MCP stdio session; no HTTP port. A modern full-width view is one click away from the classic one.
 - ✅ **Initialize and Preflight** — one idempotent action creates `.aiworkhub/`; Preflight shows which model routes are ready.
-- ✅ **Built-in Manager chat** — a dashboard Manager seat that is woken automatically when a worker finishes.
+- ✅ **First checks for a new repository** — common project types are recognized and get suggested validation commands.
+- ✅ **Built-in Manager chat** — a dashboard Manager seat, on any enabled model, that is woken automatically when a worker finishes.
+- ✅ **Worker transcripts** — choose a task and read what its worker did.
 - ✅ **Review, NeedFix and Roadmap views** — inspect evidence, see NeedFix by work state and dependencies in a read-only Roadmap.
+
+### Operations
+- ✅ **Doctor** — one read-only call reports server, storage and process health.
+- ✅ **Operator recipes** — named, shell-free recipes for logs, events, diffs, costs and failed CI runs replace hand-typed commands.
+- ✅ **Automatic cleanup** — finished worktrees, caches and old card bodies are reclaimed; live work is never touched.
+- ✅ **Many repositories, one machine** — every repository keeps its own state, index, workers and manager.
 
 ### Release tooling
 - ✅ **release_cut.py** — version, changelog and README checks, host suite, VSIX, commit, receipt and tag in one ordered run.
 - ✅ **WSL suite** — on Windows, the cut also runs the tests in WSL on a git archive of HEAD.
+- ✅ **Foreign-code gate** — a release replays a first task on Airflow, gRPC, VS Code and LLVM checkouts before it is tagged.
 - ✅ **Resumable cuts** — a rerun resumes from the failed test nodes plus what changed since.
 
 ### MCP server

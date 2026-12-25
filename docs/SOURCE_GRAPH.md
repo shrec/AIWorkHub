@@ -18,6 +18,7 @@ index or decision store.
 | `context` | File or symbol structure with neighboring entities and edges |
 | `file`, `function`, `class`, `body`, `bodygrep`, `deps` | Exact-target file, symbol, body-search and dependency evidence for bounded worker reads and semantic-edit preparation |
 | `impact` | Bidirectional callers, dependencies and affected files |
+| `diff` | Changed files, symbols and paged hunks of one worker worktree |
 | `trace` | Compact incoming/outgoing execution trace with supporting evidence |
 | `bundle` | Task-shaped evidence bundle for bugfix, feature, refactor, audit, optimize or explore work |
 | `tags`, `symbols`, `summarize`, `stats` | Deterministic symbol classification and repository inventory |
@@ -37,7 +38,7 @@ structural test mapping is not reported as line or branch coverage.
 
 ## Language coverage
 
-AIWorkHub registers 34 code, data and documentation families. Semantic adapters currently extract
+AIWorkHub registers 35 code, data and documentation families. Semantic adapters currently extract
 modules, imports, declarations, functions or methods, inheritance and observed
 calls for:
 
@@ -45,7 +46,8 @@ calls for:
 - PHP through a conservative lexical adapter;
 - C, C++, CUDA, OpenCL and Metal through a C-family lexical adapter;
 - JavaScript and TypeScript (including JSX/TSX);
-- Rust, Go, Java and C#.
+- Rust, Go, Java, C# and Dart;
+- SQL and CMake, with the declarations and references those languages have.
 
 The remaining registered families, including JSON, XML, YAML, TOML and
 Markdown/MDX repository documentation, are
