@@ -3132,6 +3132,8 @@ class _SourceGraphCacheKey(NamedTuple):
     overlay_sha256: str
     build_revision: str
     index_finished_at: str
+    # NF-2026-03170: a files_only page and a row page of one query are different replies.
+    files_only: bool = False
 
     @property
     def authority(self) -> tuple[str, ...]:
@@ -3178,6 +3180,7 @@ def _source_graph_cache_key(
     packet_sha256: str,
     overlay_sha256: str,
     index_identity: Mapping[str, Any],
+    files_only: bool = False,
 ) -> _SourceGraphCacheKey:
     """Build the one production Source Graph cache key.
 
@@ -3202,6 +3205,7 @@ def _source_graph_cache_key(
         overlay_sha256=str(overlay_sha256),
         build_revision=str(index_identity.get("build_revision") or ""),
         index_finished_at=str(index_identity.get("finished_at") or ""),
+        files_only=bool(files_only),
     )
 
 
@@ -6959,6 +6963,24 @@ def audit_target_sha256(target: str | None) -> str:
     return hashlib.sha256(target.strip().replace("\\", "/").encode("utf-8")).hexdigest()
 
 
+_INVALID_CURSOR_HINT = (
+    "a bodygrep cursor belongs to one exact query, target, budget and files_only setting: "
+    "repeat the call with the same four, or start again without a cursor"
+)
+
+
+def _violation_with_hint(ctx: WorkerToolContext, tool: str, reason: str) -> dict[str, Any]:
+    """``_violation`` that explains ``invalid_cursor`` (NF-2026-03170).
+
+    The engine's error token stays the bare ``invalid_cursor`` (the cursor resume retry
+    compares it); only this reply layer adds the hint.
+    """
+
+    if reason != "invalid_cursor":
+        return _violation(ctx, tool, reason)
+    return _violation(ctx, tool, reason, hint=_INVALID_CURSOR_HINT)
+
+
 def source_graph_query(
     ctx: WorkerToolContext,
     *,
@@ -6971,6 +6993,7 @@ def source_graph_query(
     bundle_type: SourceGraphBundleType = "explore",
     workflow_stage: WorkflowStage = "unspecified",
     compact_replay: bool = True,
+    files_only: bool = False,
 ) -> dict[str, Any]:
     """Bounded Source Graph discovery and repository analytics.
 
@@ -7008,6 +7031,8 @@ def source_graph_query(
     bytes when the response exceeded the mode's outer output cap, and is
     orthogonal to the engine-level ``cursor`` above. A bodygrep scan cursor
     is not a continuation cursor and must not be passed as one.
+
+    ``files_only`` (bodygrep only): one ``{file, matches}`` row per file, no line text.
     """
 
     tool = "source_graph"
@@ -7030,6 +7055,11 @@ def source_graph_query(
         result = _violation(ctx, tool, f"invalid_workflow_stage:{workflow_stage}")
         result["allowed_workflow_stages"] = list(WORKFLOW_STAGES)
         return result
+    if files_only and mode != "bodygrep":
+        return _violation(
+            ctx, tool, "files_only_requires_bodygrep",
+            valid_next_call="files_only=true lists matching files for mode='bodygrep' only; drop it for other modes.",
+        )
     lines_window: tuple[tuple[int, int], bool] | None = None
     if mode == "lines":
         # NF-2026-02509: ``lines`` is the lean reply of the ranged ``file``
@@ -7117,8 +7147,16 @@ def source_graph_query(
         cursor_max_bytes = 4096 if bodygrep_scan_cursor else 64
         bounded_cursor = _bounded_query(cursor, max_bytes=cursor_max_bytes)
         if bounded_cursor is None:
-            return _violation(ctx, tool, "invalid_cursor")
+            return _violation_with_hint(ctx, tool, "invalid_cursor")
         cursor = bounded_cursor
+        if files_only:
+            # NF-2026-03170: a files_only cursor is the engine cursor behind a mark.
+            from . import source_graph_bodygrep_named as _named_cursor_mod
+
+            unmarked = _named_cursor_mod.split_files_only_cursor(cursor)
+            if unmarked is None:
+                return _violation_with_hint(ctx, tool, "invalid_cursor")
+            cursor = unmarked
 
     scope: str | None = None
     # NF-2026-01092: an absolute file-mode target inside a declared card read
@@ -7228,6 +7266,7 @@ def source_graph_query(
         cursor=cursor,
         budget=budget,
         bundle_type=bundle_type,
+        files_only=files_only,
         packet_sha256=binding.packet_sha256,
         overlay_sha256=(
             overlay_view.snapshot_sha256 if overlay_view is not None else ""
@@ -7442,7 +7481,7 @@ def source_graph_query(
                     target=scope, cursor=cursor,
                 )
     except _source_graph_mod.SourceGraphError as exc:
-        return _violation(ctx, tool, str(exc)[:160])
+        return _violation_with_hint(ctx, tool, str(exc)[:160])
     if read_root_file is None:
         payload, overlay_applied = _apply_rework_overlay_query(
             ctx,
@@ -7662,6 +7701,11 @@ def source_graph_query(
             via="target_selector" if selector_resolved else "path_scope",
         )
 
+    if files_only and isinstance(payload, dict):
+        # NF-2026-03170: the last step, after the read gate: one {file, matches} row per file.
+        from . import source_graph_bodygrep_named as _named_mod
+
+        payload = _named_mod.files_only_reply(payload)
     hit_payload = (
         {key: value for key, value in payload.items() if key != "overlay"}
         if isinstance(payload, dict)
@@ -12999,8 +13043,9 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         continuation_cursor: str | None = None,
         bundle_type: SourceGraphBundleType = "explore",
         workflow_stage: WorkflowStage = "unspecified",
+        files_only: bool = False,
     ) -> dict[str, Any]:
-        """Bounded Source Graph discovery for this task; bodygrep is literal unless the query starts with re: (e.g. re:a|b)."""
+        """Bounded Source Graph discovery for this task; bodygrep is literal unless the query starts with re: (e.g. re:a|b); bodygrep files_only=true returns {file, matches} rows without line text."""
         # NF-2026-02012: a wall-clock deadline at the tool boundary, so a
         # blocked engine returns a typed source_graph_timeout instead of
         # silencing the worker until the client aborts.
@@ -13009,6 +13054,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
             target=target, cursor=cursor,
             continuation_cursor=continuation_cursor,
             bundle_type=bundle_type, workflow_stage=workflow_stage,
+            files_only=files_only,
         )
         # A body/file reply served here is a delivery: a later prepare of the
         # same hash-bound range comes back hash-only.

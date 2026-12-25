@@ -207,11 +207,10 @@ def test_unknown_request_reason_is_named(fixture):
     assert result["reason"] == "candidate_request_not_found"
 
 
-def test_unsupported_target_fallback_names_candidate_readers_nf02535(fixture):
-    from aiworkhub.manager_operator_recipes import HAND_COMMAND_RECIPES, RECIPE_RUN_TOOL
-
-    literal = "literal_nf02535"
-    # An excluded-suffix file the candidate holds; the canonical copy is irrelevant.
+def test_named_excluded_target_is_searched_through_the_candidate_seat_nf03170(fixture):
+    literal = "literal_nf03170"
+    # An excluded-suffix file the candidate holds: naming it searches it from disk
+    # (NF-2026-03170; it answered unsupported_target before), same reply shape.
     (fixture.worktree / "notes.txt").write_text(f"{literal}\n", encoding="utf-8")
     (fixture.repo / "notes.txt").write_text(f"{literal}\n", encoding="utf-8")
 
@@ -219,15 +218,11 @@ def test_unsupported_target_fallback_names_candidate_readers_nf02535(fixture):
 
     assert result["ok"] is True, result
     content = result["content"]
-    assert content["result_state"] == "unsupported_target"
-    assert content["files_scanned"] == 0 and content["matches"] == []
-    assert content["reason"] == "excluded_by_policy"
-    recipe_id = dict(HAND_COMMAND_RECIPES)["reading candidate worktree files"]
-    for text in (content["fallback"], result["fallback"]):
-        assert RECIPE_RUN_TOOL in text
-        assert recipe_id in text
-        assert "aiworkhub_manager_candidate_tree" in text
-        assert "bounded Read of" not in text  # not the canonical hint
+    assert content["result_state"] == "complete"
+    assert content["target_scope"] == "not_indexed"
+    # The lean bodygrep view: one entry per file, "<line>: <text>" per hit.
+    assert content["hits"] == [{"file": "notes.txt", "lines": [f"1: {literal}"]}]
+    assert "fallback" not in content
 
 
 def test_request_that_is_not_review_ready_fails_closed(fixture):

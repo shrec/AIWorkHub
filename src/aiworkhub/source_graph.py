@@ -66,6 +66,7 @@ from . import platform_io
 from .platform_io import PublicationDurabilityError
 from . import source_graph_ast as sgast
 from . import source_graph_bodygrep_miss as sgbodygrepmiss
+from . import source_graph_bodygrep_named as sgbodygrepnamed
 from .source_graph_bodygrep_miss import _canonical_read_fallback
 from .source_graph_bodygrep_text import (
     _bodygrep_bytes_proves_no_match, _bodygrep_match_row, _bodygrep_noise_token,
@@ -6216,34 +6217,24 @@ def _bodygrep_scan_page(
     resume_offset = resume[2] if resume else 0
     resume_offset_line = resume[3] if resume else 0
     exact_target, indexed_target = _bodygrep_target_resolution(repo_root, normalized_target)
+    named_scope = False
     if normalized_target and not indexed_target:
         if not _bodygrep_target_on_disk(repo_root, normalized_target):
             # NF-2026-01957: a target naming neither a repository path nor an
             # indexed directory is refused by name, never answered as a silent
             # zero-hit scan.
             raise SourceGraphError(f"target_not_found:{normalized_target}")
-        # NF-2026-02535: on disk but nothing under it is indexed. Nothing was
-        # scanned, so "complete" (proven absent) would be false: answer
-        # unsupported_target with the same reason file mode gives, scan nothing.
+        # NF-2026-02535: on disk but nothing under it is indexed. A target the policy
+        # leaves out and the caller NAMED is searched from disk (NF-2026-03170); any
+        # other miss scanned nothing, so "complete" would be false: unsupported_target.
         miss = sgbodygrepmiss._unsupported_target_fields(repo_root, normalized_target)
-        return {
-            "mode": "bodygrep", "query": term, "budget": budget,
-            # A re: query is labelled regex; literal/token answers keep their bytes.
-            "match_semantics": "regex" if regex_batch is not None else "exact_phrase",
-            **({"match_kind": "regex"} if regex_batch is not None else {}),
-            "matches": [], "candidate_files": [],
-            "files_scanned": 0, "bytes_scanned": 0, "cache_hits": 0,
-            "scan_truncated": False, "scan_scope": "target",
-            "oversized_files_skipped": 0, "oversized_files": [],
-            "target": normalized_target, "cursor": cursor, "next_cursor": None,
-            "truncated": False, "result_state": BODYGREP_UNSUPPORTED_TARGET_STATE,
-            **miss,
-            "hint": (
-                f"target '{normalized_target}' is on disk but not searchable by "
-                f"Source Graph ({miss.get('reason')}); 0 files were scanned, so "
-                "this is NOT proof the literal is absent"
-            ),
-        }
+        named_scope = sgbodygrepnamed.searchable(miss, normalized_target)
+        if not named_scope:
+            return sgbodygrepnamed.unsupported_page(
+                miss, term=term, budget=budget, regex=regex_batch is not None,
+                target=normalized_target, cursor=cursor,
+            )
+        exact_target = (repo_root / normalized_target).is_file()
     # The walk is ordered and resumable exactly as before, but it is no longer cut
     # at a row count: only disk-backed files are bounded by scan_file_cap.
     # NF-2026-02281: a repo-wide scan walks git-tracked source first and never
@@ -6253,8 +6244,11 @@ def _bodygrep_scan_page(
         scan_tier, scan_scope = _bodygrep_scan_tier, "target"
     else:
         scan_tier, scan_scope = _bodygrep_repo_scope(repo_root)
-    candidates = _iter_bodygrep_candidates(
-        repo_root, normalized_target, exact_target, resume_file, scan_tier,
+    candidates = (
+        sgbodygrepnamed.iter_candidates(repo_root, normalized_target, resume_file, scan_tier)
+        if named_scope else _iter_bodygrep_candidates(
+            repo_root, normalized_target, exact_target, resume_file, scan_tier,
+        )
     )
     scan_truncated = False
     disk_files = 0
@@ -6639,6 +6633,7 @@ def _bodygrep_scan_page(
         "oversized_files_skipped": len(oversized_skipped),
         "oversized_files": oversized_skipped[:8],
         "target": normalized_target or None,
+        **({"target_scope": "not_indexed"} if named_scope else {}),
         "cursor": cursor,
         "next_cursor": next_cursor,
         "truncated": bool(output_truncated or scan_truncated or next_cursor is not None),

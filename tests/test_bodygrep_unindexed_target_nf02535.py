@@ -40,35 +40,36 @@ def _assert_unsupported(page: dict) -> None:
     assert page["scan_truncated"] is False
 
 
-def test_excluded_file_target_is_unsupported_not_complete(repo):
+def test_excluded_file_target_is_searched_from_disk(repo):
+    # NF-2026-03170: a NAMED excluded file is searched under the normal caps and reply
+    # shape (it was unsupported_target); only the repository-wide scan leaves it out.
     page = sg.bodygrep_query(repo, LITERAL, target="notes.txt")
 
-    _assert_unsupported(page)
-    assert page["reason"] == "excluded_by_policy"
-    assert page["rule_kind"] == "suffix"
-    assert page["rule"] == ".txt"
-    assert page["exists_on_disk"] is True
-    # Same reason file mode gives for the same path (no re-derived policy).
-    file_mode = sg.file_query(repo, "notes.txt")
-    assert (file_mode["reason"], file_mode["rule_kind"], file_mode["rule"]) == (
-        page["reason"], page["rule_kind"], page["rule"],
-    )
-    # Canonical fallback: a bounded Read of that exact path, reason recorded.
-    assert "bounded Read" in page["fallback"]
-    assert "'notes.txt'" in page["fallback"]
-    assert "excluded_by_policy" in page["fallback"]
-    assert file_mode["fallback"] == page["fallback"]
+    assert page["result_state"] == "complete"
+    assert page["target_scope"] == "not_indexed"
+    assert page["files_scanned"] == 1
+    assert [(m["file_path"], m["line_start"]) for m in page["matches"]] == [("notes.txt", 1)]
+    assert page["next_cursor"] is None
+    assert "fallback" not in page
+    unscoped = sg.bodygrep_query(repo, LITERAL)
+    assert "target_scope" not in unscoped
+    assert all(m["file_path"] != "notes.txt" for m in unscoped["matches"])
+    # The file-mode reason for the same path is unchanged.
+    assert sg.file_query(repo, "notes.txt")["reason"] == "excluded_by_policy"
 
 
-def test_directory_target_with_only_excluded_files_is_unsupported(repo):
+def test_directory_target_with_only_excluded_files_is_searched(repo):
+    # NF-2026-03170: naming the folder searches it from disk (it was unsupported_target).
     page = sg.bodygrep_query(repo, LITERAL, target="logs")
 
-    _assert_unsupported(page)
-    assert page["reason"] == "excluded_by_policy"
-    assert page["rule_kind"] == "suffix"
-    assert page["rule"] in {".txt", ".log"}
-    assert page["exists_on_disk"] is True
-    assert "bounded Read" in page["fallback"]
+    assert page["result_state"] == "complete"
+    assert page["target_scope"] == "not_indexed"
+    assert page["files_scanned"] == 2
+    assert sorted((m["file_path"], m["line_start"]) for m in page["matches"]) == [
+        ("logs/a.txt", 1), ("logs/b.log", 1),
+    ]
+    assert page["next_cursor"] is None
+    assert page["target"] == "logs"
 
 
 def test_on_disk_indexable_file_not_yet_indexed_is_unsupported(repo):
@@ -85,12 +86,21 @@ def test_on_disk_indexable_file_not_yet_indexed_is_unsupported(repo):
 
 
 def test_page_level_state_is_not_rewritten_by_continuation(repo):
+    # NF-2026-03170: a named excluded file is searched, and the continuation wrapper keeps
+    # the page's own marker; the unsupported page stays unsupported (fresh.py below).
     page = sg._bodygrep_query_page(repo, LITERAL, target="notes.txt")
-    assert page["result_state"] == "unsupported_target"
+    assert [m["file_path"] for m in page["matches"]] == ["notes.txt"]
+    assert page["target_scope"] == "not_indexed"
     through = sg.bodygrep_query(repo, LITERAL, target="notes.txt")
-    assert through["result_state"] == "unsupported_target"
+    assert through["result_state"] == "complete"
+    assert through["target_scope"] == "not_indexed"
     assert through["pages_scanned"] == 1
     json.dumps(through)
+    (repo / "scripts" / "fresh.py").write_text(f"# {LITERAL}\n", encoding="utf-8")
+    unsupported = sg.bodygrep_query(repo, LITERAL, target="scripts/fresh.py")
+    assert unsupported["result_state"] == "unsupported_target"
+    assert unsupported["pages_scanned"] == 1
+    assert "target_scope" not in unsupported
 
 
 def test_indexed_target_with_zero_hits_still_complete(repo):

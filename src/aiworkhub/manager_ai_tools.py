@@ -688,6 +688,7 @@ def source_graph_query(
     bundle_type: worker_tools.SourceGraphBundleType = "explore",
     workflow_stage: worker_tools.WorkflowStage = "unspecified",
     compact_replay: bool = True,
+    files_only: bool = False,
     request_id: str | None = None,
 ) -> dict[str, Any]:
     if mode == "diff" and request_id is not None:
@@ -708,7 +709,7 @@ def source_graph_query(
                 target=target, cursor=cursor,
                 continuation_cursor=continuation_cursor,
                 bundle_type=bundle_type, workflow_stage=workflow_stage,
-                compact_replay=compact_replay,
+                compact_replay=compact_replay, files_only=files_only,
             )
         from . import source_graph_partition
 
@@ -733,7 +734,7 @@ def source_graph_query(
                     target=target, cursor=cursor,
                     continuation_cursor=continuation_cursor,
                     bundle_type=bundle_type, workflow_stage=workflow_stage,
-                    compact_replay=compact_replay,
+                    compact_replay=compact_replay, files_only=files_only,
                 )
             except (
                 source_graph_partition.PartitionError, OSError, sqlite3.Error,
