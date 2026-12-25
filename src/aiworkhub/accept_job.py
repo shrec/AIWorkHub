@@ -1338,8 +1338,8 @@ def run_job(
 
     The accept answers ``host_validation_pending`` while it starts the host
     stage (always, for candidate bytes without a final stage result); that
-    transient refusal is waited out like the auto-accept lane does
-    (``hvs.wait_out_host_pending``) with the marker held, and only the final
+    transient refusal is waited out like the auto-accept lane does, but up to
+    ``hvs.DEFAULT_RESOURCE_WAIT_SECONDS``, with the marker held, and only the final
     outcome is stored and announced once. The marker is released on every exit.
     A raising accept is recorded as a named refusal with its traceback in the
     job log, never as a pass; only the server process dying leaves the marker
@@ -1351,7 +1351,14 @@ def run_job(
     try:
         try:
             with _Heartbeat(directory, token, in_flight):
-                outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
+                # NF-2026-03171: this job has its own heartbeat, so it may outwait a queued or
+                # long stage; a stage that died is already refused by ``accept_step`` itself.
+                outcome = hvs.wait_out_host_pending(
+                    run,
+                    wait_seconds=hvs.DEFAULT_RESOURCE_WAIT_SECONDS,
+                    sleep_fn=sleep_fn,
+                    clock_fn=clock_fn,
+                )
         except Exception as exc:  # noqa: BLE001 -- recorded by name below
             outcome = _raised_outcome(exc, directory, token)
         if not isinstance(outcome, dict):

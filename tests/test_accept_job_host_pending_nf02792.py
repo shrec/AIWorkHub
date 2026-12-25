@@ -124,10 +124,24 @@ def test_pending_past_the_deadline_stores_the_timeout_refusal(
     directory, stored = _job(tmp_path, runner, clock)
     assert stored["outcome"]["ok"] is False
     assert stored["outcome"]["error"] == "host_validation_pending_timeout"
-    assert runner.calls == hvs.HOST_PENDING_WAIT_SECONDS // hvs.HOST_PENDING_POLL_SECONDS + 1
-    assert sum(clock.sleeps) <= hvs.HOST_PENDING_WAIT_SECONDS
+    wait = hvs.DEFAULT_RESOURCE_WAIT_SECONDS
+    assert runner.calls == wait // hvs.HOST_PENDING_POLL_SECONDS + 1
+    assert sum(clock.sleeps) <= wait
     assert len(wakes) == 1
     assert not hvs.running_marker_live(directory)
+
+
+def test_a_stage_longer_than_the_lane_wait_is_still_accepted(
+    tmp_path: Path, wakes: list[dict[str, Any]]
+) -> None:
+    """NF-2026-03171: a 26-minute stage used to end as host_validation_pending_timeout."""
+    clock = _Clock()
+    polls = int(26 * 60 / hvs.HOST_PENDING_POLL_SECONDS)
+    assert 26 * 60 > hvs.HOST_PENDING_WAIT_SECONDS
+    runner = _Runner(*[PENDING] * polls, SUCCESS)
+    _directory, stored = _job(tmp_path, runner, clock)
+    assert stored["outcome"]["ok"] is True
+    assert len(wakes) == 1
 
 
 def test_any_other_refusal_is_stored_at_once_without_sleeping(

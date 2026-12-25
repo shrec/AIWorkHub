@@ -97,21 +97,22 @@ def host_pending(accepted: Any) -> bool:
 def wait_out_host_pending(
     run: Callable[[], Any],
     *,
+    wait_seconds: float = HOST_PENDING_WAIT_SECONDS,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Any:
     """Call ``run`` until its answer is not the host-pending refusal.
 
     A pending answer is retried every ``HOST_PENDING_POLL_SECONDS`` until a
-    non-pending answer (returned unchanged) or the ``HOST_PENDING_WAIT_SECONDS``
-    deadline, which answers ``{"ok": False, "error": REASON_HOST_PENDING_TIMEOUT}``.
+    non-pending answer (returned unchanged) or the ``wait_seconds`` deadline,
+    which answers ``{"ok": False, "error": REASON_HOST_PENDING_TIMEOUT}``.
     An exception from ``run`` propagates to the caller.
     """
 
     accepted = run()
     if not host_pending(accepted):
         return accepted
-    deadline = clock_fn() + HOST_PENDING_WAIT_SECONDS
+    deadline = clock_fn() + wait_seconds
     while host_pending(accepted):
         if clock_fn() >= deadline:
             return {"ok": False, "error": REASON_HOST_PENDING_TIMEOUT}
