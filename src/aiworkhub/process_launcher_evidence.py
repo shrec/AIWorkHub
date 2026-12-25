@@ -47,7 +47,11 @@ def retained_candidate_identity_evidence(
             {
                 "path": path,
                 "state": (
-                    "added" if workspace.parent_baseline.get(path) is None else "modified"
+                    "deleted"
+                    if path_hashes[path] is None
+                    else "added"
+                    if workspace.parent_baseline.get(path) is None
+                    else "modified"
                 ),
                 "bytes_sha256": path_hashes[path],
             }

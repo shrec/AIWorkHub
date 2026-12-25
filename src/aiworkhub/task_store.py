@@ -9732,23 +9732,23 @@ def retained_terminal_rework_predecessor(
     changed_hashes = evidence.get("changed_path_hashes") if isinstance(evidence, dict) else None
     authority = evidence.get("python_candidate_authority") if isinstance(evidence, dict) else None
     workspace_authority = workspace.get("python_candidate_authority") if isinstance(workspace, dict) else None
-    # NF-2026-01024: changed_path_hashes records a deleted path as None, so
-    # an authority row authenticated as "deleted" (and carrying no bytes)
-    # counts as path -> None too; any other shape still refuses below.
-    authority_hashes: dict[str, str | None] = {}
+    # NF-2026-03181: rows come from the terminal writer (every changed path) or
+    # worker_workspace (.py only); a None digest is a deletion whatever its
+    # label; None marks a malformed authority, {} a well-formed empty one.
+    authority_hashes: dict[str, str | None] | None = None
     authority_sources = (
         authority.get("sources") if isinstance(authority, dict) else None
     )
-    if isinstance(authority_sources, dict):
-        if all(
-            isinstance(path, str) and isinstance(digest, str)
-            for path, digest in authority_sources.items()
-        ):
-            authority_hashes = dict(authority_sources)
+    if isinstance(authority_sources, dict) and all(
+        isinstance(path, str) and isinstance(digest, str)
+        for path, digest in authority_sources.items()
+    ):
+        authority_hashes = dict(authority_sources)
     elif isinstance(authority_sources, list):
+        authority_hashes = {}
         for source in authority_sources:
             if not isinstance(source, dict):
-                authority_hashes = {}
+                authority_hashes = None
                 break
             path = source.get("path")
             state = source.get("state")
@@ -9757,12 +9757,10 @@ def retained_terminal_rework_predecessor(
                 not isinstance(path, str)
                 or not path
                 or path in authority_hashes
-                or not (
-                    (state in {"added", "modified"} and isinstance(digest, str))
-                    or (state == "deleted" and digest is None)
-                )
+                or state not in {"added", "modified", "deleted"}
+                or not (digest is None or (isinstance(digest, str) and state != "deleted"))
             ):
-                authority_hashes = {}
+                authority_hashes = None
                 break
             authority_hashes[path] = digest
     request_id = (
@@ -9786,7 +9784,9 @@ def retained_terminal_rework_predecessor(
         lambda: not isinstance(authority, dict),
         lambda: authority != workspace_authority,
         lambda: authority.get("schema_id") != "aiworkhub.python_candidate_authority.v1",
-        lambda: authority_hashes != {p: h for p, h in changed_hashes.items() if str(p).endswith(".py")},
+        lambda: authority_hashes is None
+        or any(changed_hashes.get(p, "") != h for p, h in authority_hashes.items())
+        or any(str(p).endswith(".py") and p not in authority_hashes for p in changed_hashes),
         lambda: evidence.get("request_id") not in {None, "", request_id},
         lambda: terminal_review.get("request_id") != request_id,
         lambda: card.get("launch_request_id") != request_id,

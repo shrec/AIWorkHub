@@ -144,7 +144,8 @@ def _mixed_fixture(tmp_path: Path) -> tuple[Path, Path]:
         cand.parent.mkdir(parents=True, exist_ok=True)
         cand.write_bytes(data)
         hashes[path] = hashlib.sha256(data).hexdigest()
-    # Only .py paths are recorded by worker_workspace._python_candidate_authority_rows.
+    # The .py-only authority of worker_workspace (_python_candidate_authority_rows),
+    # not the one the terminal evidence writer produces (see nf03181 test).
     authority = {
         "schema_id": "aiworkhub.python_candidate_authority.v1",
         "sources": [{"path": _PY, "state": "modified", "bytes_sha256": hashes[_PY]}],
