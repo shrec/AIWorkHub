@@ -36,6 +36,7 @@ PROFILE_SECRET_RELATIVE_PATHS = (
     os.path.join("AppData", "Roaming", "Microsoft", "Credentials"),
     os.path.join("AppData", "Local", "Microsoft", "Credentials"),
     os.path.join("AppData", "Roaming", "Microsoft", "Protect"),
+    os.path.join(".local", "share", "kilo"),  # kilo_auth.py provider credential
 )
 
 
@@ -74,7 +75,9 @@ def _check_syntax(item: Any) -> str:
         raise _invalid("empty", "")
     if "\x00" in item:
         raise _invalid("nul_character", item.replace("\x00", "\\x00"))
-    if item.startswith(("\\\\", "//")):
+    # Any mix of the two separators in the first two characters (``/\?\C:``,
+    # ``\/server``) normalizes to a UNC or device path on Windows.
+    if item[:2].replace("/", "\\") == "\\\\":
         raise _invalid("unc_or_device_path", item)
     drive, rest = os.path.splitdrive(item)
     if not os.path.isabs(item) or (os.name == "nt" and (not drive or rest[:1] not in ("\\", "/"))):
@@ -137,6 +140,10 @@ def read_root_grants(
 ) -> list[ContainerGrant]:
     """Persistent read/execute on each root, like ``Toolchain.read_grants``.
 
+    Not used on ``SEEDED_READ_ROOT_BACKEND`` (NF-2026-03178): there every root is
+    a worktree copy and the launcher sends the supervisor no ``read_roots``, so
+    no host ACE is created.  Kept for a backend that grants a host path.
+
     ``covered`` is what the request already lets the container write; a root
     inside it or containing it is refused.  Persistent because a revoke strips
     every ACE of the container SID on that path and would break a concurrent
@@ -183,6 +190,12 @@ def read_root_grants(
 # the seed path above.  ``.scratch/`` is git-excluded, so the copies are never a
 # candidate change, and the launcher deletes the staging directory as soon as
 # the workspace exists (or the launch is refused).  No host ACL is touched.
+#
+# NF-2026-03178: because every root is a worktree copy on this backend, the
+# launcher leaves ``read_roots`` out of the supervisor spec there; the
+# supervisor would otherwise add a persistent inheritable ACE for the shared
+# worker SID on the host folder.  :func:`read_root_grants` is therefore not
+# reached on this backend.
 SEEDED_READ_ROOT_BACKEND = "windows_appcontainer"
 READ_ROOT_SEED_KEY = "_read_root_seed_inputs"
 MAX_SEEDED_READ_ROOT_FILES = 512

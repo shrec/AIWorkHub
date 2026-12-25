@@ -395,3 +395,69 @@ def test_reviewer_launch_with_seeded_roots_is_refused_before_anything_is_copied(
     repo, outcome = _launch(monkeypatch, tmp_path, binding={"lens": "x"})
     assert "quality_review_unsupported" in repr(outcome)
     assert not (repo / ".scratch").exists()
+
+
+# NF-2026-03178: AppContainer roots are worktree copies, so the supervisor spec
+# carries no host path (the supervisor would ACL it for the shared worker SID).
+@pytest.mark.parametrize(
+    ("backend", "platform_name", "inside", "expect_roots"),
+    [
+        (SEEDED_READ_ROOT_BACKEND, "win32", False, False),
+        (SEEDED_READ_ROOT_BACKEND, "win32", True, False),
+        ("landlock", "linux", False, True),
+        ("landlock", "linux", True, True),
+    ],
+)
+def test_supervisor_spec_read_roots_only_off_the_seeded_backend(
+    monkeypatch, tmp_path, backend, platform_name, inside, expect_roots
+):
+    import sys
+
+    from aiworkhub import linux_read_roots
+
+    from test_process_launcher_appcontainer_spec import _supervisor_specs
+
+    repo = _dir_with(tmp_path / "repo", {"a.txt": "a"})
+    root = _dir_with(
+        repo / "ignored" if inside else tmp_path / "outside", OUTSIDE_FILES
+    )
+    monkeypatch.setattr(sys, "platform", platform_name)
+    _patch_launch_seams(
+        monkeypatch,
+        tmp_path,
+        sandbox_backend=backend,
+        canonical_repo_id=CANONICAL_REPO_ID,
+    )
+    writes: list[tuple[object, dict]] = []
+    monkeypatch.setattr(
+        process_launcher, "write_json_0600", lambda path, payload: writes.append((path, payload))
+    )
+    monkeypatch.setattr(
+        card_read_roots, "validate_read_roots", lambda raw, *, repo_root: list(raw)
+    )
+    if backend != SEEDED_READ_ROOT_BACKEND:
+        # The Landlock read layer is NF-2026-02238's surface, not this spec's.
+        monkeypatch.setattr(
+            linux_read_roots, "check_read_allowlist", lambda *_a, **_k: "enforced"
+        )
+        monkeypatch.setattr(
+            linux_read_roots,
+            "prepare_launch_visibility",
+            lambda **kwargs: (kwargs["worker_argv"], {}, {}),
+        )
+    manager = _RootsManager(tmp_path, repo=repo, card={"read_roots": [str(root)]})
+    outcome = launch_module.launch_isolated(
+        manager,
+        task_id="task-1",
+        runner="runner-1",
+        topic="topic-1",
+        adapter_id="claude_cli",
+        model=None,
+        owner_prompt="do the thing",
+        timeout_seconds=60,
+    )
+    assert outcome["ok"] is True, outcome
+    spec = _supervisor_specs(writes)[0]
+    assert ("read_roots" in spec) is expect_roots
+    if expect_roots:
+        assert spec["read_roots"] == [str(root)]

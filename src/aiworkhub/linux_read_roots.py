@@ -1771,9 +1771,10 @@ def prepare_launch_visibility(
             raise SandboxVisibilityError(
                 "deny_read_unenforceable_link", "file_link_outside_worktree"
             )
+        # NF-2026-03178: every root is a worktree copy; no host grant exists.
         receipt.update(
             read_roots_enforcement=(
-                "appcontainer_read_execute_grant" if read_roots else "none"
+                "appcontainer_worktree_copies" if read_roots else "none"
             ),
             deny_read_enforcement="appcontainer_deny_ace" if deny_read else "none",
             denied_file_count=len(contained),

@@ -2176,7 +2176,14 @@ def launch_isolated(
                 ),
                 **appcontainer_identity_fields,
                 **({"worker_mcp_bridge": worker_mcp_bridge} if worker_mcp_bridge else {}),
-                **({"read_roots": read_roots} if read_roots else {}),
+                # NF-2026-03178: AppContainer roots are worktree copies; a host
+                # path here would make the supervisor ACL the host folder.
+                **(
+                    {"read_roots": read_roots}
+                    if read_roots
+                    and sandbox_backend != _card_read_roots.SEEDED_READ_ROOT_BACKEND
+                    else {}
+                ),
                 **deny_read_spec,
             }
             write_json_0600(spec_path, supervisor_spec)

@@ -622,7 +622,7 @@ def test_prepare_launch_visibility_appcontainer_returns_deny_paths(tmp_path):
     assert spec["deny_read_roots"] == [os.path.realpath(worktree)]
     assert set(spec) == {"deny_read_paths", "deny_read_roots"}
     assert receipt["deny_read_enforcement"] == "appcontainer_deny_ace"
-    assert receipt["read_roots_enforcement"] == "appcontainer_read_execute_grant"
+    assert receipt["read_roots_enforcement"] == "appcontainer_worktree_copies"
     assert receipt["deny_read_refused_count"] == 0
 
 

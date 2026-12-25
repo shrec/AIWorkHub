@@ -79,6 +79,9 @@ def test_gitignored_directory_inside_the_repo_is_allowed(world):
         (["\\\\server\\share\\dir"], "unc_or_device_path"),
         (["//server/share/dir"], "unc_or_device_path"),
         (["\\\\?\\C:\\data"], "unc_or_device_path"),
+        (["/\\?\\C:\\data"], "unc_or_device_path"),
+        (["\\/server\\share\\dir"], "unc_or_device_path"),
+        (["/\\server\\share\\dir"], "unc_or_device_path"),
     ],
 )
 def test_malformed_input_names_its_reason(world, raw, reason):
