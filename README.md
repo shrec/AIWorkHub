@@ -264,17 +264,15 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.53
+## What's new in 0.13.54
 
 **Fixed**
 
-- Manager-session cost is wrong: stale model prices, 1h cache writes priced as 5m, two-model sessions unpriced (NF-2026-03147)
-- The base comparison judges a red neighbour test on a HEAD newer than the tree it failed in (NF-2026-03150)
+- The defect origin of a fixed bug is searched again while the accept commit is still being written; a missing commit is no longer stored as the final answer (NF-2026-03152)
 
 **Changed**
 
-- Search replies repeat the query and path on every hit, and the size fit silently loses half of the hits (NF-2026-03146)
-- The accept and reject tool schemas are 13-14 KB of prose each and are reloaded after every compaction (NF-2026-03148)
+- Finished cards store a digest and an entry count instead of their full tree baseline maps, so the task database stops growing by hundreds of megabytes; the maps are read back from the request file (NF-2026-03151)
 
 ## Documentation
 

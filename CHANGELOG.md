@@ -6,6 +6,16 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.54] - 2026-12-25
+
+### Fixed
+
+- The defect origin of a fixed bug is searched again while the accept commit is still being written; a missing commit is no longer stored as the final answer (NF-2026-03152)
+
+### Changed
+
+- Finished cards store a digest and an entry count instead of their full tree baseline maps, so the task database stops growing by hundreds of megabytes; the maps are read back from the request file (NF-2026-03151)
+
 ## [0.13.53] - 2026-12-25
 
 ### Fixed
