@@ -4176,11 +4176,12 @@ def assess_quality_policy_authority(
     command.
 
     ``changed_paths`` is the coordinator's verified, complete candidate delta,
-    never a worker declaration. When provided, a genuinely absent policy not
-    in that delta is an omitted sparse-workspace input, not a deletion. It
-    inherits canonical policy, which acceptance must execute in the combined
-    tree. Omit this argument when comparing two complete trees: absence then
-    remains deletion-sensitive. Present/invalid candidate policy never inherits.
+    never a worker declaration. A readable policy that differs from canonical
+    but is not in that delta was not changed by the candidate: it is absent
+    from a sparse workspace, or older because canonical moved on during the
+    review. It inherits canonical policy, which acceptance must execute in the
+    combined tree. Omit this argument when comparing two complete trees: any
+    difference then counts. Changed/invalid candidate policy never inherits.
     """
 
     def _signatures(root: Path | str) -> list[dict[str, Any]] | None:
@@ -4213,21 +4214,13 @@ def assess_quality_policy_authority(
         return signatures
 
     canonical_sigs = _signatures(canonical_root)
+    candidate_sigs = _signatures(candidate_root)
     candidate_policy_source = "candidate"
-    if changed_paths is not None:
+    if changed_paths is not None and candidate_sigs not in (None, canonical_sigs):
         delta = {posixpath.normpath(str(path).replace("\\", "/")) for path in changed_paths}
-        policy_changed = bool(delta & {".aiworkhub", str(CONFIG_RELATIVE_PATH)})
-        try:
-            absent = _quality_config_path(candidate_root) is None
-        except MalformedConfigError:
-            absent = False
-        if absent and not policy_changed:
+        if not delta & {".aiworkhub", str(CONFIG_RELATIVE_PATH)}:
+            candidate_sigs = canonical_sigs
             candidate_policy_source = "canonical_unchanged"
-    candidate_sigs = (
-        canonical_sigs
-        if candidate_policy_source == "canonical_unchanged"
-        else _signatures(candidate_root)
-    )
     canonical_ok = canonical_sigs is not None
     candidate_ok = candidate_sigs is not None
     canonical_count = len(canonical_sigs) if canonical_sigs is not None else 0

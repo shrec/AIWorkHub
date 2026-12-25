@@ -210,16 +210,26 @@ def test_verified_policy_deletion_does_not_inherit(tmp_path: Path, deleted_path:
     [{"id": "test", "kind": "test", "command": [sys.executable, "-m", "pytest"], "paths": ["docs/**"]}],
     [{"id": "test", "kind": "test", "command": [sys.executable, "-m", "pytest"], "minimum_risk": "critical"}],
 ])
-def test_present_policy_never_uses_sparse_omission_exception(tmp_path: Path, candidate_checks: list[dict]) -> None:
+def test_present_policy_is_judged_only_when_the_candidate_changed_it(tmp_path: Path, candidate_checks: list[dict]) -> None:
     canonical = tmp_path / "canonical"
     sparse = tmp_path / "sparse"
     _declare(canonical, [{"id": "test", "kind": "test", "command": [sys.executable, "-m", "pytest"]}])
     _declare(sparse, candidate_checks)
     report = quality_evidence.assess_quality_policy_authority(
-        canonical, sparse, changed_paths=["src/feature.py"]
+        canonical, sparse, changed_paths=["src/feature.py", ".aiworkhub/quality.json"]
     )
     assert report["weakened"] is True
     assert report["candidate_policy_source"] == "candidate"
+
+    # The same bytes outside the delta are an older base, not a weakening: the
+    # accept runs the canonical checks instead of raising the tier.
+    report = quality_evidence.assess_quality_policy_authority(
+        canonical, sparse, changed_paths=["src/feature.py"]
+    )
+    assert report["weakened"] is False
+    assert report["escalation_signal"] == ""
+    assert report["candidate_policy_source"] == "canonical_unchanged"
+    assert report["candidate_declared_checks"] == 1
 
 
 @pytest.mark.parametrize("bad_node", ["malformed", "directory", "file_symlink", "parent_symlink"])
