@@ -1,6 +1,7 @@
 """NF-2026-03154: what manager chat turns, sessions and days cost, and the chat settings.
 
-Measurement only: nothing here refuses, stops or rotates by money.  Two files:
+The files and helpers below only measure (NF-2026-03155 enforces: the loop rotates at the
+session limit, refuses turns at the day limit, caps one Claude turn).  Two files:
 
 * ``.aiworkhub/config/manager_chat.json`` -- the owner's settings (``session_limit_usd``,
   ``day_limit_usd``, ``rotate_at_tokens``), read like ``timeouts.json``: one bounded
@@ -198,3 +199,34 @@ def budget_status(
         "rotate_at_tokens": rotate_at_tokens,
         "state": ("ok", "warn", "reached")[level],
     }
+
+
+DAY_BUDGET_ERROR = "manager_day_budget_reached"
+SESSION_TURN_FLOOR_SHARE = 0.2  # a turn may always spend this share of the session limit
+
+
+def day_reached(status: Mapping[str, Any]) -> bool:
+    """Whether today's spend reached ``day_limit_usd`` (never with no limit set)."""
+    return _level(status.get("day_usd") or 0.0, status.get("day_limit_usd")) == 2
+
+
+def session_reached(status: Mapping[str, Any]) -> bool:
+    """Whether the session's cost reached ``session_limit_usd`` (never with no limit set)."""
+    return _level(status.get("session_usd") or 0.0, status.get("session_limit_usd")) == 2
+
+
+def turn_budget_usd(status: Mapping[str, Any], *, handoff: bool = False) -> float | None:
+    """What one Claude turn may still spend: ``None`` when no limit is set.
+
+    The smaller of the day remainder and ``max(session remainder, 20 % of the session
+    limit)``; the handoff exchange that closes a session only answers to the day.
+    """
+    caps: list[float] = []
+    day_limit = status.get("day_limit_usd")
+    if day_limit is not None:
+        caps.append(day_limit - (status.get("day_usd") or 0.0))
+    session_limit = status.get("session_limit_usd")
+    if session_limit is not None and not handoff:
+        remainder = session_limit - (status.get("session_usd") or 0.0)
+        caps.append(max(remainder, SESSION_TURN_FLOOR_SHARE * session_limit))
+    return max(min(caps), 0.0) if caps else None

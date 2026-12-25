@@ -869,6 +869,10 @@ def send(
                 "ok": False,
                 "error": f"manager_backend_unavailable:{backend_id.strip()}:{model.strip()}",
             }
+    # NF-2026-03155: a reached day limit answers at once, before images are stored or a turn queued.
+    budget_entry, _ = _entry_or_error(repo)
+    if budget_entry is not None and budget_entry.orchestrator.day_budget_reached():
+        return {"ok": False, "error": chat_budget.DAY_BUDGET_ERROR}
     level = str(reasoning or "").strip().lower()
     paths: tuple[str, ...] = ()
     if images:
@@ -1441,11 +1445,15 @@ def _clear_suspension(entry: _Entry) -> None:
 
 
 def _provider_failure(last_turn: dict[str, Any] | None) -> str | None:
-    """Why the last turn failed, when the provider is the cause; None otherwise."""
+    """Why the last turn failed, when the provider is the cause; None otherwise.
+
+    The owner's day limit (``wake.parked_reason`` shows it) is not a provider problem.
+    """
 
     if last_turn is None or last_turn.get("ok") is not False:
         return None
-    return manager_loop_wake.classify_failure(last_turn.get("errors") or ())
+    kind = manager_loop_wake.classify_failure(last_turn.get("errors") or ())
+    return None if kind == manager_loop_wake.PARKED_BUDGET else kind
 
 
 def _wake_status(entry: _Entry) -> dict[str, Any]:

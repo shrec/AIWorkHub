@@ -1228,6 +1228,10 @@ class ManagerOrchestrator:
             today=self._spend_day(),
         )
 
+    def day_budget_reached(self) -> bool:
+        """Whether today's spend reached ``day_limit_usd``, read now (NF-2026-03155)."""
+        return chat_budget.day_reached(self.budget(None))
+
     def _charge(
         self, session: ManagerSession, turn: int, events: Iterable[Mapping[str, Any]]
     ) -> tuple[ManagerSession, list[dict[str, Any]]]:
@@ -1976,7 +1980,11 @@ class ManagerOrchestrator:
     def _turn(
         self, message: str, inbound: str, task_id: str, *, images: int = 0, client_id: str = ""
     ) -> dict[str, Any]:
-        session, _ = self._active()
+        session, backend = self._active()
+        # NF-2026-03155: a reached day limit refuses every turn before anything is recorded or sent.
+        if chat_budget.day_reached(self.budget(session)):
+            backend.images = ()  # the refused turn's images must not ride a later turn
+            raise ManagerLoopError(chat_budget.DAY_BUDGET_ERROR)
         turn = session.turn_count + 1
         asked: dict[str, Any] = {"text": message, "task_id": task_id} if task_id else {"text": message}
         if images:
@@ -2109,13 +2117,21 @@ class ManagerOrchestrator:
         compacted = any(event.get("type") == "provider_compacted" for event in events)
         if compacted:
             result["rotation_basis"] = "provider_compaction"
+        # NF-2026-03155: the session's money limit hands over like a full context does; a
+        # reached day limit does not (the next turn is refused and a handoff is mechanical).
+        over_budget = False
+        if not full and not compacted:
+            status = self.budget(session)
+            if chat_budget.session_reached(status) and not chat_budget.day_reached(status):
+                result["rotation_basis"] = "session_budget"
+                over_budget = full = True
         # NF-2026-01915: a turn that died on an expired login or a usage limit did no work;
         # rotating here only re-bills a handoff and mislabels the close as context_threshold.
         # NF-2026-02197: the owner's Stop never starts a model call; the next completed turn rotates.
         # NF-2026-02318: an empty provider turn did no work either.
         if (full or compacted) and not stopped and not empty and (reply or not classify_failure(errors)):
             reason = "provider_compaction" if compacted else "context_threshold"
-            result["rotation"] = self._rotate(reason, successor=True)
+            result["rotation"] = self._rotate("session_budget" if over_budget else reason, successor=True)
         return result
 
     def _exchange(
@@ -2154,6 +2170,10 @@ class ManagerOrchestrator:
                 events.append(self._record(session, turn, "turn_stopped", {"by": "owner"}))
                 finished = True
                 return events, grown, ""
+            # NF-2026-03155: what this one turn may still spend (Claude only reads it).
+            backend.turn_budget_usd = chat_budget.turn_budget_usd(
+                self.budget(session), handoff=not owner_turn
+            )
             stream = iter(backend.send(message))
             for raw in stream:
                 # A stop that landed before the provider process existed closed nothing.
@@ -2220,11 +2240,16 @@ class ManagerOrchestrator:
         if keep or drop:
             request.update(keep=keep, drop=drop)
             prompt += rotation_keep_drop_clause(keep, drop)
-        self._record(session, turn, "handoff_request", request)
-        events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
+        # NF-2026-03155: a reached day limit writes the handoff mechanically, with no model call.
+        capped = chat_budget.day_reached(self.budget(session))
+        if capped:
+            events, reply = [], ""
+        else:
+            self._record(session, turn, "handoff_request", request)
+            events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
         # NF-2026-03154: the handoff exchange's cost belongs to the session it closes.
         session, _spend_failures = self._charge(session, turn, events)
-        failures = [
+        failures = ["day_budget"] if capped else [
             str(event["payload"].get("error") or event["payload"])
             for event in events if event["type"] == "error"
         ]
