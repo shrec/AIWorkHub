@@ -226,19 +226,21 @@ def test_no_read_roots_is_a_no_op_on_appcontainer(tmp_path):
     ) == ([], "owner")
 
 
-def test_root_outside_the_repository_refuses_the_launch(tmp_path):
+def test_the_repository_root_itself_refuses_the_launch(tmp_path):
+    # NF-2026-03164: a root outside the repository is now staged (see
+    # test_windows_read_roots_outside_nf03164.py); the repository root is not.
     repo = _dir_with(tmp_path / "repo", {"a.txt": "a"})
-    outside = _dir_with(tmp_path / "outside", {"b.txt": "b"})
-    for root in (outside, repo):
-        with pytest.raises(ValueError) as exc:
-            plan_read_root_seed(
-                SEEDED_READ_ROOT_BACKEND,
-                [str(root)],
-                repo_root=repo,
-                owner_prompt="",
-                owner_prompt_cap=OWNER_CAP,
-            )
-        assert _refusal(exc) == "outside_repository"
+    with pytest.raises(ValueError) as exc:
+        plan_read_root_seed(
+            SEEDED_READ_ROOT_BACKEND,
+            [str(repo)],
+            repo_root=repo,
+            owner_prompt="",
+            owner_prompt_cap=OWNER_CAP,
+            request_id="req-nf03047-repo",
+        )
+    assert _refusal(exc) == "outside_repository"
+    assert not (repo / ".scratch").exists()
 
 
 def test_file_cap_refuses_past_the_limit(tmp_path):

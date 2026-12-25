@@ -12,7 +12,10 @@ supervisor can import it.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+import shutil
+import string
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -173,12 +176,22 @@ def read_root_grants(
 # the prompt names the worktree-relative directories; any root that cannot be
 # seeded refuses the launch before a provider starts.  Other backends are
 # untouched: :func:`plan_read_root_seed` returns ``([], owner_prompt)``.
+#
+# NF-2026-03164: a root OUTSIDE the repository is made an in-repository root
+# first: its files are copied (after the same walk, refusals and shared caps)
+# into ``<repo>/.scratch/read_roots/<request_id>/<n>-<basename>/`` and then take
+# the seed path above.  ``.scratch/`` is git-excluded, so the copies are never a
+# candidate change, and the launcher deletes the staging directory as soon as
+# the workspace exists (or the launch is refused).  No host ACL is touched.
 SEEDED_READ_ROOT_BACKEND = "windows_appcontainer"
 READ_ROOT_SEED_KEY = "_read_root_seed_inputs"
 MAX_SEEDED_READ_ROOT_FILES = 512
 MAX_SEEDED_READ_ROOT_BYTES = 32 * 1024 * 1024
 READ_ROOT_SEED_REFUSAL = "read_roots_windows_unreadable"
+READ_ROOT_STAGE_DIR = ".scratch/read_roots"
 _GLOB_CHARACTERS = frozenset("*?[")
+_STAGE_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_STAGE_NAME_MAX = 64
 
 
 def _seed_refused(cause: str, detail: object) -> ValueError:
@@ -196,74 +209,229 @@ def _repo_relative(path: str, repo_real: str) -> str:
     return os.path.relpath(os.path.realpath(path), repo_real).replace(os.sep, "/")
 
 
+def read_root_stage_token(value: object) -> bool:
+    """True for a plain request-id token: ``[A-Za-z0-9._-]``, no edge dot, no ``..``."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 128
+        and ".." not in value
+        and not value.startswith(".")
+        and not value.endswith(".")
+        and all(ch in _STAGE_NAME_CHARS for ch in value)
+    )
+
+
+def _stage_basename(root: str) -> str:
+    base = os.path.basename(os.path.normpath(root))
+    clean = "".join(ch if ch in _STAGE_NAME_CHARS else "_" for ch in base)
+    # Never a leading dot; no trailing dot either (Windows would drop it).
+    return clean.strip(".")[:_STAGE_NAME_MAX] or "root"
+
+
+def _stage_parent(repo_real: str) -> str:
+    return os.path.join(repo_real, *READ_ROOT_STAGE_DIR.split("/"))
+
+
+def remove_read_root_stage(repo_root: str | os.PathLike[str], request_id: str) -> None:
+    """Delete ``<repo>/.scratch/read_roots/<request_id>``, and nothing else.
+
+    The one deletion helper for the staging directory.  A request id that is
+    not a plain token (empty, a separator, ``..``) and a staging path that
+    resolves elsewhere (a link) are refused; an absent directory is a no-op.
+    """
+    if not read_root_stage_token(request_id):
+        raise ValueError(
+            f"read_root_stage_invalid_request_id:{str(request_id)[:_PATH_ECHO_CHARS]}"
+        )
+    target = os.path.join(_stage_parent(os.path.realpath(repo_root)), request_id)
+    if not os.path.lexists(target):
+        return
+    if os.path.islink(target) or _real_key(target) != _key(target):
+        raise ValueError(f"read_root_stage_is_a_link:{target[:_PATH_ECHO_CHARS]}")
+    shutil.rmtree(target)
+
+
+def read_root_seed_is_staged(seeded: Sequence[str], request_id: str) -> bool:
+    """True when ``seeded`` holds files staged for ``request_id``."""
+    prefix = f"{READ_ROOT_STAGE_DIR}/{request_id}/"
+    return any(path.startswith(prefix) for path in seeded)
+
+
+def discard_read_root_stage(repo_root: str | os.PathLike[str], request_id: str) -> None:
+    """:func:`remove_read_root_stage` for an error path: never raises.
+
+    A delete that fails here is retried (and refused) by the strict call the
+    launcher makes once the workspace exists, so it cannot be lost silently.
+    """
+    with suppress(OSError, ValueError):
+        remove_read_root_stage(repo_root, request_id)
+
+
+@contextmanager
+def read_root_stage_guard(
+    repo_root: str | os.PathLike[str], request_id: str, *, active: bool
+) -> Iterator[None]:
+    """Leave no staging directory when the guarded block exits, however it exits.
+
+    The delete never lets a cleanup error replace the error already in flight.
+    The launcher wraps both the span between planning and ``create_workspace``
+    and ``create_workspace`` itself in it.
+    """
+    try:
+        yield
+    finally:
+        if active:
+            discard_read_root_stage(repo_root, request_id)
+
+
+def _seed_directory(
+    index: int,
+    root: str,
+    *,
+    repo_real: str,
+    repo_key: str,
+    request_id: str | None,
+) -> tuple[str, bool]:
+    """``(worktree-relative directory, is_outside)`` of one read root."""
+    key = _real_key(root)
+    if key == repo_key or _contains(key, repo_key):
+        raise _seed_refused("outside_repository", root)
+    if _contains(repo_key, key):
+        return _repo_relative(root, repo_real), False
+    if request_id is None or not read_root_stage_token(request_id):
+        raise _seed_refused("stage_request_id_invalid", request_id)
+    return f"{READ_ROOT_STAGE_DIR}/{request_id}/{index}-{_stage_basename(root)}", True
+
+
+def _root_files(root: str) -> Iterator[str]:
+    """Every regular file beneath ``root``; raises the typed refusal otherwise."""
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_raise_walk_error
+    ):
+        dirnames.sort()
+        for name in (*dirnames, *filenames):
+            path = os.path.join(dirpath, name)
+            if name.casefold() in _FORBIDDEN_COMPONENTS:
+                raise _seed_refused("forbidden_component", path)
+            if os.path.islink(path) or _real_key(path) != _key(path):
+                raise _seed_refused("link_beneath_root", path)
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if not os.path.isfile(path):
+                raise _seed_refused("not_a_regular_file", path)
+            yield path
+
+
+def _stage_copies(
+    repo_root: str | os.PathLike[str],
+    request_id: str,
+    copies: Sequence[tuple[str, str, int]],
+) -> None:
+    """Copy ``(source, repo-relative destination, size)``; a failure leaves nothing."""
+    repo_real = os.path.realpath(repo_root)
+    source = ""
+    try:
+        remove_read_root_stage(repo_root, request_id)  # a stale stage of this id
+        parent = _stage_parent(repo_real)
+        os.makedirs(parent, exist_ok=True)
+        if _real_key(parent) != _key(parent):
+            raise OSError("stage parent is a link")
+        for source, relative, size in copies:
+            destination = os.path.join(repo_real, *relative.split("/"))
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            shutil.copyfile(source, destination)
+            if os.path.getsize(destination) != size:
+                raise OSError("read root file changed while it was copied")
+    except OSError as exc:
+        with suppress(OSError, ValueError):
+            remove_read_root_stage(repo_root, request_id)
+        raise _seed_refused("unreadable", f"{source}:{type(exc).__name__}") from exc
+    except BaseException:
+        with suppress(OSError, ValueError):
+            remove_read_root_stage(repo_root, request_id)
+        raise
+
+
 def read_root_seed_paths(
     roots: Sequence[str],
     *,
     repo_root: str | os.PathLike[str],
     max_files: int = MAX_SEEDED_READ_ROOT_FILES,
     max_bytes: int = MAX_SEEDED_READ_ROOT_BYTES,
+    request_id: str | None = None,
+    stage: bool = True,
 ) -> list[str]:
     """Sorted repo-relative POSIX paths of every regular file beneath ``roots``.
 
-    ``roots`` are already validated (:func:`validate_read_roots`).  Raises
-    ``ValueError('read_roots_windows_unreadable:<cause>:<detail>')`` for a root
-    outside the repository, a link, special file or ``.git``/``.aiworkhub``
+    ``roots`` are already validated (:func:`validate_read_roots`).  A root
+    outside the repository needs ``request_id``: its files are walked like any
+    other root, then (``stage=True``) copied under
+    ``.scratch/read_roots/<request_id>/<n>-<basename>/`` after every root and
+    both caps were checked, and the returned paths name the copies.  With
+    ``stage=False`` nothing is created.  Raises
+    ``ValueError('read_roots_windows_unreadable:<cause>:<detail>')`` for the
+    repository root itself, a link, special file or ``.git``/``.aiworkhub``
     entry beneath a root, a path the seed would expand as a glob, an
-    unreadable entry, or past ``max_files`` / ``max_bytes`` (checked while
-    walking, so the work stops at the cap).
+    unreadable entry, or past ``max_files`` / ``max_bytes`` over all roots
+    together (checked while walking, so the work stops at the cap).
     """
     repo_key = _real_key(repo_root)
     repo_real = os.path.realpath(repo_root)
     seeded: set[str] = set()
+    copies: list[tuple[str, str, int]] = []
     total_bytes = 0
-    for root in roots:
-        key = _real_key(root)
-        if key == repo_key or not _contains(repo_key, key):
-            raise _seed_refused("outside_repository", root)
+    for index, root in enumerate(roots):
+        directory, outside = _seed_directory(
+            index, root, repo_real=repo_real, repo_key=repo_key, request_id=request_id
+        )
         try:
-            for dirpath, dirnames, filenames in os.walk(
-                root, followlinks=False, onerror=_raise_walk_error
-            ):
-                dirnames.sort()
-                for name in (*dirnames, *filenames):
-                    path = os.path.join(dirpath, name)
-                    if name.casefold() in _FORBIDDEN_COMPONENTS:
-                        raise _seed_refused("forbidden_component", path)
-                    if os.path.islink(path) or _real_key(path) != _key(path):
-                        raise _seed_refused("link_beneath_root", path)
-                for name in sorted(filenames):
-                    path = os.path.join(dirpath, name)
-                    if not os.path.isfile(path):
-                        raise _seed_refused("not_a_regular_file", path)
+            for path in _root_files(root):
+                if outside:
+                    below = os.path.relpath(path, root).replace(os.sep, "/")
+                    relative = f"{directory}/{below}"
+                else:
                     relative = _repo_relative(path, repo_real)
-                    if any(ch in _GLOB_CHARACTERS for ch in relative):
-                        raise _seed_refused("glob_character_in_path", relative)
-                    if relative in seeded:
-                        continue
-                    seeded.add(relative)
-                    if len(seeded) > max_files:
-                        raise _seed_refused("file_limit", f"{len(seeded)}>{max_files}")
-                    total_bytes += os.stat(path).st_size
-                    if total_bytes > max_bytes:
-                        raise _seed_refused("byte_limit", f"{total_bytes}>{max_bytes}")
+                if any(ch in _GLOB_CHARACTERS for ch in relative):
+                    raise _seed_refused("glob_character_in_path", relative)
+                if relative in seeded:
+                    continue
+                seeded.add(relative)
+                if len(seeded) > max_files:
+                    raise _seed_refused("file_limit", f"{len(seeded)}>{max_files}")
+                size = os.stat(path).st_size
+                total_bytes += size
+                if total_bytes > max_bytes:
+                    raise _seed_refused("byte_limit", f"{total_bytes}>{max_bytes}")
+                if outside:
+                    copies.append((path, relative, size))
         except OSError as exc:
             raise _seed_refused("unreadable", f"{root}:{type(exc).__name__}") from exc
+    if stage and copies:
+        assert request_id is not None  # _seed_directory refused an outside root without it
+        _stage_copies(repo_root, request_id, copies)
     return sorted(seeded)
 
 
 def read_root_seed_note(
-    roots: Sequence[str], seeded: Sequence[str], *, repo_root: str | os.PathLike[str]
+    roots: Sequence[str],
+    seeded: Sequence[str],
+    *,
+    repo_root: str | os.PathLike[str],
+    request_id: str | None = None,
 ) -> str:
     """Prompt lines mapping each host read root to its worktree-relative copy."""
     repo_real = os.path.realpath(repo_root)
+    repo_key = _real_key(repo_root)
     lines = [
         "READ_ROOTS_ON_THIS_HOST (NF-2026-03047): this AppContainer worker cannot "
         "open the card read_roots through their host paths. Each one was copied "
         "into this worktree at launch; read these worktree-relative directories "
         "instead and never edit them:",
     ]
-    for root in roots:
-        relative = _repo_relative(root, repo_real)
+    for index, root in enumerate(roots):
+        relative, _outside = _seed_directory(
+            index, root, repo_real=repo_real, repo_key=repo_key, request_id=request_id
+        )
         count = sum(
             1 for path in seeded if path == relative or path.startswith(relative + "/")
         )
@@ -282,21 +450,40 @@ def plan_read_root_seed(
     owner_prompt_cap: int,
     max_files: int = MAX_SEEDED_READ_ROOT_FILES,
     max_bytes: int = MAX_SEEDED_READ_ROOT_BYTES,
+    request_id: str | None = None,
+    stage: bool = True,
 ) -> tuple[list[str], str]:
     """``(seed paths, owner prompt)`` for one launch; a no-op off AppContainer.
 
     The owner prompt gains :func:`read_root_seed_note`; a note that would push
     it past ``owner_prompt_cap`` bytes is refused as ``owner_prompt_limit``.
+    ``request_id`` is required only when a root lies outside the repository;
+    ``stage=False`` (a launch that will be refused anyway) copies nothing.  A
+    refusal after the copies were made removes them again.  Planning creates no
+    directory when every root is inside the repository.
     """
     if backend != SEEDED_READ_ROOT_BACKEND or not roots:
         return [], owner_prompt
     seeded = read_root_seed_paths(
-        roots, repo_root=repo_root, max_files=max_files, max_bytes=max_bytes
+        roots,
+        repo_root=repo_root,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        request_id=request_id,
+        stage=stage,
     )
-    note = read_root_seed_note(roots, seeded, repo_root=repo_root)
-    extra = owner_prompt.strip()
-    combined = f"{extra}\n\n{note}" if extra else note
-    size = len(combined.encode("utf-8"))
-    if size > owner_prompt_cap:
-        raise _seed_refused("owner_prompt_limit", f"{size}>{owner_prompt_cap}")
+    try:
+        note = read_root_seed_note(
+            roots, seeded, repo_root=repo_root, request_id=request_id
+        )
+        extra = owner_prompt.strip()
+        combined = f"{extra}\n\n{note}" if extra else note
+        size = len(combined.encode("utf-8"))
+        if size > owner_prompt_cap:
+            raise _seed_refused("owner_prompt_limit", f"{size}>{owner_prompt_cap}")
+    except BaseException:
+        if stage and request_id is not None and read_root_stage_token(request_id):
+            with suppress(OSError, ValueError):
+                remove_read_root_stage(repo_root, request_id)
+        raise
     return seeded, combined

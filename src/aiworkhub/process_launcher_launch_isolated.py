@@ -1084,12 +1084,16 @@ def launch_isolated(
             from . import card_read_roots as _card_read_roots
             from .process_launcher_research_prompt import MAX_OWNER_PROMPT_BYTES
 
+            # NF-2026-03164: an outside root is staged under .scratch/read_roots;
+            # a reviewer launch is refused below, so it copies nothing.
             read_root_seed, worker_owner_prompt = _card_read_roots.plan_read_root_seed(
                 sandbox_backend,
                 read_roots,
                 repo_root=self.repo,
                 owner_prompt=owner_prompt,
                 owner_prompt_cap=MAX_OWNER_PROMPT_BYTES,
+                request_id=request_id,
+                stage=quality_review_binding is None,
             )
         except ValueError as exc:
             raise LaunchRejected(str(exc)) from exc
@@ -1104,6 +1108,11 @@ def launch_isolated(
         # Always overwritten: the key is the launcher's own channel, so a value a
         # card arrived with never reaches the seed closure unvetted.
         workspace_card = {**card, _card_read_roots.READ_ROOT_SEED_KEY: read_root_seed}
+        # NF-2026-03164: True when outside read roots were copied under
+        # .scratch/read_roots/<request_id>; deleted right after create_workspace.
+        read_root_staged = _card_read_roots.read_root_seed_is_staged(
+            read_root_seed, request_id
+        )
         # NF-2026-02497: refuse a card the finalizer would refuse from its
         # launch-fixed inputs.  It runs after every existing identity,
         # admission, read-surface and backend refusal (so each keeps its own
@@ -1115,7 +1124,14 @@ def launch_isolated(
         if quality_review_binding is None:
             from . import launch_preflight as _launch_preflight
 
-            _launch_preflight.refuse_unwinnable_launch(self.repo, card, LaunchRejected)
+            try:
+                _launch_preflight.refuse_unwinnable_launch(self.repo, card, LaunchRejected)
+            except BaseException:
+                # NF-2026-03164: refused after planning staged the copies; the
+                # delete never masks this refusal.
+                if read_root_staged:
+                    _card_read_roots.discard_read_root_stage(self.repo, request_id)
+                raise
         prepare_receipt: dict[str, Any] | None = None
         launch_phase = "workspace_and_runtime_provision"
         reservation_ctx = (
@@ -1140,7 +1156,11 @@ def launch_isolated(
                 ),
             })
         )
-        with reservation_ctx:
+        # NF-2026-03164: backstop for a refusal between planning and the strict
+        # delete after create_workspace; it never masks the error in flight.
+        with _card_read_roots.read_root_stage_guard(
+            self.repo, request_id, active=read_root_staged
+        ), reservation_ctx:
             make_request_dir(self.process_dir, parents=True, exist_ok=True)
             chmod_path(self.process_dir, 0o700)
             stdout_path = self.process_dir / f"{request_id}.stdout.log"
@@ -1268,9 +1288,24 @@ def launch_isolated(
                 # prewarm contract/data failure.
                 launch_phase = "workspace_and_runtime_provision"
             else:
-                workspace = create_workspace(
-                    self.repo, request_id, workspace_card, adapter_id
-                )
+                # NF-2026-03164: the staged copies of outside read roots are in
+                # the worktree once create_workspace returns (or raised): the
+                # guard deletes them without masking its error.
+                with _card_read_roots.read_root_stage_guard(
+                    self.repo, request_id, active=read_root_staged
+                ):
+                    workspace = create_workspace(
+                        self.repo, request_id, workspace_card, adapter_id
+                    )
+                if read_root_staged:
+                    # A no-op unless the guard could not delete: then refuse.
+                    try:
+                        _card_read_roots.remove_read_root_stage(self.repo, request_id)
+                    except (OSError, ValueError) as exc:
+                        raise LaunchRejected(
+                            f"{_card_read_roots.READ_ROOT_SEED_REFUSAL}:"
+                            f"stage_cleanup_failed:{type(exc).__name__}"
+                        ) from exc
                 try:
                     prepare_receipt = workspace_prepare.prepare_once(
                         self.repo, workspace.path, state_dir=self.process_dir
