@@ -266,6 +266,7 @@ def _merge_file(
     candidate_path: Path,
     union: bool = False,
     diff3: bool = False,
+    marker_size: int | None = None,
 ) -> tuple[int | None, bytes]:
     """Run ``git merge-file -p``; ``(None, b"")`` means skip this path."""
 
@@ -278,6 +279,7 @@ def _merge_file(
                 "git",
                 "merge-file",
                 "-p",
+                *([f"--marker-size={marker_size}"] if marker_size else []),
                 *(["--union"] if union else []),
                 *(["--diff3"] if diff3 else []),
                 "-L",
@@ -311,38 +313,99 @@ def _merge_file(
     return result.returncode, result.stdout
 
 
-# A line git could have written as a conflict marker: exactly seven marker
-# characters, then whitespace or the end of the data.
-_CONFLICT_MARKER_RE = re.compile(
-    rb"^(?:<{7}|\|{7}|={7}|>{7})(?=\s|\Z)", re.MULTILINE
-)
-# The four marker lines ``_merge_file(diff3=True)`` writes, in block order.
-_DIFF3_MARKERS = (
-    b"<<<<<<< canonical",
-    b"||||||| base",
-    b"=======",
-    b">>>>>>> candidate",
-)
+# git's own conflict marker size; ``--marker-size`` moves it off any run length
+# an input already uses (NF-2026-03185).
+_DEFAULT_MARKER_SIZE = 7
+_MARKER_CHARS = b"<|=>"
+# The leading run of one marker character at the start of a line.
+_MARKER_RUN_RE = re.compile(rb"^(?:<+|\|+|=+|>+)", re.MULTILINE)
 
 
-def _insert_only_conflicts(diff3_output: bytes) -> int | None:
+def _marker_re(size: int) -> re.Pattern[bytes]:
+    """A line git could have written as a conflict marker of ``size`` characters."""
+
+    alternatives = b"|".join(re.escape(bytes([char]) * size) for char in _MARKER_CHARS)
+    return re.compile(rb"^(?:" + alternatives + rb")(?=\s|\Z)")
+
+
+def _diff3_markers(size: int) -> tuple[bytes, bytes, bytes, bytes]:
+    """The four marker lines ``_merge_file(diff3=True)`` writes, in block order."""
+
+    return (
+        b"<" * size + b" canonical",
+        b"|" * size + b" base",
+        b"=" * size,
+        b">" * size + b" candidate",
+    )
+
+
+def _free_marker_size(inputs: Iterable[bytes]) -> int:
+    """The smallest marker size no input line can be mistaken for a marker of.
+
+    A line is only a marker of size N when its marker-character run is exactly
+    N long, so a size no input run has cannot collide (NF-2026-03185).
+    """
+
+    used = {
+        len(run.group()) for data in inputs for run in _MARKER_RUN_RE.finditer(data)
+    }
+    size = _DEFAULT_MARKER_SIZE
+    while size in used:
+        size += 1
+    return size
+
+
+def _insert_only_conflicts(
+    diff3_output: bytes, marker_size: int = _DEFAULT_MARKER_SIZE
+) -> int | None:
     """Count the conflict blocks when every base section is empty, else None.
 
     None also covers unbalanced or unexpected markers and an output without
     any block, so nothing unproven counts as insert-only (NF-2026-02838).
+    ``marker_size`` is the size the merge ran with.
     """
 
+    marker_re = _marker_re(marker_size)
+    markers = _diff3_markers(marker_size)
     blocks = 0
-    expected = 0  # index in _DIFF3_MARKERS of the next marker
+    expected = 0  # index in ``markers`` of the next marker
     for raw in diff3_output.split(b"\n"):
-        if _CONFLICT_MARKER_RE.match(raw):
-            if raw.rstrip(b"\r") != _DIFF3_MARKERS[expected]:
+        if marker_re.match(raw):
+            if raw.rstrip(b"\r") != markers[expected]:
                 return None
-            expected = (expected + 1) % len(_DIFF3_MARKERS)
+            expected = (expected + 1) % len(markers)
             blocks += expected == 0
         elif expected == 2:  # a line between the base and ======= markers
             return None
     return blocks if blocks and expected == 0 else None
+
+
+def _own_line_ending(data: bytes) -> bytes | None:
+    """CRLF or LF by the first line break of ``data``; None without one."""
+
+    pos = data.find(b"\n")
+    if pos < 0:
+        return None
+    return b"\r\n" if data[pos - 1 : pos] == b"\r" else b"\n"
+
+
+def _with_final_newline(inputs: tuple[bytes, ...]) -> tuple[bytes, ...]:
+    """Complete every non-empty input that lacks a final newline.
+
+    The line ending is the input's own, else the first other input's, else LF.
+    Without it an append also changes the old last line, so git sees a changed
+    base line on both sides instead of two inserts (NF-2026-03185).
+    """
+
+    fallback = next(
+        (eol for eol in map(_own_line_ending, inputs) if eol), b"\n"
+    )
+    return tuple(
+        data + (_own_line_ending(data) or fallback)
+        if data and not data.endswith(b"\n")
+        else data
+        for data in inputs
+    )
 
 
 def _merge_concurrent_inserts(
@@ -351,28 +414,55 @@ def _merge_concurrent_inserts(
     """Keep both sides when every conflict is two inserts at one point.
 
     Returns canonical's lines then the candidate's for each block, or None
-    when any block touches a base line, an input already holds a marker line
-    (the blocks could not be told apart) or git fails (NF-2026-02838).
+    when any block touches a base line or git fails (NF-2026-02838).  Inputs
+    without a final newline are completed in temporary copies under ``home``
+    first, so the result ends with a newline; the canonical and worktree files
+    are never written.  Both runs use a marker size no input line has, so a
+    line that already looks like a marker cannot be mistaken for one
+    (NF-2026-03185).
     """
 
     try:
         inputs = (base, parent_path.read_bytes(), candidate_path.read_bytes())
     except OSError:
         return None
-    if any(_CONFLICT_MARKER_RE.search(data) for data in inputs):
+    base, parent_bytes, candidate_bytes = _with_final_newline(inputs)
+    size = _free_marker_size(inputs)
+    copies: list[Path] = []
+    try:
+        paths = []
+        for path, original, completed in (
+            (parent_path, inputs[1], parent_bytes),
+            (candidate_path, inputs[2], candidate_bytes),
+        ):
+            if completed != original:
+                fd, name = tempfile.mkstemp(dir=home)
+                copies.append(Path(name))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(completed)
+                path = copies[-1]
+            paths.append(path)
+        conflicts, marked = _merge_file(
+            home, paths[0], base, paths[1], diff3=True, marker_size=size
+        )
+        # git caps the exit code at 127 conflicts.
+        blocks = _insert_only_conflicts(marked, size) if conflicts else None
+        if blocks is None or min(blocks, 127) != conflicts:
+            return None
+        # diff3 here too: it stops git's default refinement from collapsing
+        # lines both inserts share (a blank separator, a closing brace) into
+        # one copy.
+        returncode, merged_bytes = _merge_file(
+            home, paths[0], base, paths[1], union=True, diff3=True, marker_size=size
+        )
+    except OSError:
         return None
-    conflicts, marked = _merge_file(
-        home, parent_path, base, candidate_path, diff3=True
-    )
-    # git caps the exit code at 127 conflicts.
-    blocks = _insert_only_conflicts(marked) if conflicts else None
-    if blocks is None or min(blocks, 127) != conflicts:
-        return None
-    # diff3 here too: it stops git's default refinement from collapsing lines
-    # both inserts share (a blank separator, a closing brace) into one copy.
-    returncode, merged_bytes = _merge_file(
-        home, parent_path, base, candidate_path, union=True, diff3=True
-    )
+    finally:
+        for copy in copies:
+            try:
+                copy.unlink()
+            except OSError:
+                pass
     return merged_bytes if returncode == 0 else None
 
 

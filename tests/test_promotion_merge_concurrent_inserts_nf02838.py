@@ -151,24 +151,8 @@ def test_combined_tree_validates_the_bytes_that_are_promoted(drift):
             b'[\n  "base",\n  "B"\n]\n',
             id="json-trailing-comma",
         ),
-        pytest.param(
-            BASE + b"=======\n",
-            BASE + b"=======\nfrom A\n",
-            BASE + b"=======\nfrom B\n",
-            id="marker-line-in-base",
-        ),
-        pytest.param(
-            BASE,
-            BASE + b"<<<<<<< canonical\nfrom A\n",
-            BASE + b"from B\n",
-            id="marker-line-in-canonical",
-        ),
-        pytest.param(
-            BASE,
-            BASE + b"from A\n",
-            BASE + b"from B\n>>>>>>> candidate\n",
-            id="marker-line-in-candidate",
-        ),
+        # Marker-looking lines in an input merge since NF-2026-03185; see
+        # test_appends_with_edge_cases_keep_both_sides below.
     ],
 )
 def test_anything_but_pure_inserts_still_refuses(drift, base, first, second):
@@ -182,10 +166,10 @@ def test_git_failure_after_the_conflict_keeps_the_refusal(drift, monkeypatch, fa
     repo, ws_b = drift(BASE, BASE + b"from A\n", BASE + b"from B\n")
     real = promotion_merge._merge_file
 
-    def failing(*args, union=False, diff3=False):
+    def failing(*args, union=False, diff3=False, **kwargs):
         if diff3 and union == failing_union:
             return None, b""
-        return real(*args, union=union, diff3=diff3)
+        return real(*args, union=union, diff3=diff3, **kwargs)
 
     monkeypatch.setattr(promotion_merge, "_merge_file", failing)
     _assert_conflict_keeps_canonical(repo, ws_b, BASE + b"from A\n")
@@ -210,7 +194,8 @@ def test_missing_base_blob_refuses_even_for_two_appends(drift):
         ),
         (BASE.replace(b"four", b"four A"), BASE.replace(b"four", b"four B"), None),
         (BASE + b"A\n", BASE.replace(b"eight\n", b"EIGHT\nB\n"), None),
-        (BASE + b"=======\nA\n", BASE + b"B\n", None),
+        # NF-2026-03185: a ======= line no longer blocks the merge.
+        (BASE + b"=======\nA\n", BASE + b"B\n", BASE + b"=======\nA\nB\n"),
     ],
     ids=["distinct", "shared-lines", "same-line", "insert-and-edit", "marker-line"],
 )
@@ -251,3 +236,89 @@ _BLOCK = b"<<<<<<< canonical\na\n||||||| base\n=======\nb\n>>>>>>> candidate\n"
 )
 def test_only_balanced_blocks_with_empty_base_count(output, expected):
     assert promotion_merge._insert_only_conflicts(output) == expected
+
+
+# NF-2026-03185: appends without a final newline or beside marker-like lines.
+_NO_NL = b"one\ntwo"
+_CRLF_NO_NL = b"one\r\ntwo"
+
+
+@pytest.mark.parametrize(
+    ("base", "first", "second", "expected"),
+    [
+        pytest.param(
+            _NO_NL, _NO_NL + b"\nA", _NO_NL + b"\nB", _NO_NL + b"\nA\nB\n", id="no-final-newline"
+        ),
+        pytest.param(
+            _CRLF_NO_NL,
+            _CRLF_NO_NL + b"\r\nA",
+            _CRLF_NO_NL + b"\r\nB",
+            _CRLF_NO_NL + b"\r\nA\r\nB\r\n",
+            id="crlf-no-final-newline",
+        ),
+        pytest.param(
+            b"T\n=======\nbody\n",
+            b"T\n=======\nbody\nA\n",
+            b"T\n=======\nbody\nB\n",
+            b"T\n=======\nbody\nA\nB\n",
+            id="heading-underline",
+        ),
+        pytest.param(
+            BASE,
+            BASE + b"<<<<<<< canonical\nfrom A\n",
+            BASE + b"from B\n",
+            BASE + b"<<<<<<< canonical\nfrom A\nfrom B\n",
+            id="marker-line-in-canonical",
+        ),
+        pytest.param(
+            BASE,
+            BASE + b"from A\n",
+            BASE + b"from B\n>>>>>>> candidate\n",
+            BASE + b"from A\nfrom B\n>>>>>>> candidate\n",
+            id="marker-line-in-candidate",
+        ),
+        pytest.param(
+            BASE,
+            BASE + b"||||||| base\nfrom A\n",
+            BASE + b"=======\nfrom B\n",
+            BASE + b"||||||| base\nfrom A\n=======\nfrom B\n",
+            id="other-marker-characters",
+        ),
+    ],
+)
+def test_appends_with_edge_cases_keep_both_sides(drift, base, first, second, expected):
+    repo, ws_b = drift(base, first, second)
+
+    assert promotion_merge.promote_merged(ws_b, [LEDGER]) == [LEDGER]
+    assert (repo / LEDGER).read_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    ("base", "first", "second"),
+    [
+        pytest.param(_NO_NL, _NO_NL + b"A", _NO_NL + b"B", id="same-last-line-no-newline"),
+        pytest.param(b"one\ntwo\n", b"one\ntwoA\n", b"one\ntwoB\n", id="same-last-line-newline"),
+        pytest.param(_NO_NL, _NO_NL + b"A", _NO_NL + b"\nB", id="edit-then-append-no-newline"),
+        pytest.param(b"one\ntwo\n", b"one\ntwoA\n", b"one\ntwo\nB\n", id="edit-then-append"),
+        pytest.param(_NO_NL, _NO_NL + b"\nA", _NO_NL + b"B", id="append-then-edit-no-newline"),
+    ],
+)
+def test_last_line_edits_still_refuse(drift, base, first, second):
+    repo, ws_b = drift(base, first, second)
+
+    _assert_conflict_keeps_canonical(repo, ws_b, first)
+
+
+def test_planning_leaves_files_and_merge_home_untouched(drift):
+    repo, ws_b = drift(_NO_NL, _NO_NL + b"\nA", _NO_NL + b"\nB")
+
+    def snapshot():
+        return (
+            (repo / LEDGER).read_bytes(),
+            (ws_b.path / LEDGER).read_bytes(),
+            sorted(path.name for path in ws_b.home.iterdir()),
+        )
+
+    before = snapshot()
+    assert promotion_merge.plan_merges(ws_b, [LEDGER]) == {LEDGER: _NO_NL + b"\nA\nB\n"}
+    assert snapshot() == before
