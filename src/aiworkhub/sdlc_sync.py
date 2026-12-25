@@ -83,6 +83,9 @@ PASS_BUDGET_EXHAUSTED = "pass_budget_exhausted"
 # backoff from one scan interval, capped here -- never dropped, so a runtime
 # upgrade that fixes the cause is picked up within the cap.
 ATTRIBUTION_BACKOFF_MAX_SECONDS = 6 * 60 * 60.0
+# NF-2026-03152: the accept commit appears after the accept event (up to ~94 s),
+# so "fix commit not found" is retried this many attempts in total (~1 h at 30 s).
+ATTRIBUTION_COMMIT_WAIT_ATTEMPTS = 8
 ATTRIBUTION_REASON_MAX_CHARS = 200
 _ATTRIBUTION_BACKOFF_COLUMNS = (
     ("attempts", "INTEGER NOT NULL DEFAULT 0"),
@@ -875,6 +878,7 @@ def sync_once(
             }}
         attributed: dict[str, str] = {}
         failed: dict[str, str] = {}
+        commit_wait: dict[str, str] = {}
         # One catalog per pass: every NeedFix shares its card index and its
         # (commit, path) hash memo instead of re-reading the whole store.
         catalog = (
@@ -905,11 +909,21 @@ def sync_once(
                 except Exception as exc:  # noqa: BLE001 -- retried after its backoff
                     failed[needfix_id] = _attribution_failure_reason(exc)
                     continue
+                if (
+                    not outcome.attributed
+                    and outcome.reason == sdlc_attribution.UNKNOWN_FIX_COMMIT_NOT_FOUND
+                    and (backoff.get(needfix_id) or (0, "", 0.0))[0] + 1
+                    < ATTRIBUTION_COMMIT_WAIT_ATTEMPTS
+                ):
+                    # NF-2026-03152: the accept commit may not exist yet; retry
+                    # through the same backoff, not as a failure.
+                    commit_wait[needfix_id] = outcome.reason[:80]
+                    continue
                 attributed[needfix_id] = "attributed" if outcome.attributed else outcome.reason[:80]
         retries: dict[str, tuple[int, str, float]] = {}
-        if failed:
+        if failed or commit_wait:
             interval, recorded_at = _attribution_base_interval(), _now()
-            for needfix_id, reason in failed.items():
+            for needfix_id, reason in (*failed.items(), *commit_wait.items()):
                 attempts = (backoff.get(needfix_id) or (0, "", 0.0))[0] + 1
                 retries[needfix_id] = (
                     attempts, reason, recorded_at + _attribution_retry_delay(attempts, interval),
@@ -922,6 +936,8 @@ def sync_once(
             if marker not in result["failures"]:
                 result["failures"].append(marker)
         extra: dict[str, Any] = {"waiting": waiting} if waiting else {}
+        if commit_wait:
+            extra["commit_pending"] = {needfix_id: retries[needfix_id][0] for needfix_id in commit_wait}
         if remaining:
             summary: dict[str, Any] = {
                 "state": "deferred", "reason": PASS_BUDGET_EXHAUSTED,
