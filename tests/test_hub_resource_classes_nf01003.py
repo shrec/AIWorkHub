@@ -423,6 +423,11 @@ def _spec(commands=(), tests=(), processes=0) -> hvs.HostStageSpec:
 
 def test_the_stage_declares_what_it_will_use_and_fits_its_own_budget(host):
     workers, declared = hvs.stage_resources(_spec(commands=[("git", "status")]))
+    assert workers == 1  # NF-2026-03167: git is one process, whatever the host allows
+    assert declared == {"ram_gb": 1.5, "cores": 1, "gpu": 0}
+    request = hrq.resource_request(declared)
+    assert hrq._fits(request, [], hrq.host_observer(request)())
+    workers, declared = hvs.stage_resources(AUTO_COMMAND)
     assert workers == 9  # 16 budgets, the 25% reserve taken twice
     assert declared == {"ram_gb": 9 * 1.5, "cores": 9, "gpu": 0}
     request = hrq.resource_request(declared)
@@ -454,6 +459,7 @@ def _row(code: int, output: str = "") -> dict:
 
 SWEEP = _spec(tests=["tests/a.py"], processes=1)
 COMMAND = _spec(commands=[("git", "status")])
+AUTO_COMMAND = _spec(commands=[("python", "-m", "pytest", "-n", "auto", "tests/a.py")])
 
 
 @pytest.mark.parametrize("spec", [COMMAND, SWEEP], ids=["command", "sweep"])
@@ -497,20 +503,21 @@ def test_a_one_worker_stage_never_declares_more_than_the_host_capacity(
     host(1)  # free == installed == one default worker budget
     monkeypatch.setattr(validation_runner, "xdist_worker_memory_budget_bytes", lambda: 64 * GIB)
     capacity_gb = hrq.ram_budget_bytes(platform_io.total_memory_bytes()) / GIB
-    workers, declared = hvs.stage_resources(COMMAND)
+    workers, declared = hvs.stage_resources(AUTO_COMMAND)
     assert workers == 1 and declared["ram_gb"] <= capacity_gb
     lease = hrq.acquire(db, CPU, "stage", max_wait_seconds=1, is_alive=_alive, resources=declared)
     hrq.release(db, lease.entry_id)
     result = _run_stage(tmp_path, db, COMMAND, lambda argv, cwd: _row(0))
     assert result["resource"]["resources"] == declared
     host(None)  # unknown memory keeps the uncapped declaration
-    assert hvs.stage_resources(COMMAND)[1]["ram_gb"] == hvs.stage_worker_bound(spare=True) * 64
+    declared = hvs.stage_resources(AUTO_COMMAND)[1]
+    assert declared["ram_gb"] == hvs.stage_worker_bound(spare=True) * 64
 
 
 def test_a_one_worker_stage_fits_when_free_ram_is_below_installed_ram(host, monkeypatch):
     host(1)  # free RAM is one worker budget; installed RAM is far larger
     monkeypatch.setattr(platform_io, "total_memory_bytes", lambda *_a: 64 * GIB)
-    workers, declared = hvs.stage_resources(COMMAND)
+    workers, declared = hvs.stage_resources(AUTO_COMMAND)
     request = hrq.resource_request(declared)
     assert workers == 1 and hrq._fits(request, [], hrq.host_observer(request)())
 

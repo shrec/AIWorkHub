@@ -801,14 +801,212 @@ def stage_worker_bound(cpu_capacity: int | None = None, *, spare: bool = False) 
     return max(1, min(bound, usable // xdist_worker_memory_budget_bytes()))
 
 
+_PYTHON_HEAD = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?w?|py)$")
+# Interpreter flags that take no value and never change how wide a ``-m`` module runs.
+_PYTHON_FLAGS = frozenset({"-P", "-I", "-u", "-B", "-s", "-S", "-E", "-O", "-OO", "-q"})
+_NODE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+
+def _tool_name(token: str) -> str:
+    """Lower-case leaf of an executable token, without ``.exe``; both separators split it."""
+    leaf = re.split(r"[\\/]", token)[-1].lower()
+    return leaf[:-4] if leaf.endswith(".exe") else leaf
+
+
+def executed_pytest_argv(argv: Sequence[str], root: Path | None) -> list[str]:
+    """*argv* as a host row runs it in the tree *root* (NF-2026-03167).
+
+    ``validation_runner.cap_pytest_xdist_row_argv`` reads the config ``addopts``
+    of *root*: a row of explicit test files under ``--dist loadfile`` runs
+    ``min(files, bound)`` workers, one file ``-n 0``. The stage declares its
+    width from this argv and the runner executes this argv, so they agree.
+    """
+    from . import validation_runner
+
+    tokens = [str(token) for token in argv]
+    return tokens if root is None else validation_runner.cap_pytest_xdist_row_argv(tokens, root)
+
+
+_PYTEST_CONFIG_NAMES = ("pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg")
+
+
+def _width_root(candidate_root: Path, base_root: Path | None) -> Path | None:
+    """The tree whose pytest config sizes the stage: the candidate's, else the base's.
+
+    The candidate's own config is the one a changed config would take effect
+    from, so it wins when it holds a readable config file; otherwise the
+    canonical base tree (``None`` there leaves the width unknown, so the bound).
+    """
+    for name in _PYTEST_CONFIG_NAMES:
+        try:
+            if (candidate_root / name).is_file():
+                return candidate_root
+        except OSError:
+            continue
+    return base_root
+
+
+def _config_probe_files(args: Sequence[str]) -> list[str] | None:
+    """Pseudo test files under the targets of *args*, to locate the pytest config.
+
+    pytest starts its config walk at the targets' common ancestor; a directory
+    target contributes a file below it. ``None`` for a glob target.
+    """
+    from . import validation_runner
+
+    probes: list[str] = []
+    for kind, token, _value in validation_runner._iter_pytest_args(list(args)):
+        if kind != "positional":
+            continue
+        path = token.split("::", 1)[0].replace("\\", "/")
+        if validation_runner._GLOB_CHARS & set(path):
+            return None
+        probes.append(path if path.endswith(".py") else path.rstrip("/") + "/_")
+    return probes or ["_"]
+
+
+def _xdist_value_width(value: str, bound: int) -> int:
+    """Cores one ``-n`` value runs: ``auto``/``logical`` and a malformed value are *bound*."""
+    from . import validation_runner
+
+    text = value.strip().lower()
+    if text in validation_runner._XDIST_AUTO_VALUES:
+        return bound
+    if text.isascii() and text.isdigit():
+        return max(1, min(bound, int(text)))
+    return bound
+
+
+def _pytest_width(argv: Sequence[str], bound: int, root: Path | None) -> int:
+    """Cores a pytest row uses, from its executed argv and the config of *root*.
+
+    The last ``-n`` of ``executed_pytest_argv`` wins; with none, the last ``-n``
+    of the config ``addopts`` (``validation_runner.pytest_config_addopts``);
+    with none there either, 1. Everything this cannot read with certainty (an
+    unmodelled option or config, a missing or non-numeric value, a prefix
+    spelling of ``--numprocesses``, *root* ``None`` without an argv ``-n``)
+    is the full *bound*: unknown never guesses low.
+    """
+    from . import validation_runner
+
+    effective = validation_runner._pytest_args(executed_pytest_argv(argv, root))
+    if effective is None:
+        return bound
+    for token in effective:
+        name = token.partition("=")[0]
+        if (
+            token.startswith("--")
+            and len(name) >= 4
+            and name != "--numprocesses"
+            and "--numprocesses".startswith(name)
+        ):
+            return bound  # an abbreviated spelling the shared reader does not know
+    settings = validation_runner._xdist_layer_settings(effective, targets_allowed=True)
+    if settings is None:
+        return bound
+    numprocesses = settings[0]
+    if numprocesses is None:
+        probes = _config_probe_files(effective)
+        if root is None or probes is None:
+            return bound
+        config = validation_runner.pytest_config_addopts(root, probes, root)
+        if config is None:
+            # No config beneath the tree: pytest itself walks on above it.
+            config = validation_runner.pytest_config_addopts(root, probes)
+        layer = (
+            None
+            if config is None
+            else validation_runner._xdist_layer_settings(config, targets_allowed=False)
+        )
+        if layer is None:
+            return bound
+        numprocesses = layer[0]
+    return 1 if numprocesses is None else _xdist_value_width(numprocesses, bound)
+
+
+def _node_runs_one_script(args: Sequence[str]) -> bool:
+    """True for ``node <script>`` and ``node --test <one file>`` (only ``--opt=value`` options)."""
+    if not args:
+        return False
+    if args[0] != "--test":
+        return not args[0].startswith("-")
+    options = [token for token in args[1:] if token.startswith("-")]
+    files = [token for token in args[1:] if not token.startswith("-")]
+    return (
+        len(files) == 1
+        and files[0].lower().endswith(_NODE_SCRIPT_SUFFIXES)
+        and all(token.startswith("--") and "=" in token for token in options)
+    )
+
+
+def command_width(argv: Sequence[str], bound: int, root: Path | None = None) -> int:
+    """Cores one host command can use, from ``1`` to *bound* (NF-2026-03167).
+
+    * pytest (``pytest``, ``python -m pytest``, through any python path): the
+      width the row really runs with, see ``_pytest_width``. The row's own
+      last ``-n`` / ``-nN`` / ``--numprocesses[=]N`` wins (``0`` is 1,
+      ``auto``/``logical`` is *bound*, an explicit N is clamped to *bound*); a
+      row without one takes the ``-n`` of the config ``addopts`` of the tree
+      *root*, and is 1 only when that config sets none. *root* ``None`` with
+      no ``-n`` in argv, or a config this cannot model, is *bound*.
+    * Known single-process tools are 1: git; ruff (multi-threaded, but about a
+      second long); ``python -m ruff``; ``node <script>``; ``node --test`` with
+      one file; ``python -m py_compile`` / ``compileall`` without ``-j``.
+    * Everything else (cmake, ctest, ninja, make, npm, npx, cargo, dotnet, a
+      python script, a shell, a leading ``NAME=value`` assignment, an unknown
+      tool, an empty argv) is *bound*: unknown never guesses low.
+
+    Only the elements of *argv* are read; a shell string is never parsed.
+    """
+    from . import validation_runner
+
+    bound = max(1, int(bound))
+    tokens = [str(token) for token in argv]
+    if not tokens:
+        return bound
+    pytest_args = validation_runner._pytest_args(tokens)
+    if pytest_args is not None:
+        return max(1, min(bound, _pytest_width(tokens, bound, root)))
+    head, rest = _tool_name(tokens[0]), tokens[1:]
+    if head in {"git", "ruff"}:
+        return 1
+    if head == "node":
+        return 1 if _node_runs_one_script(rest) else bound
+    if _PYTHON_HEAD.match(head):
+        index = 0
+        while index < len(rest) and rest[index] in _PYTHON_FLAGS:
+            index += 1
+        if index + 1 < len(rest) and rest[index] == "-m":
+            module, args = rest[index + 1], rest[index + 2 :]
+            if module == "ruff":
+                return 1
+            if module in {"py_compile", "compileall"}:
+                jobs = any(a.startswith("-") and "j" in a for a in args)
+                return bound if jobs else 1
+    return bound
+
+
 def stage_resources(
-    spec: HostStageSpec, cpu_capacity: int | None = None
+    spec: HostStageSpec, cpu_capacity: int | None = None, *, root: Path | None = None
 ) -> tuple[int, dict[str, Any]]:
     """``(workers, declaration)`` the stage queues with and then stays within.
 
+    ``workers`` follows what the stage runs (NF-2026-03167): the widest of its
+    host commands (``command_width`` of the argv as executed) and, when it has
+    sweep tests, the sweep's ``min(sweep_processes, len(sweep_tests))``,
+    clamped to ``[1, bound]``. A stage of ``git status``, ruff or a pytest row
+    that really runs one process declares one worker, so it no longer holds
+    ``cpu_heavy`` against every other stage; a ``-n auto`` row, a cmake/npm
+    command or an unknown tool still declares the full bound. A pytest row
+    without ``-n`` takes its width from the config ``addopts`` of the tree
+    *root* (the tree the row will run in): ``-n auto`` there is the bound,
+    no ``-n`` there is 1; *root* ``None`` or a config this cannot model is the
+    bound, never a guess low.
+    Commands run one after another and the sweep after them
+    (``_run_host_stage_claimed``), so the widest is the maximum, never a sum.
+    A spec without commands declares what it did before.
     Sized with ``spare``: free RAM that moves a little between this sizing and
     the admission check must not leave the stage waiting for its own estimate.
-    A host command may itself be ``-n auto``, so commands count at the full bound.
     The declared RAM never exceeds the host's RAM capacity budget when it is
     known, so the one-worker floor stays admissible on an idle host even where
     one worker's budget is larger than the whole host allows.
@@ -816,9 +1014,11 @@ def stage_resources(
     from . import platform_io
     from .validation_runner import xdist_worker_memory_budget_bytes
 
-    workers = stage_worker_bound(cpu_capacity, spare=True)
-    if not spec.commands:
-        workers = max(1, min(workers, spec.sweep_processes, len(spec.sweep_tests)))
+    bound = stage_worker_bound(cpu_capacity, spare=True)
+    widths = [command_width(host_command_argv(spec, argv), bound, root) for argv in spec.commands]
+    if spec.sweep_tests:
+        widths.append(min(spec.sweep_processes, len(spec.sweep_tests)))
+    workers = max(1, min(bound, max(widths, default=1)))
     ram_bytes = workers * xdist_worker_memory_budget_bytes()
     total = platform_io.total_memory_bytes()
     if total is not None:
@@ -3448,7 +3648,9 @@ def _run_host_stage_claimed(
     phase_clock = _PhaseClock()
     phase_clock.enter(step)
     try:
-        workers, declared = stage_resources(spec, cpu_capacity)
+        workers, declared = stage_resources(
+            spec, cpu_capacity, root=_width_root(candidate_root, base_root)
+        )
         with hub_resource_queue.held(
             db_path,
             hub_resource_queue.CPU_HEAVY,
@@ -3531,7 +3733,12 @@ def _run_host_stage_claimed(
                         summaries.append(reused_row)
                         continue
                     command_row = _classified(
-                        command_runner(host_command_argv(spec, argv), tree.path)
+                        # NF-2026-03167: the argv the width was declared from; only the
+                        # executed argv changes, every key stays on the declared one.
+                        command_runner(
+                            executed_pytest_argv(host_command_argv(spec, argv), tree.path),
+                            tree.path,
+                        )
                     )
                     _record_platform_skips(spec, argv, command_row, candidate_root, base_root)
                     command_rows.append(command_row)
