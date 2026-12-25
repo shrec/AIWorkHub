@@ -127,7 +127,7 @@ def test_daemon_cold_start_refresh_stop_restart_needs_no_later_refresh(
                     staging_paths[index] = staging_path
             if first_staging_open:
                 writer_open[index].set()
-                assert release_writer[index].wait(10)
+                assert release_writer[index].wait(60)
         return conn
 
     def observed_build(*args, **kwargs):
@@ -156,17 +156,18 @@ def test_daemon_cold_start_refresh_stop_restart_needs_no_later_refresh(
     monkeypatch.setattr(source_graph, "build_index", observed_build)
 
     daemon = source_graph_daemon.ensure_started(root, refresh_interval_seconds=3600)
-    assert build_started[0].wait(10)
-    assert writer_open[0].wait(10)
+    # Hang guards, not timing claims: 10 s was too short for a build on a loaded host.
+    assert build_started[0].wait(60)
+    assert writer_open[0].wait(60)
     assert staging_paths[0] is not None
     assert staging_paths[0] != canonical
     assert not source_graph_daemon._repo_has_readable_generation(root)
     release_writer[0].set()
-    assert completed[0].wait(10)
+    assert completed[0].wait(60)
     assert build_outcomes[0].get("ok") is True, build_outcomes[0]
     # The first-build event can fire before the startup build's post-build work
     # releases _build_lock, so it does not order the second build by itself.
-    assert daemon.wait_for_first_build(timeout=10)
+    assert daemon.wait_for_first_build(timeout=60)
     _assert_public_reads(root, "committed")
 
     (root / "app.py").write_text(
@@ -179,14 +180,14 @@ def test_daemon_cold_start_refresh_stop_restart_needs_no_later_refresh(
     queued = daemon.request_refresh()
     assert queued["ok"] is True, queued
     assert queued["queued"] is True, queued
-    assert build_started[1].wait(10)
-    assert writer_open[1].wait(10)
+    assert build_started[1].wait(60)
+    assert writer_open[1].wait(60)
     assert staging_paths[1] is not None
     assert staging_paths[1] != canonical
     assert staging_paths[1] != staging_paths[0]
     _assert_public_reads(root, "committed")
     release_writer[1].set()
-    assert completed[1].wait(10)
+    assert completed[1].wait(60)
     assert build_outcomes[1].get("ok") is True, build_outcomes[1]
     _assert_public_reads(root, "refreshed")
 

@@ -21,6 +21,7 @@ import math
 import multiprocessing.connection
 import os
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -41,6 +42,34 @@ os.environ.setdefault("AIWORKHUB_HOST_HEAVY_SLOT_HELD", "1")
 os.environ["AIWORKHUB_TOOLCHAINS_FILE"] = os.path.join(
     tempfile.gettempdir(), "aiworkhub-tests-no-machine-toolchains", "toolchains.json"
 )
+
+
+def _never_wait_for_the_disk() -> None:
+    """Test files are throwaway, so no test waits for the disk to confirm a write.
+
+    Measured on a stalling SATA disk (14 test files, 421 tests, -n 8): 104 s and
+    114 s with the forced writes, 58 s and 36 s without. Only the wait goes: the
+    bytes, locks and transactions are the same. A test that needs the real
+    ``os.fsync`` patches it on its module, as before; child processes a test
+    starts keep the real one. A connection that sets ``synchronous`` itself wins.
+    """
+    real_connect = sqlite3.connect
+
+    @functools.wraps(real_connect)
+    def connect(database, *args, **kwargs):  # type: ignore[no-untyped-def]
+        connection = real_connect(database, *args, **kwargs)
+        if not kwargs.get("uri"):  # a URI is how this repository opens read-only
+            try:
+                connection.execute("PRAGMA synchronous=OFF")
+            except sqlite3.Error:
+                pass  # locked or not a database: the test's own statement reports it
+        return connection
+
+    os.fsync = lambda fd: None
+    sqlite3.connect = sqlite3.dbapi2.connect = connect
+
+
+_never_wait_for_the_disk()
 
 
 def _scrub_inherited_git_env() -> None:
