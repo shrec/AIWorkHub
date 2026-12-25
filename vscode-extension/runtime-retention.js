@@ -22,7 +22,17 @@ function atomicJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const temp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, filePath);
+  // Windows refuses the rename while a scanner or reader holds either file. A lost
+  // manifest write after a generation moved would leave that generation unrestorable.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fs.renameSync(temp, filePath);
+      return;
+    } catch (err) {
+      if (attempt === 6 || !["EPERM", "EACCES", "EBUSY"].includes(err && err.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * 2 ** attempt);
+    }
+  }
 }
 
 function safeJson(filePath) {

@@ -217,6 +217,30 @@ function fixture() {
   }
 }
 
+// A transient Windows rename refusal must not lose the manifest: once a generation
+// has moved, a manifest that still says "planned" can no longer restore it.
+{
+  const value = fixture();
+  const originalRename = fs.renameSync;
+  let refused = 0;
+  fs.renameSync = (from, to) => {
+    if (path.basename(to) === "manifest.json" && refused < 2) {
+      refused += 1;
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    }
+    return originalRename(from, to);
+  };
+  try {
+    const preview = retention.scan({ ...value, isPidAlive: () => false });
+    const moved = retention.quarantine({ ...value, isPidAlive: () => false, previewDigest: preview.preview_digest, confirm: true });
+    assert.equal(refused, 2);
+    assert.equal(retention.restore({ storageRoot: value.storageRoot, batchId: moved.batch_id, confirm: true }).restored, 2);
+  } finally {
+    fs.renameSync = originalRename;
+    fs.rmSync(value.storageRoot, { recursive: true, force: true });
+  }
+}
+
 console.log("runtime retention lifecycle: ok");
 
 // NF-2026-02223: the worker-thread scan is the same scan, byte for byte.
