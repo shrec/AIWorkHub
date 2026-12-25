@@ -39,7 +39,6 @@ import types
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol
@@ -1245,11 +1244,9 @@ def _worktree_manifest(root: Path) -> dict[str, str | None]:
     rows = _worktree_manifest_paths(root)
     if not rows:
         return {}
-    # Hashing independent files releases the GIL while reading.  Keep one core
-    # free for the interactive MCP server and never use a hard-coded pool size.
-    worker_count = min(len(rows), max(1, (os.cpu_count() or 2) - 1))
-    with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        hashes = list(pool.map(lambda item: _hash_path(item[1]), rows))
+    # Hashing independent files releases the GIL; one pool, one core kept free.
+    from .worker_workspace_seed_copy import map_pooled
+    hashes = map_pooled(lambda item: _hash_path(item[1]), rows)
     return {relative: digest for (relative, _path), digest in zip(rows, hashes)}
 
 
@@ -1419,18 +1416,26 @@ def seed_file_limit_error(
     )
 
 
-def _expand_declared(repo: Path, declared: Iterable[str]) -> list[str]:
+def _expand_declared(
+    repo: Path, declared: Iterable[str], *, skip: Callable[[str, bool], bool] | None = None
+) -> list[str]:
     """Expand declared paths from the live parent filesystem.
 
     ``Path.glob("tree/**")`` yields directory entries rather than every file
     below ``tree`` on supported Python versions.  Terminal ``/**`` therefore
     needs an explicit filesystem walk so declared untracked and gitignored
     input artifacts are hydrated into the isolated worktree as well.
+    ``skip(relative, is_dir)`` (NF-2026-03163) drops glob matches only: a True
+    directory is not walked, a True file is not listed; exact entries stay.
     """
     rows: set[str] = set()
     added: dict[str, int] = {}
     mark = 0
     previous = "."
+
+    def dropped(path: Path, is_dir: bool) -> bool:
+        return skip is not None and skip(path.relative_to(repo).as_posix(), is_dir)
+
     for raw in declared:
         pattern = _relative_repo_path(raw)
         added[previous] = max(added.get(previous, 0), len(rows) - mark)
@@ -1445,16 +1450,20 @@ def _expand_declared(repo: Path, declared: Iterable[str]) -> list[str]:
                         directory = Path(dirpath)
                         for name in list(dirnames):
                             candidate = directory / name
-                            if candidate.is_symlink():
+                            if dropped(candidate, True):
+                                dirnames.remove(name)
+                            elif candidate.is_symlink():
                                 rows.add(candidate.relative_to(repo).as_posix())
                                 dirnames.remove(name)
                         for name in filenames:
                             candidate = directory / name
-                            if candidate.is_file() or candidate.is_symlink():
+                            if (candidate.is_file() or candidate.is_symlink()) and not dropped(
+                                candidate, False
+                            ):
                                 rows.add(candidate.relative_to(repo).as_posix())
             else:
                 for match in repo.glob(pattern):
-                    if match.is_file() or match.is_symlink():
+                    if (match.is_file() or match.is_symlink()) and not dropped(match, False):
                         rows.add(match.relative_to(repo).as_posix())
         else:
             rows.add(pattern)
@@ -3678,33 +3687,14 @@ def create_workspace(
         # the candidate delta, and can never be promoted.
         dirty_at_seed: tuple[str, ...] = ()
         if pinned_base_oid is None:
-            restat_candidates: list[str] = []
-            for relative in live_seeded:
-                destination = path / relative
-                _require_beneath(path, destination)
-                _require_beneath(repo, repo / relative)
-                _copy_one(repo / relative, destination)
-                restat_candidates.append(relative)
-            for relative in support_seeded:
-                source = repo / relative
-                support_path = path / relative
-                _require_beneath(repo, source)
-                _require_beneath(path, support_path)
-                if source.is_symlink() or not source.is_file():
-                    raise WorkspaceError(
-                        f"validation_worker_support_missing:{relative}"
-                    )
-                _copy_one(source, support_path)
-                if support_path.is_symlink() or not support_path.is_file():
-                    raise WorkspaceError(
-                        f"validation_worker_support_missing:{relative}"
-                    )
-                restat_candidates.append(relative)
+            from .worker_workspace_seed_copy import copy_seeds, gitignore_hide_candidates
+            # NF-2026-03163: Git already placed equal files; only the copied ones can differ.
+            restat_candidates = copy_seeds(repo, path, live_seeded, support_seeded)
             _restat_seeds_equal_to_index_blobs(path, restat_candidates)
             from .dirty_canonical_seed import dirty_seeded_paths  # NF-2026-01997
             dirty_at_seed = dirty_seeded_paths(path, restat_candidates, _run)
             from .worker_workspace_ignore_seed import hide_live_gitignore_seeds
-            hide_live_gitignore_seeds(path, restat_candidates, _run)
+            hide_live_gitignore_seeds(path, gitignore_hide_candidates(restat_candidates, live_seeded, support_seeded), _run)
         # Recheck exact inputs in the sparse worktree after materialization (copy-window
         # races).  NF-2026-01076: demand only what this seed closure materialized; the
         # preflight above already failed closed on a declared input missing at the source.
@@ -3745,9 +3735,11 @@ def create_workspace(
         )
         phase_started = time.monotonic()
         baseline_root = path if pinned_base_oid is not None else repo
-        baseline: dict[str, str | None] = {}
-        for relative in _expand_declared(baseline_root, allowed):
-            baseline[relative] = _hash_path(baseline_root / relative)
+        from .worker_workspace_seed_copy import declared_baseline, workspace_baseline_from
+        baseline: dict[str, str | None] = declared_baseline(  # NF-2026-03163: pooled, ignored output pruned
+            baseline_root, allowed, _run, required=card.get("required_outputs") or [],
+            keep=(*live_seeded, *support_seeded, *seeded), prune=pinned_base_oid is None,
+        )
         rework_baseline_blob: dict[str, str] = {}
         if rework_source is not None:
             # Seeded paths merge against the PREDECESSOR's parent baseline,
@@ -3766,15 +3758,14 @@ def create_workspace(
                 rebased_hashes=rework_rebased,
             )
             baseline.update(rework_baseline)
-        workspace_baseline = {
-            relative: _hash_path(path / relative)
-            for relative in sorted(set(seeded) | set(_expand_declared(path, allowed)))
-        }
         provisioning_timings_ms["declared_baseline"] = round(
             (time.monotonic() - phase_started) * 1000.0, 3
         )
         phase_started = time.monotonic()
         tree_baseline = _worktree_manifest(path)
+        workspace_baseline = workspace_baseline_from(  # manifest digests reused (NF-2026-03163)
+            tree_baseline, path, set(seeded) | set(_expand_declared(path, allowed))
+        )
         provisioning_timings_ms["tree_baseline"] = round(
             (time.monotonic() - phase_started) * 1000.0, 3
         )
@@ -3813,7 +3804,9 @@ def create_workspace(
         raise
     from .promotion_merge import record_base_blobs
 
+    phase_started = time.monotonic()
     parent_baseline_blob = record_base_blobs(baseline_root, baseline)
+    provisioning_timings_ms["base_blobs"] = round((time.monotonic() - phase_started) * 1000.0, 3)
     # A pinned rework ancestor is the predecessor's RECORDED blob, so it
     # replaces the one just hashed off the live canonical file (NF-2026-01452).
     parent_baseline_blob.update(rework_baseline_blob)
@@ -4507,14 +4500,11 @@ def create_combined_validation_workspace(
             _raise_if_finalization_cancelled()
             _note_materialization_progress()
             _overlay_regular_path(repo, combined.path, relative)
-        baseline_paths = sorted(set(combined.workspace_baseline) | set(canonical_delta))
-        combined = replace(
-            combined,
-            workspace_baseline={
-                relative: _hash_path(combined.path / relative)
-                for relative in baseline_paths
-            },
-        )
+        from .worker_workspace_seed_copy import rehash_changed  # NF-2026-03163
+        combined = replace(combined, workspace_baseline=rehash_changed(
+            combined.path, combined.workspace_baseline,
+            sorted(set(combined.workspace_baseline) | set(canonical_delta)), canonical_delta,
+        ))
         from .promotion_merge import (  # NF-2026-01381 part A
             drop_noop_candidate_paths,
             merged_path_hashes,

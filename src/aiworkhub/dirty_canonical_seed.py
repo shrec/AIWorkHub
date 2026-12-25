@@ -159,18 +159,16 @@ def dirty_seeded_paths(
     dirty: set[str] = set()
     modified: list[str] = []
     for chunk in _chunks(wanted):
-        result = run(
-            [
-                "git", "--no-optional-locks", "--literal-pathspecs", "status",
-                "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
-                "--", *chunk,
-            ],
-            cwd=worktree,
-            phase="workspace_provision",
-            text=False,
-        )
+        argv = [
+            "git", "--no-optional-locks", "--literal-pathspecs", "status",
+            "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+            "--", *chunk,
+        ]
+        result = run(argv, cwd=worktree, phase="workspace_provision", text=False)
+        if result.returncode != 0:  # NF-2026-03163: one transient probe failure is retried once
+            result = run(argv, cwd=worktree, phase="workspace_provision", text=False)
         if result.returncode != 0:
-            stderr = _as_text(result.stderr)
+            stderr = f"returncode={result.returncode}:{_as_text(result.stderr)}"
             raise WorkspaceError(f"dirty_canonical_seed_probe_failed:{stderr[:300]}")
         for entry in _as_text(result.stdout).split("\0"):
             if len(entry) > 3:

@@ -6608,6 +6608,9 @@ def test_create_workspace_rechecks_promotion_marker_appearing_during_seed(
     monkeypatch.setenv(
         worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees")
     )
+    # NF-2026-03163: Git already places files equal to the parent, which are no
+    # longer copied; a dirty parent input still is, so the copy window exists.
+    (repo / "read" / "input.txt").write_bytes(b"input-dirty\n")
     inflight = worker_workspace._promotion_inflight_dir(repo)
     real_copy_one = worker_workspace._copy_one
     planted = {"done": False}
