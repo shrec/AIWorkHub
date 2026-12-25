@@ -14,7 +14,7 @@ from collections import Counter
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import quality_evidence, terminal_failure_classification, validation_runner
 from . import finalize_retry_dispatch as _finalize_dispatch
@@ -510,6 +510,104 @@ def diagnostic_multiset_digest(
     ).hexdigest()
 
 
+def _bounded_pytest_failure_ids(row: Mapping[str, Any]) -> list[str] | None:
+    """Sorted, capped failing node ids of one row, or None when unparsable."""
+    try:
+        return sorted(pytest_failed_node_ids(row))[:PYTEST_FAILED_ID_CAP]
+    except WorkspaceError:
+        return None
+
+
+def _compare_baseline_row(
+    row: dict[str, Any],
+    baseline_rows: Sequence[Mapping[str, Any]],
+    is_pytest: bool,
+    base_oid: str,
+) -> None:
+    """Compare one failed candidate row with its single pinned-base run."""
+    if len(baseline_rows) != 1:
+        raise WorkspaceError("baseline_validation_receipt_count_mismatch")
+    baseline_row = dict(baseline_rows[0])
+    if baseline_validation_identity(row) != baseline_validation_identity(
+        baseline_row
+    ):
+        raise WorkspaceError("baseline_validation_authority_mismatch")
+    if is_pytest:
+        _record_pytest_suite_vs_base(row, baseline_row, base_oid)
+        return
+    candidate_diagnostics = schema_mypy_diagnostics(row)
+    baseline_diagnostics = schema_mypy_diagnostics(baseline_row)
+    new_diagnostics = sorted(
+        (candidate_diagnostics - baseline_diagnostics).elements()
+    )
+    outcome = (
+        "baseline_no_new_diagnostics"
+        if not new_diagnostics
+        else "baseline_new_diagnostics"
+    )
+    row["baseline_comparison"] = {
+        "schema_id": "aiworkhub.baseline_comparison.v1",
+        "outcome": outcome,
+        "base_oid": base_oid,
+        "candidate_count": sum(candidate_diagnostics.values()),
+        "baseline_count": sum(baseline_diagnostics.values()),
+        "candidate_digest": diagnostic_multiset_digest(candidate_diagnostics),
+        "baseline_digest": diagnostic_multiset_digest(baseline_diagnostics),
+        "candidate_authority": baseline_validation_identity(row),
+        "baseline_authority": baseline_validation_identity(baseline_row),
+        "new_diagnostics": [list(value) for value in new_diagnostics],
+    }
+    if new_diagnostics:
+        raise WorkspaceError("baseline_mypy_new_diagnostics")
+
+
+# These two refusals already record their own comparison object.
+_SELF_RECORDING_REFUSALS = frozenset(
+    {"baseline_pytest_new_failures", "baseline_mypy_new_diagnostics"}
+)
+
+
+def _record_baseline_refusal(
+    row: dict[str, Any],
+    baseline_rows: Sequence[Mapping[str, Any]],
+    is_pytest: bool,
+    base_oid: str,
+    reason: str,
+) -> None:
+    """Keep the base run's result on the row when a comparison is refused.
+
+    Evidence only: the caller re-raises the original error, so the verdict is
+    exactly as strict as before.
+    """
+    if reason in _SELF_RECORDING_REFUSALS:
+        return
+    base = dict(baseline_rows[0]) if len(baseline_rows) == 1 else None
+    record: dict[str, Any] = {
+        "schema_id": "aiworkhub.baseline_comparison.v1",
+        "outcome": "baseline_comparison_refused",
+        "reason": reason,
+        "base_oid": base_oid,
+        "base_returncode": None if base is None else base.get("returncode"),
+        "base_timed_out": None if base is None else bool(base.get("timed_out")),
+        "base_failures": None,
+        "candidate_failures": None,
+    }
+    if is_pytest:
+        record["kind"] = "pytest_suite_vs_base"
+        record["candidate_failures"] = _bounded_pytest_failure_ids(row)
+        if base is not None:
+            record["base_failures"] = _bounded_pytest_failure_ids(base)
+    if reason == "baseline_validation_authority_mismatch" and base is not None:
+        candidate_identity = baseline_validation_identity(row)
+        base_identity = baseline_validation_identity(base)
+        record["mismatched_fields"] = sorted(
+            key
+            for key in candidate_identity
+            if candidate_identity[key] != base_identity.get(key)
+        )
+    row["baseline_comparison"] = record
+
+
 def compare_schema_mypy_baseline(
     workspace: WorkerWorkspace,
     authority: Mapping[str, Any],
@@ -570,40 +668,15 @@ def compare_schema_mypy_baseline(
                 )
             except ValidationRunError as exc:
                 baseline_rows = exc.results
-            if len(baseline_rows) != 1:
-                raise WorkspaceError("baseline_validation_receipt_count_mismatch")
-            baseline_row = dict(baseline_rows[0])
-            if baseline_validation_identity(row) != baseline_validation_identity(
-                baseline_row
-            ):
-                raise WorkspaceError("baseline_validation_authority_mismatch")
-            if is_pytest:
-                _record_pytest_suite_vs_base(row, baseline_row, workspace.base_oid)
-                continue
-            candidate_diagnostics = schema_mypy_diagnostics(row)
-            baseline_diagnostics = schema_mypy_diagnostics(baseline_row)
-            new_diagnostics = sorted(
-                (candidate_diagnostics - baseline_diagnostics).elements()
-            )
-            outcome = (
-                "baseline_no_new_diagnostics"
-                if not new_diagnostics
-                else "baseline_new_diagnostics"
-            )
-            row["baseline_comparison"] = {
-                "schema_id": "aiworkhub.baseline_comparison.v1",
-                "outcome": outcome,
-                "base_oid": workspace.base_oid,
-                "candidate_count": sum(candidate_diagnostics.values()),
-                "baseline_count": sum(baseline_diagnostics.values()),
-                "candidate_digest": diagnostic_multiset_digest(candidate_diagnostics),
-                "baseline_digest": diagnostic_multiset_digest(baseline_diagnostics),
-                "candidate_authority": baseline_validation_identity(row),
-                "baseline_authority": baseline_validation_identity(baseline_row),
-                "new_diagnostics": [list(value) for value in new_diagnostics],
-            }
-            if new_diagnostics:
-                raise WorkspaceError("baseline_mypy_new_diagnostics")
+            try:
+                _compare_baseline_row(
+                    row, baseline_rows, is_pytest, workspace.base_oid
+                )
+            except WorkspaceError as exc:
+                _record_baseline_refusal(
+                    row, baseline_rows, is_pytest, workspace.base_oid, str(exc)
+                )
+                raise
         return candidate
     finally:
         if baseline_workspace is not None:

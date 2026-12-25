@@ -215,3 +215,123 @@ def test_launcher_rewritten_dash_p_argv_is_eligible(tmp_path):
     )
     assert not plv.exact_pytest_invocation({"executed_argv": ["python", "-P", "check.py"]})
     assert not plv.exact_pytest_invocation({"executed_argv": ["python", "-P"]})
+
+
+def _compare_runs(tmp_path: Path, candidate: dict, baseline_rows: list[dict]):
+    workspace = _workspace(tmp_path)
+    return plv.compare_schema_mypy_baseline(
+        workspace,
+        {"allowed_writes": []},
+        {"adapter_id": "claude_cli"},
+        [candidate],
+        create_workspace=lambda *_a, **_k: workspace,
+        cleanup_workspace=lambda *_a, **_k: None,
+        run_validations=lambda *_a, **_k: baseline_rows,
+        route_resolver=lambda _metadata: {},
+    )
+
+
+def test_authority_mismatch_records_refusal_and_still_raises(tmp_path):
+    candidate = _row(["tests/a.py::test_a"])
+    baseline = _row(
+        ["tests/a.py::test_a", "tests/b.py::test_b"],
+        sandbox_backend="seatbelt",
+        timeout_seconds=60,
+    )
+    with pytest.raises(WorkspaceError) as caught:
+        _compare_runs(tmp_path, candidate, [baseline])
+    assert str(caught.value) == "baseline_validation_authority_mismatch"
+    comparison = candidate["baseline_comparison"]
+    assert comparison["schema_id"] == "aiworkhub.baseline_comparison.v1"
+    assert comparison["kind"] == "pytest_suite_vs_base"
+    assert comparison["outcome"] == "baseline_comparison_refused"
+    assert comparison["reason"] == "baseline_validation_authority_mismatch"
+    assert comparison["base_oid"] == "b" * 40
+    assert comparison["base_returncode"] == 1
+    assert comparison["base_timed_out"] is False
+    assert comparison["base_failures"] == ["tests/a.py::test_a", "tests/b.py::test_b"]
+    assert comparison["candidate_failures"] == ["tests/a.py::test_a"]
+    assert comparison["mismatched_fields"] == ["sandbox_backend", "timeout_seconds"]
+
+
+def test_receipt_count_mismatch_records_nulls_and_still_raises(tmp_path):
+    candidate = _row(["tests/a.py::test_a"])
+    with pytest.raises(WorkspaceError) as caught:
+        _compare_runs(tmp_path, candidate, [])
+    assert str(caught.value) == "baseline_validation_receipt_count_mismatch"
+    comparison = candidate["baseline_comparison"]
+    assert comparison["outcome"] == "baseline_comparison_refused"
+    assert comparison["reason"] == "baseline_validation_receipt_count_mismatch"
+    assert comparison["base_returncode"] is None
+    assert comparison["base_timed_out"] is None
+    assert comparison["base_failures"] is None
+    assert comparison["candidate_failures"] == ["tests/a.py::test_a"]
+    assert "mismatched_fields" not in comparison
+
+
+def test_unparsed_base_keeps_candidate_ids(tmp_path):
+    candidate = _row(["tests/a.py::test_a"])
+    baseline = _row(["tests/a.py::test_a"], stdout_truncated=True)
+    with pytest.raises(WorkspaceError, match="baseline_pytest_failures_unparsed"):
+        _compare_runs(tmp_path, candidate, [baseline])
+    comparison = candidate["baseline_comparison"]
+    assert comparison["outcome"] == "baseline_comparison_refused"
+    assert comparison["reason"] == "baseline_pytest_failures_unparsed"
+    assert comparison["base_returncode"] == 1
+    assert comparison["base_failures"] is None
+    assert comparison["candidate_failures"] == ["tests/a.py::test_a"]
+
+
+def test_unparsed_candidate_keeps_base_ids(tmp_path):
+    candidate = _row(["tests/a.py::test_a"], timed_out=True)
+    baseline = _row(["tests/a.py::test_a"])
+    with pytest.raises(WorkspaceError, match="baseline_pytest_failures_unparsed"):
+        _compare_runs(tmp_path, candidate, [baseline])
+    comparison = candidate["baseline_comparison"]
+    assert comparison["outcome"] == "baseline_comparison_refused"
+    assert comparison["candidate_failures"] is None
+    assert comparison["base_failures"] == ["tests/a.py::test_a"]
+
+
+def test_refusal_failure_ids_are_capped(tmp_path):
+    ids = [f"tests/a.py::test_{index:04d}" for index in range(250)]
+    candidate = _row(ids)
+    baseline = _row(ids, sandbox_backend="seatbelt")
+    with pytest.raises(WorkspaceError, match="baseline_validation_authority_mismatch"):
+        _compare_runs(tmp_path, candidate, [baseline])
+    comparison = candidate["baseline_comparison"]
+    assert len(comparison["base_failures"]) == 200
+    assert len(comparison["candidate_failures"]) == 200
+
+
+def test_mypy_parse_refusal_is_recorded_without_pytest_kind(tmp_path):
+    argv = [".venv/bin/python", "-m", "mypy", "src"]
+    candidate = _row([], role="schema", argv=argv, returncode=1)
+    candidate["stdout_tail"] = "unrecognizable"
+    baseline = dict(candidate)
+    with pytest.raises(WorkspaceError) as caught:
+        _compare_runs(tmp_path, candidate, [baseline])
+    comparison = candidate["baseline_comparison"]
+    assert comparison["outcome"] == "baseline_comparison_refused"
+    assert comparison["reason"] == str(caught.value)
+    assert comparison["base_returncode"] == 1
+    assert comparison["base_failures"] is None
+    assert comparison["candidate_failures"] is None
+    assert "kind" not in comparison
+
+
+def test_ineligible_refusal_before_base_run_records_nothing(tmp_path):
+    candidate = _row(["tests/a.py::test_a"], role="regression")
+    with pytest.raises(WorkspaceError, match="baseline_comparison_ineligible"):
+        _compare_runs(tmp_path, candidate, [_row(["tests/a.py::test_a"])])
+    assert "baseline_comparison" not in candidate
+
+
+def test_new_failures_object_is_not_replaced_by_refusal(tmp_path):
+    candidate = _row(["tests/a.py::test_a", "tests/n.py::test_new"])
+    baseline = _row(["tests/a.py::test_a"])
+    with pytest.raises(WorkspaceError, match="baseline_pytest_new_failures"):
+        _compare_runs(tmp_path, candidate, [baseline])
+    comparison = candidate["baseline_comparison"]
+    assert comparison["outcome"] == "baseline_new_failures"
+    assert "reason" not in comparison
