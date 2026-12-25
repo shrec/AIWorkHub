@@ -76,6 +76,14 @@ def test_reviewer_prep_thread_is_not_daemon(monkeypatch: Any) -> None:
         def start(self) -> None:
             return None
 
+        # The thread is started through work_threads.start_work_thread
+        # (NF-2026-03183), whose exit hook asks a registered thread these two.
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float | None = None) -> None:
+            return None
+
     monkeypatch.setattr(_pl, "threading", SimpleNamespace(Thread=_RecordingThread))
     monkeypatch.setattr(
         _pl, "_parse_card", lambda _text, task_id: {"task_id": task_id, "status": "review"}

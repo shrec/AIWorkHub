@@ -49,6 +49,7 @@ from . import (
     terminal_failure_classification,
     worker_workspace,
 )
+from .work_threads import start_work_thread
 
 SCHEMA_ID = "aiworkhub.restart_recovery.v1"
 RELOAD_SCHEMA_ID = "aiworkhub.safe_to_reload.v1"
@@ -785,13 +786,16 @@ def bootstrap_pass(
 
             # The retry gate reads the manager route from the caller's context.
             # Not a daemon: a reload between the retry and its launch would
-            # strand the card pending, where nothing looks at it again.
+            # strand the card pending, where nothing looks at it again. Started
+            # through the helper because the non-daemon flag alone does not let
+            # it finish: interpreter exit closes every thread pool first, and the
+            # launch opens pools (NF-2026-03183).
             thread = threading.Thread(
                 target=contextvars.copy_context().run, args=(_run,),
                 name=f"aiworkhub-restart-recovery:{repo.name}", daemon=False,
             )
             _RUNNING[key] = thread
-            thread.start()
+            start_work_thread(thread)
         thread.join(max(0.0, wait_seconds))
         if not done:
             return {

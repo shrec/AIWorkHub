@@ -963,13 +963,21 @@ def launch_quality_reviewer(
     # owner returns once the provider is committed, or at its own pre-provider
     # launch ceiling (``quality_review_launch_timeout``); a hard-killed owner
     # is still retired by the existing reservation recovery.
+    # NF-2026-03183: the non-daemon flag alone is not enough. Interpreter exit
+    # closes every thread pool BEFORE it joins non-daemon threads, so a running
+    # preparation would fail on the next pool it opens. The thread is therefore
+    # started through ``start_work_thread``, whose exit hook joins it first.
     # NF-2026-02712: the same owner thread then relaunches an AUTOMATIC lens
     # once on the next launchable lane when its attempt ended blocked for an
     # infrastructure reason (``run_reviewer_owner_with_lane_fallback``).
     # NF-01729: this module's own function is reached through a body local.
     from . import process_launcher_quality_reviewer as _qr
 
-    threading.Thread(
+    # An in-body import keeps the helper a body local, so the free names of
+    # this moved body stay exactly its declared seams.
+    from .work_threads import start_work_thread
+
+    start_work_thread(threading.Thread(
         target=_qr.run_reviewer_owner_with_lane_fallback,
         kwargs={
             "lane_manager": self,
@@ -988,7 +996,7 @@ def launch_quality_reviewer(
         },
         name=f"aiworkhub-reviewer-{request_id[:8]}",
         daemon=False,
-    ).start()
+    ))
     # NF-2026-02833: the accept-time host stage starts now, beside this required
     # reviewer (whose owner is already running), on the sealed review_ready
     # candidate -- not at the first accept after every reviewer reported.

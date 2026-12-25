@@ -73,6 +73,7 @@ from typing import Any
 
 from . import host_validation_stage as hvs
 from . import platform_io, process_identity
+from .work_threads import start_work_thread
 
 SCHEMA_ID = "aiworkhub.accept_job.v1"
 RESULT_SCHEMA_ID = "aiworkhub.accept_job_result.v1"
@@ -1149,9 +1150,13 @@ def _start_thread(
     """One thread per claimed job; the exclusive marker bounds them.
 
     It runs in a copy of the caller's context, as the tool's own worker thread
-    (``asyncio.to_thread``) does, and is not a daemon: a server shutting down
-    lets a running accept finish, exactly like a synchronous one. ``in_flight``
-    is the phase probe the job's heartbeat reads its stage from (NF-2026-02994).
+    (``asyncio.to_thread``) does. It is not a daemon, and it is started through
+    ``work_threads.start_work_thread`` (NF-2026-03183): the non-daemon flag alone
+    is not enough, because interpreter exit closes every thread pool before it
+    joins non-daemon threads, so a running accept would fail on its next pool.
+    The helper joins it first, so a server shutting down lets a running accept
+    finish, exactly like a synchronous one. ``in_flight`` is the phase probe the
+    job's heartbeat reads its stage from (NF-2026-02994).
     """
     context = contextvars.copy_context()
     thread = threading.Thread(
@@ -1161,7 +1166,7 @@ def _start_thread(
         name=f"accept-job-{job}",
         daemon=False,
     )
-    thread.start()
+    start_work_thread(thread)
     return thread
 
 

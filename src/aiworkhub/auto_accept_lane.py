@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
 from . import auto_accept_earned_autonomy, host_validation_stage, recent_accept_clobber
+from .work_threads import on_exit
 
 ACTOR = "auto_accept_lane"
 CONFIG_REL = (".aiworkhub", "config", "auto_accept.json")
@@ -835,9 +836,15 @@ class AutoAcceptRunner:
 
     def _pool(self) -> ThreadPoolExecutor:
         if self._executor is None:
-            self._executor = ThreadPoolExecutor(
+            pool = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="aiworkhub-auto-accept"
             )
+            self._executor = pool
+            # NF-2026-03183: interpreter exit closes every pool before it joins
+            # threads, so an attempt still running here would fail on the next
+            # pool it opens. Exit waits for it first (wait=True, nothing
+            # cancelled); the work_threads hook runs before the pools close.
+            on_exit(lambda: pool.shutdown(wait=True))
         return self._executor
 
     def submit(
