@@ -35,6 +35,7 @@ STOP_COMMAND = provider_tool_guards.CLAUDE_TOOL_GUARD_STOP_COMMAND
 WATCH_WAKE_COMMAND = provider_tool_guards.CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND
 GUARD_MATCHER = "Bash|PowerShell|Read|Edit|Write|Grep|Glob"
 MANAGED_COMMANDS = {
+    "PreCompact": [provider_tool_guards.CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND],
     "PreToolUse": [GUARD_COMMAND],
     "SessionStart": [REMINDER_COMMAND],
     "Stop": [STOP_COMMAND, WATCH_WAKE_COMMAND],
@@ -519,7 +520,8 @@ def test_the_merge_replaces_managed_hooks_in_place_and_keeps_owner_hooks(
     assert path.read_text(encoding="utf-8") == text
     settings = json.loads(text)
     assert _commands(settings) == {
-        "PreToolUse": ["echo owner", GUARD_COMMAND, "echo mixed"],
+            "PreCompact": [provider_tool_guards.CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND],
+            "PreToolUse": ["echo owner", GUARD_COMMAND, "echo mixed"],
         "SessionStart": ["echo start", REMINDER_COMMAND],
         "PostToolUse": ["echo post"],
         "Stop": ["echo owner stop", STOP_COMMAND, WATCH_WAKE_COMMAND],

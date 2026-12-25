@@ -57,6 +57,11 @@ CLAUDE_TOOL_GUARD_REMINDER_COMMAND = (
 CLAUDE_TOOL_GUARD_STOP_COMMAND = (
     'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--stop'];" + _TOOL_GUARD_RUN + '"'
 )
+# NF-2026-03175: the manager's PreCompact hook, located exactly like --stop. A
+# missing script exits 0; the hook itself never exits 2 (2 would block compaction).
+CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND = (
+    'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--precompact'];" + _TOOL_GUARD_RUN + '"'
+)
 # NF-2026-02706: located exactly like the --stop command. A missing script exits
 # 0 (no wake); the script's own exit 2 propagates through runpy as the wake.
 CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND = (
@@ -197,6 +202,8 @@ def _tool_guard_hook_rows(*, read_only: bool) -> tuple[tuple[str, dict[str, Any]
             row(claude_tool_guard_matcher(read_only=read_only), CLAUDE_TOOL_GUARD_COMMAND),
         ),
         ("SessionStart", row("compact", CLAUDE_TOOL_GUARD_REMINDER_COMMAND)),
+        # NF-2026-03175: a short, bounded compaction summary for a manager seat.
+        ("PreCompact", row("", CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND)),
         # The direct-chat manager's mechanical wake (NF-2026-02110).
         ("Stop", row("", CLAUDE_TOOL_GUARD_STOP_COMMAND)),
         # NF-2026-02706: the Stop hook arms the callback wake itself. Claude Code
@@ -481,6 +488,7 @@ __all__ = [
     "CLAUDE_TOOL_GUARD_COMMAND",
     "CLAUDE_TOOL_GUARD_HOOK_REL",
     "CLAUDE_TOOL_GUARD_MATCHER",
+    "CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND",
     "CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER",
     "CLAUDE_TOOL_GUARD_REMINDER_COMMAND",
     "CLAUDE_TOOL_GUARD_STOP_COMMAND",

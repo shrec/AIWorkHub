@@ -82,7 +82,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 from typing import Any
@@ -3399,6 +3399,168 @@ def _reminder_main() -> int:
     return 0
 
 
+# --- The manager's PreCompact hook: a short, bounded compaction summary (NF-2026-03175) ---
+#
+# Claude Code adds this hook's plain stdout to the compaction instructions
+# (keep it well under 10 000 characters); its exit 2 would BLOCK compaction, so
+# ``--precompact`` never returns anything but 0. The previous summary is kept in
+# a repo file and only its path travels forward, so a summary never grows by
+# copying the one before it. Standalone and stdlib-only like the rest of this
+# file, so the transcript record shape is read here, not imported from
+# ``context_capture``.
+
+# The one limit the new summary is told to respect.
+PRECOMPACT_SUMMARY_MAX_CHARS = 20_000
+PRECOMPACT_SUMMARY_KEEP = 3
+PRECOMPACT_SUMMARY_DIR_PARTS = (".aiworkhub", "runtime", "compact_summaries")
+_PRECOMPACT_TAIL_MAX_BYTES = 8 << 20
+_PRECOMPACT_SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _precompact_instructions(previous: str) -> str:
+    """The plain-text compaction instructions; ``previous`` is a repo-relative path or ""."""
+
+    lines = [
+        "AIWorkHub manager compaction rules:",
+        f"- The new summary has at most {PRECOMPACT_SUMMARY_MAX_CHARS} characters.",
+        "- Keep running work with its ids, open decisions, unanswered owner messages,"
+        " standing owner constraints and the next step.",
+        "- Drop tool output, reasoning and finished threads.",
+        "- Never copy the previous summary forward.",
+    ]
+    if previous:
+        lines.append(
+            f"- The full previous summary is in {previous}; the new summary must name that path."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _precompact_message_text(record: dict[str, Any]) -> str:
+    """The completed text blocks of one transcript record's message, joined."""
+
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts = [
+        block["text"].strip()
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    return "\n\n".join(part for part in parts if part)
+
+
+def _precompact_last_summary(transcript_path: object) -> str:
+    """The text of the LAST ``isCompactSummary`` record in the transcript's final 8 MiB, or "".
+
+    Read from the end, so a long manager transcript costs one bounded read; a
+    record that starts before that window is not seen. A line that is not JSON
+    is skipped.
+    """
+
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return ""
+    with open(os.path.expanduser(transcript_path), "rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - _PRECOMPACT_TAIL_MAX_BYTES)
+        handle.seek(start)
+        data = handle.read(_PRECOMPACT_TAIL_MAX_BYTES)
+    lines = data.split(b"\n")
+    if start > 0:
+        del lines[0]  # cut by the window: not a whole record
+    for line in reversed(lines):
+        if b"isCompactSummary" not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("isCompactSummary") is not True:
+            continue
+        text = _precompact_message_text(record)
+        if text:
+            return text
+    return ""
+
+
+def _precompact_store(root: str, session_id: object, text: str) -> str:
+    """Write ``text`` as the session's newest summary file; return its repo-relative path.
+
+    "" when ``session_id`` is not a plain token. The newest file with the same
+    bytes is reused, a new one goes through a temp file and ``os.replace``, and
+    only the newest ``PRECOMPACT_SUMMARY_KEEP`` files stay.
+    """
+
+    if not isinstance(session_id, str) or _PRECOMPACT_SESSION_TOKEN.fullmatch(session_id) is None:
+        return ""
+    data = text.encode("utf-8")
+    parts = (*PRECOMPACT_SUMMARY_DIR_PARTS, session_id)
+    folder = Path(root, *parts)
+    folder.mkdir(parents=True, exist_ok=True)
+    # Fixed-width UTC stamps: name order is time order.
+    known = sorted(p.name for p in folder.glob("*.md") if p.is_file())
+    if known and (folder / known[-1]).read_bytes() == data:
+        return "/".join((*parts, known[-1]))
+    moment = datetime.now(timezone.utc)
+    name = ""
+    for _ in range(1000):
+        name = moment.strftime("%Y%m%dT%H%M%S%fZ") + ".md"
+        if not known or name > known[-1]:
+            break
+        moment += timedelta(microseconds=1)
+    else:
+        return ""
+    tmp = folder / f".{name}.{os.getpid()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, folder / name)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    for old in [*known, name][:-PRECOMPACT_SUMMARY_KEEP]:
+        try:
+            (folder / old).unlink()
+        except OSError:
+            pass
+    return "/".join((*parts, name))
+
+
+def _precompact_main() -> int:
+    """``--precompact``: print the manager's compaction instructions; always exit 0."""
+
+    try:
+        payload = _session_start_payload()
+        transcript = payload.get("transcript_path")
+        if _session_mcp_seat(transcript, worker_wins=True) != "manager":
+            return 0
+    except Exception:
+        return 0
+    previous = ""
+    try:
+        cwd = payload.get("cwd")
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or (cwd if isinstance(cwd, str) else "")
+        summary = _precompact_last_summary(transcript)
+        if summary:
+            previous = _precompact_store(root or os.getcwd(), payload.get("session_id"), summary)
+    except Exception:
+        previous = ""
+    for text in (_precompact_instructions(previous), _precompact_instructions("")):
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            break
+        except Exception:
+            continue
+    return 0
+
+
 MCP_ABSENT_HINT = (
     "AIWorkHub MCP tools are not loaded in this session; "
     "restart/reload the session to load them."
@@ -3518,6 +3680,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if "--reminder" in args:
             return _reminder_main()
+        if "--precompact" in args:
+            return _precompact_main()
         if WATCH_WAKE_FLAG in args:
             return _watch_wake_main()
         if "--stop" in args:

@@ -71,6 +71,7 @@ def test_repository_guards_preserve_owner_content_and_are_idempotent(tmp_path: P
         for event, rows in settings["hooks"].items()
     }
     assert commands == {
+        "PreCompact": [provider_tool_guards.CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND],
         "PreToolUse": [provider_tool_guards.CLAUDE_TOOL_GUARD_COMMAND],
         "SessionStart": [provider_tool_guards.CLAUDE_TOOL_GUARD_REMINDER_COMMAND],
         "Stop": [
