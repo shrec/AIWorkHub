@@ -1186,10 +1186,16 @@ def _validate_accepted_outcome_receipt(
     # predicate (one definition, in promotion_merge) to the sealed-or-corrected
     # digests; a path that really differs from its baseline is kept.
     from .promotion_merge import drop_noop_sealed_hashes
+    from .tree_baseline_projection import resolved_workspace_metadata
 
-    kept_hashes = drop_noop_sealed_hashes(
-        workspace.get("parent_baseline"), expected_hashes
-    )
+    try:
+        # NF-2026-03151: the sealed workspace stores a stand-in for a big map.
+        kept_hashes = drop_noop_sealed_hashes(
+            resolved_workspace_metadata(workspace).get("parent_baseline"), expected_hashes
+        )
+    except ValueError:
+        # Unresolvable parent_baseline: drop nothing, the stricter result.
+        kept_hashes = dict(expected_hashes)
     dropped = set(expected_hashes) - set(kept_hashes)
     promoted_expected = [path for path in promoted_expected if path not in dropped]
     expected_hashes = kept_hashes

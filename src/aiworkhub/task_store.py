@@ -64,8 +64,8 @@ from .provider_tool_guards import ProviderGuardError, apply_repository_guards
 from .platform_io import is_windows, process_is_alive
 from .promotion_write import PromotionWriteError, run_promotion_write_retrying
 from . import db_writer
-from . import review_lifecycle
-from . import task_fsm
+from . import review_lifecycle, task_fsm
+from . import tree_baseline_projection
 from .sqlite_readonly import connect_readonly
 from .route_identity import MANAGER_PROVIDERS
 
@@ -9430,7 +9430,7 @@ def _pre_lease_committed_drift_proof(
             if not isinstance(workspace, dict) or not isinstance(changed_paths, list):
                 continue
             base_oid = workspace.get("base_oid")
-            parent_baseline = workspace.get("parent_baseline")
+            parent_baseline = tree_baseline_projection.resolved_baseline_map(workspace, "parent_baseline")
             if (
                 not isinstance(parent_baseline, dict)
                 or not isinstance(base_oid, str)
@@ -9814,7 +9814,7 @@ def retained_terminal_rework_predecessor(
         for path in changed_paths
     ):
         return None, "retained_terminal_candidate_scope_invalid"
-    parent_baseline = workspace.get("parent_baseline")
+    parent_baseline = tree_baseline_projection.resolved_baseline_map(workspace, "parent_baseline")
     base_oid = workspace.get("base_oid")
     if (
         not isinstance(parent_baseline, dict)

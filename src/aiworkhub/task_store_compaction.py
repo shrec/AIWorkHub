@@ -263,16 +263,18 @@ assert not any(
 
 
 def _fold_tree(doc: dict[str, Any], paths: Sequence[Sequence[str]]) -> bool:
-    """Fold an inline ``workspace.tree_baseline`` to its identity (NF-2026-02350).
+    """Fold the inline baseline maps of ``workspace`` to identities (NF-2026-02350/03151).
 
     The one exception to ``workspace`` staying exact under
-    ``_PRESERVED_EVIDENCE_KEYS``, and it needs no durable bundle: the full map
-    is an authority only while the attempt is active, where readers resolve it
-    from the request's own on-disk metadata and bind it to this stand-in's
-    sha256 (``tree_baseline_projection.resolve_tree_baseline``).  No reader
-    uses the stored copy once the attempt finished.  Every other key of the
-    workspace block -- ``workspace_baseline``/``parent_baseline`` included --
-    stays byte-exact.
+    ``_PRESERVED_EVIDENCE_KEYS``, and it needs no durable bundle: the full maps
+    are an authority only while the attempt is active, where readers resolve
+    them from the request's own on-disk metadata and bind them to the stand-in's
+    sha256 (``tree_baseline_projection.resolve_workspace_baselines``).  No reader
+    uses the stored copy once the attempt finished.  ``tree_baseline`` folds at
+    any size; ``workspace_baseline``, ``parent_baseline`` and
+    ``parent_baseline_blob`` (and ``request_identity.parent_baseline``) fold
+    above ``BASELINE_FOLD_MAX_ENTRIES`` entries.  Every other key stays
+    byte-exact.  A second run changes nothing.
     """
 
     return tree_baseline_projection.fold_tree_baselines(doc, paths)

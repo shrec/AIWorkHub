@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import worker_supervisor
 from .process_launcher_acceptance import changed_path_hashes
-from .tree_baseline_projection import card_workspace_metadata
+from .tree_baseline_projection import card_workspace_metadata, fold_baseline_map
 from .worker_workspace import WorkerWorkspace, WorkspaceError
 
 
@@ -69,7 +69,8 @@ def retained_candidate_identity_evidence(
             "claim_epoch": metadata.get("claim_epoch"),
             "allowed_writes": list(workspace.allowed_writes),
             "base_oid": workspace.base_oid,
-            "parent_baseline": dict(workspace.parent_baseline),
+            # NF-2026-03151: folded by the same rule as workspace.parent_baseline.
+            "parent_baseline": fold_baseline_map(dict(workspace.parent_baseline)),
         },
     }
 

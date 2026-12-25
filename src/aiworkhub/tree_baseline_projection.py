@@ -1,21 +1,26 @@
-"""Persisted-card form of a worktree's ``tree_baseline`` (NF-2026-02350).
+"""Persisted-card form of a worktree's baseline maps (NF-2026-02350, NF-2026-03151).
 
 ``WorkerWorkspace.as_metadata()`` carries ``tree_baseline``: the complete
-worktree manifest (24,279 entries / 3.6 MB measured on a Linux checkout).
-That map is an authority only while an attempt is active, and it already
-lives in the request's own on-disk metadata
-(``<process_dir>/<request_id>.request.json``), which ``as_metadata`` writes and
-this module never changes.  Copying it into ``terminal_review.evidence``,
+worktree manifest (24,279 entries / 3.6 MB measured on a Linux checkout), and
+``workspace_baseline``/``parent_baseline``/``parent_baseline_blob``: per-file
+hash maps that reach 14,850 entries on a large tree.  Those maps are an
+authority only while an attempt is active, and they already live in the
+request's own on-disk metadata (``<process_dir>/<request_id>.request.json``),
+which ``as_metadata`` writes and this module never changes.  Copying them into
+``terminal_review.evidence``, ``terminal_failure.evidence``,
 ``rework_predecessor`` and the ``terminal_review``/``accept_review`` event
-payloads only grew the task store (4.96 GB) and every card read.
+payloads only grew the task store (960 MB of a 1.0 GB database) and every card
+read.
 
 A card or task event therefore carries the stand-in
 ``{summarized: true, entry_count, sha256}`` -- the same canonical digest the
 summary render (``core.summarize_card_baselines``) has always used, defined
 once here -- and a reader that genuinely needs the full map resolves it from
 the on-disk metadata and accepts it only when its digest equals the stand-in.
-``workspace_baseline``/``parent_baseline`` are scoped to ``allowed_writes`` and
-stay exact.  A legacy card with an inline map keeps working unchanged.
+``tree_baseline`` folds at any size; ``workspace_baseline``, ``parent_baseline``
+and ``parent_baseline_blob`` (and ``request_identity.parent_baseline``) fold
+only above ``BASELINE_FOLD_MAX_ENTRIES`` entries and stay byte-exact below it.
+A legacy card with an inline map keeps working unchanged.
 """
 
 from __future__ import annotations
@@ -28,19 +33,33 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 TREE_BASELINE_KEY = "tree_baseline"
+PARENT_BASELINE_KEY = "parent_baseline"
+# Maps that stay exact up to BASELINE_FOLD_MAX_ENTRIES entries; resolved in this order.
+BASELINE_MAP_KEYS = ("workspace_baseline", PARENT_BASELINE_KEY, "parent_baseline_blob")
+BASELINE_FOLD_MAX_ENTRIES = 64
+IDENTITY_KEY = "request_identity"
 STAND_IN_KEYS = frozenset({"summarized", "entry_count", "sha256"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
-# Where workspace metadata sits inside a stored card / task event payload.
+# Where workspace metadata (and request identity) sits inside a stored card /
+# task event payload.  A path ending in ``request_identity`` folds only its
+# ``parent_baseline``.
 CARD_WORKSPACE_PATHS: tuple[tuple[str, ...], ...] = (
     ("terminal_review", "evidence", "workspace"),
+    ("terminal_failure", "evidence", "workspace"),
     ("rework_predecessor", "workspace"),
+    ("terminal_review", "evidence", IDENTITY_KEY),
+    ("terminal_failure", "evidence", IDENTITY_KEY),
 )
 EVENT_WORKSPACE_PATHS: tuple[tuple[str, ...], ...] = (
     ("evidence", "workspace"),
     ("terminal_review", "evidence", "workspace"),
+    ("terminal_failure", "evidence", "workspace"),
     ("rework_predecessor", "workspace"),
     ("workspace",),
+    ("evidence", IDENTITY_KEY),
+    ("terminal_review", "evidence", IDENTITY_KEY),
+    ("terminal_failure", "evidence", IDENTITY_KEY),
 )
 
 
@@ -75,19 +94,44 @@ def is_stand_in(value: Any) -> bool:
     )
 
 
+def _oversized_map(mapping: Any) -> bool:
+    return (
+        type(mapping) is dict
+        and len(mapping) > BASELINE_FOLD_MAX_ENTRIES
+        and not is_stand_in(mapping)
+    )
+
+
+def fold_baseline_map(mapping: Any) -> Any:
+    """The one fold of a single baseline map (``workspace_baseline`` and kin).
+
+    More than ``BASELINE_FOLD_MAX_ENTRIES`` entries become the stand-in;
+    anything else -- a small map, a stand-in, a non-dict -- is returned as is
+    (the same object), so a caller detects "unchanged" with ``is``.
+    """
+
+    return baseline_stand_in(mapping) if _oversized_map(mapping) else mapping
+
+
 def _needs_fold(workspace: Any) -> bool:
     if not isinstance(workspace, dict):
         return False
     tree = workspace.get(TREE_BASELINE_KEY)
-    return isinstance(tree, dict) and not is_stand_in(tree)
+    if isinstance(tree, dict) and not is_stand_in(tree):
+        return True
+    return any(_oversized_map(workspace.get(key)) for key in BASELINE_MAP_KEYS)
 
 
 def project_workspace_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """``metadata`` in its persisted-card form; the input is never mutated."""
 
     projected = dict(metadata)
-    if _needs_fold(projected):
-        projected[TREE_BASELINE_KEY] = baseline_stand_in(projected[TREE_BASELINE_KEY])
+    tree = projected.get(TREE_BASELINE_KEY)
+    if isinstance(tree, dict) and not is_stand_in(tree):
+        projected[TREE_BASELINE_KEY] = baseline_stand_in(tree)
+    for key in BASELINE_MAP_KEYS:
+        if key in projected:
+            projected[key] = fold_baseline_map(projected[key])
     return projected
 
 
@@ -97,36 +141,32 @@ def card_workspace_metadata(workspace: Any) -> dict[str, Any]:
     return project_workspace_metadata(workspace.as_metadata())
 
 
-def inline_tree_baseline(value: Any) -> dict[Any, Any]:
-    """The inline map ``value`` carries; ``{}`` for a stand-in or no map.
-
-    A stand-in is an identity, never a manifest: decoding it as path->digest
-    rows would invent three bogus paths, so it decodes as "no tree manifest"
-    and every fallback consumer keeps its existing ``baseline_missing`` refusal.
-    """
-
-    return {} if is_stand_in(value) else dict(value or {})
-
-
 def _fold_at(container: Mapping[str, Any], path: Sequence[str]) -> dict[str, Any] | None:
-    """A copy of ``container[path[0]]`` with the tree baseline under ``path`` folded."""
+    """A copy of ``container[path[0]]`` with the baseline maps under ``path`` folded."""
 
     head = container.get(path[0])
     if not isinstance(head, dict):
         return None
     if len(path) == 1:
+        if path[0] == IDENTITY_KEY:
+            parent = head.get(PARENT_BASELINE_KEY)
+            folded = fold_baseline_map(parent)
+            return None if folded is parent else {**head, PARENT_BASELINE_KEY: folded}
         return project_workspace_metadata(head) if _needs_fold(head) else None
     inner = _fold_at(head, path[1:])
     return None if inner is None else {**head, path[1]: inner}
 
 
 def fold_tree_baselines(doc: dict[str, Any], paths: Sequence[Sequence[str]]) -> bool:
-    """Fold every inline ``tree_baseline`` found at ``paths`` of ``doc``.
+    """Fold every oversized baseline map found at ``paths`` of ``doc``.
 
     Copy-on-write: only ``doc``'s own top-level keys are reassigned, so a
-    nested block shared with a caller is never mutated.  Every other key --
-    including ``workspace_baseline``/``parent_baseline`` and the rest of the
-    workspace block -- stays byte-exact.  Idempotent.
+    nested block shared with a caller is never mutated.  A workspace block
+    folds ``tree_baseline`` at any size and ``workspace_baseline``/
+    ``parent_baseline``/``parent_baseline_blob`` above ``BASELINE_FOLD_MAX_ENTRIES``;
+    a ``request_identity`` block folds its ``parent_baseline`` the same way.
+    Every other key stays byte-exact, and a map of at most that many entries
+    stays exact.  Idempotent.
     """
 
     changed = False
@@ -161,22 +201,17 @@ def request_metadata_path(process_dir: Path, request_id: str) -> Path | None:
     return Path(process_dir) / f"{request_id}.request.json"
 
 
-def resolve_tree_baseline(
-    workspace: Mapping[str, Any], *, metadata_path: Path | None
-) -> dict[Any, Any] | None:
-    """The full ``tree_baseline`` behind a stored ``workspace`` block, or None.
+def _on_disk_workspace(
+    workspace: Mapping[str, Any], metadata_path: Path | None
+) -> Mapping[str, Any] | None:
+    """The request file's own ``workspace`` block for ``workspace``, or None.
 
-    A legacy inline map is returned as stored.  A stand-in resolves only from
-    the request's own on-disk metadata whose workspace names the same
-    ``request_id`` and ``path`` and whose map has exactly the stand-in's entry
-    count and sha256.  Anything missing, unreadable, oversized or different is
-    ``None``: the caller keeps its existing fail-closed refusal.
+    The one place the request file is opened: symlinked, missing, oversized or
+    unparseable files, and a block naming another ``request_id``/``path``, are
+    None.
     """
 
-    tree = workspace.get(TREE_BASELINE_KEY)
-    if type(tree) is dict and not is_stand_in(tree):
-        return tree
-    if not is_stand_in(tree) or metadata_path is None:
+    if metadata_path is None:
         return None
     from .request_metadata_limits import REQUEST_METADATA_MAX_BYTES
 
@@ -197,33 +232,104 @@ def resolve_tree_baseline(
         expected = workspace.get(key)
         if type(expected) is not str or not expected or on_disk.get(key) != expected:
             return None
-    full = on_disk.get(TREE_BASELINE_KEY)
+    return on_disk
+
+
+def _verified_map(
+    on_disk: Mapping[str, Any], key: str, stand_in: Mapping[str, Any]
+) -> dict[Any, Any] | None:
+    """``on_disk[key]`` when its entry count and digest equal ``stand_in``'s."""
+
+    full = on_disk.get(key)
     if type(full) is not dict or is_stand_in(full):
         return None
-    if len(full) != tree["entry_count"] or baseline_map_digest(full) != tree["sha256"]:
+    if len(full) != stand_in["entry_count"] or baseline_map_digest(full) != stand_in["sha256"]:
         return None
     return full
 
 
-def payload_tree_baseline(payload: Mapping[str, Any]) -> dict[Any, Any]:
-    """The full ``tree_baseline`` a workspace metadata ``payload`` stands for.
+def resolve_tree_baseline(
+    workspace: Mapping[str, Any], *, metadata_path: Path | None
+) -> dict[Any, Any] | None:
+    """The full ``tree_baseline`` behind a stored ``workspace`` block, or None.
 
-    The one decoder ``WorkerWorkspace.from_metadata`` uses.  An inline map (the
-    on-disk request metadata, or a legacy card) decodes exactly as stored.  A
-    card stand-in resolves from ``<process_dir>/<request_id>.request.json`` --
-    the authority the launcher writes -- and only when that map's digest equals
-    the stand-in, so a card-built workspace keeps the same ``as_metadata()`` as
-    the launcher's (the reviewer-accept identity check).  Missing, mismatched,
-    symlinked or oversized metadata is ``{}``: "no tree manifest", and every
-    fallback consumer keeps its existing ``baseline_missing`` refusal.
+    A legacy inline map is returned as stored.  A stand-in resolves only from
+    the request's own on-disk metadata whose workspace names the same
+    ``request_id`` and ``path`` and whose map has exactly the stand-in's entry
+    count and sha256.  Anything missing, unreadable, oversized or different is
+    ``None``: the caller keeps its existing fail-closed refusal.
     """
 
-    raw = payload.get(TREE_BASELINE_KEY)
-    if not is_stand_in(raw):
-        return inline_tree_baseline(raw)
+    tree = workspace.get(TREE_BASELINE_KEY)
+    if type(tree) is dict and not is_stand_in(tree):
+        return tree
+    if not is_stand_in(tree):
+        return None
+    on_disk = _on_disk_workspace(workspace, metadata_path)
+    return None if on_disk is None else _verified_map(on_disk, TREE_BASELINE_KEY, tree)
+
+
+def resolve_workspace_baselines(
+    workspace: Mapping[str, Any], *, metadata_path: Path | None
+) -> dict[str, Any]:
+    """A copy of stored ``workspace`` with every baseline stand-in made full.
+
+    The request file is read and parsed ONCE for all maps, with the checks of
+    :func:`resolve_tree_baseline`.  Legacy inline maps are returned as stored
+    and, with no stand-in present, no file is read.  An unresolvable
+    ``tree_baseline`` becomes None ("no manifest": its consumers keep their
+    ``baseline_missing`` refusal); an unresolvable ``workspace_baseline``,
+    ``parent_baseline`` or ``parent_baseline_blob`` raises
+    ``ValueError("workspace_baseline_unresolved:<key>")`` -- never an empty map
+    and never the stand-in's three keys read as paths.
+    """
+
+    resolved = dict(workspace)
+    keys = [
+        key
+        for key in (*BASELINE_MAP_KEYS, TREE_BASELINE_KEY)
+        if is_stand_in(resolved.get(key))
+    ]
+    if not keys:
+        return resolved
+    on_disk = _on_disk_workspace(workspace, metadata_path)
+    for key in keys:
+        full = None if on_disk is None else _verified_map(on_disk, key, workspace[key])
+        if full is None and key != TREE_BASELINE_KEY:
+            raise ValueError(f"workspace_baseline_unresolved:{key}")
+        resolved[key] = full
+    return resolved
+
+
+def resolved_workspace_metadata(payload: Any) -> Any:
+    """``payload`` with its stand-ins resolved from ``<process_dir>/<request_id>.request.json``.
+
+    The one decoder ``WorkerWorkspace.from_metadata`` and the card readers use.
+    ``payload`` itself comes back (no copy, no path derivation, no read) when it
+    holds no stand-in -- the on-disk request metadata, or a legacy card.  A
+    resolved map is accepted only when its digest equals the stand-in, so a
+    card-built workspace keeps the same ``as_metadata()`` as the launcher's (the
+    reviewer-accept identity check).  Raises ``ValueError`` as
+    :func:`resolve_workspace_baselines`.
+    """
+
+    if not isinstance(payload, Mapping) or not any(
+        is_stand_in(payload.get(key)) for key in (*BASELINE_MAP_KEYS, TREE_BASELINE_KEY)
+    ):
+        return payload
     try:
         process_dir = default_process_dir(Path(payload["repo"]))
         metadata_path = request_metadata_path(process_dir, str(payload["request_id"]))
     except (KeyError, TypeError, ValueError):
-        return {}
-    return dict(resolve_tree_baseline(payload, metadata_path=metadata_path) or {})
+        metadata_path = None
+    return resolve_workspace_baselines(payload, metadata_path=metadata_path)
+
+
+def resolved_baseline_map(workspace: Any, key: str) -> dict[Any, Any] | None:
+    """The full ``key`` map of a stored ``workspace`` block; None when unresolvable."""
+
+    try:
+        value = resolved_workspace_metadata(workspace).get(key)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None

@@ -689,8 +689,8 @@ class WorkerWorkspace:
 
     @classmethod
     def from_metadata(cls, payload: dict[str, Any]) -> "WorkerWorkspace":
-        from .tree_baseline_projection import payload_tree_baseline  # stand-in -> on-disk map
-
+        from .tree_baseline_projection import resolved_workspace_metadata as _resolve
+        payload = _resolve(payload)  # stand-ins -> maps; ValueError workspace_baseline_unresolved:<key>
         return cls(
             request_id=str(payload["request_id"]),
             repo=Path(payload["repo"]).resolve(),
@@ -707,7 +707,7 @@ class WorkerWorkspace:
             },
             tree_baseline={
                 str(k): (None if v is None else str(v))
-                for k, v in payload_tree_baseline(payload).items()
+                for k, v in (payload.get("tree_baseline") or {}).items()
             } or None,
             provisioning_timings_ms={
                 str(k): float(v)

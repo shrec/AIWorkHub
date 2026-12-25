@@ -1979,7 +1979,9 @@ def list_tasks(status: str = "pending", topic: str | None = None, limit: int = 8
 # the identity of those maps, not their bytes; the maps stay intact in the
 # store and in every internal consumer, only the summary-first render folds
 # them.
-_BASELINE_MAP_KEYS = frozenset({"tree_baseline", "workspace_baseline", "parent_baseline"})
+_BASELINE_MAP_KEYS = frozenset(
+    {"tree_baseline", "workspace_baseline", "parent_baseline", "parent_baseline_blob"}
+)
 _BASELINE_SUMMARY_MIN_ENTRIES = 8
 
 
@@ -1995,6 +1997,7 @@ def summarize_card_baselines(value: Any, *, depth: int = 0) -> Any:
                 str(key) in _BASELINE_MAP_KEYS
                 and isinstance(item, dict)
                 and len(item) >= _BASELINE_SUMMARY_MIN_ENTRIES
+                and not tree_baseline_projection.is_stand_in(item)  # already folded
             ):
                 folded[key] = tree_baseline_projection.baseline_stand_in(item)
                 continue
@@ -4937,24 +4940,29 @@ def _verify_retained_zero_diff(
     if not within_root.parts or within_root.parts[0] != request_id:
         return _ZERO_DIFF_IDENTITY_MISMATCH
 
-    baseline = workspace.get("workspace_baseline")
-    allowed = workspace.get("allowed_writes")
-    if type(baseline) is not dict or type(allowed) is not list:
-        return _ZERO_DIFF_UNSEALED_BASELINE
-    if len(baseline) > _MAX_ZERO_DIFF_BASELINE_ENTRIES:
-        return _ZERO_DIFF_BUDGET_EXCEEDED
-    # NF-2026-02350: a card carries a tree_baseline stand-in; the full map is
-    # this request's own on-disk metadata, accepted only when its digest
-    # equals the stand-in.  A legacy inline map is used as stored.
+    # NF-2026-02350/03151: a card carries stand-ins for the tree and baseline
+    # maps; the full maps are this request's own on-disk metadata, accepted only
+    # when their digests equal the stand-ins.  A legacy inline map is used as
+    # stored.  An unresolvable baseline is unsealed; an unresolvable tree is None.
     from .process_launcher import PROCESS_DIR_DEFAULT_REL, PROCESS_DIR_ENV
 
     process_dir = Path(
         os.environ.get(PROCESS_DIR_ENV) or str(Path(authority_repo) / PROCESS_DIR_DEFAULT_REL)
     )
-    tree_baseline = tree_baseline_projection.resolve_tree_baseline(
-        workspace,
-        metadata_path=tree_baseline_projection.request_metadata_path(process_dir, request_id),
-    )
+    try:
+        resolved = tree_baseline_projection.resolve_workspace_baselines(
+            workspace,
+            metadata_path=tree_baseline_projection.request_metadata_path(process_dir, request_id),
+        )
+    except ValueError:
+        return _ZERO_DIFF_UNSEALED_BASELINE
+    baseline = resolved.get("workspace_baseline")
+    allowed = workspace.get("allowed_writes")
+    if type(baseline) is not dict or type(allowed) is not list:
+        return _ZERO_DIFF_UNSEALED_BASELINE
+    if len(baseline) > _MAX_ZERO_DIFF_BASELINE_ENTRIES:
+        return _ZERO_DIFF_BUDGET_EXCEEDED
+    tree_baseline = resolved.get("tree_baseline")
     if type(tree_baseline) is not dict:
         return _ZERO_DIFF_UNSEALED_TREE
 

@@ -561,6 +561,53 @@ def _task_status_map(root: Path) -> dict[str, str]:
     }
 
 
+_PREDECESSOR_PROTECTION_REASON = "rework_predecessor_of_undecided_task"
+_PREDECESSOR_QUERY_CHUNK = 500
+
+
+def _undecided_rework_predecessor_ids(root: Path, statuses: Mapping[str, str]) -> set[str]:
+    """Request ids that an undecided task still names as ``rework_predecessor``.
+
+    A superseded predecessor counts as decided (``_DECIDED_TASK_STATUSES``), yet
+    the card that reworks it materializes from its
+    ``<request_id>.request.json``.  ``list_tasks`` rows carry no card, so ONE
+    bulk read of the undecided tasks' stored ``rework_predecessor.request_id``
+    (chunked ``IN`` lists, never a per-request query) names them.  An empty
+    status map means no readable store: every task is already ``"unknown"`` and
+    protected.  An unreadable card column fails closed, never as "none named".
+    """
+
+    undecided = sorted(
+        task_id for task_id, status in statuses.items() if status not in _DECIDED_TASK_STATUSES
+    )
+    if not undecided:
+        return set()
+    import sqlite3
+
+    named: set[str] = set()
+    try:
+        _readiness, db_path = task_store._require_ready(root)
+        conn = task_store._connect(db_path, readonly=True)
+    except task_store.TaskStoreError:
+        return named
+    try:
+        for start in range(0, len(undecided), _PREDECESSOR_QUERY_CHUNK):
+            chunk = undecided[start : start + _PREDECESSOR_QUERY_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            for (request_id,) in conn.execute(
+                "SELECT json_extract(card_json, '$.rework_predecessor.request_id') "
+                f"FROM tasks WHERE task_id IN ({marks})",
+                chunk,
+            ):
+                if isinstance(request_id, str) and request_id.strip():
+                    named.add(request_id.strip())
+    except sqlite3.Error as exc:
+        raise TerminalLogRetentionError("rework_predecessor_unreadable") from exc
+    finally:
+        conn.close()
+    return named
+
+
 # Below this many per-request entries the directory stat runs single-threaded: a
 # small walk finishes faster than a thread pool costs to start, so parallelism is
 # never added where it would only be contention.  Measured warm on the canonical
@@ -684,6 +731,7 @@ def _candidate_payload(root: Path, *, deadline: float | None = None) -> dict[str
     # One bulk read of every task status, replacing a per-request ``get_task``
     # N+1 that was the whole 55 s cost of this measurement (see _task_status_map).
     task_status_by_id = _task_status_map(root)
+    predecessor_ids = _undecided_rework_predecessor_ids(root, task_status_by_id)
     # True only when a supplied ``deadline`` cut the classification short.  A
     # completed measurement always reports ``partial`` False; a cut-short one
     # reports True so a caller can never read an incomplete scan as a whole one.
@@ -713,6 +761,11 @@ def _candidate_payload(root: Path, *, deadline: float | None = None) -> dict[str
         if state not in _TERMINAL_STATES or task_status not in _DECIDED_TASK_STATUSES:
             protected.append({**item, "reason": "active_or_unverified_authority"})
             continue
+        # NF-2026-03151: a superseded predecessor counts as decided, but an
+        # undecided card's rework_predecessor still needs its request file.
+        if request_id in predecessor_ids:
+            protected.append({**item, "reason": _PREDECESSOR_PROTECTION_REASON})
+            continue
         if request_id not in usage_capture_ids:
             protected.append({**item, "reason": "usage_capture_receipt_missing"})
             continue
@@ -741,6 +794,8 @@ def _candidate_payload(root: Path, *, deadline: float | None = None) -> dict[str
         }
         if datetime.fromisoformat(orphan_item["modified_at"]) > cutoff:
             protected.append({**orphan_item, "reason": "orphan_retention_age_not_met"})
+        elif request_id in predecessor_ids:
+            protected.append({**orphan_item, "reason": _PREDECESSOR_PROTECTION_REASON})
         elif hold := _workspace_hold(worktree_root, request_id):
             protected.append({**orphan_item, "reason": hold})
         else:
