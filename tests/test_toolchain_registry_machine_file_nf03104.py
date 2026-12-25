@@ -390,13 +390,14 @@ def test_conftest_points_the_suite_at_a_machine_file_that_does_not_exist() -> No
     assert Path(configured) != Path.home() / ".config" / "aiworkhub" / "toolchains.json"
 
 
-def test_the_toolchain_registry_doc_section_documents_the_machine_file_in_crlf() -> None:
+def test_the_toolchain_registry_doc_section_documents_the_machine_file() -> None:
     doc = Path(__file__).resolve().parents[1] / "docs" / "GETTING_STARTED.md"
     data = doc.read_bytes()
     start = data.index(b"### Toolchain registry")
     section = data[start : data.index(b"\n## 3.", start)]
 
-    assert section.count(b"\n") == section.count(b"\r\n")  # CRLF kept, no bare LF
+    # One line ending throughout: CRLF in a Windows checkout, LF in git and on Linux.
+    assert section.count(b"\r\n") in (0, section.count(b"\n"))
     text = section.decode("utf-8")
     for needle in (
         "~/.config/aiworkhub/toolchains.json",
@@ -411,5 +412,5 @@ def test_the_toolchain_registry_doc_section_documents_the_machine_file_in_crlf()
     ):
         assert needle in text
     assert len(re.findall(r"^#{2,3} ", text, flags=re.M)) == 1  # only its own heading
-    for block in re.findall(r"```json\r\n(.*?)```", text, flags=re.S):
+    for block in re.findall(r"```json\r?\n(.*?)```", text, flags=re.S):
         assert json.loads(block)["schema_id"] == _SCHEMA
