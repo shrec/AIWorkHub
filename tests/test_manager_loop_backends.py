@@ -1038,7 +1038,11 @@ def test_cli_manager_backend_feeds_stdin_text_to_spawn(tmp_path: Path):
     drain(cli.send("go"))
     cli.close()
 
-    assert fake.stdin_texts == ["brief\n\ngo"]
+    # NF-2026-03172: a claude plan's stdin is that text as one stream-json user line.
+    assert len(fake.stdin_texts) == 1 and fake.stdin_texts[0].endswith("\n")
+    line = json.loads(fake.stdin_texts[0])
+    assert line["type"] == "user" and line["uuid"]
+    assert line["message"]["content"] == [{"type": "text", "text": "brief\n\ngo"}]
 
 def test_the_production_spawn_and_kill_path_runs_for_real():
     """``_spawn_cli`` and ``_end_process`` are what ships, so they are exercised here."""
@@ -1057,7 +1061,9 @@ def test_the_mcp_config_is_wired_only_where_this_repository_has_a_verified_flag(
     fake = FakeCli(tmp_path, [[{"type": "result"}]])
     cli = backend(fake, mcp_config_path=tmp_path / "mcp.json")
     argv = cli.argv_for(SimplePlan(["claude", "-p", "ask"], str(tmp_path)))
-    assert argv[-2:] == ["--mcp-config", str(tmp_path / "mcp.json")]
+    # NF-2026-03172: the stream-input flags close a claude argv, after the mcp wiring.
+    assert argv[-3:] == list(mlb.CLAUDE_STREAM_INPUT_TOKENS)
+    assert argv[-5:-3] == ["--mcp-config", str(tmp_path / "mcp.json")]
 
     with pytest.raises(ml.ManagerLoopError) as refused:
         mlb.CliManagerBackend("codex_cli", "m", tmp_path, mcp_config_path=tmp_path / "mcp.json")
@@ -1522,7 +1528,10 @@ def test_turn_without_seat_env_spawns_exactly_as_before(tmp_path: Path):
 
     assert backend._extra_env is None
     assert [event["type"] for event in backend.send("hi")] == ["assistant_text", "turn_end"]
-    assert fake.argv_calls and fake.stdin_texts == [None]
+    # NF-2026-03172: a claude turn's prompt is one stream-json user line on stdin.
+    assert fake.argv_calls and len(fake.stdin_texts) == 1
+    line = json.loads(fake.stdin_texts[0])
+    assert line["type"] == "user" and line["message"]["content"][0]["text"] == "hi"
 
 
 def test_empty_seat_env_inherits_instead_of_spawning_blank(tmp_path: Path):

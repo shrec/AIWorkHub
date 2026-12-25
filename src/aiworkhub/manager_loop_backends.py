@@ -55,6 +55,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -86,6 +87,12 @@ BUDGET_STOP_SUBTYPE = "error_max_budget_usd"
 MIN_TURN_BUDGET_USD = 0.01
 # The ``error`` detail of a turn ended by close() (the loop records it as turn_stopped).
 TURN_STOPPED_DETAIL = "manager_turn_stopped"
+# NF-2026-03172: a claude manager turn takes stream-json input on stdin, and the CLI echoes
+# each line back once it takes it up; at most this many injected lines wait for that echo.
+CLAUDE_STREAM_INPUT_TOKENS: tuple[str, ...] = (
+    "--input-format", "stream-json", "--replay-user-messages",
+)
+MAX_INJECTED_PENDING = 16
 
 # The conversation id spellings the three CLIs report; the first non-empty one
 # seen in a turn is what the next turn resumes.
@@ -831,7 +838,9 @@ def _spawn_cli(
     )
     if platform_io.is_windows():
         _bind_turn_job(process)
-    if stdin_text is not None:
+    # NF-2026-03172: a stream-json turn keeps its stdin open and writes nothing here; the
+    # backend's one feeder thread owns it (first line, injected lines, the close).
+    if stdin_text is not None and "--input-format" not in argv:
 
         def _feed() -> None:
             try:
@@ -1018,6 +1027,115 @@ class _StderrTail:
         return "".join(self._lines)[-MAX_STDERR_CHARS:]
 
 
+def _stream_user_line(message_uuid: str, text: str) -> str:
+    """One stream-json user line for the CLI's stdin."""
+    message = {"role": "user", "content": [{"type": "text", "text": text}]}
+    return json.dumps({"type": "user", "uuid": message_uuid, "message": message}) + "\n"
+
+
+_SUMMED_USAGE_COUNTS = ("input", "cache_read", "cache_write", "output")
+
+
+def _add_usage(into: dict[str, int], result: Mapping[str, Any]) -> None:
+    """Add a superseded ``turn_end``'s token counts to ``into`` (cost is never summed)."""
+    usage = _mapping(_mapping(result.get("payload")).get("usage"))
+    for key in _SUMMED_USAGE_COUNTS:
+        into[key] = into.get(key, 0) + _count(usage.get(key))
+
+
+def _with_carried(result: dict[str, Any], carried: Mapping[str, int]) -> dict[str, Any]:
+    """The turn's final ``turn_end`` with the counts of the results it superseded added.
+
+    Window, context fill and cost stay the final result's own: the cost is already the
+    last cumulative total minus the turn's start, so adding the earlier ones would double it.
+    """
+    if not any(carried.values()):
+        return result
+    payload = dict(_mapping(result.get("payload")))
+    usage = dict(_mapping(payload.get("usage")) or _usage(0, 0, 0, 0, 0, {}))
+    for key in _SUMMED_USAGE_COUNTS:
+        usage[key] = _count(usage.get(key)) + carried.get(key, 0)
+    return {**result, "payload": {**payload, "usage": usage}}
+
+
+class _LiveInput:
+    """One claude process's stdin: its single feeder thread and the lines injected into the turn.
+
+    Every write goes through the feeder (``None`` closes stdin), so no caller ever blocks on
+    a full pipe. ``_lock`` is the one lock ``inject`` and the end-of-turn decision share.
+    """
+
+    def __init__(self, stdin: Any, first_line: str) -> None:
+        self._stdin = stdin
+        # Unbounded, but fed only by the first line and by ``inject``, itself capped.
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._pending: dict[str, Any] = {}
+        self._accepting = True
+        self._closed = False
+        self._background = False
+        self._lines.put(first_line)
+        threading.Thread(target=self._feed, daemon=True).start()
+
+    def _feed(self) -> None:
+        broken = False
+        while True:
+            line = self._lines.get()
+            if line is None:
+                break
+            if broken:
+                continue
+            try:
+                self._stdin.write(line)
+                self._stdin.flush()
+            except (OSError, ValueError):
+                broken = True  # the child is gone: drop what is left, wait for the close marker
+        try:
+            self._stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def inject(self, message_uuid: str, text: str, event: Any) -> bool:
+        with self._lock:
+            if not self._accepting or len(self._pending) >= MAX_INJECTED_PENDING:
+                return False
+            self._pending[message_uuid] = event
+            self._lines.put(_stream_user_line(message_uuid, text))
+        return True
+
+    def replayed(self, message_uuid: str) -> Any:
+        """The event injected under ``message_uuid`` (once), or ``None`` for any other line."""
+        with self._lock:
+            return self._pending.pop(message_uuid, None)
+
+    def set_background(self, tasks: Any) -> None:
+        if isinstance(tasks, list):
+            with self._lock:
+                self._background = bool(tasks)
+
+    def settle(self) -> bool:
+        """Decide, under ``inject``'s lock, whether a real result ends the turn.
+
+        It does when no injected line waits for its echo and no background job runs; the
+        turn then stops accepting input in the same step.
+        """
+        with self._lock:
+            if self._pending or self._background:
+                return False
+            self._accepting = False
+            return True
+
+    def shutdown(self) -> list[str]:
+        """Stop accepting, close stdin once; return the uuids never replayed."""
+        with self._lock:
+            self._accepting = False
+            left = list(self._pending)
+            if not self._closed:
+                self._closed = True
+                self._lines.put(None)
+        return left
+
+
 class CliManagerBackend:
     """One manager conversation on one agentic CLI, one non-interactive turn at a time.
 
@@ -1079,6 +1197,10 @@ class CliManagerBackend:
         self._slot = threading.Lock()
         # The running turn's cancel control, set and cleared under ``_slot``.
         self._turn_control: _TurnControl | None = None
+        # NF-2026-03172: the running claude turn's stdin feeder (under ``_slot``), and the
+        # uuids the last turn's CLI never replayed.
+        self._live: _LiveInput | None = None
+        self._undelivered: list[str] = []
         # The last claude turn's ``--thinking-display`` state (thinking_display_state),
         # ``None`` for the other CLIs or before any claude turn ran.
         self.thinking_display: dict[str, Any] | None = None
@@ -1104,6 +1226,7 @@ class CliManagerBackend:
         so a ``close()`` between ``send`` and the first iteration still stops it.
         """
         control = _TurnControl()
+        self._undelivered = []
         with self._slot:
             self._turn_control = control
         return self._turn(str(message), control)
@@ -1138,7 +1261,27 @@ class CliManagerBackend:
         flag = _MCP_CONFIG_FLAGS.get(self.backend_id)
         if flag is not None and self.mcp_config_path is not None:
             argv.extend((flag, str(self.mcp_config_path)))
+        if self.backend_id == "claude_cli":
+            # NF-2026-03172: every manager turn takes its input as stream-json lines, so a
+            # message can join the running turn; the workers' shared adapter stays unchanged.
+            argv.extend(CLAUDE_STREAM_INPUT_TOKENS)
         return resume_argv(self.backend_id, argv, self._conversation_id)
+
+    def inject(self, message_uuid: str, text: str, event: Any) -> bool:
+        """Queue ``text`` on the running claude turn's stdin; never blocks the caller.
+
+        True only while the turn runs, still accepts input and its stdin is open. The turn
+        yields ``event`` when the CLI echoes the line back (``--replay-user-messages``).
+        """
+        with self._slot:
+            live, control = self._live, self._turn_control
+            if live is None or control is None or control.cancelled.is_set():
+                return False
+        return live.inject(str(message_uuid), str(text), event)
+
+    def undelivered(self) -> list[str]:
+        """The uuids injected into the last turn that the CLI never replayed."""
+        return list(self._undelivered)
 
     def _turn(self, message: str, control: _TurnControl) -> Iterator[dict[str, Any]]:
         """One turn under the cancel control ``send`` registered for ``close()``."""
@@ -1187,6 +1330,12 @@ class CliManagerBackend:
                 argv = [*argv[:-1], *(f"--image={path}" for path in images), argv[-1]]
             cwd = plan.cwd
             stdin_text = getattr(plan, "stdin_text", None)
+            stream_input = "--input-format" in argv
+            if stream_input:
+                # NF-2026-03172: the one line this turn opens with; the backend's feeder writes it.
+                stdin_text = _stream_user_line(
+                    str(uuid.uuid4()), prompt if stdin_text is None else str(stdin_text)
+                )
             if self._extra_env is None:
                 process = self._spawn(argv, cwd, stdin_text)
             else:
@@ -1195,12 +1344,15 @@ class CliManagerBackend:
             yield _turn_error("spawn", f"{type(exc).__name__}: {exc}")
             return
         lines: queue.Queue[Any] = queue.Queue(maxsize=MAX_PENDING_LINES)
+        live: _LiveInput | None = None
         with self._slot:
             # A close() in the spawn window found no process; its flag is honored here.
             cancelled_at_spawn = control.cancelled.is_set()
             if not cancelled_at_spawn:
                 self._process = process
                 control.lines = lines
+                if stream_input and getattr(process, "stdin", None) is not None:
+                    live = self._live = _LiveInput(process.stdin, str(stdin_text))
         if cancelled_at_spawn:
             _end_process(process, grace_seconds=CLOSE_GRACE_SECONDS)
             yield _turn_error("stopped", TURN_STOPPED_DETAIL)
@@ -1211,6 +1363,8 @@ class CliManagerBackend:
             target=_pump_lines, args=(getattr(process, "stdout", None), lines, stop_pump), daemon=True
         ).start()
         context = TurnContext(cost_before=self._cost_total)
+        # NF-2026-03172: token counts of the results a live turn held and then superseded.
+        carried: dict[str, int] = {}
         ended = False
         held: dict[str, Any] | None = None
         # NF-2026-02424: a claude result that does not end the turn, held until one does.
@@ -1244,25 +1398,47 @@ class CliManagerBackend:
                 self._conversation_id = self._conversation_id or conversation_id_of(event)
                 _maybe_record_claude_resolution(self.backend_id, self.model, self.repo, event)
                 is_provisional = _provisional_claude_result(self.backend_id, event)
+                if live is not None:
+                    if event.get("type") == "system" and event.get("subtype") == "background_tasks_changed":
+                        live.set_background(event.get("tasks"))
+                    elif event.get("type") == "user" and event.get("isReplay") and not ended:
+                        # NF-2026-03172: the CLI echoes a stdin line once it takes it up, so an
+                        # injected message is recorded here, in stream order. The first prompt
+                        # is never pending: its echo yields nothing.
+                        injected = live.replayed(str(event.get("uuid") or ""))
+                        if injected is not None:
+                            streamed = True
+                            yield injected
+                            continue
                 for translated in translate(self.backend_id, event, context):
                     if translated["type"] in TURN_TERMINAL_TYPES:
                         # NF-2026-01232: one turn is one terminal event; the provider's
                         # first report (Codex: error, then turn.failed) wins.
                         if ended:
                             continue
-                        if is_provisional and translated["type"] == "turn_end":
-                            # NF-2026-02424: the turn goes on; no exit grace, the silence
-                            # window still applies, and a later terminal replaces it.
+                        if translated["type"] == "turn_end" and (
+                            is_provisional
+                            or (live is not None and not _budget_stopped(translated) and not live.settle())
+                        ):
+                            # NF-2026-02424 / NF-2026-03172: the turn goes on (an injected line is
+                            # not answered yet, or a background job still runs); no exit grace,
+                            # the silence window still applies, and a later terminal replaces it.
+                            if provisional is not None:
+                                _add_usage(carried, provisional)
                             provisional = translated
                             continue
+                        if provisional is not None:
+                            _add_usage(carried, provisional)
                         ended = True
                         provisional = None
                         streamed = True
                         deadline = time.monotonic() + TERMINAL_EXIT_GRACE_SECONDS
+                        if live is not None:
+                            live.shutdown()  # EOF on stdin lets the CLI exit by itself
                         if translated["type"] == "turn_end":
                             # A non-zero exit inside the exit grace replaces a clean end,
                             # never follows it; a CLI lingering past the grace does not.
-                            held = translated
+                            held = _with_carried(translated, carried)
                             continue
                     streamed = True
                     yield translated
@@ -1273,6 +1449,12 @@ class CliManagerBackend:
                     self._process = None
                 if control.lines is lines:
                     control.lines = None
+                if self._live is live:
+                    self._live = None
+            if live is not None:
+                # NF-2026-03172: stdin closes whatever ended the turn; a line the CLI never
+                # replayed is undelivered, and the caller runs it as a later turn.
+                self._undelivered.extend(live.shutdown())
             code = -1
             if ending == "eof":
                 wait = REAP_TIMEOUT_SECONDS
@@ -1292,7 +1474,7 @@ class CliManagerBackend:
         if provisional is not None and not ended and ending in ("eof", "expired"):
             # NF-2026-02424: the turn closed holding only its provisional result, so
             # that result is its one terminal (a non-zero exit still replaces it).
-            held = provisional
+            held = _with_carried(provisional, carried)
             if ending == "expired":
                 ending = "lingered"
         if ended and held is None:

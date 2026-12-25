@@ -53,6 +53,8 @@ EVENT_TYPES = frozenset({
     "assistant_text", "reasoning", "tool_call", "tool_result", "command", "file_change",
     "turn_end", "error", "provider_compacted",
 })
+# NF-2026-03172: the owner events a backend yields when the CLI replays a line injected mid-turn.
+INJECTED_EVENT_TYPES = frozenset({"user_message", "callback"})
 OPEN_CARD_STATUSES = ("pending", "processing", "review", "blocked")
 DEFAULT_BRIEF_BYTES = 12 * 1024
 MIN_BRIEF_BYTES = 256
@@ -356,6 +358,27 @@ def _ends_with_newline(path: Path) -> bool:
             return True
         handle.seek(-1, os.SEEK_END)
         return handle.read(1) == b"\n"
+
+
+def _inbound_payload(text: str, *, task_id: str = "", images: int = 0, client_id: str = "") -> dict[str, Any]:
+    """The payload of one ``user_message`` / ``callback`` event: its text and what came with it."""
+    payload: dict[str, Any] = {"text": text}
+    if task_id:
+        payload["task_id"] = task_id
+    if images:
+        payload["images"] = images
+    if client_id:
+        payload["client_id"] = client_id
+    return payload
+
+
+def callback_message(callback: Mapping[str, Any]) -> tuple[str, str]:
+    """A task callback as ``(task_id, "callback: <task_id> -> <state>")``; both parts are required."""
+    task_id = str(callback.get("task_id") or "").strip()
+    state = str(callback.get("state") or callback.get("transition") or "").strip()
+    if not task_id or not state:
+        raise ValueError("a callback needs a task_id and a state")
+    return task_id, f"callback: {task_id} -> {state}"
 
 
 def _normalize(raw: object) -> tuple[str, dict[str, Any]]:
@@ -1168,6 +1191,10 @@ class ManagerOrchestrator:
         self._partial: dict[str, Any] | None = None
         self._stop_requested: bool = False
         self._stop_armed: bool = False
+        # NF-2026-03172: True only while an owner or callback exchange reads its stream (never a
+        # rotation handoff); ``_delivered`` maps an injected uuid to its delivered hook.
+        self._inject_open: bool = False
+        self._delivered: dict[str, Callable[[], None]] = {}
         self._log_lock = threading.Lock()
         # NF-2026-02420: the session whose missing compaction bound was already looked up in
         # the store, so a chain that never compacted scans the store once, not every turn.
@@ -1397,9 +1424,7 @@ class ManagerOrchestrator:
             self._bind_existing(session.backend_id, session.model)
         except Exception as exc:
             turn = session.turn_count + 1
-            asked: dict[str, Any] = {"text": text, "images": images} if images else {"text": text}
-            if client_id:
-                asked["client_id"] = client_id
+            asked = _inbound_payload(text, images=images, client_id=client_id)
             refused = {"source": "route_bind", "error": str(exc) if isinstance(exc, ManagerLoopError) else _failure(exc)}
             with contextlib.suppress(Exception):  # the refusal below must not be masked
                 self._record(session, turn, "user_message", asked)
@@ -1420,12 +1445,42 @@ class ManagerOrchestrator:
 
     def wake(self, callback: Mapping[str, Any]) -> dict[str, Any]:
         """Run a task callback as a turn worded ``callback: <task_id> -> <state>``."""
-        task_id = str(callback.get("task_id") or "").strip()
-        state = str(callback.get("state") or callback.get("transition") or "").strip()
-        if not task_id or not state:
-            raise ValueError("a callback needs a task_id and a state")
+        task_id, text = callback_message(callback)
         with self._exclusive():
-            return self._turn(f"callback: {task_id} -> {state}", "callback", task_id)
+            return self._turn(text, "callback", task_id)
+
+    def inject(
+        self,
+        text: str,
+        kind: str,
+        *,
+        task_id: str = "",
+        client_id: str = "",
+        reasoning: str = "",
+        delivered: Callable[[], None] | None = None,
+    ) -> bool:
+        """NF-2026-03172: hand an owner message or callback to the turn that is running.
+
+        True only while an owner or callback exchange is open on a backend that
+        takes live input and the message was queued on its stdin; the exchange then
+        records it as ``user_message`` / ``callback`` where the CLI replays it and
+        calls ``delivered``. False leaves the item with the caller's queue. The turn
+        thread holds the exclusive lock, so this never takes it.
+        """
+        backend_inject = getattr(self._backend, "inject", None)
+        if not self._inject_open or backend_inject is None or kind not in INJECTED_EVENT_TYPES:
+            return False
+        level = str(reasoning or "").strip().lower()
+        if level and level != str(getattr(self._backend, "reasoning_level", "") or ""):
+            return False
+        uid = str(uuid.uuid4())
+        event = {"type": kind, "payload": _inbound_payload(text, task_id=task_id, client_id=client_id), "uuid": uid}
+        if delivered is not None:
+            self._delivered[uid] = delivered
+        if bool(backend_inject(uid, text, event)):
+            return True
+        self._delivered.pop(uid, None)
+        return False
 
     def rotate(self, reason: str, keep: str = "", drop: str = "") -> dict[str, Any]:
         """End the session: ask for a handoff, persist it, close, release the lock.
@@ -1986,11 +2041,7 @@ class ManagerOrchestrator:
             backend.images = ()  # the refused turn's images must not ride a later turn
             raise ManagerLoopError(chat_budget.DAY_BUDGET_ERROR)
         turn = session.turn_count + 1
-        asked: dict[str, Any] = {"text": message, "task_id": task_id} if task_id else {"text": message}
-        if images:
-            asked["images"] = images
-        if client_id:
-            asked["client_id"] = client_id
+        asked = _inbound_payload(message, task_id=task_id, images=images, client_id=client_id)
         try:
             self._record(session, turn, inbound, asked)
             events, grown, reply = self._exchange(session, turn, message)
@@ -2010,7 +2061,11 @@ class ManagerOrchestrator:
             # NF-2026-02318: a turn that died in the event log still used its number.
             self._consume_turn(session, turn)
             raise
-        turn_content = _clip(f"{message}\n\n{reply}", MAX_TURN_EVENT_BYTES)
+        # NF-2026-03172: owner messages and callbacks injected mid-turn were asked of this turn too.
+        asked_text = "\n\n".join(
+            [message, *(str(e["payload"].get("text", "")) for e in events if e["type"] in INJECTED_EVENT_TYPES)]
+        )
+        turn_content = _clip(f"{asked_text}\n\n{reply}", MAX_TURN_EVENT_BYTES)
         written = self._call(
             self._event_writer,
             role="manager",
@@ -2024,7 +2079,7 @@ class ManagerOrchestrator:
             thread_id=session.session_id,
             session_id=session.session_id,
             provider=session.backend_id or "manager_chat",
-            user_text=message,
+            user_text=asked_text,
             assistant_text=reply,
             metadata={"backend_id": session.backend_id, "model": session.model, "errors": len(errors)},
         )
@@ -2174,6 +2229,8 @@ class ManagerOrchestrator:
             backend.turn_budget_usd = chat_budget.turn_budget_usd(
                 self.budget(session), handoff=not owner_turn
             )
+            # NF-2026-03172: only an owner or callback exchange takes injected messages.
+            self._inject_open = owner_turn
             stream = iter(backend.send(message))
             for raw in stream:
                 # A stop that landed before the provider process existed closed nothing.
@@ -2182,6 +2239,17 @@ class ManagerOrchestrator:
                     backend.close()
                 if isinstance(raw, Mapping) and raw.get("type") == "delta":
                     self._grow_partial(session, turn, raw.get("payload"))
+                    continue
+                if isinstance(raw, Mapping) and raw.get("type") in INJECTED_EVENT_TYPES:
+                    # NF-2026-03172: a message the CLI took up mid-turn; it is recorded here, in
+                    # stream order, and only then reported delivered (never during the cap).
+                    taken = dict(raw["payload"]) if isinstance(raw.get("payload"), Mapping) else {}
+                    grown += len(_json(taken).encode("utf-8"))
+                    events.append(self._record(session, turn, str(raw["type"]), taken))
+                    delivered = self._delivered.pop(str(raw.get("uuid") or ""), None)
+                    if delivered is not None:
+                        with contextlib.suppress(Exception):  # a failing hook must not fail the turn
+                            delivered()
                     continue
                 if len(events) >= MAX_TURN_EVENTS:
                     capped = {"source": "loop", "error": "turn_event_limit"}
@@ -2208,6 +2276,9 @@ class ManagerOrchestrator:
                 events.append(self._record(session, turn, "error", broke))
         finally:
             self._partial = None
+            # NF-2026-03172: a hook left here belongs to a line never replayed; its owner requeues it.
+            self._inject_open = False
+            self._delivered.clear()
             if owner_turn:
                 self._stop_armed = False
             if stream is not None and not finished:

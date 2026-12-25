@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import binascii
 import collections
+import contextlib
 import dataclasses
 import hashlib
 import os
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .manager_loop import (
-    CLIENT_ID_RE, TURN_EVENT_TYPE, ManagerLoopError, ManagerOrchestrator, ManagerSession,
+    CLIENT_ID_RE, TURN_EVENT_TYPE, ManagerLoopError, ManagerOrchestrator, ManagerSession, callback_message,
 )
 from .manager_loop_backends import MANAGER_BACKEND_IDS, _opencode_discovered_models, cli_discovers_model, manager_backend_factory
 from . import callback_store, context_graph, feature_settings, manager_loop_wake, model_settings, platform_io, workforce_catalog
@@ -119,6 +120,9 @@ class _Entry:
     suspended: bool = False
     # (count, client ids) a stop dropped while the turn still bound; see _flush_pending_drop.
     pending_drop: tuple[int, list[str]] | None = None
+    # NF-2026-03172: items handed to the running Claude turn and not yet replayed, in injection
+    # order, under ``queue_lock``; a replay removes one, the turn's end requeues the rest.
+    injected: list[Any] = dataclasses.field(default_factory=list)
 
 
 def _seat_env_provider(repo_key: str) -> Callable[[str, str], Mapping[str, str]]:
@@ -341,6 +345,59 @@ def _bind_turn_session(
     return session, None
 
 
+def _forget_injected(entry: _Entry, item: Any) -> bool:
+    """Drop ``item`` (by identity) from the injected list; whether it was there. Holds ``queue_lock``."""
+
+    for index, held in enumerate(entry.injected):
+        if held is item:
+            del entry.injected[index]
+            return True
+    return False
+
+
+def _inject(
+    entry: _Entry, item: _QueuedSend | _QueuedWake, text: str, kind: str, *,
+    task_id: str = "", client_id: str = "", reasoning: str = "",
+) -> bool:
+    """NF-2026-03172: hand ``item`` to the running turn; the caller holds ``queue_lock``.
+
+    The item is registered before the hand-off, so a replay that wins the race finds it;
+    that replay's hook runs on the turn thread and waits for ``queue_lock``. A wake's
+    ``done(True, [])`` runs there too, once, outside the lock. A refused hand-off leaves
+    the item to the caller's queue.
+    """
+
+    def replayed() -> None:
+        with entry.queue_lock:
+            held = _forget_injected(entry, item)
+        if held and isinstance(item, _QueuedWake):
+            with contextlib.suppress(Exception):  # the consumer's callback must never kill the turn thread
+                item.done(True, [])
+
+    entry.injected.append(item)
+    try:
+        taken = entry.orchestrator.inject(
+            text, kind, task_id=task_id, client_id=client_id, reasoning=reasoning, delivered=replayed
+        )
+    except Exception:  # noqa: BLE001 - an injection that fails is a message that queues instead
+        taken = False
+    if not taken:
+        _forget_injected(entry, item)
+    return taken
+
+
+def _requeue_injected(entry: _Entry) -> None:
+    """Put what the finished turn never replayed back at the FRONT of its queue, order kept.
+
+    The caller holds ``queue_lock``; the next ``popleft`` then runs them as ordinary turns.
+    """
+
+    left = list(entry.injected)
+    entry.injected.clear()
+    entry.send_queue.extendleft(reversed([item for item in left if isinstance(item, _QueuedSend)]))
+    entry.wake_queue.extendleft(reversed([item for item in left if isinstance(item, _QueuedWake)]))
+
+
 def _enqueue_send(entry: _Entry, queued: _QueuedSend | None) -> dict[str, Any]:
     """Queue an owner message behind the running turn; the caller holds ``queue_lock``.
 
@@ -352,6 +409,17 @@ def _enqueue_send(entry: _Entry, queued: _QueuedSend | None) -> dict[str, Any]:
 
     if queued is None or not entry.turn_running:
         return {"ok": False, "error": "manager_turn_in_progress"}
+    session = entry.orchestrator.session
+    # NF-2026-03172: with nothing queued ahead and nothing the running turn cannot take (images,
+    # another route or depth, a binding turn), the message goes into the running Claude turn.
+    if (
+        entry.running_turn is not None
+        and not entry.send_queue
+        and not queued.images
+        and (queued.route is None or queued.route == _bound_route(session))
+        and _inject(entry, queued, queued.text, "user_message", client_id=queued.client_id, reasoning=queued.level)
+    ):
+        return {"ok": True, "injected": True, "session_id": session.session_id if session is not None else ""}
     if len(entry.send_queue) >= SEND_QUEUE_LIMIT:
         return {"ok": False, "error": "manager_send_queue_full"}
     entry.send_queue.append(queued)
@@ -376,6 +444,11 @@ def _enqueue_wake(entry: _Entry, queued: _QueuedWake) -> dict[str, Any]:
 
     if not entry.turn_running or entry.running_turn is None:
         return {"ok": False, "error": "manager_turn_in_progress"}
+    if not entry.send_queue and not entry.wake_queue:
+        text = callback_message(queued.member)[1]
+        if _inject(entry, queued, text, "callback", task_id=str(queued.member.get("task_id") or "").strip()):
+            session = entry.orchestrator.session
+            return {"ok": True, "injected": True, "session_id": session.session_id if session is not None else ""}
     if len(entry.wake_queue) >= SEND_QUEUE_LIMIT:
         return {"ok": False, "error": "manager_wake_queue_full"}
     entry.wake_queue.append(queued)
@@ -572,6 +645,9 @@ def _dispatch_turn(
                 with entry.queue_lock:
                     # A stop armed for this turn dies with it, never reaching the next one.
                     entry.orchestrator.disarm_stop()
+                    # NF-2026-03172: whatever was injected and never replayed (the process died,
+                    # the turn errored) runs next, in order, ahead of everything queued since.
+                    _requeue_injected(entry)
                     following = entry.send_queue.popleft() if entry.send_queue else None
                     wake_next = (
                         entry.wake_queue.popleft()
@@ -606,12 +682,22 @@ def _dispatch_turn(
                     wake.resume()
         finally:
             abandoned: list[_QueuedWake] = []
+            lost: list[_QueuedSend] = []
             if holding:
                 with entry.queue_lock:
-                    abandoned = list(entry.wake_queue)
+                    abandoned = [item for item in entry.injected if isinstance(item, _QueuedWake)]
+                    abandoned.extend(entry.wake_queue)
+                    lost = [item for item in entry.injected if isinstance(item, _QueuedSend)]
+                    entry.injected.clear()
                     entry.wake_queue.clear()
                     entry.turn_running = False
                     entry.turn_lock.release()
+            # An owner message injected and never replayed is logged like a queued one that failed.
+            for item in lost:
+                with contextlib.suppress(Exception):  # a failing event log must not kill the turn thread
+                    entry.orchestrator.record_error(
+                        {"source": "send_queue", "error": "manager_injected_send_abandoned", "text": item.text}
+                    )
             # A marker a stop deferred for a turn that never named its session.
             _flush_pending_drop(entry, None)
             # Only an escaped error reaches here still holding the lock: every
@@ -1246,8 +1332,12 @@ def stop(repo: str | Path) -> dict[str, Any]:
     with entry.queue_lock:
         if not entry.turn_running:
             return {"ok": True, "stopped": False, "armed": False, "dropped_queued": 0}
-        dropped = len(entry.send_queue)
-        dropped_client_ids = [item.client_id for item in entry.send_queue if item.client_id]
+        # NF-2026-03172: an owner message injected into the stopped turn and never replayed is
+        # dropped with the queued ones (it goes first: it was sent first); an injected wake stays.
+        lost = [item for item in entry.injected if isinstance(item, _QueuedSend)]
+        entry.injected[:] = [item for item in entry.injected if not isinstance(item, _QueuedSend)]
+        dropped = len(lost) + len(entry.send_queue)
+        dropped_client_ids = [item.client_id for item in (*lost, *entry.send_queue) if item.client_id]
         entry.send_queue.clear()
         entry.orchestrator.arm_stop()
         running = entry.running_turn
