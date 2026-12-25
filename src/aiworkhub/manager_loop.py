@@ -37,6 +37,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
+from . import manager_chat_budget as chat_budget
 from . import platform_io, repository_state
 from .callback_store import _MANAGER_CHAT_EVENT_TAIL_BYTES
 from .manager_loop_wake import classify_failure
@@ -89,7 +90,8 @@ TURN_STOPPED_ERROR = "turn_stopped"
 # NF-2026-02318: a provider turn with no reply, no tool event and no usage is this error.
 EMPTY_TURN_ERROR = "empty_provider_turn"
 _TOOL_EVENT_TYPES = frozenset({"tool_call", "tool_result", "command", "file_change"})
-_USAGE_CONTEXT_FIELDS = frozenset({"context_window", "context_fill"})
+# Usage fields that are not token counts: a turn with only these did no measurable work.
+_USAGE_CONTEXT_FIELDS = frozenset({"context_window", "context_fill", "cost_usd"})
 NO_HANDOFF = "(none: this is the first session)"
 # BriefBuilder.for_compaction: what a hook process without a manager identity states instead.
 COMPACTION_STATE_NOTE = (
@@ -176,6 +178,9 @@ class ManagerSession:
     context_baseline_tokens: int | None = None
     provider_compact_tokens: int | None = None
     provider_compact_window: int | None = None
+    cost_usd: float = 0.0
+    unpriced_turns: int = 0
+    last_turn_usd: float | None = None
 
     @property
     def passive(self) -> bool:
@@ -1131,6 +1136,8 @@ class ManagerOrchestrator:
         rotate_at_tokens: int | None = DEFAULT_ROTATE_AT_TOKENS,
         clock: Callable[[], str] = _utc_now,
         new_id: Callable[[], str] = _new_session_id,
+        settings_reader: Callable[[], Mapping[str, Any]] | None = None,
+        spend_day: Callable[[], str] = chat_budget.local_today,
     ) -> None:
         if not 0 < rotate_fraction <= 1:
             raise ValueError("rotate_fraction must be in (0, 1]")
@@ -1150,6 +1157,10 @@ class ManagerOrchestrator:
         self._session_writer = session_writer
         self._clock = clock
         self._new_id = new_id
+        # NF-2026-03154: the chat settings file reader (``None`` = behave as without one) and
+        # the LOCAL date a charge goes to; both injectable.
+        self._settings_reader = settings_reader
+        self._spend_day = spend_day
         self._slot = threading.Lock()
         self._lock_fd: int | None = None
         self._session: ManagerSession | None = None
@@ -1186,6 +1197,74 @@ class ManagerOrchestrator:
         if field and self._partial and self._partial[field]:
             self._partial = {**self._partial, field: ""}
 
+    def _settings(self) -> Mapping[str, Any]:
+        """The chat settings file's values, read now; unreadable or absent reads as none."""
+        reader = self._settings_reader
+        if reader is None:
+            return {}
+        try:
+            found = reader()
+        except Exception:  # noqa: BLE001 - a broken settings file never fails a turn
+            return {}
+        return found if isinstance(found, Mapping) else {}
+
+    def effective_rotate_at_tokens(self) -> int | None:
+        """The ceiling in force now: the settings file's ``rotate_at_tokens`` (0 = off), else the constructor's.
+
+        NF-2026-03154: read on every call, so an edit takes effect on the next turn.
+        """
+        value = self._settings().get(chat_budget.ROTATE_KEY)
+        return value if chat_budget.valid_rotate_at_tokens(value) else self.rotate_at_tokens
+
+    def budget(self, session: ManagerSession | None) -> dict[str, Any]:
+        """``budget_status`` for ``session`` (zeros and ``None`` without one); never raises on bad files."""
+        return chat_budget.budget_status(
+            session_usd=(chat_budget.valid_cost(session.cost_usd) or 0.0) if session is not None else 0.0,
+            session_unpriced_turns=session.unpriced_turns if session is not None else 0,
+            last_turn_usd=session.last_turn_usd if session is not None else None,
+            store_root=self.store.root,
+            settings=self._settings(),
+            rotate_at_tokens=self.effective_rotate_at_tokens(),
+            today=self._spend_day(),
+        )
+
+    def _charge(
+        self, session: ManagerSession, turn: int, events: Iterable[Mapping[str, Any]]
+    ) -> tuple[ManagerSession, list[dict[str, Any]]]:
+        """Charge the cost in ``events``' ``turn_end`` usage to ``session`` and to today's spend.
+
+        NF-2026-03154: a ``turn_end`` with usage but no ``cost_usd`` counts as unpriced, one without
+        usage counts as nothing. Returns the charged session and the ``error`` events of a failed
+        spend write, which never fails the turn.
+        """
+        usd, unpriced, last, seen = 0.0, 0, None, False
+        for event in events:
+            payload = event.get("payload") if event.get("type") == "turn_end" else None
+            usage = payload.get("usage") if isinstance(payload, Mapping) else None
+            if not isinstance(usage, Mapping):
+                continue
+            seen = True
+            last = chat_budget.valid_cost(usage.get("cost_usd"))
+            if last is None:
+                unpriced += 1
+            else:
+                usd += last
+        if not seen:
+            return session, []
+        before = session.unpriced_turns
+        charged = dataclasses.replace(
+            session,
+            cost_usd=(chat_budget.valid_cost(session.cost_usd) or 0.0) + usd,
+            unpriced_turns=(before if isinstance(before, int) and not isinstance(before, bool) else 0) + unpriced,
+            last_turn_usd=last,
+        )
+        failures: list[dict[str, Any]] = []
+        try:
+            chat_budget.add_spend(self.store.root, self._spend_day(), usd, unpriced)
+        except Exception as exc:  # noqa: BLE001 - recorded like the other failed writes
+            failures.append(self._record(session, turn, "error", {"source": "spend_write", "error": _failure(exc)}))
+        return charged, failures
+
     @classmethod
     def for_repository(
         cls,
@@ -1202,6 +1281,7 @@ class ManagerOrchestrator:
         """
         state = repository_state.inspect_repository(repo)
         options.setdefault("rotate_at_tokens", _rotate_at_tokens_from_env())
+        options.setdefault("settings_reader", functools.partial(chat_budget.read_settings, state.root))
         options.setdefault("event_writer", functools.partial(_manager_event_write, repo=state.root))
         return cls(
             SessionStore.for_repository(state),
@@ -1952,6 +2032,11 @@ class ManagerOrchestrator:
             chat = {"source": "context_graph_chat_message", "error": str(failed)[:240]}
             events.append(self._record(session, turn, "error", chat))
             errors.append(events[-1]["payload"])
+        # NF-2026-03154: charge this turn's cost to the session record and to today's spend;
+        # a failing spend write is an error event, never a failed turn.
+        session, spend_failures = self._charge(session, turn, events)
+        events.extend(spend_failures)
+        errors.extend(failure["payload"] for failure in spend_failures)
         grown += len(message.encode("utf-8"))
         tokens = _measured_tokens(events)
         baseline = session.context_baseline_tokens
@@ -2015,7 +2100,7 @@ class ManagerOrchestrator:
         # NF-2026-01873: the ceiling measures growth over the first measured turn. A successor
         # starts at its brief plus handoff, often past the ceiling already; an absolute
         # ceiling rotated it after one or two turns, every rotation re-billing that start.
-        ceiling = self.rotate_at_tokens
+        ceiling = self.effective_rotate_at_tokens()
         if not full and ceiling and tokens is not None and baseline is not None and tokens - baseline >= ceiling:
             result["rotation_basis"] = "absolute_token_ceiling"
             full = True
@@ -2137,6 +2222,8 @@ class ManagerOrchestrator:
             prompt += rotation_keep_drop_clause(keep, drop)
         self._record(session, turn, "handoff_request", request)
         events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
+        # NF-2026-03154: the handoff exchange's cost belongs to the session it closes.
+        session, _spend_failures = self._charge(session, turn, events)
         failures = [
             str(event["payload"].get("error") or event["payload"])
             for event in events if event["type"] == "error"

@@ -42,6 +42,7 @@ from .manager_loop import (
 )
 from .manager_loop_backends import MANAGER_BACKEND_IDS, _opencode_discovered_models, cli_discovers_model, manager_backend_factory
 from . import callback_store, context_graph, feature_settings, manager_loop_wake, model_settings, platform_io, workforce_catalog
+from . import manager_chat_budget as chat_budget
 
 _REGISTRY_LOCK = threading.Lock()
 _ENTRIES: dict[str, "_Entry"] = {}
@@ -1042,6 +1043,14 @@ def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
     }
 
 
+def _budget_status(orchestrator: Any, session: Any) -> dict[str, Any]:
+    """NF-2026-03154: the chat budget of the selected session; unreadable files never fail status."""
+    try:
+        return orchestrator.budget(session)
+    except Exception:  # noqa: BLE001 - a budget probe never fails status
+        return chat_budget.budget_status()
+
+
 def status(repo: str | Path) -> dict[str, Any]:
     """The active session, whether a turn is running, the owner's queued sends and the last turn's outcome."""
 
@@ -1072,6 +1081,7 @@ def status(repo: str | Path) -> dict[str, Any]:
         "thinking_display": entry.orchestrator.thinking_display,
         "wake": _wake_status(entry),
         "context_graph_health": _context_graph_health(repo, entry.orchestrator.store),
+        "budget": _budget_status(entry.orchestrator, session),
     }
 
 

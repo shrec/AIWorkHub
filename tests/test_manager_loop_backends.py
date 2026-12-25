@@ -290,7 +290,7 @@ def test_every_provider_event_maps_to_its_loop_event(tmp_path: Path):
     assert events[2]["payload"] == {"call_id": "t1", "name": "Read", "output": "ok", "is_error": False}
     assert events[3]["payload"]["usage"] == {
         "input": 11, "cache_read": 0, "cache_write": 0, "output": 2,
-        "context_window": None, "context_fill": None,
+        "context_window": None, "context_fill": None, "cost_usd": None,
         "raw": {"input_tokens": 11, "output_tokens": 2},
     }
     cli.close()

@@ -59,6 +59,7 @@
     "cache_write": 40648,
     "context_fill": 0.0406,
     "context_window": 1000000,
+    "cost_usd": 0.19123,
     "input": 8,
     "output": 351,
     "raw": {

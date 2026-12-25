@@ -17,7 +17,9 @@ FIXTURE_CASES = (
     ("codex_cli", "codex_cli"),
     ("opencode_cli", "opencode_cli"),
 )
-USAGE_KEYS = {"input", "cache_read", "cache_write", "output", "context_window", "context_fill", "raw"}
+USAGE_KEYS = {
+    "input", "cache_read", "cache_write", "output", "context_window", "context_fill", "cost_usd", "raw",
+}
 
 
 def translated(stem: str, backend_id: str) -> list[dict]:

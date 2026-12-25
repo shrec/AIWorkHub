@@ -60,6 +60,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import cli_model_discovery, context_capture, platform_io, runtime_adapters, workforce_catalog
+from .manager_chat_budget import valid_cost as _cost_value
 from .manager_loop import TURN_TERMINAL_TYPES, ManagerLoopError, keep_tail
 
 MANAGER_BACKEND_IDS: tuple[str, ...] = ("claude_cli", "codex_cli", "opencode_cli")
@@ -130,6 +131,10 @@ class TurnContext:
     model: str = ""
     steps: dict[str, Any] = dataclasses.field(default_factory=dict)
     reasoning_redacted: int = 0
+    # NF-2026-03154: claude's cumulative cost before this turn, and the newest total it
+    # reported (``None`` until one did); the backend carries the latter to the next turn.
+    cost_before: float = 0.0
+    cost_total: float | None = None
 
 
 def _count(value: Any) -> int:
@@ -138,13 +143,14 @@ def _count(value: Any) -> int:
 
 def _usage(
     input_: Any, cache_read: Any, cache_write: Any, output: Any, window: Any,
-    raw: Mapping[str, Any], *, fill: int | None = None,
+    raw: Mapping[str, Any], *, fill: int | None = None, cost: Any = None,
 ) -> dict[str, Any]:
     """Provider usage in the one shape the console and rotation read (spec §4).
 
     ``fill`` is the already-summed numerator for ``context_fill``; ``None``
     means it cannot be computed (no window, or no per-call usage to read it
-    from), never that it is zero.
+    from), never that it is zero. ``cost`` is this turn's cost in USD; ``None``
+    means the provider reported none, never that it was free.
     """
     counts = {
         "input": _count(input_), "cache_read": _count(cache_read),
@@ -152,7 +158,10 @@ def _usage(
     }
     size = _count(window)
     fill_ratio = round(fill / size, 4) if size and fill is not None else None
-    return {**counts, "context_window": size or None, "context_fill": fill_ratio, "raw": dict(raw)}
+    return {
+        **counts, "context_window": size or None, "context_fill": fill_ratio,
+        "cost_usd": _cost_value(cost), "raw": dict(raw),
+    }
 
 
 def _result_text(content: Any) -> str:
@@ -253,9 +262,18 @@ def _claude_usage(event: Mapping[str, Any], context: TurnContext) -> dict[str, A
             + _count(last.get("cache_read_input_tokens"))
             + _count(last.get("cache_creation_input_tokens"))
         )
+    # NF-2026-03154: ``total_cost_usd`` is cumulative over the conversation, also across
+    # ``--resume``; this turn's cost is the difference to what the turns before reported.
+    # A missing, invalid or zero total is "not reported": no cost, ``cost_total`` untouched.
+    total = _cost_value(event.get("total_cost_usd"))
+    cost: float | None = None
+    if total:
+        context.cost_total = float(total)
+        cost = total - context.cost_before if total >= context.cost_before else total
     return _usage(
         usage.get("input_tokens"), usage.get("cache_read_input_tokens"),
-        usage.get("cache_creation_input_tokens"), usage.get("output_tokens"), window, usage, fill=fill,
+        usage.get("cache_creation_input_tokens"), usage.get("output_tokens"), window, usage,
+        fill=fill, cost=cost,
     )
 
 
@@ -485,6 +503,10 @@ def _opencode_events(event: Mapping[str, Any], context: TurnContext) -> list[dic
             steps["cache_write"] += _count(cache.get("write"))
             steps["output"] += _count(tokens.get("output"))
             steps["last"] = dict(tokens)
+            # NF-2026-03154: the turn's cost is the sum of its steps' own numeric ``cost``.
+            cost = _cost_value(part.get("cost", event.get("cost")))
+            if cost is not None:
+                steps["cost"] = steps.get("cost", 0.0) + cost
         return []
     if kind == "text":
         return _assistant_text(part.get("text") or event.get("text"))
@@ -612,6 +634,7 @@ def flush(backend_id: str, context: TurnContext) -> list[dict[str, Any]]:
     usage = _usage(
         steps["input"], steps["cache_read"], steps["cache_write"], steps["output"], 0,
         {"steps": steps["count"], "last": steps.get("last") or {}},
+        cost=steps.get("cost"),
     )
     return [_turn_end(usage, context)]
 
@@ -1018,6 +1041,9 @@ class CliManagerBackend:
         self._extra_env = dict(extra_env) if extra_env else None
         self._brief = ""
         self._conversation_id = ""
+        # NF-2026-03154: claude's cumulative total_cost_usd over this conversation. It
+        # lives with the conversation id, so a new backend object starts at 0.
+        self._cost_total = 0.0
         self.reasoning_level = ""
         # Stored image paths for the next turn only; the orchestrator sets them per send.
         self.images: tuple[str, ...] = ()
@@ -1152,7 +1178,7 @@ class CliManagerBackend:
         threading.Thread(
             target=_pump_lines, args=(getattr(process, "stdout", None), lines, stop_pump), daemon=True
         ).start()
-        context = TurnContext()
+        context = TurnContext(cost_before=self._cost_total)
         ended = False
         held: dict[str, Any] | None = None
         # NF-2026-02424: a claude result that does not end the turn, held until one does.
@@ -1255,6 +1281,7 @@ class CliManagerBackend:
         if ending == "expired":
             yield _turn_error("timeout", f"manager_turn_timeout_seconds={self.timeout_seconds:g}")
         elif held is not None and ending in ("lingered", "cancelled"):
+            self._commit_cost(context)
             yield self._closing(held)
         elif code != 0:
             outcome = runtime_adapters.classify_provider_outcome(exit_code=code, stderr=stderr)
@@ -1267,11 +1294,21 @@ class CliManagerBackend:
                 f"{reason}: {said[-room:]}" if said and room > 0 else reason,
             )
         elif held is not None:
+            self._commit_cost(context)
             yield self._closing(held)
         else:
             # A clean exit that never reported its end still closes the turn once.
             for closing in flush(self.backend_id, context) or [_turn_end(None, context)]:
                 yield self._closing(closing)
+
+    def _commit_cost(self, context: TurnContext) -> None:
+        """Carry this turn's cumulative cost to the next turn's difference.
+
+        Only a turn that closes with its own terminal event commits: an error turn
+        leaves ``_cost_total`` as it was, so its cost lands in the next turn.
+        """
+        if _cost_value(context.cost_total) is not None:
+            self._cost_total = float(context.cost_total)
 
     def _closing(self, event: dict[str, Any]) -> dict[str, Any]:
         """A claude ``turn_end`` names a ``--thinking-display`` its binary rejected.
