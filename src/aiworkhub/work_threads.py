@@ -23,7 +23,8 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-_LOCK = threading.Lock()
+# Reentrant: work that runs on the starting thread may start work of its own.
+_LOCK = threading.RLock()
 _THREADS: weakref.WeakSet[Any] = weakref.WeakSet()
 _CALLS: list[Callable[[], object]] = []
 _HOOKED = False
