@@ -113,6 +113,8 @@ def probes(monkeypatch: pytest.MonkeyPatch, card: dict, history: list) -> dict[s
 
     monkeypatch.setattr(vbt, "canonical_changed_since", canonical)
     monkeypatch.setattr(vbt, "isolated_file_rerun", isolated)
+    # The base is unknown here (never a git run in these tests); the NF-2026-03160 tests below set it.
+    monkeypatch.setattr(vbt, "gate_file_red_on_base", lambda *args: None)
     monkeypatch.setattr(auto, "load_flake_replay_entry", lambda task_id, category: {"succeeded": True})
     return state
 
@@ -128,9 +130,23 @@ def _today(monkeypatch: pytest.MonkeyPatch, root: Path, evidence: dict[str, Any]
         return _plan(root, evidence)
 
 
-def _assert_today(monkeypatch: pytest.MonkeyPatch, root: Path, evidence: dict[str, Any]) -> dict[str, Any]:
+def _assert_today(
+    monkeypatch: pytest.MonkeyPatch, root: Path, evidence: dict[str, Any], *, judged: bool = False
+) -> dict[str, Any]:
+    """The decision is today's. ``judged`` (a gate file was judged and found unproven) allows exactly
+    the new ``gate_flake`` key and a ``reason`` that only gained a tail; every other field is compared."""
     keys = _plan(root, evidence)
-    assert json.dumps(keys, sort_keys=True) == json.dumps(_today(monkeypatch, root, evidence), sort_keys=True)
+    today = _today(monkeypatch, root, evidence)
+    record = dict(keys["validation_auto_rework"])
+    expected = dict(today["validation_auto_rework"])
+    if judged:
+        assert record.pop("gate_flake")["verdicts"]
+        assert record.pop("reason").startswith(expected.pop("reason"))
+    else:
+        assert "gate_flake" not in record
+    assert json.dumps({**keys, "validation_auto_rework": record}, sort_keys=True) == json.dumps(
+        {**today, "validation_auto_rework": expected}, sort_keys=True
+    )
     assert keys["validation_auto_rework"]["decision"] == auto.DECISION_AUTO_RETURN
     return keys["validation_auto_rework"]
 
@@ -229,7 +245,7 @@ def test_unproven_untouched_file_keeps_todays_auto_return(
     monkeypatch: pytest.MonkeyPatch, probes: dict, tmp_path: Path, isolated: bool | None
 ) -> None:
     probes.update(canonical=False, isolated=isolated)
-    _assert_today(monkeypatch, tmp_path, _evidence(tmp_path))
+    _assert_today(monkeypatch, tmp_path, _evidence(tmp_path), judged=True)
     assert probes["isolated_calls"]  # it was asked, and unknown/red is no flake
 
 
@@ -303,7 +319,7 @@ def test_one_of_two_files_staying_red_alone_keeps_the_auto_return(
 ) -> None:
     probes.update(canonical=False)
     monkeypatch.setattr(vbt, "isolated_file_rerun", lambda card_, metadata, evidence, path: path != _FILE)
-    _assert_today(monkeypatch, tmp_path, _named(tmp_path, _NAME, _OTHER))
+    _assert_today(monkeypatch, tmp_path, _named(tmp_path, _NAME, _OTHER), judged=True)
 
 
 def test_five_files_are_judged_and_six_keep_the_auto_return_without_any_rerun(
@@ -518,3 +534,125 @@ def test_isolated_file_rerun_needs_a_candidate_identity(tmp_path: Path) -> None:
     evidence.pop("workspace")
     assert vbt.isolated_file_rerun({}, _METADATA, evidence, _FILE) is None
     assert vbt.isolated_file_rerun({}, _METADATA, _evidence(tmp_path), "tests/test_x.py") is None
+
+
+# --- NF-2026-03160: a file red alone on the candidate AND red on the base is held, not returned ---
+
+_RED_TEXT = "AssertionError: generation did not move"
+_RED_ROW = {"command": f"node {_FILE}", "returncode": 1, "stdout_tail": _RED_TEXT}
+_GREEN_ROW = {"command": f"node {_FILE}", "returncode": 0, "stdout_tail": "ok"}
+
+
+@pytest.fixture
+def base_probes(monkeypatch: pytest.MonkeyPatch, card: dict, history: list) -> dict[str, Any]:
+    """Isolated rows and base verdicts per file, with every call recorded; the real rerun wrapper runs."""
+    state: dict[str, Any] = {"rows": {}, "red": {}, "row_calls": [], "base_calls": []}
+
+    def row(card_: Any, metadata: Any, evidence: Any, path: str) -> dict[str, Any] | None:
+        state["row_calls"].append(path)
+        return state["rows"].get(path)
+
+    def red(repo: Any, card_: Any, base_oid: str, adapter_id: str, path: str, candidate_row: Any) -> bool | None:
+        state["base_calls"].append((base_oid, adapter_id, path, candidate_row))
+        return state["red"].get(path)
+
+    monkeypatch.setattr(vbt, "canonical_changed_since", lambda repo, base_oid, path: False)
+    monkeypatch.setattr(vbt, "isolated_file_row", row)
+    monkeypatch.setattr(vbt, "gate_file_red_on_base", red)
+    monkeypatch.setattr(auto, "load_flake_replay_entry", lambda task_id, category: {"succeeded": True})
+    return state
+
+
+def _verdict(record: dict[str, Any], path: str) -> dict[str, Any]:
+    return next(entry for entry in record["gate_flake"]["verdicts"] if entry["file"] == path)
+
+
+def test_a_file_red_alone_and_red_on_base_is_held_for_the_manager(base_probes: dict, tmp_path: Path) -> None:
+    base_probes["rows"][_FILE] = _RED_ROW
+    base_probes["red"][_FILE] = True
+    keys = _plan(tmp_path, _evidence(tmp_path))
+    record = keys["validation_auto_rework"]
+    assert (record["decision"], record["cause"]) == (auto.DECISION_MANAGER, auto.GATE_RED_ON_BASE_HOLD)
+    assert auto.GATE_RED_ON_BASE_HOLD == "gate_red_on_base"
+    assert "manager_callback_deferred" not in keys
+    entry = _verdict(record, _FILE)
+    assert entry["red_on_base"] is True and entry["isolated_passed"] is False
+    assert _RED_TEXT in entry["tail"]
+    assert base_probes["base_calls"] == [(_BASE, "claude_cli", _FILE, _RED_ROW)]
+
+
+@pytest.mark.parametrize("on_base", [False, None])
+def test_a_file_red_alone_but_green_or_unknown_on_base_keeps_the_auto_return(
+    monkeypatch: pytest.MonkeyPatch, base_probes: dict, tmp_path: Path, on_base: bool | None
+) -> None:
+    base_probes["rows"][_FILE] = _RED_ROW
+    base_probes["red"][_FILE] = on_base
+    keys = _plan(tmp_path, _evidence(tmp_path))
+    record = keys["validation_auto_rework"]
+    today = _today(monkeypatch, tmp_path, _evidence(tmp_path))["validation_auto_rework"]
+    assert record["decision"] == auto.DECISION_AUTO_RETURN
+    assert "manager_callback_deferred" in keys
+    assert _verdict(record, _FILE)["red_on_base"] is on_base
+    reason = record["reason"]
+    assert reason.splitlines()[0] == today["reason"].splitlines()[0]
+    appended = f"{_FILE} failed when run alone:\n{_RED_TEXT}"  # the file's own output tail, after today's text
+    assert appended in reason and appended not in today["reason"]
+    assert len(reason.encode("utf-8")) <= auto.REASON_MAX_BYTES
+    assert auto.auto_return_signatures([{"reason": reason}]) == auto.auto_return_signatures([{"reason": today["reason"]}])
+
+
+def test_one_flake_and_one_red_on_base_are_held(base_probes: dict, tmp_path: Path) -> None:
+    base_probes["rows"].update({_FILE: _RED_ROW, _OTHER_FILE: _GREEN_ROW})
+    base_probes["red"][_FILE] = True
+    record = _plan(tmp_path, _named(tmp_path, _NAME, _OTHER))["validation_auto_rework"]
+    assert (record["decision"], record["cause"]) == (auto.DECISION_MANAGER, auto.GATE_RED_ON_BASE_HOLD)
+    assert _verdict(record, _OTHER_FILE)["isolated_passed"] is True
+    assert [call[2] for call in base_probes["base_calls"]] == [_FILE]  # the green file never asks the base
+
+
+def test_one_flake_and_one_really_broken_file_auto_return_with_both_verdicts(
+    base_probes: dict, tmp_path: Path
+) -> None:
+    base_probes["rows"].update({_FILE: _RED_ROW, _OTHER_FILE: _GREEN_ROW})
+    base_probes["red"][_FILE] = False
+    record = _plan(tmp_path, _named(tmp_path, _NAME, _OTHER))["validation_auto_rework"]
+    assert record["decision"] == auto.DECISION_AUTO_RETURN
+    assert [entry["file"] for entry in record["gate_flake"]["verdicts"]] == [_OTHER_FILE, _FILE]
+    assert "tail" not in _verdict(record, _OTHER_FILE) and _RED_TEXT in _verdict(record, _FILE)["tail"]
+
+
+def test_the_base_is_asked_only_for_a_file_whose_isolated_rerun_said_false(
+    monkeypatch: pytest.MonkeyPatch, base_probes: dict, tmp_path: Path
+) -> None:
+    # canonical changed: the isolated rerun and the base are never asked.
+    monkeypatch.setattr(vbt, "canonical_changed_since", lambda repo, base_oid, path: True)
+    record = _plan(tmp_path, _evidence(tmp_path))["validation_auto_rework"]
+    assert record["decision"] == "base_red_or_flake"
+    assert base_probes["row_calls"] == [] and base_probes["base_calls"] == []
+    monkeypatch.setattr(vbt, "canonical_changed_since", lambda repo, base_oid, path: False)
+    # isolated green, then isolated unknown (no row): the base is not asked either.
+    base_probes["rows"][_FILE] = _GREEN_ROW
+    _plan(tmp_path, _evidence(tmp_path))
+    base_probes["rows"].clear()
+    _plan(tmp_path, _evidence(tmp_path))
+    assert base_probes["row_calls"] == [_FILE, _FILE]
+    assert base_probes["base_calls"] == []
+
+
+def test_gate_file_red_on_base_maps_the_triage_outcome(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    outcomes = {"outcome": vbt.BASE_FAILED}
+
+    def fake_triage(repo: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append(kwargs)
+        return dict(outcomes)
+
+    monkeypatch.setattr(vbt, "triage", fake_triage)
+    assert vbt.gate_file_red_on_base(tmp_path, {}, _BASE, "claude_cli", _FILE, _RED_ROW) is True
+    assert seen[0]["commands"] == [f"node {_FILE}"]
+    assert seen[0]["candidate_rows"] == {f"node {_FILE}": _RED_ROW}
+    assert (seen[0]["base_oid"], seen[0]["adapter_id"]) == (_BASE, "claude_cli")
+    outcomes["outcome"] = vbt.BASE_PASSED
+    assert vbt.gate_file_red_on_base(tmp_path, {}, _BASE, "claude_cli", _FILE, _RED_ROW) is False
+    outcomes["outcome"] = vbt.BASE_UNRUNNABLE
+    assert vbt.gate_file_red_on_base(tmp_path, {}, _BASE, "claude_cli", _FILE, _RED_ROW) is None

@@ -760,6 +760,9 @@ LAUNCH_IDENTITY_HOLD = "launch_identity_missing"
 # NF-2026-02986: the gate failed again in the same untouched test file after its
 # one validation-only replay: the manager decides, the worker is not relaunched.
 GATE_FLAKE_REPLAY_RED_HOLD = "base_red_or_flake_replay_red"
+# NF-2026-03160: every unproven gate file is red alone on the candidate AND red on the card's
+# base commit: not the worker's fault, the manager decides (no relaunch, no reject).
+GATE_RED_ON_BASE_HOLD = "gate_red_on_base"
 # More distinct failing files than this in one gate blocker set are not judged: the auto-return stands.
 GATE_FLAKE_MAX_FILES = 5
 # NF-2026-03011: the only blocking gate checks are not_available (the validation
@@ -778,6 +781,7 @@ _PLAN_HOLDS = (
     REWORK_DEPTH_CAP_HOLD,
     LAUNCH_IDENTITY_HOLD,
     GATE_FLAKE_REPLAY_RED_HOLD,
+    GATE_RED_ON_BASE_HOLD,
     GATE_CHECK_NOT_AVAILABLE_HOLD,
 )
 RELAUNCH_REASONS = (RELAUNCH_REQUESTED, RELAUNCH_NOT_REQUESTED, NO_CURRENT_PLAN, *_PLAN_HOLDS)
@@ -1066,6 +1070,26 @@ def _with_gate_flake(
         return record
 
 
+def _gate_returned_record(
+    record: dict[str, Any], gate_flake: dict[str, Any], verdicts: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Today's auto-return, with the judged verdicts and the failing files' own output.
+
+    The header line of ``reason`` stays first (signatures are parsed from it);
+    the tails are appended and the whole is cut to ``REASON_MAX_BYTES``.
+    """
+    reason = str(record.get("reason") or "")
+    tails = [f"{entry['file']} failed when run alone:\n{entry['tail']}" for entry in verdicts if entry.get("tail")]
+    if reason and tails:
+        # The tails get their own bounded share so a full-length head cannot cut them away.
+        appended = validation_failed_packet._first_bytes("\n".join(tails), REASON_MAX_BYTES // 2)
+        head = validation_failed_packet._first_bytes(
+            reason, REASON_MAX_BYTES - len(appended.encode("utf-8")) - 1
+        )
+        reason = validation_failed_packet._first_bytes("\n".join([head, appended]), REASON_MAX_BYTES)
+    return {**record, "gate_flake": gate_flake, **({"reason": reason} if reason else {})}
+
+
 def _gate_flake_record(
     repo: Path, metadata: Mapping[str, Any], evidence: Mapping[str, Any],
     record: dict[str, Any], reject_events: list[dict[str, Any]], blockers: list[Any],
@@ -1109,16 +1133,42 @@ def _gate_flake_record(
     if not timed_out:
         card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
         base_oid = _evidence_base_oid(evidence)
+        # The same adapter id _base_triage reads from the planned record, which is built from this metadata.
+        adapter_id = str(metadata.get("adapter_id") or "").strip()
+        replayable: list[bool] = []
+        # Every file is judged (no early return): the verdicts are the manager's evidence.
         for path in gate_flake["files"]:
             canonical = validation_base_triage.canonical_changed_since(repo, base_oid, path) if base_oid else None
             isolated: bool | None = None
+            row: Mapping[str, Any] | None = None
             if canonical is not True and isinstance(card, Mapping):
-                isolated = validation_base_triage.isolated_file_rerun(card, metadata, evidence, path)
+                with validation_base_triage.capture_isolated_rows() as captured:
+                    isolated = validation_base_triage.isolated_file_rerun(card, metadata, evidence, path)
+                row = captured[-1] if captured else None
+            # NF-2026-03160: the base is asked only for a file that is red alone on the candidate.
+            red_on_base: bool | None = None
+            if isolated is False and base_oid and isinstance(card, Mapping):
+                red_on_base = validation_base_triage.gate_file_red_on_base(
+                    repo, card, base_oid, adapter_id, path, row
+                )
             replay, reason = policy.gate_flake_verdict(path, changed, canonical, isolated)
-            if not replay:
-                return record
-            verdicts.append({"file": path, "reason": reason, "canonical_changed": canonical, "isolated_passed": isolated})
+            replayable.append(replay)
+            entry: dict[str, Any] = {
+                "file": path, "reason": reason, "canonical_changed": canonical,
+                "isolated_passed": isolated, "red_on_base": red_on_base,
+            }
+            tail = validation_base_triage.gate_row_tail(row) if isolated is False else ""
+            if tail:
+                entry["tail"] = tail
+            verdicts.append(entry)
         gate_flake["verdicts"] = verdicts
+        if not all(replayable):
+            red_only = [entry for entry, replay in zip(verdicts, replayable) if not replay]
+            if all(entry["red_on_base"] is True for entry in red_only):
+                # Every unproven file is red on the base too: not the worker's fault, the manager decides.
+                return {**_held(GATE_RED_ON_BASE_HOLD, int(record.get("prior_auto_returns") or 0), signature),
+                        "gate_flake": gate_flake}
+            return _gate_returned_record(record, gate_flake, verdicts)
     if timed_out:
         detail = [
             "Every blocking quality-gate check ran out of time (timed_out), which says nothing "

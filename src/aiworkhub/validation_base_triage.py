@@ -28,6 +28,8 @@ An unrunnable result is never cached: an error state is re-checked.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -38,7 +40,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 from . import validation_failed_packet
 from .worker_workspace import ValidationRunError, WorkspaceError
@@ -564,14 +566,16 @@ def canonical_changed_since(repo: str | Path, base_oid: str, path: str) -> bool 
     return {0: False, 1: True}.get(completed.returncode)
 
 
-def isolated_file_rerun(
+def isolated_file_row(
     card: Mapping[str, Any], metadata: Mapping[str, Any], evidence: Mapping[str, Any], path: str
-) -> bool | None:
-    """One run of just ``path`` (``node <path>``) on a fresh combined candidate tree.
+) -> dict[str, Any] | None:
+    """The one validation row of just ``path`` (``node <path>``) on a fresh combined candidate tree.
 
-    True passed, False failed, None no verdict (no candidate identity, the tree or
-    the run failed, a restricted or timed-out row). Never cached: it runs at most
-    once per gate failure. Raises only ``FinalizationCancelled``.
+    None when there is no row to judge (no candidate identity, the tree or the
+    run failed, an environment-blocked run, not exactly one row). A timed-out
+    or restricted row is returned as it is: :func:`_row_outcome` judges it.
+    Never cached: it runs at most once per gate failure. Raises only
+    ``FinalizationCancelled``.
     """
     from .finalize_retry_dispatch import FinalizationCancelled
 
@@ -604,7 +608,67 @@ def isolated_file_rerun(
     except Exception:  # noqa: BLE001 -- no verdict is never a pass
         return None
     rows = list(rows or [])
-    if len(rows) != 1:
+    if len(rows) != 1 or not isinstance(rows[0], Mapping):
         return None
-    outcome, _reason = _row_outcome(rows[0])
+    return dict(rows[0])
+
+
+# The isolated row of the rerun that ran inside ``capture_isolated_rows`` (context-local, so concurrent finalizers never mix).
+_ISOLATED_ROWS: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "validation_base_triage_isolated_rows", default=None
+)
+# NF-2026-03160: the failing output a worker (or the manager) sees for a gate file.
+GATE_TAIL_MAX_BYTES = 1500
+
+
+@contextlib.contextmanager
+def capture_isolated_rows() -> Iterator[list[dict[str, Any]]]:
+    """Collect the row of every :func:`isolated_file_rerun` made inside the block."""
+    rows: list[dict[str, Any]] = []
+    token = _ISOLATED_ROWS.set(rows)
+    try:
+        yield rows
+    finally:
+        _ISOLATED_ROWS.reset(token)
+
+
+def gate_row_tail(row: Any, limit: int = GATE_TAIL_MAX_BYTES) -> str:
+    """The last ``limit`` bytes of one row's output, empty when the row is no row."""
+    return _last_bytes(_row_tail(row), limit) if isinstance(row, Mapping) else ""
+
+
+def isolated_file_rerun(
+    card: Mapping[str, Any], metadata: Mapping[str, Any], evidence: Mapping[str, Any], path: str
+) -> bool | None:
+    """One run of just ``path`` (``node <path>``) on a fresh combined candidate tree.
+
+    True passed, False failed, None no verdict (no candidate identity, the tree or
+    the run failed, a restricted or timed-out row). Never cached: it runs at most
+    once per gate failure. Raises only ``FinalizationCancelled``.
+    """
+    row = isolated_file_row(card, metadata, evidence, path)
+    if row is None:
+        return None
+    sink = _ISOLATED_ROWS.get()
+    if sink is not None:
+        sink.append(row)
+    outcome, _reason = _row_outcome(row)
     return {BASE_PASSED: True, BASE_FAILED: False}.get(outcome)
+
+
+def gate_file_red_on_base(
+    repo: str | Path, card: Mapping[str, Any], base_oid: str, adapter_id: str, path: str,
+    candidate_row: Mapping[str, Any] | None,
+) -> bool | None:
+    """True when ``node <path>`` fails on ``base_oid`` with the candidate's failure, False when it passes there.
+
+    NF-2026-03160: a file that is red alone on the candidate and red on the
+    card's base too is not the worker's fault. The comparison and the cache are
+    :func:`triage`'s (failure identity via ``_judge``); anything it cannot judge is None.
+    """
+    command = f"node {path}"
+    result = triage(
+        repo, card=card, base_oid=base_oid, adapter_id=adapter_id,
+        commands=[command], candidate_rows={command: candidate_row},  # type: ignore[dict-item]
+    )
+    return {BASE_FAILED: True, BASE_PASSED: False}.get(str(result.get("outcome")))

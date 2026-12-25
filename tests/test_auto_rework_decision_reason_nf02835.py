@@ -45,6 +45,8 @@ def test_the_reason_vocabulary_is_closed_and_every_reason_is_reachable() -> None
         "launch_identity_missing": {"launch_identity": False},
         # NF-2026-02986: a gate-flake replay that is red again is held for the manager.
         auto.GATE_FLAKE_REPLAY_RED_HOLD: {"hold": auto.GATE_FLAKE_REPLAY_RED_HOLD},
+        # NF-2026-03160: a gate file red on the candidate and on the base is held for the manager.
+        auto.GATE_RED_ON_BASE_HOLD: {"hold": auto.GATE_RED_ON_BASE_HOLD},
         # NF-2026-03011: a gate blocked only by not_available checks is held for the manager.
         auto.GATE_CHECK_NOT_AVAILABLE_HOLD: {"hold": auto.GATE_CHECK_NOT_AVAILABLE_HOLD},
     }
