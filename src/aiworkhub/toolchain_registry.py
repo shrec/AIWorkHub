@@ -194,8 +194,11 @@ def canonical_repo_root() -> Path | None:
     try:
         if core is not None:
             return Path(core.repo_root()).resolve()
-        raw = os.environ.get("AIWORKHUB_REPO_ROOT", "").strip()
-        return Path(raw).resolve() if raw else None
+        # Launched workers and supervisors carry AIWORKHUB_REPO only (NF-2026-03165).
+        bound = os.environ.get("AIWORKHUB_REPO_ROOT", "").strip()
+        named = os.environ.get("AIWORKHUB_REPO", "").strip()
+        roots = {Path(raw).resolve() for raw in (bound, named) if raw}
+        return roots.pop() if len(roots) == 1 else None
     except Exception:  # an unbound or unresolvable canonical root means no registry
         return None
 

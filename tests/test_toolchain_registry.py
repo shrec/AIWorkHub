@@ -110,9 +110,15 @@ def test_canonical_root_prefers_core_then_env(monkeypatch, tmp_path) -> None:
     monkeypatch.setitem(sys.modules, f"{registry.__package__}.core", SimpleNamespace(repo_root=lambda: tmp_path))
     assert registry.canonical_repo_root() == tmp_path.resolve()
     monkeypatch.delitem(sys.modules, f"{registry.__package__}.core")
+    monkeypatch.delenv("AIWORKHUB_REPO", raising=False)
     monkeypatch.setenv("AIWORKHUB_REPO_ROOT", str(tmp_path))
     assert registry.canonical_repo_root() == tmp_path.resolve()
     monkeypatch.delenv("AIWORKHUB_REPO_ROOT")
+    assert registry.canonical_repo_root() is None
+    # NF-2026-03165: a launched worker process carries AIWORKHUB_REPO only.
+    monkeypatch.setenv("AIWORKHUB_REPO", str(tmp_path))
+    assert registry.canonical_repo_root() == tmp_path.resolve()
+    monkeypatch.setenv("AIWORKHUB_REPO_ROOT", str(tmp_path / "other"))
     assert registry.canonical_repo_root() is None
 
 
