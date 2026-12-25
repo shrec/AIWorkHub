@@ -1255,7 +1255,9 @@ def _scrubber(paths: list[tuple[Any, str]], user: str) -> Callable[[str], str]:
             if len(text) > 3:
                 for form in (text, text.replace("\\", "/"), text.replace("/", "\\")):
                     variants.setdefault(form, label)
-    if len(user) >= 2:
+    # NF-2026-03182: a shared account (GitHub "runner", container "root") names nobody, and
+    # redacting it would rewrite ordinary words such as the "runner" option.
+    if len(user) >= 2 and user not in {"runner", "root"}:
         variants.setdefault(user, "<user>")
     flags = re.IGNORECASE if os.name == "nt" else 0
     compiled = [

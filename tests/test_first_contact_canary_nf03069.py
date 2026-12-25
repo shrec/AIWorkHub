@@ -97,7 +97,7 @@ def _assert_no_host_leak(text: str, *paths: Path) -> None:
             for form in {raw, raw.replace("\\", "/"), json.dumps(raw)[1:-1]}:
                 assert fold(form) not in haystack, form
     user = getpass.getuser()
-    if len(user) >= 3:
+    if len(user) >= 3 and user not in {"runner", "root"}:  # shared accounts are not redacted
         assert user.casefold() not in text.casefold()
 
 
@@ -266,6 +266,8 @@ def test_scrubber_removes_host_paths_and_user_in_both_separators(canary, tmp_pat
     scrub = canary._scrubber([(room, "<room>"), (tmp_path, "<tmp>")], "someone")
     text = f"{room}\\x {str(room).replace(chr(92), '/')}/y {tmp_path} someone"
     assert scrub(text) == "<room>\\x <room>/y <tmp> <user>"
+    for shared in ("runner", "root"):  # NF-2026-03182: names nobody, and is an ordinary word here
+        assert canary._scrubber([], shared)(f"{shared} repo_{shared}") == f"{shared} repo_{shared}"
     tree = canary._scrub_tree({"a": [str(room / "f.py")], str(tmp_path): 1}, scrub)
     _assert_no_host_leak(json.dumps(tree), tmp_path)
 
