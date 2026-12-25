@@ -380,6 +380,8 @@ def test_worker_overlay_binding_passes_the_canonical_root(tmp_path: Path) -> Non
     assert reply["ok"] is True, reply
     content = reply["content"]
     content = content if isinstance(content, dict) else json.loads(content)
+    if "hits" in content:  # the lean worker reply
+        content = w._reapply_elided_defaults_in_payload(content, reply)
     assert ("src/beta.py", 1) in _rows(content)
     assert ("src/alpha.py", 2) in _rows(content)
     assert content.get("result_state") == "complete"

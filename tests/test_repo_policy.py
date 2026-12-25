@@ -409,7 +409,8 @@ def test_unified_preflight_is_portable_and_truthful_about_unobserved_access(
             assert "/" not in name and "\\" not in name
     serialized = json.dumps(report, sort_keys=True)
     assert "/private/host" not in serialized
-    assert "executable" not in serialized
+    # A key naming the executable; the toolchains.json hint may say "executables".
+    assert 'executable"' not in serialized
 
 
 def test_provider_observability_reports_declared_and_resolved_basenames_apart(

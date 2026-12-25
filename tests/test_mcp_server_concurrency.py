@@ -44,4 +44,7 @@ def test_slow_sync_mcp_tool_does_not_block_independent_read() -> None:
         asyncio.run(scenario())
     finally:
         release_slow.set()
+        # server.mcp is shared by every test in this process.
+        server.mcp.remove_tool("test_concurrency_slow_sync_b199")
+        server.mcp.remove_tool("test_concurrency_fast_read_b199")
 

@@ -8,9 +8,9 @@
       "sha256": "f2c87b9a26239369feb08bb9de91d87fde0fe4d8646470321413715f713993ad"
     },
     "AGENTS.md": {
-      "bytes": 5947,
+      "bytes": 5977,
       "canonical_sha256": "87c7aa21a8acf7ccf0a79419de2763adf98a2f9a2637d98c24767d3a55222d1a",
-      "sha256": "ea4210cbe48ab9449b4b83a2205d85aaffd41718d9c077de0992b62742fa7a28"
+      "sha256": "55945289c3ffa5fc049088413a445c972d040d0475d45a456c7ebb6b79200d95"
     },
     "CLAUDE.md": {
       "bytes": 5733,

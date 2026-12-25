@@ -206,7 +206,7 @@ def test_extension_reload_restore_disposes_stale_controller_before_adopting_new_
 def test_extension_first_snapshot_precedes_background_convergence():
     handshake = _slice(_EXTENSION_JS, "async _handshake()", 1800)
     # The dashboard client delegates convergence to the routing child ...
-    dashboard_convergence = _slice(_EXTENSION_JS, "_convergeBackgroundServices() {", 80)
+    dashboard_convergence = _slice(_EXTENSION_JS, "_convergeBackgroundServices() {", 120)
     routing_entry = _slice(_EXTENSION_JS, "function convergeRoutingServicesInBackground()", 400)
     # ... whose own convergence is the routing child's dispatcher/source-graph
     # start-up.
@@ -237,8 +237,10 @@ def test_extension_first_snapshot_precedes_background_convergence():
     )
     tick = _slice(_EXTENSION_JS, "function runBackgroundConvergenceTick()", 400)
     assert "convergeBackgroundServicesOnce(backgroundConvergenceClient)" in tick
-    timer = _slice(_EXTENSION_JS, "function startBackgroundConvergenceTimer()", 300)
-    assert "setInterval(runBackgroundConvergenceTick" in timer
+    timer = _slice(_EXTENSION_JS, "const backgroundConvergenceTimer = createRearmingTimer(", 120)
+    assert "runBackgroundConvergenceTimerTick," in timer
+    timer_tick = _slice(_EXTENSION_JS, "function runBackgroundConvergenceTimerTick()", 250)
+    assert "convergeBackgroundServicesOnce(backgroundConvergenceClient" in timer_tick
 
 
 def test_extension_deactivate_stops_dispatcher_before_terminating_child():

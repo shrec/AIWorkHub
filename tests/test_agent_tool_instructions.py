@@ -213,7 +213,7 @@ ROLE_SENTENCES = (
     "a single-provider install is fully supported and not degraded",
     "Every card that reaches review is closed the same turn",
     "Acceptance is decided by measurement",
-    "are accepted by the auto-accept lane",
+    "are auto-accepted; the manager reviews any candidate with findings",
 )
 
 
