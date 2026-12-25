@@ -4560,6 +4560,12 @@ _TASK_PLAN_HOST_FIELDS: tuple[str, ...] = ("host_commands", "host_sweep")
 # NF-2026-03041: parsed by host_heavy_slots.resource_class_fields, never by the
 # generic str check, which would accept any string.
 _TASK_PLAN_RESOURCE_CLASS_FIELD = "resource_class"
+# NF-2026-03166: worker-tree fields task_create already accepts. materialize and
+# checkout go through worker_materialize.validate_card_checkout; read_roots and
+# deny_read are shape-checked here and re-validated against the repository root
+# by create_task.
+_TASK_PLAN_CHECKOUT_FIELDS: tuple[str, ...] = ("materialize", "checkout")
+_TASK_PLAN_READ_SURFACE_FIELDS: tuple[str, ...] = ("read_roots", "deny_read")
 _TASK_PLAN_ALLOWED_FIELDS: frozenset[str] = frozenset(
     _TASK_PLAN_LIST_FIELDS
     + _TASK_PLAN_STR_FIELDS
@@ -4567,6 +4573,8 @@ _TASK_PLAN_ALLOWED_FIELDS: frozenset[str] = frozenset(
     + _TASK_PLAN_INT_FIELDS
     + _TASK_PLAN_HOST_FIELDS
     + (_TASK_PLAN_RESOURCE_CLASS_FIELD,)
+    + _TASK_PLAN_CHECKOUT_FIELDS
+    + _TASK_PLAN_READ_SURFACE_FIELDS
 )
 
 
@@ -4659,6 +4667,34 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
             raise NeedFixValidationError(
                 f"task_plan.resource_class invalid: {str(exc)[:240]}"
             ) from exc
+    if any(field in task_plan for field in _TASK_PLAN_CHECKOUT_FIELDS):
+        # NF-2026-03166: the SAME parser task_create uses, so a converted card
+        # carries exactly the materialize/checkout task_create would store.
+        from .worker_materialize import card_checkout_fields, validate_card_checkout
+
+        try:
+            validated.update(
+                card_checkout_fields(
+                    *validate_card_checkout(task_plan.get("materialize"), task_plan.get("checkout"))
+                )
+            )
+        except ValueError as exc:
+            raise NeedFixValidationError(
+                f"task_plan materialize/checkout invalid: {str(exc)[:240]}"
+            ) from exc
+    for field in _TASK_PLAN_READ_SURFACE_FIELDS:
+        # Shape only: there is no repository root here, and create_task
+        # re-validates both against the root (core_task_create read_surface).
+        if field not in task_plan:
+            continue
+        value = task_plan[field]
+        if not isinstance(value, list) or len(value) > 128:
+            raise NeedFixValidationError(f"task_plan.{field} must be a bounded list of strings")
+        if any(not isinstance(item, str) or not item.strip() or len(item) > 1000 for item in value):
+            raise NeedFixValidationError(
+                f"task_plan.{field} entries must be non-empty bounded strings"
+            )
+        validated[field] = list(value)
     return validated
 
 

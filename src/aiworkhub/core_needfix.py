@@ -781,6 +781,19 @@ def needfix_convert(
     from . import task_templates
 
     ns = _needfix_store_module()
+    # NF-2026-03166: plan fields validate_task_plan accepts that create_task takes
+    # as keywords but the fixed list in ``_create_task_fn`` does not name.  A
+    # function-local name (not a module global) keeps this body's free names
+    # equal to its ``core`` seams.
+    forwarded_optional_plan_fields: tuple[str, ...] = (
+        "host_commands",
+        "host_sweep",
+        "resource_class",
+        "materialize",
+        "checkout",
+        "read_roots",
+        "deny_read",
+    )
 
     def _create_task_fn(card: dict[str, Any]) -> dict[str, Any]:
         def _require_str(key: str) -> str:
@@ -825,6 +838,9 @@ def needfix_convert(
             custom_template_escape=task_templates.AUDITED_CUSTOM_ESCAPE,
             evidence=evidence,
             **({"blind": card["blind"]} if "blind" in card else {}),  # NF-2026-03051
+            # NF-2026-03166: every plan field create_task accepts beyond the fixed
+            # list above, forwarded only when the card carries it.
+            **{key: card[key] for key in forwarded_optional_plan_fields if key in card},
         )
 
     def _task_card_builder(needfix_snapshot: dict[str, Any]) -> dict[str, Any]:
