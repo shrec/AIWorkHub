@@ -347,6 +347,9 @@ def test_reviewer_launch_calls_the_prestart_after_the_reviewer_owner_started():
 
     source = inspect.getsource(qr.launch_quality_reviewer)
     assert "prestart_with_reviewers(" in source
-    owner_started = source.index(").start()", source.index("run_reviewer_owner_with_lane_fallback"))
+    owner_started = source.index(
+        "target=_qr.run_reviewer_owner_with_lane_fallback",
+        source.index("start_work_thread(threading.Thread("),
+    )
     assert source.index("prestart_with_reviewers(") > owner_started
     assert '!= "validation_failed"' in source[owner_started:]
