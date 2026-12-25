@@ -23,6 +23,7 @@ from . import (
     db_writer,
     finding_reproduction,
     model_settings,
+    launch_admission,
     needfix_store,
     provider_route_contracts,
     quality_evidence,
@@ -4380,6 +4381,28 @@ class _DeferredLaunch(RuntimeError):
         self.route_skips = [dict(row) for row in route_skips]
 
 
+# process_launcher.py returns this bare receipt error while it defers a launch
+# whose ledger snapshot it could not prove; it names no route failure either.
+_LEDGER_SNAPSHOT_UNPROVEN = "ledger_snapshot_unproven"
+
+
+def _is_capacity_refusal(reason: str) -> bool:
+    """Whether a launch refusal is temporary host capacity, never a route fault.
+
+    The one vocabulary: ``launch_admission.is_admission_refusal`` (concurrency,
+    memory, provider limit) plus the launcher's own unproven-ledger deferral.
+    """
+    return (
+        launch_admission.is_admission_refusal(reason)
+        or reason == _LEDGER_SNAPSHOT_UNPROVEN
+    )
+
+
+def _is_capacity_deferral(exc: BaseException) -> bool:
+    """Whether ``exc`` is a ``_DeferredLaunch`` raised for a capacity refusal."""
+    return isinstance(exc, _DeferredLaunch) and _is_capacity_refusal(exc.reason)
+
+
 def _exception_route_skips(exc: BaseException) -> list[dict[str, Any]]:
     """The per-candidate skip rows a route refusal carries, or none."""
     skipped = getattr(exc, "skipped", None)
@@ -6900,6 +6923,16 @@ class ReviewOrchestrator:
                 }
             self._note_route_attempt_launch_fault(action, attempt, exc)
             return None
+        if isinstance(result, Mapping) and result.get("ok") is False:
+            # NF-2026-03184: a full host (concurrency, memory, provider limit,
+            # unproven ledger snapshot) is refused before any reviewer card or
+            # reservation row exists, so it says nothing about this route. The
+            # planned attempt stays as it is and a later pass launches it.
+            refusal = str(result.get("error") or "")
+            if _is_capacity_refusal(refusal):
+                raise _DeferredLaunch(
+                    refusal, {"outcome": "deferred", "reason": refusal},
+                )
         route_failure = mechanical_reviewer_failure_reason(
             result
         ) or _bare_start_refusal_reason(attempt, result)
@@ -8499,6 +8532,13 @@ class ReviewOrchestrator:
         try:
             self._launch_with_successor(action, self._plan_route_attempt(action))
         except RuntimeError as exc:
+            if _is_capacity_deferral(exc):
+                # NF-2026-03184: a full host says nothing about the lens. Give
+                # back the relaunch and the failed count, record no blocker,
+                # and let a later pass with a free slot launch it.
+                budget.remaining += 1
+                budget.failed -= 1
+                return ""
             return reviewer_launch_refusal.launch_exception_reason(exc)
         attempts = self._route_attempts(action.chain_id, action.lens)
         if attempts and attempts[-1]["state"] == "launched":
