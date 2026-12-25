@@ -23,7 +23,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import dart_project, task_templates, worker_materialize, worker_workspace  # noqa: E402
+from aiworkhub import task_templates, worker_materialize, worker_workspace  # noqa: E402
 from aiworkhub.task_templates import (  # noqa: E402
     DART_FLUTTER_TEMPLATE_NAME,
     TEMPLATE_IDS,
@@ -31,11 +31,7 @@ from aiworkhub.task_templates import (  # noqa: E402
     classify_task_card,
     expand_template,
 )
-from aiworkhub.worker_materialize import (  # noqa: E402
-    CardCheckoutError,
-    CheckoutPolicy,
-    ExplicitCheckout,
-)
+from aiworkhub.worker_materialize import CheckoutPolicy, ExplicitCheckout  # noqa: E402
 
 DART_FILES = {
     "pubspec.yaml": "name: mego\n",
@@ -101,15 +97,6 @@ def _create(repo: Path, request_id: str, card: dict, created: list):
 # --- (1) checkout resolution ------------------------------------------------
 
 
-def test_dart_project_detection(tmp_path):
-    assert dart_project.is_dart_project(tmp_path) is False
-    (tmp_path / "pubspec.yaml").mkdir()
-    assert dart_project.is_dart_project(tmp_path) is False  # a directory is not the marker
-    (tmp_path / "pubspec.yaml").rmdir()
-    (tmp_path / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
-    assert dart_project.is_dart_project(tmp_path) is True
-
-
 def test_dart_repo_defaults_to_full_and_explicit_checkout_wins(tmp_path):
     (tmp_path / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
     card = _card("lib/main.dart", forbidden=["secrets/key.json"])
@@ -125,19 +112,11 @@ def test_dart_repo_defaults_to_full_and_explicit_checkout_wins(tmp_path):
     )
 
 
-def test_python_repo_keeps_the_sparse_default(tmp_path):
+def test_python_repo_defaults_to_full(tmp_path):
     (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
-    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
-    assert worker_materialize.checkout_policy(_card("src/app.py"), tmp_path) == CheckoutPolicy()
-
-
-def test_unreadable_repo_root_refuses(tmp_path, monkeypatch):
-    def denied(_repo):
-        raise PermissionError("denied")
-
-    monkeypatch.setattr(worker_materialize, "is_dart_project", denied)
-    with pytest.raises(CardCheckoutError, match="checkout_invalid:repo_probe_failed"):
-        worker_materialize.checkout_policy(_card("lib/main.dart"), tmp_path)
+    assert worker_materialize.repo_default_checkout(tmp_path) == "full"
+    policy = worker_materialize.checkout_policy(_card("src/app.py"), tmp_path)
+    assert policy.checkout == "full"
 
 
 def test_explicit_sparse_is_persisted_but_absent_is_not():
@@ -172,12 +151,11 @@ def test_dart_worker_tree_honours_explicit_sparse(tmp_path, workspaces):
     assert not (workspace.path / "test/widget_test.dart").exists()
 
 
-def test_python_worker_tree_stays_sparse(tmp_path, workspaces):
+def test_python_worker_tree_is_full_by_default(tmp_path, workspaces):
     repo = _repo(tmp_path, PYTHON_FILES)
     workspace = _create(repo, "req-nf02251-py", _card("src/app.py"), workspaces)
-    assert (workspace.path / "src/app.py").exists()
-    assert not (workspace.path / "configs/a.json").exists()
-    assert not (workspace.path / "README.md").exists()
+    for relative in PYTHON_FILES:
+        assert (workspace.path / relative).exists(), relative
 
 
 # --- (2) Dart/Flutter template ----------------------------------------------

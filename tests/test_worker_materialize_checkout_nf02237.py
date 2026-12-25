@@ -238,7 +238,8 @@ def test_card_without_new_fields_keeps_the_exact_sparse_stdin(
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(worker_workspace, "_run", fake_run)
-    policy = worker_materialize.checkout_policy(_card(forbidden=["src/x.py"]), tmp_path)
+    card = _card(checkout="sparse", forbidden=["src/x.py"])
+    policy = worker_materialize.checkout_policy(card, tmp_path)
     assert policy == CheckoutPolicy()
     worker_workspace._prepare_sparse_worktree(
         tmp_path, list(seeded), tuple(allowed), timeout=1, policy=policy
@@ -283,7 +284,7 @@ def test_opted_in_patterns_carry_no_forbidden_negatives(tmp_path):
 
 
 def test_sparse_default_leaves_configs_absent(tmp_path, workspaces):
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, project_config={"worker_checkout": "sparse"})
     workspace = _create(repo, "req-nf02237-default", _card(), workspaces)
     assert _present(workspace.path, "src/app.py")
     for relative in ("configs/a.json", "data/model.bin", "README.md"):
@@ -295,9 +296,8 @@ def test_sparse_default_leaves_configs_absent(tmp_path, workspaces):
 
 def test_materialize_glob_puts_configs_on_disk_but_writes_stay_scoped(tmp_path, workspaces):
     repo = _repo(tmp_path)
-    workspace = _create(
-        repo, "req-nf02237-mat", _card(materialize=["configs/**"]), workspaces
-    )
+    card = _card(checkout="sparse", materialize=["configs/**"])
+    workspace = _create(repo, "req-nf02237-mat", card, workspaces)
     assert (workspace.path / "configs/a.json").read_text(encoding="utf-8") == FILES[
         "configs/a.json"
     ]
@@ -311,7 +311,9 @@ def test_materialize_glob_puts_configs_on_disk_but_writes_stay_scoped(tmp_path, 
 
 def test_forbidden_is_present_when_a_materialize_glob_covers_it(tmp_path, workspaces):
     repo = _repo(tmp_path)
-    card = _card(materialize=["configs/**"], forbidden=["configs/secret.json"])
+    card = _card(
+        checkout="sparse", materialize=["configs/**"], forbidden=["configs/secret.json"]
+    )
     workspace = _create(repo, "req-nf02237-forb", card, workspaces)
     assert _present(workspace.path, "configs/a.json")
     assert _present(workspace.path, "configs/secret.json")
@@ -355,7 +357,8 @@ def test_remove_forbidden_is_inert(tmp_path):
 
 
 def test_repo_default_materialize_from_project_config(tmp_path, workspaces):
-    repo = _repo(tmp_path, project_config={"worker_materialize": ["configs/a.json"]})
+    config = {"worker_materialize": ["configs/a.json"], "worker_checkout": "sparse"}
+    repo = _repo(tmp_path, project_config=config)
     assert worker_materialize.repo_default_materialize(repo) == ["configs/a.json"]
     workspace = _create(repo, "req-nf02237-repo", _card(), workspaces)
     assert _present(workspace.path, "configs/a.json")

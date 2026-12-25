@@ -1,17 +1,17 @@
 """Card ``materialize`` globs and ``checkout`` mode for worker trees (NF-2026-02237).
 
-A worker worktree is a sparse checkout of its declared closure.  A card may
-widen what is present on disk -- never what it may write:
+A worker worktree is the same tree the validation runs in: the whole ``HEAD``
+tree unless the repository asks for sparse trees.  A card may narrow it to its
+declared closure, or widen a sparse tree -- never what it may write:
 
 * ``materialize``: up to ``MAX_MATERIALIZE`` repo-relative globs added to the
   sparse-checkout pattern set (same path rules as ``allowed_writes``: no
   absolute path, no ``..``, no ``.git``).  The repo may add a default list
   under ``worker_materialize`` in ``.aiworkhub/config/project.json``.
-* ``checkout``: ``"sparse"`` (default) or ``"full"`` (the whole ``HEAD`` tree).
-  A card that states no ``checkout`` gets the repo default: the project
-  config's ``worker_checkout`` when set, else ``"full"`` in a Dart/Flutter
-  repository (``pubspec.yaml`` at the root, NF-2026-02251) or a non-Python
-  build repository (NF-2026-02553), else ``"sparse"``.
+* ``checkout``: ``"sparse"`` (the declared closure only) or ``"full"`` (the
+  whole ``HEAD`` tree).  A card that states no ``checkout`` gets the repo
+  default: the project config's ``worker_checkout`` when set, else its
+  ``validation_checkout``, else ``"full"`` (NF-2026-03159).
 
 Writes stay limited by ``allowed_writes``: materialized files are tracked
 paths outside it, so the existing scope gate still rejects a change to them.
@@ -19,8 +19,8 @@ The card's ``forbidden`` paths never shape any tree (NF-2026-01119): they only
 mean "the worker may not write here", which that same scope gate enforces.
 Read exclusion is ``deny_read``'s job, not this module's.
 
-A card that uses neither option, in a repo without a default list, produces
-exactly the sparse pattern list it produced before this module existed.  This
+A sparse tree with neither option, in a repo without a default list, is
+exactly the sparse pattern list it was before this module existed.  This
 module is the one owner of that rule for the worker tree, the validation tree
 and the reviewer reproduction tree.
 """
@@ -35,8 +35,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
-
-from .dart_project import is_dart_project
 
 MAX_MATERIALIZE = 64
 MAX_PATTERN_CHARS = 512
@@ -65,13 +63,6 @@ PINNED_BOOTSTRAP_NAMES = (
 PINNED_IMPORT_SUFFIXES = (".py", ".pyi")
 MAX_PINNED_IMPORT_SOURCE_BYTES = 4 * 1024 * 1024
 PINNED_FULL_FALLBACK_REASON = "pinned_closure_unknown"
-# Root manifests whose quality gate needs the whole tree (NF-2026-02553) ...
-NON_PYTHON_BUILD_MANIFESTS = (
-    "CMakeLists.txt", "CMakePresets.json", "meson.build", "Cargo.toml", "go.mod",
-    "pom.xml", "build.gradle", "build.gradle.kts", "package.json",
-)
-# ... unless a Python manifest says the sparse import closure applies.
-PYTHON_BUILD_MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg")
 MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
 EMPTY_SPARSE_PATTERN = "/__AIWORKHUB_EMPTY_SPARSE_WORKTREE__"
 _DETAIL_CHARS = 240
@@ -145,9 +136,10 @@ def validate_checkout(raw: Any, *, field: str = "checkout") -> str:
 class ExplicitCheckout(str):
     """A ``checkout`` value the card stated, distinct from the absent default.
 
-    In a Dart/Flutter repository the absent default resolves to ``"full"``
-    (NF-2026-02251), so an explicit ``"sparse"`` is no longer the same card as
-    no value and must be persisted.  Compares equal to the plain string.
+    The absent default resolves to the repo's ``worker_checkout`` or
+    ``validation_checkout`` (normally ``"full"``), so an explicit ``"sparse"``
+    is not the same card as no value and must be persisted.  Compares equal to
+    the plain string.
     """
 
     __slots__ = ()
@@ -217,12 +209,9 @@ def repo_default_checkout(repo: str | os.PathLike[str]) -> str:
 
     ``worker_checkout`` in the project config wins (NF-2026-02553); present, it
     must be ``"sparse"`` or ``"full"`` -- anything else, ``""`` and ``null``
-    included, refuses (never silently sparse).  Else ``"full"`` for a
-    Dart/Flutter project (``pubspec.yaml``, NF-2026-02251) or for a repo whose
-    root holds a non-Python build manifest (CMake, Meson, Cargo, Go, Maven,
-    Gradle, npm) and no Python manifest: the sparse closure is Python-import
-    driven and leaves those quality gates without their build files.  Every
-    other repository keeps the sparse default.  An unreadable root refuses.
+    included, refuses (never silently sparse).  Else the worker tree follows
+    ``validation_checkout`` (``"full"`` when absent): a worker's own declared
+    rows then run in the same tree the coordinator validates in.
     """
     field = PROJECT_CHECKOUT_KEY
     config = _project_config(repo, field)
@@ -231,26 +220,17 @@ def repo_default_checkout(repo: str | os.PathLike[str]) -> str:
         if configured is None or configured == "":
             raise CardCheckoutError(field, "unknown_value", configured)
         return validate_checkout(configured, field=field)
-    try:
-        if is_dart_project(repo):
-            return "full"
-        root = Path(repo)
-        if any(root.joinpath(name).is_file() for name in PYTHON_BUILD_MANIFESTS):
-            return DEFAULT_CHECKOUT
-        build = any(root.joinpath(name).is_file() for name in NON_PYTHON_BUILD_MANIFESTS)
-    except OSError as exc:
-        raise CardCheckoutError("checkout", "repo_probe_failed", type(exc).__name__) from exc
-    return "full" if build else DEFAULT_CHECKOUT
+    return repo_validation_checkout(repo)
 
 
 def checkout_create_warnings(checkout: Any, root: Path) -> list[dict[str, Any]]:
     """Card-create advisory rows for the validated ``checkout`` (NF-2026-02553).
 
     Non-blocking: a card that explicitly states ``"sparse"`` in a repo whose
-    default resolves to ``"full"`` (Dart or non-Python build repo) likely
-    starves its quality gate of the build files it needs.  Never raises: the
-    card is already committed, so an unreadable or malformed repo default is
-    reported as ``checkout_advisory_unavailable`` instead.
+    default resolves to ``"full"`` (every repo that did not ask for sparse
+    trees) likely starves its own validation of files it needs.  Never raises:
+    the card is already committed, so an unreadable or malformed repo default
+    is reported as ``checkout_advisory_unavailable`` instead.
     """
     if not (isinstance(checkout, ExplicitCheckout) and checkout == "sparse"):
         return []
@@ -261,7 +241,7 @@ def checkout_create_warnings(checkout: Any, root: Path) -> list[dict[str, Any]]:
     if default != "full":
         return []
     return [{
-        "code": "checkout_sparse_on_non_python_build_repo",
+        "code": "checkout_sparse_in_full_repo",
         "field": "checkout",
         "stated": "sparse",
         "repo_default": "full",

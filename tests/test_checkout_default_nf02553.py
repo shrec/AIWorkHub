@@ -1,9 +1,10 @@
-"""NF-2026-02553: hosted repos get a checkout their quality gate can run.
+"""NF-2026-02553 / NF-2026-03159: a worker tree is the tree the validation runs in.
 
-(1) ``repo_default_checkout`` resolves ``"full"`` for a repo whose root holds a
-    non-Python build manifest (CMake, ...) and no Python manifest; a Python or
-    empty repo stays sparse. ``worker_checkout`` in ``project.json`` overrides
-    the derived default both ways; a malformed value refuses naming the key.
+(1) ``repo_default_checkout`` resolves ``"full"`` for every repo that did not
+    ask otherwise (empty, Python, CMake, Dart): the worker tree follows
+    ``validation_checkout``, which is ``"full"`` when absent.  ``worker_checkout``
+    in ``project.json`` wins both ways; ``validation_checkout: sparse`` alone
+    keeps sparse worker trees; a malformed value of either key refuses naming it.
 (2) task_create warns (non-blocking) when a card states ``checkout=sparse`` on
     a repo whose default is full.
 (3) task_amend_pending switches ``checkout``/``materialize`` on an amendable
@@ -15,6 +16,7 @@ from __future__ import annotations
 import inspect
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,15 +27,31 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import core, manager_card_amend, task_store, worker_materialize  # noqa: E402
+from aiworkhub import (  # noqa: E402
+    core,
+    manager_card_amend,
+    task_store,
+    worker_materialize,
+    worker_workspace,
+)
 from aiworkhub.worker_materialize import CardCheckoutError, CheckoutPolicy  # noqa: E402
 
-WARNING_CODE = "checkout_sparse_on_non_python_build_repo"
+WARNING_CODE = "checkout_sparse_in_full_repo"
 
 
 def _cmake(root: Path) -> Path:
     (root / "CMakeLists.txt").write_text("project(x)\n", encoding="utf-8")
     (root / "CMakePresets.json").write_text('{"version": 6}\n', encoding="utf-8")
+    return root
+
+
+def _python(root: Path) -> Path:
+    (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    return root
+
+
+def _dart(root: Path) -> Path:
+    (root / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
     return root
 
 
@@ -51,65 +69,39 @@ def _card(allowed: str, **extra: Any) -> dict[str, Any]:
 # --- (1) the repo default ---------------------------------------------------
 
 
-def test_cmake_repo_defaults_to_full(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["empty", "python", "cmake", "dart"])
+def test_repo_without_configuration_defaults_to_full(tmp_path: Path, kind: str) -> None:
+    {"empty": lambda root: root, "python": _python, "cmake": _cmake, "dart": _dart}[kind](tmp_path)
+    assert worker_materialize.repo_default_checkout(tmp_path) == "full"
+
+
+def test_worker_checkout_sparse_wins(tmp_path: Path) -> None:
     _cmake(tmp_path)
+    _project_config(tmp_path, {"worker_checkout": "sparse"})
+    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
+
+
+def test_validation_checkout_sparse_alone_makes_worker_trees_sparse(tmp_path: Path) -> None:
+    _python(tmp_path)
+    _project_config(tmp_path, {"validation_checkout": "sparse"})
+    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
+
+
+def test_worker_checkout_full_beside_validation_sparse_is_full(tmp_path: Path) -> None:
+    _project_config(tmp_path, {"worker_checkout": "FULL", "validation_checkout": "sparse"})
     assert worker_materialize.repo_default_checkout(tmp_path) == "full"
 
 
-@pytest.mark.parametrize(
-    "manifest",
-    sorted(worker_materialize.NON_PYTHON_BUILD_MANIFESTS),
-)
-def test_each_non_python_manifest_defaults_to_full(tmp_path: Path, manifest: str) -> None:
-    (tmp_path / manifest).write_text("x\n", encoding="utf-8")
-    assert worker_materialize.repo_default_checkout(tmp_path) == "full"
-
-
-@pytest.mark.parametrize("python_manifest", ["pyproject.toml", "setup.py", "setup.cfg"])
-def test_python_manifest_keeps_sparse_even_beside_a_build_manifest(
-    tmp_path: Path, python_manifest: str
-) -> None:
-    (tmp_path / python_manifest).write_text("x\n", encoding="utf-8")
-    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
-    _cmake(tmp_path)
-    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
-
-
-def test_empty_repo_stays_sparse(tmp_path: Path) -> None:
-    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
-
-
-def test_manifest_directory_is_not_a_marker(tmp_path: Path) -> None:
-    (tmp_path / "CMakeLists.txt").mkdir()
-    assert worker_materialize.repo_default_checkout(tmp_path) == "sparse"
-
-
-def test_dart_stays_full_beside_a_python_manifest(tmp_path: Path) -> None:
-    (tmp_path / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
-    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
-    assert worker_materialize.repo_default_checkout(tmp_path) == "full"
-
-
-def test_project_config_overrides_the_derived_default_both_ways(tmp_path: Path) -> None:
-    cmake = tmp_path / "cmake"
-    cmake.mkdir()
-    _cmake(cmake)
-    _project_config(cmake, {"worker_checkout": "sparse"})
-    assert worker_materialize.repo_default_checkout(cmake) == "sparse"
-    python = tmp_path / "python"
-    python.mkdir()
-    (python / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
-    _project_config(python, {"worker_checkout": "FULL"})
-    assert worker_materialize.repo_default_checkout(python) == "full"
-
-
+@pytest.mark.parametrize("key", ["worker_checkout", "validation_checkout"])
 @pytest.mark.parametrize("value", ["shallow", "", None, 1, ["full"]])
-def test_invalid_worker_checkout_refuses_naming_the_key(tmp_path: Path, value: Any) -> None:
+def test_invalid_checkout_key_refuses_naming_the_key(
+    tmp_path: Path, key: str, value: Any
+) -> None:
     _cmake(tmp_path)
-    _project_config(tmp_path, {"worker_checkout": value})
-    with pytest.raises(CardCheckoutError, match=r"^worker_checkout_invalid:unknown_value:") as info:
+    _project_config(tmp_path, {key: value})
+    with pytest.raises(CardCheckoutError, match=rf"^{key}_invalid:unknown_value:") as info:
         worker_materialize.repo_default_checkout(tmp_path)
-    assert info.value.field == "worker_checkout"
+    assert info.value.field == key
 
 
 def test_malformed_project_config_refuses(tmp_path: Path) -> None:
@@ -129,6 +121,44 @@ def test_checkout_policy_without_checkout_on_cmake_repo_is_full(tmp_path: Path) 
     assert policy.sparse_patterns(["/src/a.cpp"]) == ["/*"]
     stated = worker_materialize.checkout_policy(_card("src/a.cpp", checkout="sparse"), tmp_path)
     assert stated == CheckoutPolicy()
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def test_python_worker_tree_is_full_and_scope_still_refuses_outside_changes(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "a@b.c")
+    _git(repo, "config", "user.name", "tester")
+    files = {
+        "src/app.py": "VALUE = 1\n",
+        "configs/a.json": '{"a": 1}\n',
+        ".gitignore": ".aiworkhub/runtime/\n",
+    }
+    for relative, text in files.items():
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    card = {**_card("src/app.py"), "immutable_inputs": []}
+    workspace = worker_workspace.create_workspace(repo, "req-nf03159-py", card, "validation")
+    try:
+        assert (workspace.path / "configs/a.json").exists()
+        assert worker_workspace.changed_paths(workspace) == []
+        (workspace.path / "configs/a.json").write_text('{"a": 2}\n', encoding="utf-8")
+        with pytest.raises(
+            worker_workspace.WorkspaceError, match="scope_violation:configs/a.json"
+        ):
+            worker_workspace.enforce_scope(workspace)
+    finally:
+        worker_workspace.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+
 
 
 # --- (2) task_create warning ------------------------------------------------

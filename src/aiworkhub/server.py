@@ -5992,9 +5992,9 @@ def aiworkhub_task_create(
         [["configs/**"]],
     )] = None,
     checkout: typing.Annotated[str | None, _task_create_hint(
-        "Worker tree checkout: sparse (default, declared closure only) or full (whole HEAD tree "
-        "minus forbidden paths). Writes stay limited to allowed_writes either way. Refused with "
-        "checkout_invalid:unknown_value:<value>. Omit for sparse.",
+        "Worker tree checkout. Default: repo worker_checkout, else the validation trees' mode, "
+        "normally full; sparse = declared closure only. Writes stay limited to allowed_writes. "
+        "Refused with checkout_invalid:unknown_value:<value>.",
         ["full"],
     )] = None,
     evidence: typing.Annotated[str | None, _task_create_hint(

@@ -249,7 +249,7 @@ def retained_sparse(
     workspace = worker_workspace.create_workspace(
         repo,
         "e" * 32,
-        {"allowed_writes": ["source.py"], "required_outputs": []},
+        {"allowed_writes": ["source.py"], "required_outputs": [], "checkout": "sparse"},
         "validation",
     )
     try:

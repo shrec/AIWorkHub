@@ -56,6 +56,7 @@ _CARD = {
     "read_first": [],
     "immutable_inputs": [],
     "required_outputs": [],
+    "checkout": "sparse",
     # No repository operand is named here: the regression is precisely that
     # inputs reached dynamically at runtime must still exist in validation.
     "validation": ["python -c \"print('probe')\""],

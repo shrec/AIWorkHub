@@ -294,9 +294,8 @@ def test_unrelated_card_workspace_gets_no_release_inputs(
     tmp_path: Path, workspaces
 ) -> None:
     repo = _release_repo(tmp_path)
-    workspace = worker_workspace.create_workspace(
-        repo, "nf01045-unrelated", _card(["src/app.py"]), "validation"
-    )
+    card = {**_card(["src/app.py"]), "checkout": "sparse"}
+    workspace = worker_workspace.create_workspace(repo, "nf01045-unrelated", card, "validation")
     workspaces.append(workspace)
     root = Path(workspace.path)
     for relative in ("CHANGELOG.md", "server.json", "vscode-extension/CHANGELOG.md"):

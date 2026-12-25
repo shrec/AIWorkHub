@@ -239,7 +239,7 @@ def test_a_malformed_manifest_refuses(repo: Path, tree: Path, text: str) -> None
 
 
 def test_without_a_manifest_nothing_runs_and_the_policy_is_unchanged(tmp_path: Path) -> None:
-    policy = worker_materialize.checkout_policy({}, tmp_path)
+    policy = worker_materialize.checkout_policy({"checkout": "sparse"}, tmp_path)
     assert policy == worker_materialize.CheckoutPolicy()
 
     def no_git(*_args, **_kwargs):

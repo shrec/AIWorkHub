@@ -1307,6 +1307,7 @@ def test_python_validation_seeds_transitive_local_import_closure(
             "allowed_writes": ["src/examplepkg/candidate.py"],
             "read_first": ["src/examplepkg/candidate.py", "probe.py"],
             "validation": ["PYTHONPATH=src python3 probe.py"],
+            "checkout": "sparse",
         },
         "glm_vscode_lm",
     )
@@ -1533,6 +1534,7 @@ def test_zero_validation_workspace_does_not_seed_worker_package_support(
             "allowed_writes": ["src/aiworkhub/worker_workspace.py"],
             "read_first": ["src/aiworkhub/worker_workspace.py"],
             "validation": [],
+            "checkout": "sparse",
         },
         "glm_vscode_lm",
     )
@@ -1781,6 +1783,7 @@ def test_node_test_rows_seed_aiworkhub_extension_repository_assets(
         "allowed_writes": ["out/result.txt"],
         "read_first": ["read/input.txt"],
         "validation": ["node --test vscode-extension/test/x.test.js"],
+        "checkout": "sparse",
     }
     workspace = worker_workspace.create_workspace(
         repo, "node-test-extension-assets", card, "glm_vscode_lm"
@@ -1909,6 +1912,7 @@ def test_js_validation_seeds_transitive_local_require_closure(
             "allowed_writes": ["vscode-extension/extension.js"],
             "read_first": ["vscode-extension/extension.js"],
             "validation": ["node vscode-extension/extension.js"],
+            "checkout": "sparse",
         },
         "glm_vscode_lm",
     )
@@ -1985,6 +1989,7 @@ def test_js_validation_seeds_relative_package_json_require(
             "allowed_writes": ["vscode-extension/test/pkg-require.test.js"],
             "read_first": ["vscode-extension/test/pkg-require.test.js"],
             "validation": ["node vscode-extension/test/pkg-require.test.js"],
+            "checkout": "sparse",
         },
         "glm_vscode_lm",
     )
@@ -2352,7 +2357,7 @@ def test_workspace_creation_uses_bounded_metadata_not_post_create_git_probes(
     workspace = worker_workspace.create_workspace(
         repo,
         "metadata-only-probe",
-        {"allowed_writes": ["out/result.txt"]},
+        {"allowed_writes": ["out/result.txt"], "checkout": "sparse"},
         "validation",
     )
     try:
@@ -2407,6 +2412,7 @@ def test_sparse_workspace_detects_modified_added_deleted_and_renamed_paths(
                     "out/renamed.txt",
                 ],
                 "read_first": ["read/input.txt"],
+                "checkout": "sparse",
             },
             "validation",
         )
@@ -9058,6 +9064,7 @@ def test_pytest_validation_seeds_transitive_local_test_import_closure(
             "allowed_writes": ["src/aiworkhub/new_candidate_module.py"],
             "read_first": ["src/aiworkhub/worker_workspace.py"],
             "validation": ["python3 -m pytest -q tests/test_learning_commit_store.py"],
+            "checkout": "sparse",
         },
         "glm_vscode_lm",
     )

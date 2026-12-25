@@ -161,6 +161,7 @@ def test_combined_tree_imports_unchanged_tracked_module_outside_sparse_card(
         "read_first": [],
         "immutable_inputs": [],
         "required_outputs": [],
+        "checkout": "sparse",
     }
     candidate = create_workspace(repo, "candidate_union_request", card, "validation")
     try:
