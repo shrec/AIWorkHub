@@ -380,7 +380,7 @@ assert.ok(readme.includes(`What's new in ${pkg.version}`));
 assert.ok(readme.includes("Automatic quality-review launch"));
 assert.ok(readme.includes("authenticated aggregate"));
 assert.ok(readme.includes("exactly one manager callback"));
-assert.ok(readme.includes("never accepts or rejects"));
+assert.ok(readme.includes("is accepted automatically"));
 assert.ok(readme.includes("Legacy review receipts"));
 for (const heading of [
   "Architecture at a glance",
@@ -398,7 +398,7 @@ for (const heading of [
   assert.ok(readme.includes(heading), `README missing section: ${heading}`);
 }
 assert.ok(readme.includes("exactly 35 language/file families"));
-assert.ok(readme.includes("exactly 37 currently exposed bounded Source Graph query modes"));
+assert.ok(readme.includes("exactly 38 currently exposed bounded Source Graph query modes"));
 assert.ok(readme.includes("GLM 5.3"));
 for (const runner of ["Codex", "Claude", "Copilot-hosted models", "DeepSeek", "GLM 5.3", "Grok"]) {
   assert.ok(readme.includes(runner), `README missing runner: ${runner}`);
