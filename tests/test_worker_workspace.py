@@ -2362,19 +2362,23 @@ def test_workspace_creation_uses_bounded_metadata_not_post_create_git_probes(
     )
     try:
         assert len(workspace.base_oid or "") in {40, 64}
-        assert [call[1] for call in calls if len(call) > 1] == [
+        verbs = [call[1] for call in calls if len(call) > 1]
+        assert verbs[:5] == [
             "rev-parse",
             "worktree",
             "sparse-checkout",
             "sparse-checkout",
             "read-tree",
-            "ls-files",
-            "hash-object",
-            "update-index",
-            # NF-2026-01997: the one bounded dirty-at-seed ``git status`` per
-            # argv chunk is the intended contract, not a post-create probe.
-            "--no-optional-locks",
         ]
+        # Git already placed bytes equal to the parent's (Linux): nothing is
+        # copied and nothing is staged. Line endings differ (Windows): the
+        # copied paths are staged once, in this fixed order.
+        # NF-2026-01997: the one bounded dirty-at-seed ``git status`` per argv
+        # chunk is the intended contract, not a post-create probe.
+        assert verbs[5:] in (
+            [],
+            ["ls-files", "hash-object", "update-index", "--no-optional-locks"],
+        )
         assert "--no-checkout" in calls[1]
         assert not (workspace.path / "parent-secret.txt").exists()
         assert (workspace.path / "out" / "result.txt").is_file()
