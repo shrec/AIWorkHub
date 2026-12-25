@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -437,3 +439,152 @@ def test_parallel_overlap_is_an_explicit_launch_parameter_defaulting_to_serializ
         launch_phase_timing.PARALLEL_OVERLAP_PARAMETER
     ]
     assert parameter.default is False
+
+
+# -- git-ignored build output (NF-2026-03161) ---------------------------------------
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True, capture_output=True, stdin=subprocess.DEVNULL,
+    )
+
+
+@pytest.fixture
+def git_repo(repo) -> Path:
+    """The fixture repository made a real git repository that ignores ``/out/``."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    _git(repo, "init", "-q")
+    (repo / ".gitignore").write_text("/out/\n", encoding="utf-8")
+    return repo
+
+
+def test_collision_report_names_the_regions_each_blocker_shares(repo):
+    _launched(repo, "owner", ["out/**", "src/shared.py", "tests/test_shared.py"])
+    _insert_card(
+        repo, "candidate",
+        allowed_writes=["out/**", "src/shared.py", "tests/test_shared.py"],
+    )
+
+    payload = json.loads(core.launch_collision_guard(task_id="candidate", print_json=True)["stdout"])
+
+    assert payload[launch_phase_timing.SERIALIZE_REGIONS_KEY] == {
+        "owner": ["out/**", "src/shared.py"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("region", "directory"),
+    [
+        ("out/**", "out"),
+        ("out/gnu/*.o", "out/gnu"),
+        ("out/foo*", "out"),
+        ("out/[ab]/x", "out"),
+        ("out", "out"),
+        ("out/", "out"),
+        ("build/cmake-cache", "build/cmake-cache"),
+        ("**/*.py", ""),
+        ("*.py", ""),
+        ("out*", ""),
+        ("", ""),
+    ],
+)
+def test_region_directory_cuts_at_the_first_glob_then_the_last_slash(region, directory):
+    assert launch_phase_timing._region_directory(region) == directory
+
+
+def test_sharing_only_git_ignored_build_output_launches_in_parallel(git_repo, manager):
+    _launched(git_repo, "owner", ["out/**"])
+    _insert_card(git_repo, "candidate", allowed_writes=["out/**"])
+
+    result = _launch(manager)
+
+    assert result["blocked_reason"] == "stop_after_preflight"
+    assert "serialized_behind" not in result
+    assert result["merge_risks"] == [
+        {"task_id": "owner", "lifecycle": "processing", "paths": ["out/**"]}
+    ]
+    assert _card(git_repo, "candidate")["depends_on"] == []
+
+
+def test_an_exact_ignored_directory_without_a_glob_is_build_output(git_repo, manager):
+    _launched(git_repo, "owner", ["out"])
+    _insert_card(git_repo, "candidate", allowed_writes=["out"])
+
+    assert _launch(manager)["blocked_reason"] == "stop_after_preflight"
+    assert _card(git_repo, "candidate")["depends_on"] == []
+
+
+def test_a_shared_source_file_still_serializes_beside_ignored_output(git_repo, manager):
+    _launched(git_repo, "owner", ["out/**", "src/shared.py"])
+    _insert_card(git_repo, "candidate", allowed_writes=["out/**", "src/shared.py"])
+
+    result = _launch(manager)
+
+    assert result["blocked_reason"] == "serialized_behind:owner"
+    assert _card(git_repo, "candidate")["depends_on"] == ["owner"]
+
+
+def test_a_leading_glob_stays_source_even_in_an_ignoring_repository(git_repo, manager):
+    _launched(git_repo, "owner", ["**/*.py"])
+    _insert_card(git_repo, "candidate", allowed_writes=["**/*.py"])
+
+    assert _launch(manager)["blocked_reason"] == "serialized_behind:owner"
+
+
+def test_ignored_directory_with_a_tracked_file_beneath_it_still_serializes(git_repo, manager):
+    (git_repo / "out").mkdir()
+    (git_repo / "out" / "keep.txt").write_text("tracked\n", encoding="utf-8")
+    _git(git_repo, "add", "-f", "out/keep.txt")
+    _launched(git_repo, "owner", ["out/**"])
+    _insert_card(git_repo, "candidate", allowed_writes=["out/**"])
+
+    assert _launch(manager)["blocked_reason"] == "serialized_behind:owner"
+    assert _card(git_repo, "candidate")["depends_on"] == ["owner"]
+
+
+def test_outside_a_git_repository_ignored_output_still_serializes(repo, manager):
+    _launched(repo, "owner", ["out/**"])
+    _insert_card(repo, "candidate", allowed_writes=["out/**"])
+
+    assert _launch(manager)["blocked_reason"] == "serialized_behind:owner"
+    assert _card(repo, "candidate")["depends_on"] == ["owner"]
+
+
+def test_git_that_cannot_answer_keeps_the_blocker(git_repo, monkeypatch):
+    from aiworkhub import worker_workspace_appcontainer_cmake as cmake
+
+    monkeypatch.setattr(cmake, "_git", lambda *a, **k: None)
+    _insert_card(git_repo, "candidate", allowed_writes=["out/**"])
+    collision = {
+        "returncode": 0,
+        "stdout": json.dumps(
+            {"serialize_behind": ["owner"], "serialize_regions": {"owner": ["out/**"]}}
+        ),
+    }
+    _launched(git_repo, "owner", ["out/**"])
+
+    with pytest.raises(process_launcher.LaunchRejected, match="serialized_behind:owner"):
+        launch_phase_timing.serialize_behind_overlap(
+            git_repo, "candidate", _card(git_repo, "candidate"), collision
+        )
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [None, [], {}, {"owner": []}, {"owner": [""]}, {"owner": [7]}, {"owner": "out/**"}],
+)
+def test_missing_or_malformed_regions_keep_the_blocker(git_repo, regions):
+    _launched(git_repo, "owner", ["out/**"])
+    _insert_card(git_repo, "candidate", allowed_writes=["out/**"])
+    report: dict[str, Any] = {"serialize_behind": ["owner"]}
+    if regions is not None:
+        report["serialize_regions"] = regions
+
+    with pytest.raises(process_launcher.LaunchRejected, match="serialized_behind:owner"):
+        launch_phase_timing.serialize_behind_overlap(
+            git_repo, "candidate", _card(git_repo, "candidate"),
+            {"returncode": 0, "stdout": json.dumps(report)},
+        )

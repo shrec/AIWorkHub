@@ -32,7 +32,11 @@ Incremental collision guard
 Launch serialization (NF-2026-03019)
     The same verdict names, in ``serialize_behind``, every processing/review
     worktree card whose overlap with the candidate covers a SOURCE region
-    (``advisory_overlap_path`` keeps test/doc-only overlap advisory).
+    (``advisory_overlap_path`` keeps test/doc-only overlap advisory), and in
+    ``serialize_regions`` the source regions each shares (NF-2026-03161).
+    ``serialize_behind_overlap`` drops a card whose every region is a git-ignored
+    directory that tracks nothing (build output such as ``out/**``; ``git`` is
+    asked at launch, any doubt keeps the card), and ``merge_risks`` still names it.
     ``serialize_behind_overlap`` -- called by preflight with the verdict it
     already holds -- records them in the pending card's ``depends_on`` (never
     closing a cycle) and refuses with ``serialized_behind:<ids>`` before claim;
@@ -439,6 +443,8 @@ def _normalized_scope(card: Mapping[str, Any]) -> list[str]:
 
 
 SERIALIZE_BEHIND_KEY = "serialize_behind"
+SERIALIZE_REGIONS_KEY = "serialize_regions"
+_GLOB_CHARACTERS = "*?["
 SERIALIZED_BEHIND_REASON = "serialized_behind"
 SERIALIZATION_CYCLE_REASON = "serialization_cycle"
 SERIALIZATION_SCHEMA_ID = "aiworkhub.launch_overlap_serialization.v1"
@@ -494,6 +500,7 @@ def _compute_launch_collision_report(
     blockers: list[dict[str, Any]] = []
     merge_risks: list[dict[str, Any]] = []
     serialize_behind: list[str] = []
+    serialize_regions: dict[str, list[str]] = {}
     for other_id, other in by_id.items():
         if other_id == task_id:
             continue
@@ -518,8 +525,17 @@ def _compute_launch_collision_report(
         elif lifecycle in ("processing", "review"):
             merge_risks.append({"task_id": other_id, "lifecycle": lifecycle, "paths": overlaps})
             # NF-2026-03019: a shared SOURCE region serializes the launch.
-            if any(_source_overlap(left, right) for left, right in pairs):
+            # NF-2026-03161: the launch names the regions (a pure function of
+            # the inputs; git is asked at launch) so ignored build output can
+            # be told apart.
+            regions = {
+                left if len(left) >= len(right) else right
+                for left, right in pairs
+                if _source_overlap(left, right)
+            }
+            if regions:
                 serialize_behind.append(other_id)
+                serialize_regions[other_id] = sorted(regions)
 
     merge_risks.sort(key=lambda risk: risk["task_id"])
     result = {
@@ -530,6 +546,7 @@ def _compute_launch_collision_report(
         "blockers": blockers,
         "merge_risks": merge_risks,
         SERIALIZE_BEHIND_KEY: sorted(serialize_behind),
+        SERIALIZE_REGIONS_KEY: serialize_regions,
     }
     stdout = json.dumps(result, ensure_ascii=False, sort_keys=True) if print_json else ""
     return core._canonical_result(
@@ -606,6 +623,68 @@ def _serialization_blockers(collision: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def _region_directory(region: str) -> str:
+    """The directory a source ``region`` names, or ``""`` when it names none.
+
+    A path with a glob character is cut at the first one and then at the last
+    ``/`` (``out/**`` -> ``out``, ``out/foo*`` -> ``out``, ``**/*.py`` -> ``""``);
+    a path without a glob is used as it is.  A trailing ``/`` is stripped.
+    """
+    cuts = [region.find(char) for char in _GLOB_CHARACTERS if char in region]
+    if cuts:
+        head = region[: min(cuts)]
+        region = head[: head.rfind("/")] if "/" in head else ""
+    return region.rstrip("/")
+
+
+def _drop_ignored_output_blockers(
+    repo: Any, collision: Mapping[str, Any], blockers: list[str]
+) -> list[str]:
+    """Drop the blockers whose every shared region is git-ignored build output.
+
+    NF-2026-03161.  A git-ignored directory that tracks nothing never reaches a
+    candidate diff and every worker has its own worktree, so sharing only that
+    must not serialize.  Fail closed: git answers once per distinct region, and
+    anything but "ignored and tracks nothing" (including unverifiable, no git
+    repository, missing or malformed regions, an empty directory) keeps the
+    blocker.
+    """
+    if not blockers:
+        return blockers
+    try:
+        report = json.loads(str(collision.get("stdout") or ""))
+    except ValueError:
+        return blockers
+    regions = report.get(SERIALIZE_REGIONS_KEY) if isinstance(report, dict) else None
+    if not isinstance(regions, dict):
+        return blockers
+    from pathlib import Path
+
+    from .worker_workspace_appcontainer_cmake import git_ignore_reason
+
+    root = Path(str(repo))
+    verdicts: dict[str, bool] = {}
+
+    def build_output(region: str) -> bool:
+        if region not in verdicts:
+            directory = _region_directory(region)
+            verdicts[region] = bool(directory) and git_ignore_reason(root, directory) is None
+        return verdicts[region]
+
+    kept: list[str] = []
+    for blocker in blockers:
+        listed = regions.get(blocker)
+        well_formed = (
+            isinstance(listed, list)
+            and bool(listed)
+            and all(isinstance(item, str) and item for item in listed)
+        )
+        if well_formed and all(build_output(region) for region in listed):
+            continue
+        kept.append(blocker)
+    return kept
+
+
 def serialize_behind_overlap(
     repo: Any,
     task_id: str,
@@ -638,7 +717,10 @@ def serialize_behind_overlap(
         return
     if core._lifecycle_state(dict(card)) != "pending":
         return
-    blockers = _serialization_blockers(collision)
+    # NF-2026-03161: sharing only git-ignored build output serializes nothing.
+    blockers = _drop_ignored_output_blockers(
+        repo, collision, _serialization_blockers(collision)
+    )
     if blockers:
         # NF-2026-02276: a card closed by cancel or supersede writes nothing.
         open_writers = finalize_retry_dispatch.drop_closed_writers(
