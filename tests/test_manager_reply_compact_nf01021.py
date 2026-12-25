@@ -613,6 +613,80 @@ def test_a_null_receipt_section_stays_null_and_is_not_folded() -> None:
     assert "acceptance_evidence_record" not in summary["folded_sections"]
 
 
+def _daemon_status() -> dict[str, Any]:
+    return {
+        "ok": True, "triggered": True, "status": "running", "queued": 2, "job_id": "J-9",
+        "reason": "refresh", "workers": [{"pid": n, "files": ["f" * 40] * 20} for n in range(40)],
+        "index": {"files": 2275, "detail": "x" * 4000},
+    }
+
+
+def test_summary_folds_source_graph_refresh_to_its_scalar_keys() -> None:
+    receipt = _receipt()
+    status = _daemon_status()
+    receipt["source_graph_refresh"] = status
+    summary = manager_reply_compact.compact_accept_receipt(receipt)
+    assert summary["source_graph_refresh"] == {
+        "ok": True, "triggered": True, "status": "running", "queued": 2, "job_id": "J-9",
+        "reason": "refresh",
+    }
+    assert summary["folded_sections"]["source_graph_refresh"] == {
+        "bytes": len(manager_reply_compact.canonical_bytes(status)), "sha256": _canonical_sha(status),
+    }
+    assert receipt["source_graph_refresh"] == status  # the input is never mutated
+
+
+def test_refresh_error_keys_survive_whatever_their_type_and_other_keys_must_be_scalar() -> None:
+    receipt = _receipt()
+    error = {"code": "daemon_down", "detail": [{"pid": 7}]}
+    receipt["source_graph_refresh"] = {
+        "ok": False, "error": error, "last_error": ["a", {"b": 1}], "status": {"nested": 1},
+        "queued": None,
+    }
+    summary = manager_reply_compact.compact_accept_receipt(receipt)
+    assert summary["source_graph_refresh"] == {
+        "ok": False, "queued": None, "error": error, "last_error": ["a", {"b": 1}],
+    }
+
+
+def test_refresh_without_scalar_keys_folds_to_an_empty_object() -> None:
+    receipt = _receipt()
+    receipt["source_graph_refresh"] = {"daemon": {"pid": 1}, "files": [1, 2, 3]}
+    summary = manager_reply_compact.compact_accept_receipt(receipt)
+    assert summary["source_graph_refresh"] == {}
+    assert "source_graph_refresh" in summary["folded_sections"]
+
+
+@pytest.mark.parametrize("value", ["running", None, 7, [{"ok": True}]])
+def test_a_non_dict_refresh_stays_verbatim_and_is_not_folded(value: Any) -> None:
+    receipt = _receipt()
+    receipt["source_graph_refresh"] = value
+    summary = manager_reply_compact.compact_accept_receipt(receipt)
+    assert summary["source_graph_refresh"] == value
+    assert "source_graph_refresh" not in summary["folded_sections"]
+
+
+def test_a_receipt_without_refresh_gains_no_refresh_key() -> None:
+    summary = manager_reply_compact.compact_accept_receipt(_receipt())
+    assert "source_graph_refresh" not in summary
+    assert "source_graph_refresh" not in summary["folded_sections"]
+
+
+def test_accept_tool_full_detail_keeps_the_whole_refresh_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The accept path stamps its own source_graph_refresh on the receipt; whatever
+    # dict it is, detail=full carries it whole and the summary folds it.
+    _patch_accept(monkeypatch, _accept_result())
+    full = server.aiworkhub_agent_accept_review("R-1", "T-1", detail="full")
+    refresh = full["source_graph_refresh"]
+    assert isinstance(refresh, dict) and "folded_sections" not in full
+    summary = server.aiworkhub_agent_accept_review("R-1", "T-1")
+    assert set(summary["source_graph_refresh"]) <= {
+        "ok", "triggered", "status", "queued", "job_id", "reason", "error", "last_error",
+    }
+    assert summary["source_graph_refresh"].items() <= refresh.items()
+    assert summary["folded_sections"]["source_graph_refresh"] == manager_reply_compact.fold_stub(refresh)
+
+
 class _AcceptManager:
     def __init__(self, result: dict[str, Any]) -> None:
         self.result = result

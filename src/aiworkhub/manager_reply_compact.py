@@ -47,6 +47,11 @@ RECEIPT_FOLD_KEYS = (
 # Non-id keys that survive an id projection when they carry a value: an error
 # inside a folded object is never hidden behind a digest.
 _PROJECTION_ALERT_KEYS = ("error", "cleanup_error", "warnings")
+# The accept receipt's Source Graph daemon status folds to these keys; the two
+# error keys survive whatever their type, the rest only as plain scalars.
+REFRESH_KEY = "source_graph_refresh"
+_REFRESH_ERROR_KEYS = ("error", "last_error")
+_REFRESH_KEEP_KEYS = ("ok", "triggered", "status", "queued", "job_id", "reason", *_REFRESH_ERROR_KEYS)
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -260,13 +265,27 @@ def _id_projection(value: Any) -> Any:
     }
 
 
+def _refresh_projection(value: dict[str, Any]) -> dict[str, Any]:
+    """The scalar status keys of a Source Graph refresh status, and any error whole."""
+
+    return {
+        key: value[key]
+        for key in _REFRESH_KEEP_KEYS
+        if key in value
+        and (key in _REFRESH_ERROR_KEYS or value[key] is None or isinstance(value[key], (str, int, float, bool)))
+    }
+
+
 def compact_accept_receipt(receipt: Any) -> Any:
     """Summary view of a successful accept receipt; anything else is unchanged.
 
-    Folds only reviewer_finalization, acceptance_evidence_record and
-    accepted_outcome_receipt to their id fields; every other key -- ok,
-    schema_id, status, card identity, promoted_paths, commit, needfix_closure,
-    learning keys, warnings, phase seconds, the card view -- stays verbatim.
+    Folds reviewer_finalization, acceptance_evidence_record and
+    accepted_outcome_receipt to their id fields, and a dict source_graph_refresh
+    (a whole daemon status) to its plain scalar keys ok, triggered, status,
+    queued, job_id, reason plus error/last_error verbatim; ``detail=full`` reads
+    it whole.  Every other key -- ok, schema_id, status, card identity,
+    promoted_paths, commit, needfix_closure, learning keys, warnings, phase
+    seconds, the card view -- stays verbatim.
     """
 
     if not isinstance(receipt, dict) or receipt.get("ok") is not True:
@@ -279,4 +298,8 @@ def compact_accept_receipt(receipt: Any) -> Any:
             continue
         folded[key] = fold_stub(value)
         reply[key] = _id_projection(value)
+    refresh = reply.get(REFRESH_KEY)
+    if isinstance(refresh, dict):
+        folded[REFRESH_KEY] = fold_stub(refresh)
+        reply[REFRESH_KEY] = _refresh_projection(refresh)
     return _summary_marker(reply, folded)

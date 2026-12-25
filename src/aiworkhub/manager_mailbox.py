@@ -628,20 +628,23 @@ def _notice_from_store(root: str | Path, route: MailboxRoute, state: Mapping[str
     wake = _wake_path(root, route, state)["wake_path"]
     if wake.get("state") != "missing":
         return wake.get("state") != "unknown", None
-    argv, _env = watch_argv(root, route.provider, route.origin)
+    from . import manager_callback_wait as waiting  # lazy: core re-exports it
+
+    wait_tool = waiting.MANAGER_CALLBACK_TOOLS[0]  # the wait_tool mailbox_block reports
     return True, {
         "waiting_callbacks": int(wake["waiting_callbacks"]),
         "waiting_cards": int(wake["waiting_cards"]),
         "oldest_waiting_at": str(wake["oldest_waiting_at"]),
-        "watch_argv": list(argv),
+        "next": f"aiworkhub_manager_bootstrap returns mailbox.watch_argv; or call {wait_tool}",
     }
 
 
 def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """``{waiting_callbacks, waiting_cards, oldest_waiting_at, watch_argv}`` while the
+    """``{waiting_callbacks, waiting_cards, oldest_waiting_at, next}`` while the
     route's wake path is ``missing``, else ``None``.
 
-    ``watch_argv`` is :func:`watch_argv`'s argv, the command bootstrap returns.
+    ``next`` is one short line naming the wait tool; the watcher argv is not
+    repeated on every reply, ``manager_bootstrap`` returns it as ``mailbox.watch_argv``.
     A live watcher lease, an idle backlog or an unverified route is ``None``.
     The lease (a heartbeat file) is read on every call; the store-derived result
     is cached per ``(root, provider, origin)`` for :data:`MAILBOX_NOTICE_TTL_S`
@@ -664,7 +667,7 @@ def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | N
                 NOTICE_CACHE_STATS["hits"] += 1
                 _NOTICE_CACHE.move_to_end(key)
                 notice = cached[1]
-                return None if notice is None else {**notice, "watch_argv": list(notice["watch_argv"])}
+                return None if notice is None else dict(notice)
             NOTICE_CACHE_STATS["misses"] += 1
         cacheable, notice = _notice_from_store(root, mailbox, state)
         if cacheable:
@@ -673,6 +676,6 @@ def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | N
                 _NOTICE_CACHE.move_to_end(key)
                 while len(_NOTICE_CACHE) > MAX_MAILBOX_NOTICE_CACHE_ENTRIES:
                     _NOTICE_CACHE.popitem(last=False)
-        return None if notice is None else {**notice, "watch_argv": list(notice["watch_argv"])}
+        return None if notice is None else dict(notice)
     except Exception:  # noqa: BLE001 -- a notice never fails the reply it rides on
         return None

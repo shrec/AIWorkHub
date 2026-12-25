@@ -36,7 +36,7 @@ from aiworkhub import (  # noqa: E402
 
 _SESSION = "5d3f8a61-2b7c-4e1a-9f0d-6c2e4b8a1d93"
 _ROUTE = {"provider": "claude", "session_id": _SESSION, "window_id": "claude_vscode_1"}
-_NOTICE_KEYS = {"waiting_callbacks", "waiting_cards", "oldest_waiting_at", "watch_argv"}
+_NOTICE_KEYS = {"waiting_callbacks", "waiting_cards", "oldest_waiting_at", "next"}
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +85,7 @@ def _count_store_opens(monkeypatch) -> list[int]:
 # --- mailbox_notice -----------------------------------------------------------
 
 
-def test_a_pending_callback_without_a_lease_is_a_notice_with_the_bootstrap_argv(repo):
+def test_a_pending_callback_without_a_lease_is_a_notice_naming_the_wait_tool(repo):
     _pending_callback()
 
     notice = manager_mailbox.mailbox_notice(repo, _ROUTE)
@@ -93,8 +93,13 @@ def test_a_pending_callback_without_a_lease_is_a_notice_with_the_bootstrap_argv(
     assert notice is not None and set(notice) == _NOTICE_KEYS
     assert notice["waiting_callbacks"] >= 1
     assert callback_store.parse_utc_timestamp(notice["oldest_waiting_at"]) is not None
-    assert notice["watch_argv"] == manager_mailbox.mailbox_block(_ROUTE, repo)["watch_argv"]
-    assert notice["watch_argv"] == manager_mailbox.watch_argv(repo, "claude", _SESSION)[0]
+    block = manager_mailbox.mailbox_block(_ROUTE, repo)
+    assert "\n" not in notice["next"] and len(notice["next"]) < 120
+    assert block["wait_tool"] in notice["next"]
+    assert "watch_argv" not in notice
+    # the argv is repeated nowhere in the notice; bootstrap's mailbox block keeps it
+    assert block["watch_argv"] == manager_mailbox.watch_argv(repo, "claude", _SESSION)[0]
+    assert block["watch_env"]
 
 
 def test_a_live_watcher_lease_is_no_notice(repo):
@@ -129,7 +134,8 @@ def test_two_notices_inside_the_ttl_open_the_store_once(repo, monkeypatch):
     assert first is not None and second == first
     assert opens[0] == 1
     assert manager_mailbox.NOTICE_CACHE_STATS == {"hits": 1, "misses": 1}
-    second["watch_argv"].append("mutated")  # a caller's copy never leaks into the cache
+    second["next"] = "mutated"  # a caller's copy never leaks into the cache
+    second["waiting_callbacks"] = -1
     assert manager_mailbox.mailbox_notice(repo, _ROUTE) == first
 
     now[0] += manager_mailbox.MAILBOX_NOTICE_TTL_S
