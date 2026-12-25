@@ -1,5 +1,17 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.53 — 2026-12-25
+
+### Fixed
+
+- Manager-session cost is wrong: stale model prices, 1h cache writes priced as 5m, two-model sessions unpriced (NF-2026-03147)
+- The base comparison judges a red neighbour test on a HEAD newer than the tree it failed in (NF-2026-03150)
+
+### Changed
+
+- Search replies repeat the query and path on every hit, and the size fit silently loses half of the hits (NF-2026-03146)
+- The accept and reject tool schemas are 13-14 KB of prose each and are reloaded after every compaction (NF-2026-03148)
+
 ## 0.13.52 — 2026-12-25
 
 ### Fixed

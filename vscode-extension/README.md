@@ -94,17 +94,17 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.52
+## What's new in 0.13.53
 
 **Fixed**
 
-- On a mature repository the full dashboard snapshot is over its byte bound, so usage, returns, runs, warnings and statistics are all empty (NF-2026-03144)
+- Manager-session cost is wrong: stale model prices, 1h cache writes priced as 5m, two-model sessions unpriced (NF-2026-03147)
+- The base comparison judges a red neighbour test on a HEAD newer than the tree it failed in (NF-2026-03150)
 
 **Changed**
 
-- Modern dashboard view: replace the first layout with the polished one (panel on demand, compact overview, no cut columns or badges) (NF-2026-03142)
-- Dashboard texts are hard to read: odd counters, ungrouped money, raw state words, raw JSON entries, accepted runs in warning colour (NF-2026-03143)
-- Dashboard refresh reads every task row once per status and recounts unchanged decisions (NF-2026-03145)
+- Search replies repeat the query and path on every hit, and the size fit silently loses half of the hits (NF-2026-03146)
+- The accept and reject tool schemas are 13-14 KB of prose each and are reloaded after every compaction (NF-2026-03148)
 
 ## Get started
 
