@@ -3339,7 +3339,8 @@ tbody tr.is-selected td:first-child {
 
 #manager-chat-sidebar .mc-budget {
   box-sizing: border-box;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: 100%;
   min-width: 0;
   min-height: 0;
   padding: 0 4px;
@@ -3856,6 +3857,46 @@ tbody tr.is-selected td:first-child {
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--surface-subtle);
+}
+
+/* Typed settings (budget, timeouts, exchange, advisor) wear the editor's own input
+   colours; a .settings-field keeps each label, input and help line together. */
+.settings-row :is(input[type="text"], input[type="number"], select) {
+  box-sizing: border-box;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--vscode-input-border, var(--line-strong));
+  border-radius: 4px;
+  background: var(--vscode-input-background, var(--surface));
+  color: var(--vscode-input-foreground, var(--ink));
+  font-size: var(--fs-sm);
+}
+
+.settings-row:has(.settings-field) {
+  display: grid;
+  gap: 10px;
+}
+
+.settings-row:has(.settings-field) > .settings-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 14px;
+}
+
+.settings-field {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+}
+
+.settings-field small {
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  line-height: 1.45;
 }
 
 @media (max-width: 620px) {

@@ -6722,17 +6722,12 @@ function renderSettings(payload, options = {}) {
     const row = createElement("div", "settings-row");
     row.dataset.managerChatBudget = "true";
     const copy = createElement("span", "settings-copy");
-    copy.append(
-      createElement("strong", "", "Manager Chat budget"),
-      createElement("small", "", "Session limit ($): when it is reached the chat hands over to a new session. Empty: no limit."),
-      createElement("small", "", "Day limit ($): when it is reached the chat stops until you raise it or the day ends. Empty: no limit."),
-      createElement("small", "", "Rotation threshold (tokens): a session hands over at this size. Empty: built-in default, 0: off."),
-    );
+    copy.append(createElement("strong", "", "Manager Chat budget"));
     const controls = createElement("span", "settings-controls");
-    for (const [key, label, placeholder] of [
-      ["session_limit_usd", "Session limit in dollars", "no limit"],
-      ["day_limit_usd", "Day limit in dollars", "no limit"],
-      ["rotate_at_tokens", "Rotation threshold in tokens", "default"],
+    for (const [key, label, placeholder, help] of [
+      ["session_limit_usd", "Session limit ($)", "no limit", "When it is reached the chat hands over to a new session. Empty: no limit."],
+      ["day_limit_usd", "Day limit ($)", "no limit", "When it is reached the chat stops until you raise it or the day ends. Empty: no limit."],
+      ["rotate_at_tokens", "Rotation threshold (tokens)", "default", "A session hands over at this size. Empty: built-in default, 0: off."],
     ]) {
       const input = document.createElement("input");
       input.type = "text";
@@ -6743,7 +6738,9 @@ function renderSettings(payload, options = {}) {
       input.value = typeof stored === "number" ? String(stored) : "";
       input.dataset.managerChatSetting = key;
       input.setAttribute("aria-label", label);
-      controls.append(input);
+      const field = createElement("label", "settings-field");
+      field.append(createElement("span", "", label), input, createElement("small", "", help));
+      controls.append(field);
     }
     row.append(copy, controls);
     sections.features.append(row);
@@ -6772,7 +6769,9 @@ function renderSettings(payload, options = {}) {
       input.value = String(timeouts[key] ?? "");
       input.dataset.timeoutSetting = key;
       input.setAttribute("aria-label", label);
-      controls.append(input);
+      const field = createElement("label", "settings-field");
+      field.append(createElement("span", "", label), input);
+      controls.append(field);
     }
     row.append(copy, controls);
     sections.features.append(row);
