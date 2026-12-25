@@ -81,20 +81,32 @@ def test_manager_argv_differs_from_the_worker_only_in_its_tool_lists(
     manager_tools = manager_plan.argv.index("--allowedTools")
     worker_tools = worker_plan.argv.index("--allowedTools")
     worker_prefix = worker_plan.argv[:worker_tools]
+    manager_prefix = manager_plan.argv[:manager_tools]
     assert "--tools" in worker_prefix
     assert "--disable-slash-commands" in worker_prefix
-    # --tools and its one comma-joined value are tool lists, not launch shape:
-    # strip them, and the slash-command switch, before comparing the prefix.
-    tools_at = worker_prefix.index("--tools")
-    shared_prefix = [
-        token
-        for index, token in enumerate(worker_prefix)
-        if index not in (tools_at, tools_at + 1)
-        and token != "--disable-slash-commands"
-    ]
-    assert "--tools" not in manager_plan.argv
-    assert "--disable-slash-commands" not in manager_plan.argv
-    assert manager_plan.argv[:manager_tools] == shared_prefix
+    # --tools carries one comma-joined value that is a tool list, not launch
+    # shape: the manager and the worker differ only in that value.
+    assert manager_prefix.count("--tools") == 1
+    assert manager_prefix.count("--disable-slash-commands") == 1
+    tools_at = manager_prefix.index("--tools")
+    assert tools_at == worker_prefix.index("--tools")
+    assert manager_prefix[tools_at + 1] == "Bash,Read,Write,ToolSearch"
+    assert manager_prefix[tools_at + 1] == ",".join(
+        runtime_adapters.CLAUDE_MANAGER_TOOLS
+    )
+    assert (
+        manager_prefix[: tools_at + 1] + manager_prefix[tools_at + 2 :]
+        == worker_prefix[: tools_at + 1] + worker_prefix[tools_at + 2 :]
+    )
+    # Write is allowed (new files only, per the tool guard); Edit stays denied.
+    disallowed_at = manager_plan.argv.index("--disallowedTools")
+    assert "Write" in manager_plan.argv[manager_tools + 1 : disallowed_at]
+    assert "Write" not in manager_plan.argv[disallowed_at + 1 :]
+    assert "Edit" in manager_plan.argv[disallowed_at + 1 :]
+    assert "Write" in runtime_adapters.CLAUDE_MANAGER_ALLOWED_TOOLS
+    assert "Edit" in runtime_adapters.CLAUDE_MANAGER_DISALLOWED_TOOLS
+    # The prompt travels on stdin, so no argument follows a variadic option.
+    assert "p" not in manager_plan.argv
     assert worker_plan.stdin_text == "p"
     assert manager_plan.stdin_text == "p"
 

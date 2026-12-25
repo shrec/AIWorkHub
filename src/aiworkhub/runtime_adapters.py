@@ -1795,7 +1795,20 @@ CLAUDE_WORKER_RAW_EDITOR_DENIES: tuple[str, ...] = (
 # project .mcp.json; a server-name entry allows every tool on that server.
 # It keeps Read and Bash (reviews run the card's gates) and stays denied raw
 # discovery and the raw file editor, like a build worker.
-CLAUDE_MANAGER_ALLOWED_TOOLS: tuple[str, ...] = ("Read", "Bash", "mcp__AIWorkHub")
+# Write is allowed too: the repository tool guard limits it to new files, and
+# Edit stays disallowed.
+CLAUDE_MANAGER_ALLOWED_TOOLS: tuple[str, ...] = (
+    "Read",
+    "Bash",
+    "Write",
+    "mcp__AIWorkHub",
+)
+# --allowedTools/--disallowedTools are permission lists only; --tools shrinks
+# the catalogue sent to the model.  Measured 2026-12-25: 57.6k -> 26.4k context
+# tokens per call ($0.246 -> $0.115) once the manager passes --tools, because
+# permission mode dontAsk denied the dropped tools anyway.  MCP tools are not
+# filtered by --tools; ToolSearch must stay or deferred MCP tools cannot load.
+CLAUDE_MANAGER_TOOLS: tuple[str, ...] = ("Bash", "Read", "Write", "ToolSearch")
 CLAUDE_MANAGER_DISALLOWED_TOOLS: tuple[str, ...] = (
     *CLAUDE_RAW_DISCOVERY_DENIES,
     *CLAUDE_WORKER_RAW_EDITOR_DENIES,
@@ -2981,15 +2994,9 @@ def build_runtime_command(
             "--verbose",
             "--permission-mode",
             "dontAsk",
-            *(
-                ()
-                if _manager_host
-                else (
-                    "--tools",
-                    ",".join(worker_builtin_tools),
-                    "--disable-slash-commands",
-                )
-            ),
+            "--tools",
+            ",".join(CLAUDE_MANAGER_TOOLS if _manager_host else worker_builtin_tools),
+            "--disable-slash-commands",
             "--allowedTools",
             *(
                 CLAUDE_MANAGER_ALLOWED_TOOLS
