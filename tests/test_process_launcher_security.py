@@ -297,6 +297,17 @@ def _bridge_chmod_sandbox_restriction(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(os, "fchmod", lambda *a, **k: None)
 
 
+@pytest.fixture(autouse=True)
+def _status_answers_the_settled_finalization(monkeypatch: pytest.MonkeyPatch):
+    """``status`` finalizes detached and answers a receipt past the 2 s product
+    grace; on a loaded host that was before these real finalizations settled."""
+    from aiworkhub import finalize_retry_dispatch
+
+    monkeypatch.setattr(finalize_retry_dispatch, "SETTLE_GRACE_SECONDS", 60.0)
+    yield
+    assert finalize_retry_dispatch.wait_idle(60.0), "a detached finalization outlived its test"
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
