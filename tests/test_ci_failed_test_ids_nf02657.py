@@ -154,7 +154,8 @@ def test_the_step_stays_the_python_ci_jobs_one_run_and_fails_with_pytests_own_st
     assert len(runs) == 1, f"the step runs the suite exactly once: {runs}"
     (run,) = runs
     argv = run.split()
-    assert argv[:7] == ["python", "-m", "pytest", "tests/", "-v", "--tb=short", "-x"], run
+    # Bounded, never -x: one early failure must not hide the others.
+    assert argv[:7] == ["python", "-m", "pytest", "tests/", "-v", "--tb=short", "--maxfail=50"], run
     assert not {"-n", "--deselect"} & set(argv), f"the run stays the one distributed pass: {run}"
     assert run.endswith(" || pytest_status=$?"), "pytest's exit status must be captured"
     assert code[code.index(run) - 1] == "pytest_status=0"

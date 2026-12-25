@@ -295,8 +295,9 @@ jobs:
           # and one annotation carries every id under GitHub's per-step annotation cap.
           # When the ids cannot be read, the annotation and the summary say so. The step
           # still fails with pytest's own exit status.
+          # Not -x: a stop at the first failure hid 18 others on 2026-12-25.
           pytest_status=0
-          python -m pytest tests/ -v --tb=short -x --junitxml=python-tests.xml || pytest_status=$?
+          python -m pytest tests/ -v --tb=short --maxfail=50 --junitxml=python-tests.xml || pytest_status=$?
           [ "$pytest_status" -eq 0 ] || python - python-tests.xml "$pytest_status" <<'PY'
           import json
           import os
