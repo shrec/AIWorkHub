@@ -574,7 +574,8 @@ def test_negative_release_step_passes_on_a_clean_diff_and_skips_without_a_list(
     run, calls = guard._step(release_cut, repo, [])
     with pytest.raises(release_cut.StepSkipped):
         run()
-    assert calls == []  # no list: not even git is asked
+    # no list: git is asked only for the key-shape scan (NF-2026-03158), never for names
+    assert all(f"-G{release_cut.KEY_SHAPE_ERE}" in args for args in calls)
     guard._synthetic_list(repo)
     done = run()
     assert "1 added lines and 1 commit messages since v0.1.0" in done

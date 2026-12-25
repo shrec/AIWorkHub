@@ -413,7 +413,11 @@ def git_fixture(repo: Path, *args: str) -> str:
 
 
 def _step(
-    release_cut: Any, repo: Path, stores: list[str], since: str | None = RELEASE_TAG
+    release_cut: Any,
+    repo: Path,
+    stores: list[str],
+    since: str | None = RELEASE_TAG,
+    key_shapes_allowed: bool = False,
 ) -> Any:
     listing = "".join(f"{path}\0" for path in stores)
     calls: list[tuple[str, ...]] = []
@@ -422,7 +426,12 @@ def _step(
         calls.append(args)
         return release_cut.Completed(0, listing)
 
-    fake = SimpleNamespace(root=repo, _git=git, _last_release_tag=lambda: since)
+    fake = SimpleNamespace(
+        root=repo,
+        _git=git,
+        _last_release_tag=lambda: since,
+        options=SimpleNamespace(key_shapes_allowed=key_shapes_allowed),
+    )
     return lambda: release_cut.ReleaseCut._step_private_names(fake), calls
 
 
@@ -446,7 +455,15 @@ def test_release_step_fails_on_a_hit_and_is_skipped_without_a_list(
     run, calls = _step(release_cut, repo, [*_stores(seeded), "README.md"])
     with pytest.raises(release_cut.StepSkipped):
         run()
-    assert calls == []  # no list: not even git is asked
+    # No list: no store is listed. Only the key-shape scan (NF-2026-03158) asks git, and
+    # --key-shapes-allowed takes that away too.
+    assert [args[0] for args in calls] == ["log"]
+    allowed_run, allowed_calls = _step(
+        release_cut, repo, [*_stores(seeded), "README.md"], key_shapes_allowed=True
+    )
+    with pytest.raises(release_cut.StepSkipped):
+        allowed_run()
+    assert allowed_calls == []
 
     _synthetic_list(repo)
     with pytest.raises(release_cut.StepFailed) as failed:

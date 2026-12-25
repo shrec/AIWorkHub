@@ -1136,6 +1136,7 @@ class Options:
     allow_dirty: tuple[str, ...] = ()
     wsl_python: str = WSL_PYTHON
     full_suite: bool = False
+    key_shapes_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1576,6 +1577,104 @@ def _one_line(text: str, limit: int = MAX_LINE_CHARS) -> str:
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return _one_line(lines[-1], 300) if lines else "no output"
+
+
+# The live key shapes GitHub push protection refuses on form alone (measured 2026-12-25:
+# a made-up Stripe key blocked a push). Its ghp_ and AKIA shapes are left out: GitHub checks
+# their checksum or their pair, so a made-up one does not block. One table, two forms: the
+# POSIX ERE ``git log -G`` takes and the compiled pattern that names the kind of a hit.
+KEY_SHAPES: tuple[tuple[str, str], ...] = (
+    ("stripe", r"[sr]k_live_[0-9A-Za-z]{24,}"),
+    ("slack", r"xox[baprs]-[0-9]{10,}-[0-9A-Za-z-]{20,}"),
+    ("google", r"AIza[0-9A-Za-z_-]{35}"),
+    ("anthropic", r"sk-ant-(api|admin)[0-9]{2}-[0-9A-Za-z_-]{80,}"),
+)
+KEY_SHAPE_ERE = "|".join(shape for _, shape in KEY_SHAPES)
+KEY_SHAPE_PATTERN = re.compile("|".join(f"(?P<{kind}>{shape})" for kind, shape in KEY_SHAPES))
+# Starts a commit's lines in the scan's log; a diff line starts with +, - or a space.
+KEY_SHAPE_COMMIT_MARKER = "key-shape-commit:"
+MAX_KEY_SHAPE_HITS = 20
+KEY_SHAPE_ADVICE = (
+    "Build the test value from parts, or, when only old commits carry it, allow it on "
+    "GitHub first and rerun with --key-shapes-allowed."
+)
+
+
+def _diff_path(text: str) -> str:
+    """The path of one ``+++`` header: the new side without its ``b/``; "" for a deletion."""
+
+    path = text.strip().strip('"')
+    if path == "/dev/null":
+        return ""
+    return path[2:] if path.startswith("b/") else path
+
+
+def _key_shape_hits(log: str) -> list[tuple[str, str, str]]:
+    """Each (kind, commit, path) whose added lines match KEY_SHAPE_PATTERN, once, in order.
+
+    ``log`` is ``git log -p -U0`` with KEY_SHAPE_COMMIT_MARKER before each commit id.
+    Every commit is read on its own, so a string a later commit removes again still
+    counts. Nothing but the kind, the first 8 characters of the commit and the path is
+    kept: the matched text never leaves this function.
+    """
+
+    hits: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    commit = path = ""
+    in_header = False
+    for line in log.splitlines():
+        if line.startswith(KEY_SHAPE_COMMIT_MARKER):
+            commit = line[len(KEY_SHAPE_COMMIT_MARKER) :].strip()[:8]
+            path, in_header = "", False
+        elif line.startswith("diff --git "):
+            path, in_header = "", True
+        elif in_header:
+            # Until the first hunk, ``+++`` is a header; inside a hunk it is added text.
+            if line.startswith("+++ "):
+                path = _diff_path(line[4:])
+            elif line.startswith("@@"):
+                in_header = False
+        elif line.startswith("+"):
+            for found in KEY_SHAPE_PATTERN.finditer(line, 1):
+                hit = (str(found.lastgroup), commit, path)
+                if hit not in seen:
+                    seen.add(hit)
+                    hits.append(hit)
+    return hits
+
+
+def _key_shape_failure(hits: Sequence[tuple[str, str, str]]) -> str:
+    shown = [
+        f"key_shaped_string:{kind}:{commit}:{path}"
+        for kind, commit, path in hits[:MAX_KEY_SHAPE_HITS]
+    ]
+    more = len(hits) - len(shown)
+    return "; ".join(shown) + (f" (+{more} more)" if more > 0 else "") + f". {KEY_SHAPE_ADVICE}"
+
+
+# The lines of a refused push that say why: a GHnnn rule code, a rule name between dashes
+# (hyphens or em dashes), a ``path:`` and a link.
+PUSH_REFUSAL_LINE = re.compile(
+    r"GH\d{3}|^[\u2014\u2013-]{2,}\s*\S.*?\s*[\u2014\u2013-]{2,}$|\bpath:|https://"
+)
+MAX_PUSH_REFUSAL_LINES = 12
+MAX_PUSH_REFUSAL_LINE_CHARS = 300
+
+
+def _push_refusal_lines(output: str) -> list[str]:
+    """The ``remote:`` lines of a refused push worth reading, stripped, once, in order."""
+
+    kept: list[str] = []
+    for raw in output.splitlines():
+        text = raw.strip()
+        if not text.startswith("remote:"):
+            continue
+        text = text[len("remote:") :].strip().removeprefix("- ").strip()
+        if text and text not in kept and PUSH_REFUSAL_LINE.search(text):
+            kept.append(_one_line(text, MAX_PUSH_REFUSAL_LINE_CHARS))
+            if len(kept) == MAX_PUSH_REFUSAL_LINES:
+                break
+    return kept
 
 
 def _listing(items: Sequence[str]) -> str:
@@ -3894,8 +3993,32 @@ class ReleaseCut:
         (_last_release_tag) ..HEAD adds to tracked text files and its commit messages, so
         legacy lines never block; with no such tag the step fails, naming why. With no
         list there is nothing to check against, so the step is skipped, not ok.
+
+        Before the list is read, and so without one, every commit since that tag is scanned
+        for the live key shapes GitHub push protection refuses on form alone (KEY_SHAPES;
+        the failure names kind, commit and path, never the text); --key-shapes-allowed
+        skips only that scan.
         """
 
+        since = self._last_release_tag()
+        if since is not None and not self.options.key_shapes_allowed:
+            added = self._git(
+                "log",
+                "-p",
+                "-U0",
+                "--no-ext-diff",
+                "--no-textconv",
+                f"--format={KEY_SHAPE_COMMIT_MARKER}%H",
+                f"-G{KEY_SHAPE_ERE}",
+                f"{since}..HEAD",
+                timeout=LONG_GIT_TIMEOUT_SECONDS,
+            )
+            if added.returncode != 0:
+                # Not _require: its last output line may be an added line holding the key.
+                raise StepFailed(f"key_shape_scan_unavailable:git_exit_{added.returncode}")
+            shaped = _key_shape_hits(added.stdout)
+            if shaped:
+                raise StepFailed(_key_shape_failure(shaped))
         names = _src_module("aiworkhub.private_names")
         try:
             deny = names.load(self.root)
@@ -3914,7 +4037,6 @@ class ReleaseCut:
         except names.PrivateNamesError as exc:
             raise StepFailed(str(exc)) from None
         failures = [names.scan_failure(hits)] if hits else []
-        since = self._last_release_tag()
         found: dict[str, Any] | None = None
         if since is None:
             failures.append(f"{names.DIFF_UNCHECKED_PREFIX}:no_previous_release_tag")
@@ -4013,7 +4135,17 @@ class ReleaseCut:
             raise StepSkipped(
                 f"--push not given; publish with: {shlex.join(['git', *self._push_args()])}"
             )
-        self._require(self._git(*self._push_args(), timeout=LONG_GIT_TIMEOUT_SECONDS), "git push")
+        done = self._git(*self._push_args(), timeout=LONG_GIT_TIMEOUT_SECONDS)
+        if done.returncode != 0:
+            # The remote's refusal runs over many lines; the last one names nothing.
+            log = self._write_log("push", done)
+            refusal = _push_refusal_lines(done.output)
+            if refusal:
+                raise StepFailed(
+                    f"git push failed (exit {done.returncode}; whole output in {log}): "
+                    + " | ".join(refusal)
+                )
+            self._require(done, "git push")
         return f"{MAIN_BRANCH} and {self.tag} pushed to {REMOTE} together"
 
 
@@ -4084,6 +4216,14 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--key-shapes-allowed",
+        action="store_true",
+        help=(
+            "skip the scan of the release's commits for key-shaped strings (GitHub push "
+            "protection); the private-name check stays"
+        ),
+    )
+    parser.add_argument(
         "--allow-dirty",
         action="extend",
         nargs="+",
@@ -4106,6 +4246,7 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
         wsl_python=args.wsl_python,
         allow_dirty=tuple(args.allow_dirty),
         full_suite=args.full_suite,
+        key_shapes_allowed=args.key_shapes_allowed,
     )
     if host is None:
         _bind_children_to_this_process()

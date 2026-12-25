@@ -131,6 +131,7 @@ FULL_CUT = [
     "git rev-parse",
     "wsl python3",
     "wsl wslpath",  # the preflight's own translation of the scratch directory
+    "git describe",  # private_names: the tag the key-shape scan starts from (NF-2026-03158)
     "git rev-parse HEAD",  # the commit host_tests starts on (NF-2026-03054)
     "git describe",  # the last release tag the test-impact selection starts from
     "pytest",
@@ -154,7 +155,27 @@ FULL_CUT = [
     "git tag",
     "git push",
 ]
-READ_ONLY = ["git status", "git symbolic-ref", "git rev-parse", "wsl python3", "wsl wslpath"]
+# The commands of a cut that stopped before private_names (wsl, first_contact, store_snapshot).
+READ_ONLY_BEFORE_PRIVATE_NAMES = [
+    "git status",
+    "git symbolic-ref",
+    "git rev-parse",
+    "wsl python3",
+    "wsl wslpath",
+]
+READ_ONLY = [
+    *READ_ONLY_BEFORE_PRIVATE_NAMES,
+    "git describe",  # private_names: the tag the key-shape scan starts from (NF-2026-03158)
+]
+
+
+def _with_key_scan(labels: Sequence[str]) -> list[str]:
+    """``labels`` of a cut whose first ``git describe`` answered a tag: private_names then
+    scans the commits since it with one ``git log`` (NF-2026-03158)."""
+
+    out = list(labels)
+    out.insert(out.index("git describe") + 1, "git log")
+    return out
 
 
 def _write(path: Path, text: str) -> None:
@@ -888,7 +909,7 @@ def test_a_wsl_path_outside_mnt_fails_the_read_only_wsl_preflight_before_any_bum
     assert {statuses[name] for name in after_wsl + CUT} == {"not_run"}
     assert summary["recovery"] is None
     # Nothing past the read-only checks ran: no bump, no commit, no scratch directory.
-    assert runner.labels == READ_ONLY
+    assert runner.labels == READ_ONLY_BEFORE_PRIVATE_NAMES
     assert release_metadata.canonical_version(root) == CURRENT
     assert not (root / ".scratch").exists()
 
@@ -1963,8 +1984,8 @@ def test_a_fresh_map_runs_one_selection_on_host_and_wsl_with_the_ratchet(tmp_pat
     code, summary, _, _ = _cut(root, runner=runner, selector=selector)
 
     assert code == 0, summary["reason"]
-    assert runner.labels == [label for label in FULL_CUT if label != "git push"]
-    assert runner.argv_of("git describe") == [DESCRIBE]
+    assert runner.labels == _with_key_scan([label for label in FULL_CUT if label != "git push"])
+    assert runner.argv_of("git describe") == [DESCRIBE, DESCRIBE]  # private_names, then host_tests
     assert selector.calls == [(root, IMPACT_BASE)]
     host, wsl = _suite_targets(runner)
     assert host == wsl
@@ -2125,7 +2146,7 @@ def test_a_dry_run_decides_no_lane_and_its_plan_names_the_narrowing(tmp_path: Pa
     code, summary, lines, runner = _cut(root, "--dry-run", runner=_tagged(root), selector=selector)
 
     assert code == 0, summary["reason"]
-    assert runner.labels == READ_ONLY and selector.calls == []
+    assert runner.labels == _with_key_scan(READ_ONLY) and selector.calls == []
     assert summary["test_selection"]["lane"] is None
     (plan,) = [line for line in lines if line.startswith("plan    host_tests")]
     assert "test-impact selection since the last v* tag" in plan
@@ -2758,7 +2779,7 @@ def test_a_store_that_already_lost_rows_since_the_last_snapshot_stops_the_cut_fi
     assert code == 1 and summary["failed_step"] == "store_snapshot"
     assert MEMORY_STORE in summary["reason"] and "rows 2 -> 1" in summary["reason"]
     # Refused before anything else changed: nothing past the read-only preflight ran.
-    assert runner.labels == READ_ONLY
+    assert runner.labels == READ_ONLY_BEFORE_PRIVATE_NAMES
     assert _statuses(summary)["bump"] == "not_run"
     assert summary["recovery"] is None
 
@@ -2995,7 +3016,8 @@ def test_a_missing_clone_fails_the_step_naming_the_corpus_the_url_and_the_direct
     assert code == 1 and summary["failed_step"] == "first_contact"
     reason = summary["reason"]
     assert "py-x" in reason and CLONE_URL in reason and f"{SOURCES}/py-x" in reason
-    assert runner.labels == READ_ONLY  # no replay ran, and nothing after the check did either
+    # no replay ran, and nothing after the check did either
+    assert runner.labels == READ_ONLY_BEFORE_PRIVATE_NAMES
     _expect_stopped_before_the_bump(root, summary, runner)
 
 
@@ -3032,7 +3054,7 @@ def test_a_baseline_that_cannot_be_replayed_fails_the_step_and_never_disables_it
 
     assert code == 1 and summary["failed_step"] == "first_contact"
     assert "scripts/first_contact_baselines/broken.json" in summary["reason"]
-    assert runner.labels == READ_ONLY
+    assert runner.labels == READ_ONLY_BEFORE_PRIVATE_NAMES
 
 
 @pytest.mark.parametrize("empty_directory", [False, True])
