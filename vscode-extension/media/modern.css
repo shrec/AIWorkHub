@@ -1621,6 +1621,38 @@
   border: 0;
 }
 
+/* NF-2026-03156: the spend button keeps its own look inside the modern chat; a narrow panel
+ * wraps its text, never clips it; warn and reached use the theme variables. */
+.modern-view #manager-chat-sidebar .mc-budget {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.modern-view #manager-chat-sidebar .mc-budget[hidden] {
+  display: none;
+}
+
+.modern-view #manager-chat-sidebar .mc-budget.is-warn {
+  border-color: var(--stale);
+  background: var(--stale-soft);
+  color: var(--stale-ink);
+}
+
+.modern-view #manager-chat-sidebar .mc-budget.is-reached {
+  border-color: var(--blocked);
+  background: var(--blocked-soft);
+  color: var(--blocked-ink);
+}
+
 /* Bottom line: the last system log, Open logs, versions, read-only. */
 .modern-bottom {
   display: flex;

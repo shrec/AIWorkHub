@@ -387,6 +387,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "updateFeatureSetting",
   "updateClaudeAdvisorModel",
   "updateTimeoutSettings",
+  "updateManagerChatSettings",
   "updateExchangeSettings",
   "updateCheckoutSettings",
   "exchangeSetToken",
@@ -11968,6 +11969,137 @@ function writeTimeoutSettingFile(file, values) {
   }
 }
 
+// NF-2026-03156: the per-repository manager_chat.json, mirrored from
+// src/aiworkhub/manager_chat_budget.py (file name, schema, bounds and size cap);
+// the node test reads that module and compares. session_limit_usd and
+// day_limit_usd are dollars in 1..100000 (an unset key is no limit);
+// rotate_at_tokens is 0 (rotation off) or 20000..1000000 (an unset key is the
+// built-in default). A key the dashboard clears is removed; every other key the
+// file holds is kept.
+const MANAGER_CHAT_SETTING_SCHEMA_ID = "aiworkhub.manager_chat_settings.v1";
+const MANAGER_CHAT_SETTING_PARTS = Object.freeze([".aiworkhub", "config", "manager_chat.json"]);
+const MANAGER_CHAT_SETTING_MAX_BYTES = 4096;
+const MANAGER_CHAT_LIMIT_KEYS = Object.freeze(["session_limit_usd", "day_limit_usd"]);
+const MANAGER_CHAT_ROTATE_KEY = "rotate_at_tokens";
+const MANAGER_CHAT_LIMIT_USD_MIN = 1;
+const MANAGER_CHAT_LIMIT_USD_MAX = 100000;
+const MANAGER_CHAT_ROTATE_MIN = 20000;
+const MANAGER_CHAT_ROTATE_MAX = 1000000;
+// The writer's answers that leave manager_chat.json as the caller asked.
+const MANAGER_CHAT_WRITE_OK = Object.freeze(["written", "unchanged"]);
+
+function validManagerChatLimit(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    && value >= MANAGER_CHAT_LIMIT_USD_MIN && value <= MANAGER_CHAT_LIMIT_USD_MAX;
+}
+
+function validManagerChatRotate(value) {
+  return Number.isInteger(value)
+    && (value === 0 || (value >= MANAGER_CHAT_ROTATE_MIN && value <= MANAGER_CHAT_ROTATE_MAX));
+}
+
+/** One dashboard field as null (empty: remove the key), a number, or NaN (not a
+ * number: refused by the validators). The webview sends the typed text, so
+ * "abc" reaches here as a string instead of vanishing into JSON null. */
+function managerChatSettingNumber(raw) {
+  if (raw === null) return null;
+  if (typeof raw === "number") return raw;
+  if (typeof raw !== "string") return Number.NaN;
+  const text = raw.trim();
+  if (text === "") return null;
+  return /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : Number.NaN;
+}
+
+/** {values} -- each of the three keys null (remove) or a valid number -- or
+ * {error}, the first refused field named with its bound. */
+function parseManagerChatSettingsUpdate(raw) {
+  const values = {};
+  for (const key of MANAGER_CHAT_LIMIT_KEYS) {
+    const number = managerChatSettingNumber(raw[key]);
+    if (number !== null && !validManagerChatLimit(number)) {
+      return { error: `${key} must be empty or ${MANAGER_CHAT_LIMIT_USD_MIN} to ${MANAGER_CHAT_LIMIT_USD_MAX}` };
+    }
+    values[key] = number;
+  }
+  const rotate = managerChatSettingNumber(raw[MANAGER_CHAT_ROTATE_KEY]);
+  if (rotate !== null && !validManagerChatRotate(rotate)) {
+    return { error: `${MANAGER_CHAT_ROTATE_KEY} must be empty, 0 or ${MANAGER_CHAT_ROTATE_MIN} to ${MANAGER_CHAT_ROTATE_MAX}` };
+  }
+  values[MANAGER_CHAT_ROTATE_KEY] = rotate;
+  return { values };
+}
+
+/** The current manager_chat.json as {exists, value} or {exists, error}: a
+ * config directory that is a link, a file past the Python reader's byte cap, or
+ * anything that is not a regular JSON object is reported, never replaced. */
+function readManagerChatConfig(root) {
+  const dir = exchangeLstat(path.join(root, MANAGER_CHAT_SETTING_PARTS[0], MANAGER_CHAT_SETTING_PARTS[1]));
+  if (dir.unreadable || (dir.info && dir.info.isSymbolicLink())) return { exists: true, error: "unsafe_path" };
+  const file = path.join(root, ...MANAGER_CHAT_SETTING_PARTS);
+  const found = exchangeLstat(file);
+  if (found.info && found.info.isFile() && found.info.size > MANAGER_CHAT_SETTING_MAX_BYTES) {
+    return { exists: true, error: "too_large" };
+  }
+  return readExchangeClientFile(file);
+}
+
+/** The bound repository's manager_chat.json as the Python reader judges it:
+ * {session_limit_usd, day_limit_usd, rotate_at_tokens, repository_bound}, an
+ * unset, invalid, oversized or foreign-schema value being null. Nothing bound,
+ * or an uninitialized repository, is repository_bound false (B850). Never throws. */
+function readManagerChatSettings(repoIdentity) {
+  const settings = { session_limit_usd: null, day_limit_usd: null, rotate_at_tokens: null, repository_bound: false };
+  const root = initializedRepositoryRoot(repoIdentity);
+  if (!root) return settings;
+  settings.repository_bound = true;
+  try {
+    const existing = readManagerChatConfig(root);
+    if (existing.error || existing.value.schema_id !== MANAGER_CHAT_SETTING_SCHEMA_ID) return settings;
+    for (const key of MANAGER_CHAT_LIMIT_KEYS) {
+      if (validManagerChatLimit(existing.value[key])) settings[key] = existing.value[key];
+    }
+    if (validManagerChatRotate(existing.value[MANAGER_CHAT_ROTATE_KEY])) {
+      settings[MANAGER_CHAT_ROTATE_KEY] = existing.value[MANAGER_CHAT_ROTATE_KEY];
+    }
+  } catch (_err) {
+    return { session_limit_usd: null, day_limit_usd: null, rotate_at_tokens: null, repository_bound: true };
+  }
+  return settings;
+}
+
+/** The one writer of a manager_chat.json, through atomicWriteJson. `values` holds
+ * the three keys, each null (the key is removed) or a valid number; anything
+ * else, undefined included, is refused ("invalid_manager_chat_settings") before
+ * the file is read. schema_id is set, every other key is kept in its place, and
+ * a file that is not a readable JSON object is never overwritten ("unsafe_path"
+ * or "existing_<cause>"). Returns "written", "unchanged" or a literal code --
+ * never a path. */
+function writeManagerChatSettings(root, values) {
+  const checks = [
+    ...MANAGER_CHAT_LIMIT_KEYS.map((key) => [key, validManagerChatLimit]),
+    [MANAGER_CHAT_ROTATE_KEY, validManagerChatRotate],
+  ];
+  for (const [key, valid] of checks) {
+    const value = values ? values[key] : undefined;
+    if (value !== null && !valid(value)) return "invalid_manager_chat_settings";
+  }
+  try {
+    const existing = readManagerChatConfig(root);
+    if (existing.error) return existing.error === "unsafe_path" ? "unsafe_path" : `existing_${existing.error}`;
+    const payload = { ...existing.value, schema_id: MANAGER_CHAT_SETTING_SCHEMA_ID };
+    for (const [key] of checks) {
+      if (values[key] === null) delete payload[key];
+      else payload[key] = values[key];
+    }
+    if (existing.exists && JSON.stringify(payload) === JSON.stringify(existing.value)) return "unchanged";
+    atomicWriteJson(path.join(root, ...MANAGER_CHAT_SETTING_PARTS), payload);
+    debugTrace("manager_chat_settings.written", { keys: checks.map(([key]) => key).filter((key) => values[key] !== null) });
+    return "written";
+  } catch (err) {
+    return exchangeErrorCode(err);
+  }
+}
+
 /** Seed the bound repository's claude_advisor.json with the VS Code setting,
  * and only while that repository has no file yet. Activation, a repository
  * switch, the dashboard initialize rebind and a configuration change in ANY
@@ -14448,6 +14580,8 @@ async function pushSettings(view) {
           ...sanitized,
           exchange: exchangeDashboardSettings(activeRepoIdentity),
           workspace_checkout: checkoutDashboardSettings(activeRepoIdentity),
+          // NF-2026-03156: the repository's own manager_chat.json, read after the client bound.
+          manager_chat: readManagerChatSettings(activeRepoIdentity),
         }
         : sanitized;
       view.postMessage({ type: OUTBOUND_TYPES.settings, payload: outbound });
@@ -14506,6 +14640,36 @@ async function updateTimeoutSettings(view, reviewerLaunchSeconds, validationSeco
   }
   await pushSettings(view, options);
   view.postMessage({ type: OUTBOUND_TYPES.notification, message: "Timeouts saved for this repository" });
+}
+
+/** Dashboard Settings → the bound repository's manager_chat.json (NF-2026-03156):
+ * the Manager Chat session and day spend limits (dollars) and the token
+ * threshold that rotates a session. An empty value removes its key (no limit /
+ * the built-in threshold); anything outside the range the Python reader
+ * accepts, and a value that is not a number, is refused as
+ * invalid_manager_chat_settings_update, naming the field and its bound, before
+ * any file is touched. Nothing bound or an uninitialized repository is refused
+ * as repository_uninitialized (B850), never bootstrapped. `options` is
+ * forwarded to pushSettings (options.client binds a test client). */
+async function updateManagerChatSettings(view, sessionLimit, dayLimit, rotateAt, options = {}) {
+  const parsed = parseManagerChatSettingsUpdate({
+    session_limit_usd: sessionLimit,
+    day_limit_usd: dayLimit,
+    rotate_at_tokens: rotateAt,
+  });
+  if (parsed.error) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `invalid_manager_chat_settings_update: ${parsed.error}` });
+    return;
+  }
+  const root = initializedRepositoryRoot(activeRepoIdentity);
+  const result = root ? writeManagerChatSettings(root, parsed.values) : "repository_uninitialized";
+  if (!MANAGER_CHAT_WRITE_OK.includes(result)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `manager_chat_settings_update_failed: ${result}` });
+    await pushSettings(view, options);
+    return;
+  }
+  await pushSettings(view, options);
+  view.postMessage({ type: OUTBOUND_TYPES.notification, message: "Manager Chat budget saved for this repository" });
 }
 
 /** Dashboard Settings → the bound repository's exchange client.json url and
@@ -15575,6 +15739,9 @@ function handleInboundMessage(view, message) {
       break;
     case "updateTimeoutSettings":
       updateTimeoutSettings(view, message.reviewer_launch_seconds, message.validation_seconds);
+      break;
+    case "updateManagerChatSettings":
+      updateManagerChatSettings(view, message.session_limit_usd, message.day_limit_usd, message.rotate_at_tokens);
       break;
     case "updateExchangeSettings":
       updateExchangeSettings(view, message.server_url, message.label);
@@ -18272,6 +18439,7 @@ function getHtmlForWebview(webview, extensionUri, viewOverride) {
               <option value="">Saved sessions</option>
             </select>
             <span class="mc-mono" id="manager-chat-context" aria-label="Manager context percent"></span>
+            <button type="button" class="mc-budget mc-mono" id="manager-chat-budget" aria-label="Manager Chat spend: open the budget settings" hidden></button>
             <span id="manager-chat-session-id" hidden></span>
             <span id="manager-chat-session-backend" hidden></span>
           </div>
@@ -19147,6 +19315,10 @@ module.exports = {
     updateClaudeAdvisorModel,
     // NF-2026-03005: the per-repository timeouts.json reader/writer and update path.
     timeoutSettingFile, readTimeoutSettings, writeTimeoutSettingFile, updateTimeoutSettings,
+    // NF-2026-03156: the per-repository manager_chat.json (budget limits and rotation threshold).
+    MANAGER_CHAT_SETTING_SCHEMA_ID, MANAGER_CHAT_SETTING_PARTS, MANAGER_CHAT_SETTING_MAX_BYTES,
+    MANAGER_CHAT_LIMIT_USD_MIN, MANAGER_CHAT_LIMIT_USD_MAX, MANAGER_CHAT_ROTATE_MIN, MANAGER_CHAT_ROTATE_MAX,
+    readManagerChatSettings, writeManagerChatSettings, updateManagerChatSettings,
     // NF-2026-02935: the per-repository exchange client.json -- the B850 guard it
     // shares with claude_advisor.json, its one writer, the dashboard's reader, its
     // url/label update and "Set API key" paths, the token command, the URL, token and

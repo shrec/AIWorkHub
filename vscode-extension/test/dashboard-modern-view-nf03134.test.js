@@ -610,7 +610,7 @@ test("the manager chat is today's sidebar moved whole and modern.js never touche
   const sidebar = doc.getElementById("manager-chat-sidebar");
   assert.equal(sidebar.parentNode, doc.querySelector(".modern-pane[data-pane=\"chat\"]"));
   for (const id of ["manager-chat-model", "manager-chat-reasoning", "manager-chat-session", "manager-chat-menu",
-    "manager-chat-rotate-form", "manager-chat-context", "manager-chat-hairline", "manager-chat-attachments",
+    "manager-chat-rotate-form", "manager-chat-context", "manager-chat-budget", "manager-chat-hairline", "manager-chat-attachments",
     "manager-chat-provider-banner", "manager-chat-attach", "manager-chat-stop", "manager-chat-send"]) {
     assert.equal(doc.getElementById(id), before.get(id), `#${id} is the same node`);
     assert.ok(sidebar.contains(doc.getElementById(id)), `#${id} stays inside the sidebar`);

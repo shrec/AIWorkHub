@@ -415,6 +415,7 @@ const elements = {
   managerChatSessionLine: document.querySelector("#manager-chat-session-line"),
   managerChatHairline: document.querySelector("#manager-chat-hairline"),
   managerChatContext: document.querySelector("#manager-chat-context"),
+  managerChatBudget: document.querySelector("#manager-chat-budget"),
   managerChatSessionSelect: document.querySelector("#manager-chat-session"),
   managerChatRenameSession: document.querySelector("#manager-chat-rename-session"),
   managerChatDeleteSession: document.querySelector("#manager-chat-delete-session"),
@@ -6712,6 +6713,42 @@ function renderSettings(payload, options = {}) {
     row.append(copy, select);
     sections.features.append(row);
   }
+  // NF-2026-03156: the Manager Chat budget is a per-repository setting. extension.js
+  // attaches the bound repository's own .aiworkhub/config/manager_chat.json values
+  // (null when unset) and enforces the same bounds on update. Values are set through
+  // .value / textContent only; an empty field means no limit / the built-in default.
+  const managerChatBudgetSettings = payload.manager_chat && typeof payload.manager_chat === "object" ? payload.manager_chat : null;
+  if (managerChatBudgetSettings && managerChatBudgetSettings.repository_bound === true) {
+    const row = createElement("div", "settings-row");
+    row.dataset.managerChatBudget = "true";
+    const copy = createElement("span", "settings-copy");
+    copy.append(
+      createElement("strong", "", "Manager Chat budget"),
+      createElement("small", "", "Session limit ($): when it is reached the chat hands over to a new session. Empty: no limit."),
+      createElement("small", "", "Day limit ($): when it is reached the chat stops until you raise it or the day ends. Empty: no limit."),
+      createElement("small", "", "Rotation threshold (tokens): a session hands over at this size. Empty: built-in default, 0: off."),
+    );
+    const controls = createElement("span", "settings-controls");
+    for (const [key, label, placeholder] of [
+      ["session_limit_usd", "Session limit in dollars", "no limit"],
+      ["day_limit_usd", "Day limit in dollars", "no limit"],
+      ["rotate_at_tokens", "Rotation threshold in tokens", "default"],
+    ]) {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.setAttribute("inputmode", "decimal");
+      input.setAttribute("autocomplete", "off");
+      input.placeholder = placeholder;
+      const stored = managerChatBudgetSettings[key];
+      input.value = typeof stored === "number" ? String(stored) : "";
+      input.dataset.managerChatSetting = key;
+      input.setAttribute("aria-label", label);
+      controls.append(input);
+    }
+    row.append(copy, controls);
+    sections.features.append(row);
+    if (state.settingsFocusManagerChatBudget) window.setTimeout(focusManagerChatBudgetRow, 0);
+  }
   // NF-2026-03005: the reviewer-launch and validation timeouts are a
   // per-repository setting. extension.js attaches the bound repository's own
   // .aiworkhub/config/timeouts.json values (defaults when unset) and enforces
@@ -8949,8 +8986,13 @@ function renderManagerChatSessionPicker(payload) {
   state.managerChatSessionPickerSync = false;
 }
 
+// NF-2026-03156: the one sentence for a reached day limit, whether the send was refused
+// (manager_day_budget_reached) or the wake parked on it (parked_reason "budget").
+const MANAGER_CHAT_BUDGET_SENTENCE = "Today's Manager Chat limit is reached. Raise the day limit in Settings or continue tomorrow.";
+
 function managerChatProviderBannerText(reason, retrySeconds) {
   if (reason === "provider_auth") return "Provider login expired. Run /login, then send again.";
+  if (reason === "budget") return MANAGER_CHAT_BUDGET_SENTENCE;
   if (reason !== "provider_limit") return "";
   const seconds = numberValue(retrySeconds);
   if (seconds <= 0) return "Usage limit reached.";
@@ -8959,13 +9001,15 @@ function managerChatProviderBannerText(reason, retrySeconds) {
 }
 
 // The server classifies; the banner only words its answer. A wake parked for
-// another cause (backoff) falls through to the failed turn's classification.
+// another cause (backoff) falls through to the failed turn's classification, then
+// to a send the day limit refused.
 function renderManagerChatProviderBanner(payload) {
   const banner = elements.managerChatProviderBanner;
   if (!banner) return;
   const wake = payload.wake && typeof payload.wake === "object" ? payload.wake : {};
   const text = managerChatProviderBannerText(wake.parked_reason, wake.retry_in_seconds)
-    || managerChatProviderBannerText(payload.provider_failure, wake.retry_in_seconds);
+    || managerChatProviderBannerText(payload.provider_failure, wake.retry_in_seconds)
+    || (state.managerChatBudgetRefused ? MANAGER_CHAT_BUDGET_SENTENCE : "");
   if (banner.textContent !== text) banner.textContent = text;
   banner.hidden = !text;
 }
@@ -8977,6 +9021,13 @@ function renderManagerChatStatus(payload) {
     return;
   }
   managerChatConnectionRestored();
+  // NF-2026-03156: an older runtime sends no budget; the header then stays hidden and the
+  // hairline keeps its own calculation.
+  state.managerChatBudget = managerConsoleBudgetOf(payload.budget);
+  state.managerChatLastStatus = payload;
+  if (!state.managerChatBudget || state.managerChatBudget.state !== "reached") state.managerChatBudgetRefused = false;
+  managerConsoleApplyBudget();
+  managerConsoleApplyHairline();
   const session = payload.session && typeof payload.session === "object" ? payload.session : null;
   const nextSessionId = session ? String(session.session_id || "") || null : null;
   const previousSessionId = state.managerChatSession;
@@ -9504,7 +9555,12 @@ function managerChatApplyActionReply(action, payload) {
         state.managerChatRunningOptimistic = false;
         state.managerChatThinkingSince = 0;
       }
-      if (pendingEntry) managerChatFailLocalEcho(pendingEntry.clientId, String(payload.error || "unknown"));
+      if (pendingEntry) {
+        managerChatFailLocalEcho(
+          pendingEntry.clientId,
+          payload.error === "manager_day_budget_reached" ? MANAGER_CHAT_BUDGET_SENTENCE : String(payload.error || "unknown"),
+        );
+      }
       if (pendingText) {
         const existing = elements.managerChatInput && elements.managerChatInput.value;
         if (elements.managerChatInput) {
@@ -9517,6 +9573,15 @@ function managerChatApplyActionReply(action, payload) {
       }
       applyManagerChatSessionUi();
       managerConsoleScheduleRender();
+    }
+    // NF-2026-03156: the day limit refuses the send with one plain sentence in the provider
+    // banner; the typed text is back in the composer above. A later status that no longer
+    // reports the limit reached withdraws it.
+    if (action === "send" && payload.error === "manager_day_budget_reached") {
+      state.managerChatBudgetRefused = true;
+      renderManagerChatProviderBanner(state.managerChatLastStatus || {});
+      showManagerChatNotice(null);
+      return;
     }
     showManagerChatNotice(
       payload.error === "manager_turn_in_progress"
@@ -10603,6 +10668,27 @@ elements.openSettings.addEventListener("click", () => {
   }
 });
 
+// NF-2026-03156: the header spend text opens the settings on the Manager Chat
+// budget row. A row that is not rendered yet takes the focus when the settings
+// arrive (renderSettings consumes the flag).
+function focusManagerChatBudgetRow() {
+  const row = elements.settingsList && elements.settingsList.querySelector("[data-manager-chat-budget]");
+  if (!row) return false;
+  state.settingsFocusManagerChatBudget = false;
+  if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+  const input = row.querySelector("input");
+  if (input && typeof input.focus === "function") input.focus();
+  return true;
+}
+
+if (elements.managerChatBudget) {
+  elements.managerChatBudget.addEventListener("click", () => {
+    state.settingsFocusManagerChatBudget = true;
+    elements.openSettings.click();
+    focusManagerChatBudgetRow();
+  });
+}
+
 elements.settingsList.addEventListener("change", (event) => {
   const modelInput = event.target.closest("[data-model-provider]");
   if (modelInput && state.featureSettings) {
@@ -10649,6 +10735,22 @@ elements.settingsList.addEventListener("change", (event) => {
       type: "updateTimeoutSettings",
       reviewer_launch_seconds: timeoutValue("reviewer_launch_seconds"),
       validation_seconds: timeoutValue("validation_seconds"),
+    });
+    return;
+  }
+  // NF-2026-03156: any Manager Chat budget input posts all three typed texts (""
+  // removes a key); extension.js parses, validates and refuses on its own.
+  const budgetInput = event.target.closest("[data-manager-chat-setting]");
+  if (budgetInput) {
+    const budgetText = (key) => {
+      const field = elements.settingsList.querySelector(`[data-manager-chat-setting="${key}"]`);
+      return String(field ? field.value : "").trim();
+    };
+    vscode.postMessage({
+      type: "updateManagerChatSettings",
+      session_limit_usd: budgetText("session_limit_usd"),
+      day_limit_usd: budgetText("day_limit_usd"),
+      rotate_at_tokens: budgetText("rotate_at_tokens"),
     });
     return;
   }

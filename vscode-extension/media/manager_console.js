@@ -690,34 +690,68 @@ function managerConsoleFooterText(event, chat = null) {
   const parts = [Number.isInteger(turn) ? `turn ${turn}` : "turn", `${tools} tool${tools === 1 ? "" : "s"}`];
   const usage = managerConsoleUsage(event && event.payload && event.payload.usage);
   if (usage) parts.push(`in ${managerConsoleCompact(usage.input)}`, `cache ${managerConsoleCompact(usage.cache)}`, `out ${managerConsoleCompact(usage.output)}`);
+  // NF-2026-03156: the turn's reported price after the token parts; a null cost adds nothing.
+  const cost = managerConsoleCost(event && event.payload && event.payload.usage);
+  if (cost !== null) parts.push(managerConsoleCostText(cost));
   if (usage && usage.fill !== null) parts.push(`ctx ${Math.round(usage.fill * 100)}%`);
   // managerChatEventTime is 0 without a timestamp; no duration is better than a made-up one.
   const start = info ? managerChatEventTime(info.first) : 0;
   const end = managerChatEventTime(event);
   if (start > 0 && end > 0 && end >= start) parts.push(managerChatFormatDuration(end - start));
+  if (event && event.payload && event.payload.stopped === "budget") parts.push(MANAGER_CONSOLE_BUDGET_STOP_TEXT);
   if (managerConsoleFooterIsEmpty(event, chat)) parts.push(MANAGER_CONSOLE_EMPTY_TURN_TEXT);
   return parts.join(" · ");
 }
 
 const MANAGER_CONSOLE_EMPTY_TURN_TEXT = "empty turn: no output";
 
-function managerConsoleContextFill(events) {
+// The usage object of the newest turn_end, or null when there is none or it carries no usage.
+function managerConsoleLastUsage(events) {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!event || event.type !== "turn_end") continue;
     const usage = event.payload && event.payload.usage;
-    return usage && typeof usage.context_fill === "number" && Number.isFinite(usage.context_fill) ? usage.context_fill : null;
+    return usage && typeof usage === "object" ? usage : null;
   }
   return null;
+}
+
+function managerConsoleContextFill(events) {
+  const usage = managerConsoleLastUsage(events);
+  return usage && typeof usage.context_fill === "number" && Number.isFinite(usage.context_fill) ? usage.context_fill : null;
+}
+
+// NF-2026-03156: the point where the session really rotates. With a rotation threshold in the
+// budget and a last usage that names its context fill and window, the context is measured in
+// tokens against that threshold; otherwise null and today's calculation stays.
+function managerConsoleRotateBasis(events, budget) {
+  const threshold = budget ? budget.rotate_at_tokens : null;
+  if (threshold === null || !(threshold > 0)) return null;
+  const usage = managerConsoleLastUsage(events);
+  if (!usage) return null;
+  const fill = usage.context_fill;
+  const contextWindow = usage.context_window;
+  if (typeof fill !== "number" || !Number.isFinite(fill) || fill < 0) return null;
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+  return { tokens: Math.round(fill * contextWindow), threshold };
 }
 
 function managerConsoleApplyHairline() {
   const line = elements.managerChatHairline;
   if (!line) return;
-  const fill = managerConsoleContextFill(state.managerChatEvents || []);
+  const events = state.managerChatEvents || [];
+  const fill = managerConsoleContextFill(events);
+  const basis = fill === null ? null : managerConsoleRotateBasis(events, managerConsoleBudgetOf(state.managerChatBudget));
+  const ratio = basis ? Math.min(1, basis.tokens / basis.threshold) : fill;
   line.hidden = fill === null;
-  if (elements.managerChatContext) elements.managerChatContext.textContent = fill === null ? "" : Math.round(fill * 100) + "%";
+  if (elements.managerChatContext) {
+    elements.managerChatContext.textContent = fill === null ? "" : (basis ? Math.round(ratio * 100) : Math.round(fill * 100)) + "%";
+  }
   if (!(line.firstElementChild || line.children[0])) return;
+  const title = basis
+    ? `${managerConsoleCompact(basis.tokens)} of ${managerConsoleCompact(basis.threshold)} tokens before the session rotates`
+    : "";
+  line.setAttribute("title", title);
   if (fill === null) {
     const bar = line.firstElementChild || line.children[0];
     if (bar) bar.style.width = "0%";
@@ -726,12 +760,85 @@ function managerConsoleApplyHairline() {
     line.classList.toggle("is-blocked", false);
     return;
   }
-  const percent = Math.min(100, Math.round(fill * 100));
+  const percent = Math.min(100, Math.round(ratio * 100));
   const bar = line.firstElementChild || line.children[0]; // the DOM has firstElementChild, the test fake has children
   bar.style.width = percent + "%";
   line.setAttribute("aria-valuenow", String(percent));
-  line.classList.toggle("is-stale", fill >= 0.6 && fill < 0.75);
-  line.classList.toggle("is-blocked", fill >= 0.75);
+  line.classList.toggle("is-stale", ratio >= 0.6 && ratio < 0.75);
+  line.classList.toggle("is-blocked", ratio >= 0.75);
+}
+
+// NF-2026-03156: what Manager Chat costs. One money formatter for the header and the footer.
+const MANAGER_CONSOLE_BUDGET_STOP_TEXT = "stopped by the budget limit";
+
+function managerConsoleMoney(value) {
+  return "$" + value.toFixed(2);
+}
+
+// A limit is typed in whole dollars; a fractional one keeps its cents.
+function managerConsoleLimitMoney(value) {
+  return Number.isInteger(value) ? "$" + value : managerConsoleMoney(value);
+}
+
+// A turn's reported price, or null (not reported): never 0 for a turn the provider did not price.
+function managerConsoleCost(usage) {
+  const cost = usage && typeof usage === "object" ? usage.cost_usd : null;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+function managerConsoleCostText(cost) {
+  return cost < 0.01 ? "<$0.01" : managerConsoleMoney(cost);
+}
+
+// The loop status `budget` as plain numbers, or null when the runtime sent none (older runtime).
+function managerConsoleBudgetOf(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const amount = (key) => (typeof value[key] === "number" && Number.isFinite(value[key]) && value[key] >= 0 ? value[key] : null);
+  const limit = (key) => (typeof value[key] === "number" && Number.isFinite(value[key]) && value[key] > 0 ? value[key] : null);
+  return {
+    session_usd: amount("session_usd"),
+    session_unpriced_turns: amount("session_unpriced_turns"),
+    last_turn_usd: amount("last_turn_usd"),
+    day: typeof value.day === "string" ? value.day : "",
+    day_usd: amount("day_usd"),
+    day_unpriced_turns: amount("day_unpriced_turns"),
+    month_usd: amount("month_usd"),
+    session_limit_usd: limit("session_limit_usd"),
+    day_limit_usd: limit("day_limit_usd"),
+    rotate_at_tokens: limit("rotate_at_tokens"),
+    state: typeof value.state === "string" ? value.state : "",
+  };
+}
+
+// `$1.24 / $5 · today $8.10 / $20`; without a limit only the amount.
+function managerConsoleBudgetText(budget) {
+  const part = (amount, limit) => managerConsoleMoney(amount || 0) + (limit === null ? "" : " / " + managerConsoleLimitMoney(limit));
+  return `${part(budget.session_usd, budget.session_limit_usd)} · today ${part(budget.day_usd, budget.day_limit_usd)}`;
+}
+
+function managerConsoleBudgetTitle(budget) {
+  const lines = [];
+  if (budget.month_usd !== null) {
+    const month = /^\d{4}-\d{2}/.test(budget.day) ? ` (${budget.day.slice(0, 7)})` : "";
+    lines.push(`This month${month}: ${managerConsoleMoney(budget.month_usd)}`);
+  }
+  if (budget.last_turn_usd !== null) lines.push(`Last turn: ${managerConsoleMoney(budget.last_turn_usd)}`);
+  const unpriced = Math.max(budget.session_unpriced_turns || 0, budget.day_unpriced_turns || 0);
+  if (unpriced > 0) lines.push(`${unpriced} turn${unpriced === 1 ? "" : "s"} without a reported price`);
+  return lines.join("\n");
+}
+
+function managerConsoleApplyBudget() {
+  const button = elements.managerChatBudget;
+  if (!button) return;
+  const budget = managerConsoleBudgetOf(state.managerChatBudget);
+  button.hidden = !budget;
+  button.textContent = budget ? managerConsoleBudgetText(budget) : "";
+  button.setAttribute("title", budget ? managerConsoleBudgetTitle(budget) : "");
+  if (button.classList) {
+    button.classList.toggle("is-warn", Boolean(budget) && budget.state === "warn");
+    button.classList.toggle("is-reached", Boolean(budget) && budget.state === "reached");
+  }
 }
 
 let managerConsoleLastSignature = null;
@@ -1686,15 +1793,22 @@ function liveOutputCount(value) {
 }
 
 function liveOutputTurnContext() {
-  return { calls: new Map(), last_usage: {}, model: "", steps: {}, reasoning_redacted: 0, backend: "" };
+  return { calls: new Map(), last_usage: {}, model: "", steps: {}, reasoning_redacted: 0, backend: "", cost_before: 0, cost_total: null };
 }
 
-function liveOutputUsage(input, cacheRead, cacheWrite, output, window, raw, fill = null) {
+// manager_chat_budget.valid_cost: a finite number >= 0 (never a bool), else null (not reported).
+function liveOutputValidCost(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// `cost` is this turn's cost in USD; null means the provider reported none, never that it was free.
+function liveOutputUsage(input, cacheRead, cacheWrite, output, window, raw, fill = null, cost = null) {
   const size = liveOutputCount(window);
   const fillRatio = size && fill !== null && fill !== undefined ? Number((fill / size).toFixed(4)) : null;
   return {
     input: liveOutputCount(input), cache_read: liveOutputCount(cacheRead), cache_write: liveOutputCount(cacheWrite),
-    output: liveOutputCount(output), context_window: size || null, context_fill: fillRatio, raw: { ...raw },
+    output: liveOutputCount(output), context_window: size || null, context_fill: fillRatio,
+    cost_usd: liveOutputValidCost(cost), raw: { ...raw },
   };
 }
 
@@ -1920,7 +2034,15 @@ function liveOutputClaudeUsage(event, context) {
   if (liveOutputPyTruthy(last)) {
     fill = liveOutputCount(last.input_tokens) + liveOutputCount(last.cache_read_input_tokens) + liveOutputCount(last.cache_creation_input_tokens);
   }
-  return liveOutputUsage(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens, usage.output_tokens, window, usage, fill);
+  // NF-2026-03154: `total_cost_usd` is cumulative over the conversation; this turn's cost is the
+  // difference to what the turns before reported. Missing, invalid or zero is "not reported".
+  const total = liveOutputValidCost(event.total_cost_usd);
+  let cost = null;
+  if (total) {
+    context.cost_total = total;
+    cost = total >= context.cost_before ? total - context.cost_before : total;
+  }
+  return liveOutputUsage(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens, usage.output_tokens, window, usage, fill, cost);
 }
 
 function liveOutputClaudeToolUse(block, context) {
@@ -2104,6 +2226,9 @@ function liveOutputOpencodeEvents(event, context) {
       steps.cache_write += liveOutputCount(cache.write);
       steps.output += liveOutputCount(tokens.output);
       steps.last = { ...tokens };
+      // NF-2026-03154: the turn's cost is the sum of its steps' own numeric `cost`.
+      const cost = liveOutputValidCost(liveOutputHas(part, "cost") ? part.cost : liveOutputGet(event, "cost"));
+      if (cost !== null) steps.cost = (typeof steps.cost === "number" ? steps.cost : 0) + cost;
     }
     return [];
   }
@@ -2153,7 +2278,7 @@ function liveOutputFlush(backendId, context) {
   const steps = context.steps;
   if (!liveOutputPyTruthy(steps)) return [liveOutputTurnEnd(null, context)];
   const usage = liveOutputUsage(steps.input, steps.cache_read, steps.cache_write, steps.output, 0,
-    { steps: steps.count, last: liveOutputPyOr(steps.last, {}) });
+    { steps: steps.count, last: liveOutputPyOr(steps.last, {}) }, null, liveOutputGet(steps, "cost"));
   return [liveOutputTurnEnd(usage, context)];
 }
 
@@ -2252,7 +2377,8 @@ function liveOutputChatEvents(backendId, lineObjects, options = {}) {
     if (answer && !liveOutputTurnHasText(events)) events.push({ type: "assistant_text", payload: { text: answer } });
     events.push(...translated);
     if (translated.some((event) => event.type === "turn_end")) {
-      Object.assign(context, { calls: new Map(), last_usage: {}, steps: {}, reasoning_redacted: 0 });
+      // `total_cost_usd` keeps growing over one log: the next turn is priced from where this one ended.
+      Object.assign(context, { calls: new Map(), last_usage: {}, steps: {}, reasoning_redacted: 0, cost_before: context.cost_total || context.cost_before });
     }
   });
   flushRows();

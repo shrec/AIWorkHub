@@ -232,6 +232,14 @@ test("a file change counts content lines that look like headers (difflib port)",
   assert.equal(edit.payload.diff, ["--- a/x.py", "+++ b/x.py", "@@ -2,7 +2,7 @@", " b", " c", " d", "-e", "+E", " f", " g", " h"].join("\n"));
 });
 
+test("a second Claude result in one log costs only what it added to the cumulative total", () => {
+  const result = (total) => ({ type: "result", subtype: "success", is_error: false, result: "ok", usage: { input_tokens: 5, output_tokens: 3 }, total_cost_usd: total });
+  const costs = scope("liveOutputChatEvents")("claude_cli", [result(0.25), result(0.75), result(0.75 + 0.5)])
+    .filter((event) => event.type === "turn_end")
+    .map((event) => event.payload.usage.cost_usd);
+  assert.deepEqual([...costs], [0.25, 0.5, 0.5]);
+});
+
 test("an unpaired result without context still carries its call id", () => {
   const event = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } };
   assert.deepEqual(plain(scope("liveOutputTranslate")("claude_cli", event)), [

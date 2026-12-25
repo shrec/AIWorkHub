@@ -3329,6 +3329,58 @@ tbody tr.is-selected td:first-child {
   flex: 0 0 auto;
 }
 
+/* NF-2026-03156: the Manager Chat spend, a button that opens the budget settings. The text is
+ * never clipped: on a narrow panel the session line wraps and the spend drops under the
+ * session select, long tokens breaking anywhere. warn and reached tint it from the existing
+ * theme variables. */
+.manager-chat-session-line {
+  flex-wrap: wrap;
+}
+
+#manager-chat-sidebar .mc-budget {
+  box-sizing: border-box;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+#manager-chat-sidebar .mc-budget[hidden] {
+  display: none;
+}
+
+#manager-chat-sidebar .mc-budget:hover {
+  background: var(--surface-subtle);
+}
+
+#manager-chat-sidebar .mc-budget:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+#manager-chat-sidebar .mc-budget.is-warn {
+  border-color: var(--stale);
+  background: var(--stale-soft);
+  color: var(--stale-ink);
+}
+
+#manager-chat-sidebar .mc-budget.is-reached {
+  border-color: var(--blocked);
+  background: var(--blocked-soft);
+  color: var(--blocked-ink);
+}
+
 /* One style for every header, menu and secondary composer action; only Send is primary. */
 #manager-chat-sidebar .dialog-heading button,
 #manager-chat-sidebar .manager-chat-menu > summary,

@@ -137,6 +137,7 @@ function loadWebview(store) {
     managerChatMenu: makeFakeElement("details"),
     managerChatProviderBanner: Object.assign(makeFakeElement("div"), { hidden: true }),
     managerChatStrip: Object.assign(makeFakeElement("div"), { hidden: true }),
+    managerChatBudget: Object.assign(makeFakeElement("button"), { hidden: true }),
     managerChatStripPhase: makeFakeElement("span"),
     managerChatStripAge: makeFakeElement("span"),
     managerChatStripQueued: makeFakeElement("span"),
