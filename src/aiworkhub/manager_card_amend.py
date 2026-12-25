@@ -358,6 +358,21 @@ _LAUNCH_EVIDENCE_KEYS = (
     "rework_predecessor",
     task_store.CANCELLED_LAUNCH_KEY,
 )
+# NF-2026-03169: these two records are also written for a card that never ran
+# (the canonical reject path pins them with an EMPTY ``request_id``), so only a
+# non-empty ``request_id`` proves a worker saw the objective.
+_REQUEST_BOUND_EVIDENCE_KEYS = frozenset({"rejection_disposition", "rework_predecessor"})
+
+
+def _launch_evidence_value(key: str, value: Any) -> bool:
+    """True when ``value`` under ``key`` is launch evidence (fail closed)."""
+    if not value:
+        return False
+    if key not in _REQUEST_BOUND_EVIDENCE_KEYS:
+        return True
+    if isinstance(value, Mapping):
+        return bool(str(value.get("request_id") or "").strip())
+    return True  # an unreadable shape still protects the contract
 
 
 def contract_launch_history(row: Mapping[str, Any], card: Mapping[str, Any]) -> bool:
@@ -372,7 +387,7 @@ def contract_launch_history(row: Mapping[str, Any], card: Mapping[str, Any]) -> 
     """
     if str(row.get("started_at") or card.get("started_at") or "").strip():
         return True
-    if any(card.get(key) for key in _LAUNCH_EVIDENCE_KEYS):
+    if any(_launch_evidence_value(key, card.get(key)) for key in _LAUNCH_EVIDENCE_KEYS):
         return True
     history = card.get("history")
     for entry in history if isinstance(history, list) else []:

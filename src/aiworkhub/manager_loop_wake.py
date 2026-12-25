@@ -32,6 +32,7 @@ from functools import partial
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from .manager_callback_wait import CALLBACK_LEASE_SECONDS
 from .manager_chat_budget import DAY_BUDGET_ERROR
 
 ClaimFn = Callable[[], Optional[Mapping[str, Any]]]
@@ -522,7 +523,7 @@ def default_callback_source(
     *,
     session_id: str | Callable[[], str],
     provider: str | None = None,
-    lease_seconds: int = 120,
+    lease_seconds: int = CALLBACK_LEASE_SECONDS,
     holds_seat: bool | Callable[[], bool] = True,
 ) -> tuple[ClaimFn, AckFn]:
     """The real claim/ack wiring: the same lease API behind the legacy MCP poll tools.
@@ -569,7 +570,7 @@ def default_callback_source(
                     )
                 batch = callback_store.claim_pending_callback_batch(
                     conn,
-                    lease_seconds=lease_seconds,
+                    lease_seconds=max(CALLBACK_LEASE_SECONDS, lease_seconds),
                     provider=family,
                     origin_thread_id=active_id,
                 )
@@ -584,7 +585,7 @@ def default_callback_source(
                     )
                     batch = callback_store.claim_pending_callback_batch(
                         conn,
-                        lease_seconds=lease_seconds,
+                        lease_seconds=max(CALLBACK_LEASE_SECONDS, lease_seconds),
                         provider=family,
                         origin_thread_id=active_id,
                     )

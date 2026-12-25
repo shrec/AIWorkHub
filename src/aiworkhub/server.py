@@ -10824,6 +10824,11 @@ def aiworkhub_agent_accept_review(
                 name for name, default in _ACCEPT_REVIEW_DEFAULTS.items() if given[name] != default
             ],
         )
+    # NF-2026-03169: an empty object from a client is "none", not a real
+    # correction / hand promotion; every consumer below tests only ``is None``.
+    # A non-empty object is left untouched so an invalid one is still refused.
+    manager_correction = manager_correction or None
+    hand_promotion = hand_promotion or None
     # Refuse a bad render mode or a contradictory learning close-out BEFORE the
     # accept runs: checking afterwards would answer ``ok: False`` for a promotion
     # that already landed and throw the receipt away.

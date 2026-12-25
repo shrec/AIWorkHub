@@ -8,6 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+# NF-2026-03169: the floor of every claimed callback lease.  A manager that
+# reviews one batch longer than a shorter lease is handed the same batch again;
+# a late acknowledgement is already harmless (callback_store).  Defined here and
+# imported by manager_loop_wake so both claim paths hold one definition.
+CALLBACK_LEASE_SECONDS = 900
+
 
 # The long-poll hold.  Measured 2026-09-08 over 206 manager waits: the model
 # asked for 900 s in 112 of them, the server silently clamped to 300 s, and 83
@@ -812,7 +818,13 @@ def route_callback_wait(
     next_watch_poll = time.monotonic() + core.CALLBACK_WAIT_WATCH_POLL_SECONDS
     deadline = time.monotonic() + timeout
     skipped_stale: list[dict[str, str]] = []
-    while True:
+
+    def _seed_and_claim() -> dict[str, Any] | None:
+        # One attempt: seed, then acknowledge-and-claim or plain claim, on a
+        # fresh connection.  ``ack_pending`` is cleared only after the
+        # acknowledge succeeded, so a retry after a write lease timeout never
+        # acknowledges twice and never drops the acknowledgement.
+        nonlocal ack_pending, ack_result
         conn = core._canonical_connect()
         try:
             core.callback_store.seed_missing_review_callbacks(
@@ -826,24 +838,29 @@ def route_callback_wait(
             # to another route. The store's ``origin_thread_id`` scope is exactly
             # this guarantee; passing only ``provider`` left it unused.
             if ack_pending:
-                ack_result, batch = core.callback_store.acknowledge_then_claim(
+                ack_result, claimed = core.callback_store.acknowledge_then_claim(
                     conn,
                     ack_batch_id=str(ack_batch_id or ""),
                     ack_lease_id=ack_lease_id,
                     provider=provider,
                     origin_thread_id=session_id,
-                    lease_seconds=max(120, timeout + 30),
+                    lease_seconds=max(CALLBACK_LEASE_SECONDS, timeout + 30),
                 )
                 ack_pending = False
-            else:
-                batch = core.callback_store.claim_pending_callback_batch(
-                    conn,
-                    lease_seconds=max(120, timeout + 30),
-                    provider=provider,
-                    origin_thread_id=session_id,
-                )
+                return claimed
+            return core.callback_store.claim_pending_callback_batch(
+                conn,
+                lease_seconds=max(CALLBACK_LEASE_SECONDS, timeout + 30),
+                provider=provider,
+                origin_thread_id=session_id,
+            )
         finally:
             conn.close()
+
+    while True:
+        # NF-2026-03169: one write lease timeout in seed, acknowledge or claim
+        # must not end the whole wait; the bounded core retry re-runs the attempt.
+        batch = core.retry_on_write_lease_timeout(_seed_and_claim)
         if batch is not None:
             if batch.get("origin_thread_id") != session_id:
                 conn = core._canonical_connect()
