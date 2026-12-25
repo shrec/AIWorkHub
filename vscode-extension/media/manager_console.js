@@ -1387,12 +1387,64 @@ const MANAGER_CHAT_EVENT_LOG_LIMIT = 5 * MANAGER_CONSOLE_BLOCK_LIMIT;
 // them, so snake_case_name, "a * b * c" and 2**10 stay verbatim.
 const MANAGER_CONSOLE_INLINE = /`([^`]+)`|(?<![\w*])\*\*(?=[^\s*])([^*]*[^\s*])\*\*(?![\w*])|(?<![\w*])\*(?=[^\s*])([^*]*[^\s*])\*(?![\w*])|(?<![\w])_(?=[^\s_])([^_]*[^\s_])_(?!\w)|\[([^\]]+)\]\(([^)\s]+)\)/g;
 
+const MANAGER_CONSOLE_REPO_PATH_LIMIT = 1024;
+
+// Parses a repository-relative link target: a path, optionally followed by #L42, #L42-L51, #L42-51,
+// :42 or :42-51. Returns {path, line, endLine} (line and endLine null when absent), or null for
+// anything that is not a plain relative path: a scheme, an absolute or drive path, a leading // or \\,
+// a '..' segment, an empty path, a bare #anchor, a malformed percent sequence or an unusable line.
+// The extension host validates the same message again; this check only decides what becomes a link.
+function managerConsoleRepoTarget(target) {
+  if (typeof target !== "string") return null;
+  let pathPart = target;
+  let first = null;
+  let last = null;
+  const hash = target.indexOf("#");
+  if (hash >= 0) {
+    const fragment = /^L(\d+)(?:-L?(\d+))?$/.exec(target.slice(hash + 1));
+    if (!fragment) return null;
+    pathPart = target.slice(0, hash);
+    first = fragment[1];
+    last = fragment[2] === undefined ? null : fragment[2];
+  } else {
+    const suffix = /^(.+?):(\d+)(?:-(\d+))?$/.exec(target);
+    if (suffix) {
+      pathPart = suffix[1];
+      first = suffix[2];
+      last = suffix[3] === undefined ? null : suffix[3];
+    }
+  }
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch (error) { return null; }
+  if (decoded.length === 0 || decoded.length > MANAGER_CONSOLE_REPO_PATH_LIMIT || decoded.includes("\0")) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(decoded) || /^[\\/]/.test(decoded)) return null;
+  if (decoded.split(/[\\/]/).includes("..")) return null;
+  const line = first === null ? null : Number(first);
+  const endLine = last === null ? null : Number(last);
+  if (line !== null && (!Number.isSafeInteger(line) || line < 1)) return null;
+  if (endLine !== null && (!Number.isSafeInteger(endLine) || endLine < 1)) return null;
+  return { path: decoded, line, endLine };
+}
+
+function managerConsoleRepoLink(label, target) {
+  const link = createElement("a", "mc-link", label);
+  link.setAttribute("href", "#");
+  const where = target.line === null ? "" : `:${target.line}${target.endLine === null ? "" : `-${target.endLine}`}`;
+  link.setAttribute("title", `${target.path}${where}`);
+  link.addEventListener("click", (event) => {
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    vscode.postMessage({ type: "openRepoFile", path: target.path, line: target.line, endLine: target.endLine });
+  });
+  return link;
+}
+
 function managerConsoleInline(parent, text) {
   const source = String(text);
   let cursor = 0;
   for (const match of source.matchAll(MANAGER_CONSOLE_INLINE)) {
     if (match.index > cursor) parent.appendChild(document.createTextNode(source.slice(cursor, match.index)));
     cursor = match.index + match[0].length;
+    let repoTarget = null;
     if (match[1] !== undefined) parent.appendChild(createElement("code", "mc-mono", match[1]));
     else if (match[2] !== undefined) parent.appendChild(createElement("strong", "", match[2]));
     else if (match[3] !== undefined || match[4] !== undefined) parent.appendChild(createElement("em", "", match[3] !== undefined ? match[3] : match[4]));
@@ -1400,7 +1452,8 @@ function managerConsoleInline(parent, text) {
       const link = createElement("a", "mc-link", match[5]);
       link.setAttribute("href", match[6]);
       parent.appendChild(link);
-    } else parent.appendChild(document.createTextNode(`${match[5]} (${match[6]})`));
+    } else if ((repoTarget = managerConsoleRepoTarget(match[6])) !== null) parent.appendChild(managerConsoleRepoLink(match[5], repoTarget));
+    else parent.appendChild(document.createTextNode(`${match[5]} (${match[6]})`));
   }
   if (cursor < source.length) parent.appendChild(document.createTextNode(source.slice(cursor)));
 }

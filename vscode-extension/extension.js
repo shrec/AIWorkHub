@@ -365,6 +365,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "requestSystemLogs",
   "copySystemLogs",
   "copyText",
+  "openRepoFile",
   "requestMemory",
   "requestSessions",
   "requestKb",
@@ -15419,6 +15420,71 @@ async function pushInitializeStorage(view) {
 // The ONLY inbound message handler: rejects anything outside the fixed
 // enum, and bounds/validates every payload (task_id pattern, allowlisted
 // refresh intervals) before it can influence an MCP tool call.
+const OPEN_REPO_FILE_PATH_MAX = 1024;
+// The end column of a whole-line selection; the editor clamps it to the line's length.
+const OPEN_REPO_FILE_LINE_END = 2147483647;
+
+// A positive integer, or null when absent; undefined when the value is present but unusable.
+function openRepoFileLineNumber(value) {
+  if (value === undefined || value === null) return null;
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+// Opens a repository-relative file from a Manager Chat link. The Webview is never trusted: the path
+// is validated again here, resolved against the panel's repository root and compared by real path.
+// Every refusal posts one short error code and nothing here throws.
+function openRepoFile(view, message) {
+  const refuse = (code) => view.postMessage({ type: OUTBOUND_TYPES.error, message: code });
+  try {
+    const relative = message.path;
+    if (typeof relative !== "string" || relative.length === 0 || relative.length > OPEN_REPO_FILE_PATH_MAX || relative.includes("\0")) {
+      refuse("open_file_invalid");
+      return;
+    }
+    if (
+      path.isAbsolute(relative) || path.win32.isAbsolute(relative) || path.posix.isAbsolute(relative)
+      || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(relative) || relative.split(/[\\/]/).includes("..")
+    ) {
+      refuse("open_file_invalid");
+      return;
+    }
+    const line = openRepoFileLineNumber(message.line);
+    const endLine = openRepoFileLineNumber(message.endLine);
+    if (line === undefined || endLine === undefined) {
+      refuse("open_file_invalid");
+      return;
+    }
+    const root = getDashboardClient().repositoryRoot;
+    const realRoot = fs.realpathSync.native(root);
+    let real;
+    try {
+      real = fs.realpathSync.native(path.resolve(realRoot, relative));
+    } catch (error) {
+      refuse("open_file_not_found");
+      return;
+    }
+    const inside = path.relative(realRoot, real);
+    if (inside === "" || path.isAbsolute(inside) || inside.split(/[\\/]/)[0] === "..") {
+      refuse("open_file_invalid");
+      return;
+    }
+    if (!fs.statSync(real).isFile()) {
+      refuse("open_file_invalid");
+      return;
+    }
+    const options = { preview: true };
+    if (line !== null) {
+      const last = endLine === null || endLine < line ? null : endLine;
+      options.selection = last === null
+        ? new vscode.Range(line - 1, 0, line - 1, 0)
+        : new vscode.Range(line - 1, 0, last - 1, OPEN_REPO_FILE_LINE_END);
+    }
+    Promise.resolve(vscode.window.showTextDocument(vscode.Uri.file(real), options)).catch(() => refuse("open_file_failed"));
+  } catch (error) {
+    refuse("open_file_failed");
+  }
+}
+
 function handleInboundMessage(view, message) {
   if (!message || typeof message !== "object" || !ALLOWED_INBOUND_MESSAGE_TYPES.has(message.type)) {
     return;
@@ -15551,6 +15617,9 @@ function handleInboundMessage(view, message) {
       });
       break;
     }
+    case "openRepoFile":
+      openRepoFile(view, message);
+      break;
     case "requestMemory":
       pushMemory(view);
       break;
