@@ -318,10 +318,12 @@ def test_a_directory_or_missing_target_under_auto_addopts_declares_the_bound(tmp
     assert _width(("pytest", "tests/*.py"), root) == BOUND
 
 
-def test_a_config_without_n_or_without_a_file_declares_one_worker(tmp_path, lane):
+def test_a_config_without_n_or_without_a_file_declares_one_worker(tmp_path, lane, monkeypatch):
     quiet = _tree(tmp_path, "-q -rs", "quiet")
     assert _width(("pytest", "tests/a.py", "tests/b.py"), quiet) == 1
     assert _width(("pytest", "tests"), quiet) == 1
+    # No config anywhere: a temp directory inside this repository would find its pyproject.toml.
+    monkeypatch.setattr(validation_runner, "_PYTEST_CONFIG_FILE_NAMES", ())
     bare = _tree(tmp_path, None, "bare")
     assert _width(("pytest", "tests/a.py"), bare) == 1
 
