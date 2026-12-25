@@ -117,7 +117,7 @@ def runtime_dir(repo_root: Path | str, *, create: bool = False) -> Path:
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(platform_io.retrying_read_bytes(path))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
@@ -134,7 +134,7 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        platform_io.atomic_replace(tmp, path)
     finally:
         try:
             tmp.unlink()
@@ -684,7 +684,7 @@ def finish_requests(
                 "outcome": dict(outcome or {}),
             }
             _write_json(directory / DONE_DIR / f"{request_id}.json", finished)
-            pending_path.unlink(missing_ok=True)
+            platform_io.retrying_unlink(pending_path, missing_ok=True)
             settled += 1
         except OSError as exc:
             if first_error is None:

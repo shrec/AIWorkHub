@@ -225,7 +225,7 @@ def _replace_build_identity_file(path: Path, value: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        platform_io.atomic_replace(tmp, path)
     finally:
         try:
             tmp.unlink()
@@ -700,7 +700,7 @@ def _publish_refresh_handoff(
         )
         try:
             tmp.write_text(payload + "\n", encoding="utf-8")
-            os.replace(tmp, path)
+            platform_io.atomic_replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
         return True
@@ -1029,7 +1029,7 @@ class SourceGraphDaemon:
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(tmp, path)
+                platform_io.atomic_replace(tmp, path)
             finally:
                 try:
                     tmp.unlink()

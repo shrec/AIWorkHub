@@ -37,7 +37,7 @@ if str(_SRC) not in sys.path:
 # is no slower, while parallel (-n 4) load can no longer outlast a short bound.
 _HANG_GUARD_SECONDS = 120
 
-from aiworkhub import core, repository_bootstrap, server, source_graph, source_graph_daemon, task_store, worker_ai_tools_mcp  # noqa: E402
+from aiworkhub import core, platform_io, repository_bootstrap, server, source_graph, source_graph_daemon, task_store, worker_ai_tools_mcp  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -587,7 +587,26 @@ def test_refresh_job_has_durable_identity_and_terminal_success(
     assert job["error"] == ""
     persisted = daemon._refresh_job_path()
     assert persisted.is_file()
-    assert queued["job_id"] in persisted.read_text(encoding="utf-8")
+    # The daemon may still be replacing the file, which Windows refuses to open meanwhile.
+    text = platform_io.retrying_read_bytes(persisted).decode("utf-8")
+    assert queued["job_id"] in text
+
+
+def test_refresh_job_is_persisted_while_another_process_reads_it(tmp_path, monkeypatch):
+    # Every editor host on one repository replaces and reads this file; on Windows a
+    # reader's open handle refuses the replace, which used to fail the whole refresh.
+    monkeypatch.setattr(platform_io, "WINDOWS_REPLACE_RETRY_SECONDS", _HANG_GUARD_SECONDS)
+    daemon = source_graph_daemon.SourceGraphDaemon(_init_repo(tmp_path, "refresh_job_reader"))
+    assert daemon._persist_refresh_job({"job_id": "first"}) == (True, "")
+    reader = daemon._refresh_job_path().open("rb")
+    closing = threading.Timer(0.2, reader.close)
+    closing.start()
+    try:
+        assert daemon._persist_refresh_job({"job_id": "second"}) == (True, "")
+    finally:
+        closing.join()
+    assert b"second" in daemon._refresh_job_path().read_bytes()
+
 
 
 def test_ensure_started_and_health_share_canonical_generation(

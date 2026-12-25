@@ -31,7 +31,13 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import runtime_temp, source_graph, source_graph_writer, task_store  # noqa: E402
+from aiworkhub import (  # noqa: E402
+    platform_io,
+    runtime_temp,
+    source_graph,
+    source_graph_writer,
+    task_store,
+)
 
 # Hang-guard deadline only (not a timing assertion); bounds a genuine hang. Every wait
 # polls observable lock/queue state; the bound is scaled for a loaded host
@@ -565,6 +571,37 @@ def test_writer_state_never_leaves_the_repository(tmp_path):
     assert written >= {"owner.lock", "requests", "requests/done"}
     # Every byte of writer state sits inside the repository's runtime dir.
     assert all((runtime / name).resolve().is_relative_to(root.resolve()) for name in written)
+
+
+def test_a_request_its_requester_is_reading_is_still_claimed_and_finished(tmp_path, monkeypatch):
+    # Windows refuses to replace or delete a file someone has open, and a waiting
+    # requester polls its own request file. An owner that skipped such a request
+    # left it queued, so the requester built the same generation once more.
+    monkeypatch.setattr(platform_io, "WINDOWS_REPLACE_RETRY_SECONDS", _HANG_GUARD_SECONDS)
+    root = _init_repo(tmp_path)
+    assert source_graph_writer.claim(root, "test:owner")["owner"] is True
+    try:
+        request_id = source_graph_writer.submit_request(root)["request_id"]
+        path = source_graph_writer._requests_dir(root) / f"{request_id}.json"
+
+        def while_read(action):
+            reader = path.open("rb")
+            closing = threading.Timer(0.2, reader.close)
+            closing.start()
+            try:
+                return action()
+            finally:
+                closing.join()
+
+        assert while_read(lambda: source_graph_writer.claim_requests(root)) == [request_id]
+        assert while_read(
+            lambda: source_graph_writer.finish_requests(
+                root, [request_id], state=source_graph_writer.STATE_SUCCEEDED
+            )
+        ) == 1
+        assert not path.exists()
+    finally:
+        source_graph_writer.release(root, "test:owner")
 
 
 def test_runtime_directory_redirected_outside_the_repository_is_refused(tmp_path):
