@@ -84,6 +84,11 @@
       "timeout_seconds": 900,
       "paths": [
         "vscode-extension/**",
+        "src/aiworkhub/dashboard_static/**",
+        "src/aiworkhub/exchange_client.py",
+        "src/aiworkhub/manager_chat_budget.py",
+        "tests/fixtures/exchange_url_cases.json",
+        "tests/fixtures/manager_streams/**",
         "!vscode-extension/**/*.md",
         "!vscode-extension/*.md"
       ]

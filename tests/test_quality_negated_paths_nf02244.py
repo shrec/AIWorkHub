@@ -60,6 +60,16 @@ def test_source_change_makes_extension_regression_applicable() -> None:
     assert _applicable(entry, ("vscode-extension\\src\\x.js",)) == (True, "")
 
 
+@pytest.mark.parametrize("path", [
+    "tests/fixtures/manager_streams/any.expected.json",
+    "tests/fixtures/exchange_url_cases.json",
+    "src/aiworkhub/dashboard_static/any.js",
+])
+def test_a_change_to_a_file_the_extension_tests_read_runs_them(path: str) -> None:
+    # A shared stream fixture changed without this check and left main red for the next cards.
+    assert _applicable(_extension_check(), (path,)) == (True, "")
+
+
 def test_negated_only_paths_is_malformed() -> None:
     with pytest.raises(qe.MalformedConfigError):
         qe._validate_declared_check(_check(["!docs/**", "!*.md"]))
