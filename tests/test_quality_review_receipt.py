@@ -455,11 +455,13 @@ def test_workspace_allowed_writes_must_be_an_empty_list(value):
     assert _reason(excinfo) == "quality_review_workspace_allowed_writes_not_empty"
 
 
-def test_unreconstructable_workspace_fails_closed():
-    # Metadata that passes the cheap checks but cannot be rebuilt must still
-    # refuse rather than fall through to a trusted receipt.
-    with pytest.raises(WorkspaceError) as excinfo:
+def test_unreconstructable_workspace_metadata_is_accepted():
+    # NF-2026-03179: the raw metadata already proves allowed_writes is empty;
+    # a workspace that cannot be rebuilt (reviewer baseline cleaned up) must
+    # not block an otherwise good accept.
+    assert (
         process_launcher._enforce_readonly_retained_workspace(
             _terminal_evidence(workspace={"allowed_writes": []})
         )
-    assert _reason(excinfo) == "quality_review_workspace_reconstruction_failed"
+        is None
+    )

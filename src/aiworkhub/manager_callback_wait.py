@@ -333,6 +333,13 @@ def _callback_member_stale_reason(conn: sqlite3.Connection, member: Mapping[str,
     ''.  A member with no task row is left to the claim's own terminal-state
     recheck, which already supersedes it."""
     from . import core  # lazy: core re-exports this module
+    # NF-2026-03179: a decision-outcome wake announces what a decision did, not a
+    # card state, so a finished/returned/moved card never makes it stale (the
+    # rule callback_store._outbox_member_deliverable applies to this prefix).
+    if str(member.get("episode_id") or "").startswith(
+        core.callback_store.DECISION_OUTCOME_EPISODE_PREFIX
+    ):
+        return ""
     task_id = str(member.get("task_id") or "")
     row = conn.execute(
         "SELECT status, worker_status, archived_at, card_json FROM tasks WHERE task_id=?",

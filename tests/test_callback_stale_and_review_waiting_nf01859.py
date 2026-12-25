@@ -74,7 +74,9 @@ def _insert_task(
         conn.close()
 
 
-def _insert_outbox(task_id, origin, state, *, transition="review_ready", recovery_count=0):
+def _insert_outbox(
+    task_id, origin, state, *, transition="review_ready", recovery_count=0, episode_id="1",
+):
     now = datetime.now(timezone.utc).isoformat()
     conn = core._canonical_connect()
     try:
@@ -82,7 +84,7 @@ def _insert_outbox(task_id, origin, state, *, transition="review_ready", recover
         conn.execute(
             "INSERT INTO callback_outbox(task_id,provider,origin_thread_id,transition,episode_id,"
             "state,created_at,updated_at,batch_id,recovery_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (task_id, "claude", origin, transition, "1", state, now, now, "", recovery_count),
+            (task_id, "claude", origin, transition, episode_id, state, now, now, "", recovery_count),
         )
         conn.commit()
     finally:
@@ -150,6 +152,51 @@ def test_member_stale_reason_classification(repo, kwargs, transition, expected):
         assert core._callback_member_stale_reason(conn, member) == expected
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"status": "finished"}, ""),
+        ({"status": "pending", "worker_status": "unclaimed"}, ""),
+        ({"status": "pending", "worker_status": "done"}, ""),
+        ({"status": "cancelled"}, ""),
+        ({"status": "review"}, ""),
+    ],
+)
+def test_decision_outcome_member_is_never_stale_for_card_state(repo, kwargs, expected):
+    """NF-2026-03179: the outcome of a decision is not a card state."""
+    _insert_task("T-X", **kwargs)
+    episode = callback_store.decision_outcome_episode("aj-x", "tok")
+    conn = core._canonical_connect(readonly=True)
+    try:
+        member = {"task_id": "T-X", "transition": "review_ready", "episode_id": episode}
+        assert core._callback_member_stale_reason(conn, member) == expected
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"status": "finished"},
+        {"status": "pending", "worker_status": "unclaimed"},
+    ],
+)
+def test_decision_outcome_wake_is_delivered_actionable_not_skipped(repo, kwargs):
+    _insert_task("T-OUT", **kwargs)
+    episode = callback_store.decision_outcome_episode("aj-x", "tok")
+    _insert_outbox("T-OUT", SESSION, "pending", episode_id=episode)
+
+    reply = core.claude_callback_wait(timeout_seconds=1)
+
+    assert reply["status"] == "callback_ready"
+    assert [(m["task_id"], m["state"]) for m in reply["members"]] == [
+        ("T-OUT", "review_ready")
+    ]
+    assert reply["members"][0].get("actionable", True) is True
+    assert "stale_reason" not in reply["members"][0]
+    assert "skipped_stale" not in reply
 
 
 def test_review_ready_card_delivered_to_another_origin_is_named_in_review_waiting(repo):

@@ -3325,9 +3325,9 @@ def _materialize_crash_retry_packet(
 _is_bool_safe_int = task_store.is_bool_safe_int
 
 
-# Stays with the launcher: it reconstructs a ``WorkerWorkspace``, which is the
-# launcher's own collaborator and its established test seam, so the binding it
-# resolves must remain this module's.
+# Stays with the launcher: the module-level binding tests patch is this one.  It
+# judges the raw metadata only; rebuilding a ``WorkerWorkspace`` would need the
+# reviewer's retained request baseline, which cleanup may already have removed.
 def _enforce_readonly_retained_workspace(terminal_evidence: dict[str, Any]) -> None:
     """Require a retained reviewer workspace to be provably read-only and empty."""
     changed_paths = terminal_evidence.get("changed_paths")
@@ -3342,12 +3342,6 @@ def _enforce_readonly_retained_workspace(terminal_evidence: dict[str, Any]) -> N
     allowed_writes = workspace_meta.get("allowed_writes")
     if not isinstance(allowed_writes, list) or allowed_writes:
         raise WorkspaceError("quality_review_workspace_allowed_writes_not_empty")
-    try:
-        reconstructed = WorkerWorkspace.from_metadata(dict(workspace_meta))
-    except (KeyError, TypeError, ValueError, OSError) as exc:
-        raise WorkspaceError("quality_review_workspace_reconstruction_failed") from exc
-    if reconstructed.allowed_writes:
-        raise WorkspaceError("quality_review_reconstructed_workspace_not_read_only")
 
 
 def _verified_accepted_quality_review_receipt(
