@@ -521,30 +521,37 @@ def _resolve_superseded_successor(
     dependency_id: str,
     rows: Mapping[str, _TaskRow],
     archived_card: Callable[[str], dict[str, Any] | None],
-) -> tuple[_TaskRow | None, list[str]]:
+) -> tuple[_TaskRow | None, list[str], str]:
     """Follow the recorded supersede chain from an absent dependency.
 
-    Returns ``(successor_row, chain)`` where ``chain`` lists every superseded
-    id walked, in order.  ``successor_row`` is ``None`` when the chain ends
-    nowhere: an id that is neither live nor archived as superseded with a
-    valid successor, a cycle, or more than ``MAX_SUPERSEDE_CHAIN_HOPS`` hops.
+    Returns ``(successor_row, chain, landed)`` where ``chain`` lists every
+    superseded id walked, in order.  ``landed`` is the id of an archived card
+    met on the way whose work reached the canonical tree
+    (``task_plan.archived_dependency_satisfied``): the dependency is met and
+    there is no live row (NF-2026-03168).  ``successor_row`` is ``None`` and
+    ``landed`` empty when the chain ends nowhere: an id that is neither live
+    nor archived as superseded with a valid successor, an archived card that
+    never landed work, a cycle, or more than ``MAX_SUPERSEDE_CHAIN_HOPS`` hops.
     """
     current = dependency_id
     chain: list[str] = []
     seen: set[str] = set()
     while len(chain) < MAX_SUPERSEDE_CHAIN_HOPS:
         if current in seen:
-            return None, chain
+            return None, chain, ""
         seen.add(current)
-        successor = task_plan.successor_task_id(archived_card(current))
+        card = archived_card(current)
+        if card is not None and task_plan.archived_dependency_satisfied(card):
+            return None, chain, current
+        successor = task_plan.successor_task_id(card)
         if not successor:
-            return None, chain
+            return None, chain, ""
         chain.append(current)
         live = rows.get(successor)
         if live is not None:
-            return live, chain
+            return live, chain, ""
         current = successor
-    return None, chain
+    return None, chain, ""
 
 
 def _dependency_rows(
@@ -555,8 +562,8 @@ def _dependency_rows(
     """Map each dependency to the live row that decides it.
 
     Returns ``(dep_rows, resolved, missing)``: ``resolved`` records every
-    dependency answered by a supersede successor, ``missing`` every dependency
-    with no live row at the end of its chain.
+    dependency answered by a supersede successor or by an archived card that
+    landed its work (no live row), ``missing`` every dependency with neither.
     """
     dep_rows: list[_TaskRow] = []
     resolved: dict[str, dict[str, Any]] = {}
@@ -564,7 +571,10 @@ def _dependency_rows(
     for dep in deps:
         row = rows.get(dep)
         if row is None:
-            row, chain = _resolve_superseded_successor(dep, rows, archived_card)
+            row, chain, landed = _resolve_superseded_successor(dep, rows, archived_card)
+            if landed:
+                resolved[dep] = {"successor": landed, "chain": chain, "archived_satisfied": True}
+                continue
             if row is None:
                 missing.append(dep)
                 continue
@@ -580,6 +590,92 @@ def _ensure_holds_table(conn: sqlite3.Connection) -> None:
         "attempts INTEGER NOT NULL, card_updated_at TEXT NOT NULL, "
         "next_attempt_at TEXT NOT NULL, recorded_at TEXT NOT NULL)"
     )
+
+
+# NF-2026-03168: the manager accepts a card WITHOUT starting its dependents, so
+# it can commit results measured after the accept first.  One durable row per
+# held trigger; only an explicit release (or a refused accept) removes it.
+HELD_BY_MANAGER = "held_by_manager"
+RELEASE_HOLD_TOOL = "aiworkhub_task_dependency_autolaunch_reconcile"
+
+
+def release_hold_call(trigger_task_id: str) -> str:
+    """The exact call that releases the hold on ``trigger_task_id``'s dependents."""
+    return f'{RELEASE_HOLD_TOOL}(release_hold_of="{trigger_task_id}")'
+
+
+def _ensure_manager_holds_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dependency_autolaunch_manager_holds ("
+        "trigger_task_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL)"
+    )
+
+
+def release_manager_hold(repo_root: Path | str, trigger_task_id: str) -> bool:
+    """Delete the manager hold of ``trigger_task_id``; True iff a row was removed."""
+    db = _repo_db(Path(repo_root))
+    if not db.exists():
+        return False
+    with _write_connection(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_manager_holds_table(conn)
+        removed = conn.execute(
+            "DELETE FROM dependency_autolaunch_manager_holds WHERE trigger_task_id=?",
+            (trigger_task_id,),
+        ).rowcount
+        conn.commit()
+    return removed > 0
+
+
+class AcceptHold:
+    """Record the hold before an accept finishes the card; undo it if refused.
+
+    ``enabled=False`` does nothing at all.  An unreadable store raises: an
+    accept that asked to hold its dependents never runs without the row.  Only a
+    row this call inserted is ever removed, so a refused repeat accept cannot
+    release the hold an earlier accept left.
+    """
+
+    def __init__(self, repo_root: Path | str, task_id: str, enabled: bool) -> None:
+        self.root, self.task_id, self.enabled = Path(repo_root), task_id, bool(enabled)
+        self.inserted = False
+
+    def __enter__(self) -> AcceptHold:
+        if not self.enabled:
+            return self
+        db = _repo_db(self.root)
+        if not db.exists():
+            raise sqlite3.OperationalError("task_db_missing")
+        with _write_connection(db) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_manager_holds_table(conn)
+            self.inserted = conn.execute(
+                "INSERT OR IGNORE INTO dependency_autolaunch_manager_holds "
+                "(trigger_task_id, recorded_at) VALUES (?, ?)",
+                (self.task_id, _now()),
+            ).rowcount == 1
+            conn.commit()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is not None:
+            self._undo()
+        return False
+
+    def _undo(self) -> None:
+        if self.inserted:
+            self.inserted = False
+            release_manager_hold(self.root, self.task_id)
+
+    def settle(self, result: Any) -> None:
+        """A refused accept (anything but an ok reply) leaves no hold row."""
+        if not (isinstance(result, dict) and result.get("ok")):
+            self._undo()
+
+    def receipt(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        return {"dependents_held": True, "release_dependents_call": release_hold_call(self.task_id)}
 
 
 _REASON_TOKEN_RE = re.compile(r"[a-z0-9_]+")
@@ -1523,8 +1619,12 @@ def reconcile(
         conn.execute("BEGIN IMMEDIATE")
         callback_store.init_db(conn)
         _ensure_holds_table(conn)
+        _ensure_manager_holds_table(conn)
         conn.commit()
         rows = _read_rows(conn)
+        manager_held = {
+            str(r[0]) for r in conn.execute("SELECT trigger_task_id FROM dependency_autolaunch_manager_holds")
+        }
 
     # Archived cards walked by the supersede chain, per reconcile and bounded
     # by the task table.  A failed read raises before it is recorded, so it is
@@ -1598,6 +1698,20 @@ def reconcile(
         )
         if waiting:
             outcome["delayed"].append({"task_id": child.task_id, "reason": "waiting_dependencies", "dependencies": waiting})
+            continue
+        # NF-2026-03168: the manager accepted ``held_by[0]`` with hold_dependents
+        # and has not released it: no dependent starts, periodic or startup too.
+        held_by = sorted(set(deps) & manager_held)
+        if held_by:
+            outcome["delayed"].append(
+                {
+                    "task_id": child.task_id,
+                    "reason": HELD_BY_MANAGER,
+                    "trigger_task_id": held_by[0],
+                    "dependencies": held_by,
+                    "release_call": release_hold_call(held_by[0]),
+                }
+            )
             continue
         release = _unaccepted_serialization(serial_pairs, serialized)
         # NF-2026-01674: a launchable card whose bound route tripped a

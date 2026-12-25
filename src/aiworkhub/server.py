@@ -6999,18 +6999,27 @@ def _dependency_autolaunch_launch(
 
 @mcp.tool()
 @_serialize_task_lifecycle_write
-def aiworkhub_task_dependency_autolaunch_reconcile(capacity: int | None = None) -> dict[str, Any]:
+def aiworkhub_task_dependency_autolaunch_reconcile(
+    capacity: int | None = None, release_hold_of: str = ""
+) -> dict[str, Any]:
     """MANAGER WRITE: bounded startup reconciliation for dependency-ready children.
 
     Args:
         capacity: Maximum number of dependency-ready children to launch in this pass; the rest are delayed with reason capacity. Omit for no limit.
+        release_hold_of: Task id accepted with hold_dependents=true; its hold is deleted first, then the pass runs. Default "" releases nothing.
     """
 
     if not core.writes_allowed():
         return {"ok": False, "error": "write_gate_closed"}
-    return dependency_autolaunch.reconcile_startup(
+    released = (
+        dependency_autolaunch.release_manager_hold(core.repo_root(), release_hold_of)
+        if release_hold_of
+        else None
+    )
+    outcome = dependency_autolaunch.reconcile_startup(
         core.repo_root(), _dependency_autolaunch_launch, capacity=capacity
     )
+    return outcome if released is None else {**outcome, "hold_released": released}
 
 
 @mcp.tool()
@@ -10769,6 +10778,7 @@ def aiworkhub_agent_accept_review(
     auto_commit: bool = True,
     commit_message: str | None = None,
     restart_accept_job_id: str = "",
+    hold_dependents: bool = False,
     detach: bool = False,
     detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
@@ -10800,6 +10810,7 @@ def aiworkhub_agent_accept_review(
         auto_commit: Default true: git-commit the receipt's promoted_paths after the accept (never amend, push or --no-verify), reported under commit {state: committed|skipped|failed, sha?, reason?}; a skip or failure never undoes the accept. False leaves the commit to you.
         commit_message: Commit message to use instead of the generated one; default generated.
         restart_accept_job_id: accept_job_id of a refused detached accept to restart; pass only request_id and task_id with it. Default "" (normal accept).
+        hold_dependents: true lands the accept but starts no dependent (receipt dependents_held + release_dependents_call: aiworkhub_task_dependency_autolaunch_reconcile release_hold_of=<task_id>); a refused accept holds nothing. Default false.
         detach: true starts a background accept job and replies at once with {accept_job_id, state}; the outcome arrives as a callback and an identical re-call returns the job state. Default false.
         detail: summary (default, folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt to ids) | full (whole receipt).
     """
@@ -10849,7 +10860,8 @@ def aiworkhub_agent_accept_review(
             hand_promotion=hand_promotion, include_card=include_card,
             lesson_candidate=lesson_candidate, promote_ai_memory=promote_ai_memory,
             extra_evidence_ids=extra_evidence_ids, no_new_lesson_reason=no_new_lesson_reason,
-            auto_commit=auto_commit, commit_message=commit_message, detail=detail,
+            auto_commit=auto_commit, commit_message=commit_message,
+            hold_dependents=hold_dependents, detail=detail,
         )
         return accept_job.detached_accept(
             core.repo_root(), manager, call,
@@ -10920,6 +10932,7 @@ def aiworkhub_agent_accept_review(
             return refusal
 
         with (
+            dependency_autolaunch.AcceptHold(core.repo_root(), task_id, hold_dependents) as hold,
             accept_phase(process_launcher_accept_review.ACCEPT_CONTAINER_PHASE),
             promotion_section_bound(_enter_section_then_snapshot),
         ):
@@ -10953,11 +10966,12 @@ def aiworkhub_agent_accept_review(
                     confirm_high_risk=confirm_high_risk,
                     manager_correction=manager_correction,
                 )
+        hold.settle(result)  # NF-2026-03168: a refused accept leaves no hold row
         if not isinstance(result, dict) or not result.get("ok"):
             if not isinstance(result, dict):
                 return result
             return {**result, phase_key: with_residual(phases, accept_started)}
-        receipt: dict[str, Any] = {"schema_id": "aiworkhub.accept_review_receipt.v1", **result}
+        receipt: dict[str, Any] = {"schema_id": "aiworkhub.accept_review_receipt.v1", **result, **hold.receipt()}
         _with_runtime_generation(receipt)  # NF-2026-02495
         # The accept reply never carried the card; its identity is one bounded
         # read, best-effort so a read failure cannot fail an accept that landed.

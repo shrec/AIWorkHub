@@ -9786,7 +9786,7 @@ def retained_terminal_rework_predecessor(
         lambda: not isinstance(authority, dict),
         lambda: authority != workspace_authority,
         lambda: authority.get("schema_id") != "aiworkhub.python_candidate_authority.v1",
-        lambda: authority_hashes != changed_hashes,
+        lambda: authority_hashes != {p: h for p, h in changed_hashes.items() if str(p).endswith(".py")},
         lambda: evidence.get("request_id") not in {None, "", request_id},
         lambda: terminal_review.get("request_id") != request_id,
         lambda: card.get("launch_request_id") != request_id,
