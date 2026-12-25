@@ -105,9 +105,13 @@ function createScratch({ mkdir = fs.mkdirSync, exists = fs.existsSync, mkdtemp =
       try {
         mkdir(current);
       } catch (error) {
-        if (!error || !fallbackErrorCodes.has(error.code)) throw error;
-        const root = ensureFallbackRoot();
-        return registerScratch(fs.mkdtempSync(path.join(root, "case-")), root);
+        const code = error && error.code;
+        if (code !== "EEXIST" && !fallbackErrorCodes.has(code)) throw error;
+        // EEXIST: a parallel lane created it after the check above; the chain check below still judges it.
+        if (code !== "EEXIST") {
+          const root = ensureFallbackRoot();
+          return registerScratch(fs.mkdtempSync(path.join(root, "case-")), root);
+        }
       }
     }
     verifyDirectoryChain(current, repoRoot);

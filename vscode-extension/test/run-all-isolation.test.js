@@ -177,12 +177,25 @@ for (const code of ["EPERM", "EACCES", "EROFS"]) {
 }
 
 // (2) Any other creation error still throws.
-for (const code of ["ENOENT", "EEXIST", "EIO"]) {
+for (const code of ["ENOENT", "EIO"]) {
   assert.throws(
     () => isolation.createScratch({ exists: () => false, mkdir() { throw injected(code); } }),
     (error) => error.code === code,
     code,
   );
+}
+
+// (2a) A parallel lane that creates an ancestor between the check and the mkdir is not an error.
+{
+  const raced = isolation.createScratch({
+    exists: () => false,
+    mkdir(directory) { fs.mkdirSync(directory, { recursive: true }); throw injected("EEXIST"); },
+  });
+  try {
+    assert.ok(path.basename(raced).startsWith("case-"));
+  } finally {
+    isolation.cleanupScratch(raced);
+  }
 }
 
 // (2b) The final case mkdtemp under an existing base falls back on sandbox-denied codes only.
