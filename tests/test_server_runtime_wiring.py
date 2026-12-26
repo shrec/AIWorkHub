@@ -332,6 +332,8 @@ def test_list_processes_summary_is_bounded_deterministic_and_truthful(monkeypatc
         "truncated": True,
         "full_detail_available": True,
         "concurrency_limit": 8,
+        "slots_in_use": 34,
+        "slot_holders": [],
         "workforce_cap": {"effective_cap": 8, "source": "env"},
         "state_counts": {"blocked": 33, "review_ready": 33, "running": 34},
         "terminal_substatus_counts": {"review_ready": 33, "validation_failed": 33},
@@ -373,6 +375,16 @@ def test_list_processes_summary_bounds_adversarial_aggregate_values(monkeypatch)
     fake.list_payload = {
         "ok": True,
         "total_requests": 100,
+        "active_in_memory": 16,
+        "slot_holders": [
+            {
+                "request_id": f"r{index:02d}" + "a" * 124,
+                "task_id": "t" * 128,
+                "state": "s" * 128,
+                "since": "x" * 128,
+            }
+            for index in range(16)
+        ],
         "processes": [
             {
                 "state": f"state-{index:03d}-" + ("界" * 2000),
@@ -388,6 +400,9 @@ def test_list_processes_summary_bounds_adversarial_aggregate_values(monkeypatch)
     encoded = json.dumps(summary, ensure_ascii=False).encode("utf-8")
 
     assert len(encoded) <= 4096
+    # NF-2026-03203: over the bound the holders fold away, the count stays.
+    assert summary["slots_in_use"] == 16
+    assert summary["slot_holders"] == []
     assert fake.calls == [("list", {"limit": 100})]
     for field in ("state_counts", "terminal_substatus_counts"):
         aggregate = summary[field]

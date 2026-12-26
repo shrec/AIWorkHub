@@ -3391,6 +3391,101 @@ def test_concurrency_cap_counts_other_server_process_events(monkeypatch, tmp_pat
     assert result["blocked_reason"] == "concurrency_limit_reached"
 
 
+def _insert_pending_card_nf03203(manager, task_id: str, runner: str) -> None:
+    now = "2026-12-26T00:00:00+00:00"
+    if not task_store.storage_readiness(manager.repo).ready:
+        assert task_store.initialize_repository(manager.repo)["ok"]
+    conn = sqlite3.connect(task_store.canonical_db_path(manager.repo))
+    try:
+        conn.execute(
+            "INSERT INTO tasks (task_id, runner, topic, status, worker_status, "
+            "claimed_by, card_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (task_id, runner, "task_mcp", "pending", "unclaimed", None,
+             json.dumps({"task_id": task_id, "runner": runner, "topic": "task_mcp"}),
+             now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _live_row_nf03203(manager, request_id: str, task_id: str) -> None:
+    manager._append_event({
+        "request_id": request_id,
+        "task_id": task_id,
+        "runner": "claude_other_b1",
+        "topic": "task_mcp",
+        "adapter_id": "claude_cli",
+        "state": "running",
+        "pid": os.getpid(),
+    })
+
+
+def test_queued_concurrency_refusal_names_the_slot_holder(monkeypatch, tmp_path):
+    # NF-2026-03203: a full counter says WHICH request holds the slot.
+    _open_gates(monkeypatch)
+    monkeypatch.setenv(process_launcher.MAX_PROCESSES_ENV, "1")
+    manager = _manager(
+        tmp_path,
+        show_task=_show(lambda: _card()),
+        argv=[sys.executable, "-c", "pass"],
+    )
+    _insert_pending_card_nf03203(manager, "TASK_B1", "claude_worker_b1")
+    _live_row_nf03203(manager, "other-server-run", "OTHER_TASK_B1")
+    since = manager._latest_by_request()["other-server-run"]["timestamp"]
+    result = manager.launch(
+        task_id="TASK_B1",
+        runner="claude_worker_b1",
+        topic="task_mcp",
+        adapter_id="claude_cli",
+        timeout_seconds=30,
+    )
+    assert result["state"] == "admission_queued"
+    assert result["blocked_reason"] == "concurrency_limit_reached"
+    assert result["slot_holders"] == [{
+        "request_id": "other-server-run",
+        "task_id": "OTHER_TASK_B1",
+        "state": "running",
+        "since": since,
+    }]
+
+
+def test_memory_and_provider_refusals_carry_no_slot_holders(tmp_path):
+    manager = _manager(
+        tmp_path,
+        show_task=_show(lambda: _card()),
+        argv=[sys.executable, "-c", "pass"],
+    )
+    _insert_pending_card_nf03203(manager, "TASK_B1", "claude_worker_b1")
+    _insert_pending_card_nf03203(manager, "TASK_B2", "claude_worker_b1")
+    for task_id, reason in (
+        ("TASK_B1", 'memory_launch_capacity_denied:{"reason":"memory_capacity_insufficient"}'),
+        ("TASK_B2", "provider_launch_limit_reached:claude:1"),
+    ):
+        reply = manager._admission_deferral(
+            task_id, "claude_worker_b1", "task_mcp", "claude_cli", reason, None
+        )
+        assert reply is not None and reply["state"] == "admission_queued"
+        assert "slot_holders" not in reply
+
+
+def test_list_processes_names_up_to_sixteen_oldest_slot_holders(monkeypatch, tmp_path):
+    _open_gates(monkeypatch)
+    manager = _manager(
+        tmp_path,
+        show_task=_show(lambda: _card()),
+        argv=[sys.executable, "-c", "pass"],
+    )
+    for index in range(20):
+        _live_row_nf03203(manager, f"live-{index:02d}", f"TASK_{index:02d}")
+    payload = manager.list_processes()
+    assert payload["active_in_memory"] == 20
+    holders = payload["slot_holders"]
+    assert [holder["request_id"] for holder in holders] == [f"live-{i:02d}" for i in range(16)]
+    assert all(holder["state"] == "running" and holder["since"] for holder in holders)
+    assert holders[3]["task_id"] == "TASK_03"
+
+
 def test_prompt_contains_exact_continuation_contract():
     prompt = process_launcher.build_worker_prompt(
         task_id="TASK_B1",

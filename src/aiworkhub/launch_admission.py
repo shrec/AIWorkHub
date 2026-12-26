@@ -230,3 +230,36 @@ def normalize_queued_reply(repo: Path | str, reply: dict[str, Any]) -> dict[str,
         },
         "start_notification": {"tool": START_NOTIFICATION_TOOL, "task_id": task_id},
     }
+
+
+# NF-2026-03203: a full counter names the requests that hold its slots.
+SLOT_HOLDERS_MAX = 16
+SLOT_HOLDER_TEXT_MAX = 128
+
+
+def slot_holders(
+    active: "set[str] | frozenset[str]",
+    latest: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Holders of the launch slots, oldest ``since`` first, at most ``SLOT_HOLDERS_MAX``.
+
+    ``active`` is the set ``ProcessManager._active_request_ids`` computed and
+    ``latest`` the latest ledger row per request id.  A holder without a row, or
+    a row without a field, reads as an empty string rather than raising.
+    """
+
+    def text(value: Any) -> str:
+        return ("" if value is None else str(value))[:SLOT_HOLDER_TEXT_MAX]
+
+    holders: list[dict[str, str]] = []
+    for request_id in active:
+        row = latest.get(request_id)
+        row = row if isinstance(row, Mapping) else {}
+        holders.append({
+            "request_id": text(request_id),
+            "task_id": text(row.get("task_id")),
+            "state": text(row.get("state")),
+            "since": text(row.get("timestamp")),
+        })
+    holders.sort(key=lambda holder: (holder["since"], holder["request_id"]))
+    return holders[:SLOT_HOLDERS_MAX]

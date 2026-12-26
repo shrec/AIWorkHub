@@ -11273,7 +11273,7 @@ def aiworkhub_agent_list_processes(
 
     Args:
         limit: Number of latest processes to read, integer 1-1000; default 100, any other value is refused with invalid_limit.
-        detail: summary (default) returns counts by state and terminal substatus plus newest/oldest timestamps; full returns the complete legacy process records.
+        detail: summary (default) returns counts by state and terminal substatus, newest/oldest timestamps, slots_in_use and slot_holders; full returns the complete legacy process records.
     """
 
     if detail not in {"summary", "full"}:
@@ -11363,6 +11363,7 @@ def aiworkhub_agent_list_processes(
             return max(values), min(values)
         return None, None
 
+    holders = payload.get("slot_holders")
     scanned_count = len(rows)
     total_count = payload.get("total_requests")
     if isinstance(total_count, bool) or not isinstance(total_count, int):
@@ -11379,6 +11380,9 @@ def aiworkhub_agent_list_processes(
         "full_detail_available": True,
         # NF-2026-01359: the cap that admits launches stays visible in the default view.
         "concurrency_limit": payload.get("concurrency_limit"),
+        # NF-2026-03203: which requests hold the launch slots (<= 16, oldest first).
+        "slots_in_use": payload.get("active_in_memory"),
+        "slot_holders": holders if isinstance(holders, list) else [],
         "workforce_cap": payload.get("workforce_cap"),
         "state_counts": bounded_counts(state_counts),
         "terminal_substatus_counts": bounded_counts(terminal_substatus_counts),
@@ -11391,6 +11395,8 @@ def aiworkhub_agent_list_processes(
             ),
         },
     }
+    if len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) > 4096:
+        summary["slot_holders"] = []  # slots_in_use still states the count
     if len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) > 4096:
         summary["state_counts"] = bounded_counts(state_counts, include_values=False)
         summary["terminal_substatus_counts"] = bounded_counts(

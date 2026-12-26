@@ -366,3 +366,24 @@ def test_only_capacity_refusals_are_deferred():
     assert launch_admission.admission_reason(
         'memory_launch_capacity_denied:{"reason":"memory_probe_unavailable"}'
     ) == "memory_probe_unavailable"
+
+
+def test_slot_holders_orders_bounds_and_tolerates_missing_rows():
+    latest = {
+        "b": {"task_id": "T_B", "state": "running", "timestamp": "2026-12-26T00:00:02"},
+        "a": {"task_id": "T_A", "state": "starting", "timestamp": "2026-12-26T00:00:02"},
+        "c": {"task_id": "T_C", "state": "running", "timestamp": "2026-12-26T00:00:01"},
+        "long": {"task_id": "t" * 300, "state": None},
+    }
+    holders = launch_admission.slot_holders({"b", "a", "c", "ghost", "long"}, latest)
+    assert [h["request_id"] for h in holders] == ["ghost", "long", "c", "a", "b"]
+    assert holders[0] == {"request_id": "ghost", "task_id": "", "state": "", "since": ""}
+    assert holders[1]["task_id"] == "t" * 128 and holders[1]["state"] == ""
+    assert holders[3] == {
+        "request_id": "a", "task_id": "T_A", "state": "starting",
+        "since": "2026-12-26T00:00:02",
+    }
+    many = {f"r{i:02d}" for i in range(20)}
+    assert [h["request_id"] for h in launch_admission.slot_holders(many, {})] == [
+        f"r{i:02d}" for i in range(launch_admission.SLOT_HOLDERS_MAX)
+    ]

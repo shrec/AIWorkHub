@@ -7885,10 +7885,16 @@ class ProcessManager:
         )
         if not deferred:
             return None
+        extra = launch_admission.queued_receipt_fields(reason)
+        if reason == launch_admission.CONCURRENCY_REFUSAL:
+            # NF-2026-03203: name the requests that hold the full counter.
+            latest = self._latest_by_request()
+            extra["slot_holders"] = launch_admission.slot_holders(
+                self._active_request_ids(latest), latest
+            )
         return self._blocked(
             task_id, runner, topic, adapter_id, reason,
-            request_id=request_id, state="admission_queued",
-            extra=launch_admission.queued_receipt_fields(reason),
+            request_id=request_id, state="admission_queued", extra=extra,
         )
 
     def record_admission_relaunch(
@@ -12869,7 +12875,9 @@ class ProcessManager:
 
     def list_processes(self, limit: int = 100) -> dict[str, Any]:
         self._reconcile_persisted_requests()
-        latest = list(self._latest_by_request().values())
+        latest_map = self._latest_by_request()
+        active = self._active_request_ids(latest_map)  # NF-2026-03203: one read, one set
+        latest = list(latest_map.values())
         latest.sort(key=lambda row: str(row.get("timestamp") or ""), reverse=True)
         rows = [dict(row) for row in latest[: max(1, min(limit, 1000))]]
         for row in rows:
@@ -12887,7 +12895,8 @@ class ProcessManager:
             "ok": True,
             "launch_implemented": LAUNCH_IMPLEMENTED,
             "launch_enabled": launch_gates_open(),
-            "active_in_memory": self._active_count(),
+            "active_in_memory": len(active),
+            "slot_holders": launch_admission.slot_holders(active, latest_map),
             "concurrency_limit": _configured_limit(),
             "workforce_cap": repo_policy.resolve_workforce_cap(),
             "total_requests": len(latest),
