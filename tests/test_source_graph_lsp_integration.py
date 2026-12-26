@@ -2082,9 +2082,10 @@ def test_unchanged_refresh_stages_no_generation_for_enrichment(
 ):
     """Reusing every receipt must never copy the canonical database.
 
-    The refresh's own merge stages exactly the one generation it always has.
-    Enrichment that reused every receipt changed no evidence, so it stages
-    none -- each configured group used to clone the whole canonical database
+    The index_file merge stages exactly the one generation it always has; an
+    unchanged build_index finds nothing to write and stages none. Enrichment
+    that reused every receipt changed no evidence, so it stages none in either
+    case -- each configured group used to clone the whole canonical database
     (345 MB on this repository) just to record its reuse counters.
     """
     fixture = _Lsp(tmp_path, monkeypatch, f"no_clone_{refresh}")
@@ -2104,7 +2105,7 @@ def test_unchanged_refresh_stages_no_generation_for_enrichment(
     else:
         sg.build_index(fixture.root, incremental=True)
 
-    assert staged == [True], staged
+    assert staged == ([True] if refresh == "index_file" else []), staged
     assert len(fixture.asked()) == asked_before
     assert fixture.edge("a.py", CALL_NAME)["dst_qualname"] == TARGET_QUALNAME
     after = sg.lsp_health(fixture.root)

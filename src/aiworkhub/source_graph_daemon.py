@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from . import source_graph
+from . import source_graph_verified as sgverified
 from . import source_graph_writer
 from . import platform_io
 
@@ -612,8 +613,10 @@ def _generation_finished_after(repo_root: Path | str, requested_at: str) -> str:
     if not isinstance(payload, dict) or payload.get("status") == "failed":
         return ""
     finished_at = str(payload.get("finished_at") or "")
-    finished = _parse_utc(finished_at)
-    if finished is None or finished <= requested:
+    # NF-2026-03213: a reused refresh that started after the request vouches
+    # for the unchanged generation through its verified_at receipt.
+    finished = _parse_utc(_freshest(finished_at, str(rows.get("verified_at") or "")))
+    if _parse_utc(finished_at) is None or finished is None or finished <= requested:
         return ""
     return finished_at
 
@@ -872,6 +875,60 @@ def _live_index_holder_evidence(repo_root: Path | str) -> str:
     return ""
 
 
+def _with_verified(db_path: Path, rows: dict[str, str]) -> dict[str, str]:
+    """Add the ``verified_at`` row a reused refresh left for this generation.
+
+    NF-2026-03213: a no-op refresh rewrites no byte of the database, only the
+    small receipt beside it. A missing, unreadable or foreign receipt is no
+    row, never an error.
+    """
+
+    record = sgverified.read_verified(db_path, rows.get("last_build"))
+    if record is not None:
+        rows["verified_at"] = record["verified_at"]
+    return rows
+
+
+def _freshest(finished_at: str, verified_at: str) -> str:
+    """The later of a generation's ``finished_at`` and its ``verified_at``."""
+
+    finished = _parse_utc(finished_at)
+    verified = _parse_utc(verified_at)
+    if verified is not None and (finished is None or verified > finished):
+        return verified_at
+    return finished_at
+
+
+def _verdict_for_generation(verdict: Any, report: dict[str, Any]) -> bool:
+    """Whether ``verdict`` is an ok round-trip proven for ``report``'s generation."""
+
+    finished_at = str(report.get("finished_at") or "")
+    build_revision = str(report.get("build_revision") or source_graph.BUILD_REVISION)
+    return bool(
+        isinstance(verdict, dict)
+        and verdict.get("ok") is True
+        and finished_at
+        and verdict.get("finished_at") == finished_at
+        and verdict.get("build_revision") == build_revision
+    )
+
+
+def _persisted_verdict(repo_root: Path, report: dict[str, Any]) -> dict[str, Any] | None:
+    """The live ``recommendation_roundtrip`` row when it proves this generation.
+
+    A missing, unreadable, failed or other-generation row is no verdict, and
+    the caller probes as before.
+    """
+
+    try:
+        db_path = source_graph.resolve_db_path(Path(repo_root).resolve())
+        rows = _read_canonical_meta_readonly(repo_root, db_path)
+        verdict = json.loads(rows.get("recommendation_roundtrip") or "null")
+    except (OSError, ValueError, TypeError, sqlite3.Error, source_graph.SourceGraphError):
+        return None
+    return dict(verdict) if _verdict_for_generation(verdict, report) else None
+
+
 def _execute_canonical_meta_query(conn: sqlite3.Connection) -> dict[str, str]:
     return {
         str(row["key"]): str(row["value"])
@@ -894,7 +951,7 @@ def _read_canonical_meta_readonly(
     conn: sqlite3.Connection | None = None
     try:
         conn = source_graph.connect(db_path, read_only=True)
-        return _execute_canonical_meta_query(conn)
+        return _with_verified(db_path, _execute_canonical_meta_query(conn))
     except sqlite3.Error as exc:
         _close_query_connection(conn)
         conn = None
@@ -904,7 +961,7 @@ def _read_canonical_meta_readonly(
         if holder:
             raise sqlite3.OperationalError(holder) from exc
         conn = source_graph.connect(db_path, read_only=True)
-        return _execute_canonical_meta_query(conn)
+        return _with_verified(db_path, _execute_canonical_meta_query(conn))
     finally:
         _close_query_connection(conn)
 
@@ -2354,7 +2411,22 @@ class SourceGraphDaemon:
                     and isinstance(previous_recommendation, dict)
                     and previous_recommendation.get("ok")
                 )
-                if reuse_recommendation:
+                stored_recommendation: dict[str, Any] | None = None
+                if report.get("generation_reused"):
+                    # NF-2026-03213: the refresh kept the live generation byte
+                    # for byte. A verdict already proven for exactly that
+                    # generation -- this daemon's own, or the one persisted in
+                    # it (after a restart) -- needs neither a new probe nor a
+                    # republish of the whole database just to rewrite it.
+                    stored_recommendation = (
+                        dict(previous_recommendation)
+                        if _verdict_for_generation(previous_recommendation, report)
+                        else _persisted_verdict(self.repo_root, report)
+                    )
+                if stored_recommendation is not None:
+                    recommendation = stored_recommendation
+                    recommendation["reused_from_previous_generation"] = True
+                elif reuse_recommendation:
                     # A true no-op generation (nothing changed or removed)
                     # leaves the graph identical to the prior generation --
                     # the recommendation round-trip gate already proved
@@ -2409,14 +2481,15 @@ class SourceGraphDaemon:
                     report.get("build_revision") or source_graph.BUILD_REVISION
                 )
                 recommendation["finished_at"] = str(report.get("finished_at") or "")
-                try:
-                    source_graph.record_recommendation_roundtrip(
-                        self.repo_root, recommendation,
-                    )
-                except (OSError, sqlite3.Error, source_graph.SourceGraphError) as exc:
-                    recommendation["persistence_error"] = (
-                        f"{type(exc).__name__}:{exc}"[:300]
-                    )
+                if stored_recommendation is None:
+                    try:
+                        source_graph.record_recommendation_roundtrip(
+                            self.repo_root, recommendation,
+                        )
+                    except (OSError, sqlite3.Error, source_graph.SourceGraphError) as exc:
+                        recommendation["persistence_error"] = (
+                            f"{type(exc).__name__}:{exc}"[:300]
+                        )
                 report["recommendation_resolvability"] = recommendation
                 with self._state_lock:
                     # A successful SQLite transaction is not the same thing
@@ -3343,12 +3416,15 @@ def _project_canonical_generation(
             build_revision = str(payload.get("build_revision") or "")
             files_seen = int(payload.get("files_seen") or 0)
             if finished_at and build_revision and files_seen > 0:
-                out["last_success_at"] = finished_at
+                # NF-2026-03213: a reused refresh re-verified this generation
+                # without rewriting it; its verified_at is the success time.
+                freshest = _freshest(finished_at, str(rows.get("verified_at") or ""))
+                out["last_success_at"] = freshest
                 out["build_revision"] = build_revision
                 out["files_seen"] = files_seen
                 out["readable_generation"] = True
                 try:
-                    anchor = datetime.fromisoformat(finished_at)
+                    anchor = datetime.fromisoformat(freshest)
                     age = max(
                         0.0,
                         (datetime.now(timezone.utc) - anchor).total_seconds(),

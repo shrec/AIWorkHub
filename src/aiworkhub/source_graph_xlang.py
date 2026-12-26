@@ -741,6 +741,26 @@ def _delete_file_edges(conn: sqlite3.Connection, paths: Iterable[str]) -> None:
     )
 
 
+def rule_pass_needed(
+    conn: sqlite3.Connection, rules: tuple[CrossLanguageRule, ...],
+) -> bool:
+    """Read-only: would ``resolve_rule_edges(changed_paths=set())`` write?
+
+    True exactly when that call would not answer ``unconfigured`` or
+    ``unchanged``: no rules but a stored state (cleared), or rules with no or
+    unreadable state, another digest, or files the last pass could not read.
+    """
+
+    state = _load_state(conn)
+    if not rules:
+        return state is not None
+    return (
+        not state
+        or state.get("digest") != rules_digest(rules)
+        or bool(state.get("retry_files"))
+    )
+
+
 def resolve_rule_edges(
     conn: sqlite3.Connection,
     repo_root: Path,

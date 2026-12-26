@@ -4088,12 +4088,22 @@ def test_noop_refresh_reuses_quality_metrics_without_graph_wide_recompute(
     assert calls == []
 
     # Metric equivalence: every measured field carries forward unchanged
-    # from the last real generation -- only the receipt timestamp advances.
+    # from the last real generation. NF-2026-03213: nothing changed, so the
+    # live generation itself is kept -- same finished_at, nothing published.
+    assert r2.generation_reused is True
     assert r2.index_quality["edges"] == r1.index_quality["edges"]
     assert r2.index_quality["by_language"] == r1.index_quality["by_language"]
     assert r2.index_quality["artifacts"] == r1.index_quality["artifacts"]
     assert r2.index_quality["finished_at"] == r2.finished_at
-    assert r2.index_quality["finished_at"] != r1.index_quality["finished_at"]
+    assert r2.finished_at == r1.finished_at
+
+    # A real change still publishes a new generation with a new receipt.
+    _write(repo / "pkg" / "a.py", "def a():\n    return 2\n\ndef b():\n    a()\n")
+    r3 = sg.build_index(repo, incremental=True)
+    assert r3.generation_reused is False
+    assert r3.files_changed == 1
+    assert r3.index_quality["finished_at"] == r3.finished_at
+    assert r3.finished_at != r1.finished_at
 
 
 def test_live_like_noop_refresh_stays_fast_with_hash_and_quality_reuse(tmp_path):

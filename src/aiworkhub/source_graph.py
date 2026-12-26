@@ -79,6 +79,7 @@ from . import source_graph_languages as sglanguages
 from . import source_graph_literal_index as sgliteral
 from . import source_graph_suffix_index as sgsi
 from . import source_graph_lsp as sglsp
+from . import source_graph_verified as sgverified
 from . import source_graph_xlang as sgxlang
 # NF-2026-02651: cross-file edge resolution lives in source_graph_cross_file; each
 # name is re-bound here so ``source_graph.<name>`` stays the identical object.
@@ -2006,6 +2007,7 @@ class BuildReport:
     gitignore_applied: bool = True
     gitignore_skip_reason: str = ""
     staging: dict[str, Any] = field(default_factory=dict)
+    generation_reused: bool = False  # NF-2026-03213: live generation kept, nothing written
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -2042,6 +2044,7 @@ class BuildReport:
             "gitignore_applied": self.gitignore_applied,
             "gitignore_skip_reason": self.gitignore_skip_reason,
             "staging": self.staging,
+            "generation_reused": self.generation_reused,
         }
 
 
@@ -4121,11 +4124,16 @@ def _resolve_javascript_mcp_tool_calls(
 def _build_index_locked(
     repo_root: Path, *, db_path: Path | None = None, incremental: bool = True,
     staging: dict[str, Any] | None = None,
+    enter_candidate: Callable[[], Path] | None = None,
 ) -> BuildReport:
     build_started = time.monotonic()
     repo_root = repo_root.resolve()
     resolved_db_path = db_path or resolve_db_path(repo_root)
-    conn = connect(resolved_db_path)
+    # NF-2026-03213: the live generation, read-only, when it may be reused.
+    conn, resolved_db_path, live = sgverified.open_build_connection(
+        connect, resolved_db_path, enter_candidate, BUILD_REVISION, SCHEMA,
+        probe=lambda: probe_generation(resolved_db_path),  # damaged live: repair path
+    )
     gitignore_scan = _scan_git_ignored_paths(repo_root)
     files_on_disk = iter_source_files(repo_root, gitignore_scan=gitignore_scan)
     seen_rel: set[str] = set()
@@ -4154,6 +4162,44 @@ def _build_index_locked(
     compaction_recommended = False
     compaction_deferred_reason = ""
     phase_seconds: dict[str, float] = {}
+
+    def _report() -> BuildReport:
+        phase_seconds["hash"] = hash_seconds
+        phase_seconds["total"] = max(0.0, time.monotonic() - build_started)
+        return BuildReport(
+            repo_root=str(repo_root), db_path=str(resolved_db_path), incremental=incremental,
+            files_seen=len(files_on_disk), files_changed=changed, files_unchanged=unchanged,
+            files_removed=removed, entities_written=entities_written, edges_written=edges_written,
+            files_skipped=skipped,
+            errors=errors, build_revision=BUILD_REVISION, finished_at=finished_at,
+            compaction_performed=compaction_performed,
+            database_bytes_before_compaction=bytes_before_compaction,
+            database_bytes_after_compaction=bytes_after_compaction,
+            freelist_ratio_before_compaction=freelist_ratio,
+            compaction_error=compaction_error,
+            compaction_recommended=compaction_recommended,
+            compaction_deferred_reason=compaction_deferred_reason,
+            extraction_workers=extraction_workers,
+            extraction_seconds=extraction_seconds,
+            extraction_backend=extraction_backend,
+            extraction_fallback_reason=extraction_fallback_reason,
+            extraction_telemetry=extraction_telemetry,
+            index_quality=index_quality,
+            hash_candidates=hash_candidates_seen,
+            hash_reused=hash_reused,
+            hash_mismatched=hash_mismatched,
+            hash_unstable=hash_unstable,
+            hash_workers=hash_workers,
+            hash_seconds=hash_seconds,
+            hash_backend=hash_backend,
+            hash_telemetry=hash_telemetry,
+            quality_reused=quality_reused,
+            phase_seconds=phase_seconds,
+            gitignore_applied=gitignore_scan.applied,
+            gitignore_skip_reason=gitignore_scan.skip_reason,
+            staging=dict(staging or {}),
+        )
+
     try:
         # Read the prior generation before extraction, but do not begin the
         # write transaction until every source file has been parsed.  Large
@@ -4442,6 +4488,14 @@ def _build_index_locked(
         phase_seconds["git_metrics"] = max(
             0.0, time.monotonic() - git_metrics_started
         )
+        if live is not None:  # NF-2026-03213: enter the candidate only for a real merge.
+            conn, resolved_db_path, reused = live.reuse_or_switch(
+                conn, connect, pending_extractions or pending_stat_updates or removed_paths,
+                git_metrics_plan, load_ignore_policy(repo_root).cross_language_rules,
+            )
+            if reused:
+                finished_at, index_quality = live.finished_at, live.index_quality
+                return replace(_report(), quality_reused=True, generation_reused=True)
         merge_started = time.monotonic()
         # The backstop sits OUTSIDE ``conn`` so a malformed image raised by the
         # merge's own COMMIT -- not just by a statement -- is typed and marks
@@ -4734,41 +4788,7 @@ def _build_index_locked(
             )
     finally:
         conn.close()
-    phase_seconds["hash"] = hash_seconds
-    phase_seconds["total"] = max(0.0, time.monotonic() - build_started)
-    return BuildReport(
-        repo_root=str(repo_root), db_path=str(resolved_db_path), incremental=incremental,
-        files_seen=len(files_on_disk), files_changed=changed, files_unchanged=unchanged,
-        files_removed=removed, entities_written=entities_written, edges_written=edges_written,
-        files_skipped=skipped,
-        errors=errors, build_revision=BUILD_REVISION, finished_at=finished_at,
-        compaction_performed=compaction_performed,
-        database_bytes_before_compaction=bytes_before_compaction,
-        database_bytes_after_compaction=bytes_after_compaction,
-        freelist_ratio_before_compaction=freelist_ratio,
-        compaction_error=compaction_error,
-        compaction_recommended=compaction_recommended,
-        compaction_deferred_reason=compaction_deferred_reason,
-        extraction_workers=extraction_workers,
-        extraction_seconds=extraction_seconds,
-        extraction_backend=extraction_backend,
-        extraction_fallback_reason=extraction_fallback_reason,
-        extraction_telemetry=extraction_telemetry,
-        index_quality=index_quality,
-        hash_candidates=hash_candidates_seen,
-        hash_reused=hash_reused,
-        hash_mismatched=hash_mismatched,
-        hash_unstable=hash_unstable,
-        hash_workers=hash_workers,
-        hash_seconds=hash_seconds,
-        hash_backend=hash_backend,
-        hash_telemetry=hash_telemetry,
-        quality_reused=quality_reused,
-        phase_seconds=phase_seconds,
-        gitignore_applied=gitignore_scan.applied,
-        gitignore_skip_reason=gitignore_scan.skip_reason,
-        staging=dict(staging or {}),
-    )
+    return _report()
 
 
 def probe_generation(
@@ -5214,16 +5234,21 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
         replaces_corrupt = generation_marked_corrupt(canonical_path)
         rebuild_incremental = incremental and not replaces_corrupt
         staging_receipt: dict[str, Any] = {}
-        with _staged_generation(
-            canonical_path, copy_existing=rebuild_incremental and canonical_path.exists(),
-            receipt=staging_receipt,
-        ) as staging_path:
+        verified_at = _now_iso()  # NF-2026-03213: a reused scan vouches from its start.
+        with integrity_state_target(canonical_path), sgverified.DeferredCandidate(
+            lambda: _staged_generation(
+                canonical_path, copy_existing=rebuild_incremental and canonical_path.exists(),
+                receipt=staging_receipt,
+            ), defer=rebuild_incremental and canonical_path.exists(),
+        ) as candidate:
             try:
                 report = _build_index_locked(
-                    repo_root, db_path=staging_path, incremental=rebuild_incremental,
-                    staging=staging_receipt,
+                    repo_root, db_path=candidate.path or canonical_path,
+                    incremental=rebuild_incremental, staging=staging_receipt,
+                    enter_candidate=None if candidate.path else candidate.enter,
                 )
             except SourceGraphBuildFailedError as exc:
+                staging_path = candidate.enter()
                 try:
                     _persist_failed_build_metadata(staging_path, canonical_path, exc)
                 except Exception as metadata_exc:
@@ -5232,16 +5257,20 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
                         f"{type(metadata_exc).__name__}:{metadata_exc}"
                     ) from metadata_exc
                 raise
-            # The candidate is private until publication, so compacting it
-            # here never blocks a reader; publication stays one atomic rename
-            # of an already compact file.
-            report = _compact_staged_generation(staging_path, report)
-            _publish_staged_generation(
-                staging_path, canonical_path, expected_report=report
-            )
-            # The replacement this generation was rebuilt for is now the
-            # readable one, so retire the corrupt marker that forced it.
-            clear_generation_corrupt(canonical_path)
+            if report.generation_reused:  # nothing to write: no candidate, no publish
+                sgverified.record_verified(canonical_path, report, verified_at=verified_at)
+            else:
+                # The candidate is private until publication, so compacting it
+                # here never blocks a reader; publication stays one atomic rename
+                # of an already compact file.
+                staging_path = candidate.enter()
+                report = _compact_staged_generation(staging_path, report)
+                _publish_staged_generation(
+                    staging_path, canonical_path, expected_report=report
+                )
+                # The replacement this generation was rebuilt for is now the
+                # readable one, so retire the corrupt marker that forced it.
+                clear_generation_corrupt(canonical_path)
             published = replace(report, db_path=str(canonical_path))
     # Task 3 (LSP batch resolution): the full build's enrichment pass runs
     # here -- after the generation is published AND the writer lease released
