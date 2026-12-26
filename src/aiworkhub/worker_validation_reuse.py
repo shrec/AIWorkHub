@@ -29,6 +29,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .process_launcher_validation import (
     WORKER_VALIDATION_RUN_REUSE_SOURCE,
+    accept_validation_reuse_record_path,
     declared_validation_commands,
     refusal_attempt_evidence,
 )
@@ -472,6 +473,11 @@ def run_worker_full_snapshot(
         return {"ok": False, "reason": f"workspace_unavailable:{type(exc).__name__}"}
     if not candidate:
         return {"ok": False, "reason": "no_candidate_changes"}
+    if force:
+        # The per-row store would answer a forced run without executing anything.
+        store = accept_validation_reuse_record_path(workspace, metadata)
+        if store is not None:
+            store[0].unlink(missing_ok=True)
     runner = run_full_snapshot or _default_full_snapshot_runner()
     snapshot: dict[str, Any] | None
     refusal: dict[str, Any] | None = None
