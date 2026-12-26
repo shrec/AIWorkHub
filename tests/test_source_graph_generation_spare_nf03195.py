@@ -11,6 +11,7 @@ build receipt names the reason.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -256,10 +257,10 @@ def test_adopt_spare_writes_only_the_blocks_that_differ(tmp_path, shape, written
     assert not spare.exists()
 
 
-# --- (b) a failed publication leaves the spare as a second name of live -----
+# --- (b) a failed publication keeps its candidate as the spare --------------
 
 
-def test_failed_publication_aliases_live_and_the_alias_is_never_written(tmp_path, monkeypatch):
+def test_failed_publication_keeps_its_candidate_as_the_next_spare(tmp_path, monkeypatch):
     _require_exclusive_spares(tmp_path)
     repo = _new_repo(tmp_path)
     modules = _write_modules(repo, 8)
@@ -276,24 +277,38 @@ def test_failed_publication_aliases_live_and_the_alias_is_never_written(tmp_path
             sg.build_index(repo, incremental=True)
 
     spare = sgspare.spare_path(canonical)
-    assert os.path.samestat(spare.stat(), canonical.stat())
+    assert spare.is_file()
+    assert not os.path.samestat(spare.stat(), canonical.stat())
+    assert canonical.stat().st_nlink == 1
     live_bytes = canonical.read_bytes()
     live_mtime = canonical.stat().st_mtime_ns
     receipt: dict = {}
     with sg._staged_generation(canonical, copy_existing=True, receipt=receipt) as staging:
-        assert receipt["source"] == "copy", receipt
-        assert receipt["fallback_reason"]
-        assert receipt["bytes_written"] == receipt["bytes_total"] == len(live_bytes)
+        # The next candidate is patched, not copied, and holds none of the
+        # unpublished rows.
+        assert receipt["source"] == "spare", receipt
+        assert receipt["bytes_written"] < receipt["bytes_total"] == len(live_bytes)
         assert staging.read_bytes() == live_bytes
         _mutate(staging)
         assert staging.read_bytes() != live_bytes
         assert canonical.read_bytes() == live_bytes
     assert canonical.read_bytes() == live_bytes
     assert canonical.stat().st_mtime_ns == live_mtime
-    assert canonical.stat().st_nlink == 1
     assert not spare.exists()
     assert not _staging_leftovers(canonical)
     assert not sg.focus(repo, "unpublished_marker", budget=8)["matches"]
+
+
+def test_private_overlay_publication_keeps_no_spare(tmp_path):
+    repo = _new_repo(tmp_path)
+    modules = _write_modules(repo, 2)
+    overlay = tmp_path / "overlay" / "candidate.sqlite"
+    overlay.parent.mkdir()
+    with sg.database_path_override(overlay):
+        for path in modules:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            sg.index_file(repo, path.name, digest)
+    assert not sgspare.spare_path(overlay).exists()
 
 
 def test_adopt_spare_refuses_a_pinned_or_live_spare_before_writing(tmp_path):

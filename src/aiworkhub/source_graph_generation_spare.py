@@ -19,7 +19,7 @@ generation plus one candidate: the spare becomes the candidate's storage, and
 :func:`staged_candidate` is where every candidate is made.  It creates the
 private staging name, fills it from the caller's compact copy, the spare or a
 full copy, in that order, reports which in a receipt, and removes each name it
-created unless a publication renamed the candidate away.
+created unless a publication renamed the candidate away or was denied.
 """
 
 from __future__ import annotations
@@ -238,7 +238,8 @@ def staged_candidate(
     generation), from the spare with only the differing blocks written, or
     from a full copy.  ``receipt`` is filled before the yield with the source,
     its cost and the named reasons the spare was not used.  Every name made
-    here is removed on exit; a published candidate is already gone.
+    here is removed on exit: a published candidate is already gone, and one
+    whose publication was denied becomes the spare.
     """
 
     started = time.monotonic()
@@ -251,6 +252,13 @@ def staged_candidate(
             receipt.update(filled)
         yield staging
     finally:
+        # A denied publication (Windows refuses while a reader holds live)
+        # leaves the spare naming live itself, which costs the next candidate a
+        # full copy.  The unpublished candidate is the better spare: adoption
+        # rewrites every block that differs from live.
+        with contextlib.suppress(OSError):
+            if names and os.path.samefile(spare_path(canonical), canonical):
+                os.replace(names[-1], spare_path(canonical))
         for name in names:
             with contextlib.suppress(OSError):
                 name.unlink(missing_ok=True)

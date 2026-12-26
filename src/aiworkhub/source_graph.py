@@ -5071,8 +5071,9 @@ def _publish_staged_generation(
         != (staging_stat.st_dev, staging_stat.st_ino)
     ):
         raise SourceGraphError("source_graph_generation_probe:staging_identity_changed")
-    if canonical_path.exists():
-        # What this rename retires seeds the next candidate (NF-2026-03195).
+    if canonical_path.exists() and _DB_PATH_OVERRIDE.get() is None:
+        # What this rename retires seeds the next candidate (NF-2026-03195).  A
+        # private overlay is built once and renamed: nobody would adopt its spare.
         sgspare.keep_retired(canonical_path)
     try:
         atomic_replace(staging_path, canonical_path)
