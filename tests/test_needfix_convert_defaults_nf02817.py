@@ -254,3 +254,84 @@ class TestPreviewDerivedFields:
         del plan["runner"]
         with pytest.raises(needfix_store.NeedFixValidationError, match="launch contract"):
             needfix_store.preview_convert(root, needfix_id, plan)
+
+
+class TestLongDescriptionSplit:
+    """NF-2026-03223: an over-long description splits into objective + acceptance."""
+
+    @staticmethod
+    def _paragraphs(total: int) -> str:
+        paragraphs: list[str] = []
+        size = 0
+        index = 0
+        while size < total:
+            paragraph = f"Paragraph {index}. " + ("word " * 40).strip() + "."
+            paragraphs.append(paragraph)
+            size += len(paragraph) + 2
+            index += 1
+        return "\n\n".join(paragraphs)
+
+    @staticmethod
+    def _squash(text: str) -> str:
+        return " ".join(text.split())
+
+    def test_paragraph_description_splits_without_losing_text(self):
+        from aiworkhub import task_templates
+
+        description = self._paragraphs(6400)
+        assert len(description) > task_templates.MAX_OBJECTIVE_LENGTH
+        snapshot = _snapshot(description=description)
+        card, derived = _normalize(snapshot, _plan())
+        assert "objective_split" in derived
+        assert len(card["objective"]) <= task_templates.MAX_OBJECTIVE_LENGTH
+        default_item = f"Resolve NeedFix {snapshot['id']}: {snapshot['title']}"
+        assert card["acceptance"][0] == default_item
+        items = card["acceptance"][1:]
+        assert items and all(len(item) <= 1000 for item in items)
+        closing = needfix_store._OBJECTIVE_CONTINUES_LINE
+        assert card["objective"].endswith(closing)
+        head = card["objective"][: -len(closing)]
+        assert self._squash(" ".join([head, *items])) == self._squash(description)
+
+    def test_plan_acceptance_is_kept_first(self):
+        snapshot = _snapshot(description=self._paragraphs(6400))
+        card, _ = _normalize(snapshot, _plan(acceptance=["plan item one", "plan item two"]))
+        assert card["acceptance"][:2] == ["plan item one", "plan item two"]
+        assert len(card["acceptance"]) > 2
+
+    def test_single_long_line_still_converts(self):
+        from aiworkhub import task_templates
+
+        description = "x" * 9000
+        card, derived = _normalize(_snapshot(description=description), _plan())
+        assert "objective_split" in derived
+        assert len(card["objective"]) <= task_templates.MAX_OBJECTIVE_LENGTH
+        closing = needfix_store._OBJECTIVE_CONTINUES_LINE
+        head = card["objective"][: -len(closing)].strip()
+        assert head + "".join(card["acceptance"][1:]) == description
+
+    def test_explicit_objective_is_untouched(self):
+        snapshot = _snapshot(description=self._paragraphs(6400))
+        card, derived = _normalize(snapshot, _plan(objective="Do the thing."))
+        assert card["objective"] == "Do the thing."
+        assert "objective_split" not in derived
+        assert len(card["acceptance"]) == 1
+
+    def test_description_that_fits_is_unchanged(self):
+        description = "short description\n\nsecond paragraph"
+        snapshot = _snapshot(description=description)
+        card, derived = _normalize(snapshot, _plan())
+        assert card["objective"] == description
+        assert card["acceptance"] == [f"Resolve NeedFix {snapshot['id']}: {snapshot['title']}"]
+        assert "objective_split" not in derived
+
+    def test_normalize_twice_gives_the_same_card(self):
+        snapshot = _snapshot(description=self._paragraphs(6400))
+        first, _ = _normalize(snapshot, _plan())
+        second, _ = _normalize(snapshot, _plan())
+        assert first == second
+        assert needfix_store.plan_digest(first) == needfix_store.plan_digest(second)
+        resent = needfix_store.normalize_task_plan(
+            snapshot, needfix_store._signed_task_plan(first)
+        )
+        assert needfix_store.plan_digest(resent) == needfix_store.plan_digest(first)

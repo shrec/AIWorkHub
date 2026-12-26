@@ -4791,6 +4791,67 @@ def _derived_validation_roles(work_kind: Any, validation: Sequence[Any]) -> list
     return [role for _ in validation]
 
 
+_OBJECTIVE_CONTINUES_LINE = "The contract continues in the acceptance items below."
+# Same per-item bound validate_task_plan applies to every plan list entry.
+_SPLIT_ITEM_MAX = 1000
+_SPLIT_ITEMS_MAX = 128
+_SENTENCE_END_PATTERN = r"[.!?](?=\s)"
+
+
+def _cut_text(text: str, limit: int) -> tuple[str, str]:
+    """Cut ``text`` into (leading part <= limit, rest) at the best boundary.
+
+    Preference: paragraph break, line break, sentence end, space, else a hard
+    cut at ``limit``. Only whitespace at the cut point is dropped.
+    """
+    if len(text) <= limit:
+        return text, ""
+    window = text[: limit + 1]
+    cut = window.rfind("\n\n")
+    if cut <= 0:
+        cut = window.rfind("\n")
+    if cut <= 0:
+        import re
+
+        ends = [
+            m.end() for m in re.finditer(_SENTENCE_END_PATTERN, window) if m.end() <= limit
+        ]
+        cut = ends[-1] if ends else -1
+    if cut <= 0:
+        cut = window.rfind(" ")
+    if cut <= 0:
+        cut = limit
+    head = text[:cut].rstrip()
+    if not head:
+        head = text[:limit]
+        cut = limit
+    return head, text[cut:].lstrip()
+
+
+def _split_long_objective(description: str) -> tuple[str, list[str]]:
+    """Split an over-long description into (objective, acceptance overflow items).
+
+    Returns ``(description, [])`` unchanged when it fits the objective limit.
+    """
+    from . import task_templates
+
+    limit = task_templates.MAX_OBJECTIVE_LENGTH
+    if len(description) <= limit:
+        return description, []
+    suffix = "\n\n" + _OBJECTIVE_CONTINUES_LINE
+    head, rest = _cut_text(description.strip(), limit - len(suffix))
+    items: list[str] = []
+    while rest:
+        item, rest = _cut_text(rest, _SPLIT_ITEM_MAX)
+        items.append(item)
+    if len(items) > _SPLIT_ITEMS_MAX:
+        raise NeedFixValidationError(
+            f"needfix description needs {len(items)} acceptance items to split; "
+            f"limit is {_SPLIT_ITEMS_MAX}; shorten it or pass an explicit objective"
+        )
+    return head + suffix, items
+
+
 def normalize_task_plan_with_derived(
     needfix_snapshot: Mapping[str, Any], task_plan: Mapping[str, Any] | None = None
 ) -> tuple[dict[str, Any], list[str]]:
@@ -4819,6 +4880,12 @@ def normalize_task_plan_with_derived(
     card = default_task_card(needfix_snapshot)
     for field, value in validated.items():
         card[field] = value
+    if "objective" not in validated:
+        split_objective, overflow = _split_long_objective(str(card.get("objective") or ""))
+        if overflow:
+            card["objective"] = split_objective
+            card["acceptance"] = [*card.get("acceptance", []), *overflow]
+            derived.append("objective_split")
     if "topic" not in validated:
         card["topic"] = _derived_topic(needfix_snapshot)
         derived.append("topic")
