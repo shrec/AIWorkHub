@@ -8,6 +8,7 @@ a python-only card's closure stays exactly as sparse as before.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -191,3 +192,119 @@ def test_tracked_path_under_a_symlinked_parent_is_not_seeded(
     )
 
     assert native_build_support(repo, ["cmake --build build"]) == ("inside.c",)
+
+
+# NF-2026-03206: ``native_exclude`` leaves tracked data folders out of the
+# whole-tree native seed only.
+_EVAL = (
+    "eval/a.json",
+    "eval/sub/b.json",
+    "eval/sub/deep/c.json",
+    "eval/keep.json",
+    "eval/read.json",
+)
+
+
+def _repo_with_eval(tmp_path: Path) -> Path:
+    repo = _repo(tmp_path)
+    for relative in _EVAL:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
+    _git(repo, "add", "--", *_EVAL)
+    return repo
+
+
+def _write_native_config(repo: Path, **extra: object) -> None:
+    path = repo / ".aiworkhub" / "validation_inputs.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema_id": "aiworkhub.validation_inputs.v1", "include": [], **extra}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+_CMAKE_CARD = {
+    "allowed_writes": ["src/app.cpp"],
+    "validation": ["cmake --preset ci"],
+}
+
+
+def test_native_exclude_drops_only_the_excluded_folder_from_the_closure(
+    tmp_path: Path,
+) -> None:
+    repo = _repo_with_eval(tmp_path)
+    allowed = ("src/app.cpp",)
+    baseline = worker_workspace._declared_workspace_seed_closure(
+        repo, _CMAKE_CARD, allowed
+    )
+    for relative in _EVAL:
+        assert relative in baseline[2], relative
+
+    _write_native_config(repo, native_exclude=["eval/**"])
+    live, support, seeded = worker_workspace._declared_workspace_seed_closure(
+        repo, _CMAKE_CARD, allowed
+    )
+
+    assert not [relative for relative in seeded if relative.startswith("eval/")]
+    assert set(seeded) == set(baseline[2]) - set(_EVAL)
+    assert set(live) == set(baseline[0])
+    assert set(support) == set(baseline[1]) - set(_EVAL)
+
+
+def test_native_exclude_still_seeds_files_the_card_names(tmp_path: Path) -> None:
+    repo = _repo_with_eval(tmp_path)
+    _write_native_config(repo, native_exclude=["eval/**"])
+    card = {
+        "allowed_writes": ["src/app.cpp", "eval/keep.json"],
+        "read_first": ["eval/read.json"],
+        "validation": ["cmake --preset ci"],
+    }
+
+    _live, _support, seeded = worker_workspace._declared_workspace_seed_closure(
+        repo, card, ("src/app.cpp", "eval/keep.json")
+    )
+
+    assert "eval/keep.json" in seeded
+    assert "eval/read.json" in seeded
+    for relative in ("eval/a.json", "eval/sub/b.json", "eval/sub/deep/c.json"):
+        assert relative not in seeded, relative
+
+
+@pytest.mark.parametrize("config", [None, {}, {"native_exclude": []}])
+def test_native_support_without_patterns_is_unchanged(
+    tmp_path: Path, config: dict[str, object] | None
+) -> None:
+    repo = _repo_with_eval(tmp_path)
+    rows = ["cmake --preset ci"]
+    baseline = native_build_support(repo, rows)
+    if config is not None:
+        _write_native_config(repo, **config)
+
+    assert native_build_support(repo, rows) == baseline
+    for relative in _EVAL:
+        assert relative in baseline
+
+
+def test_native_exclude_is_not_read_for_a_card_without_a_native_row(
+    tmp_path: Path,
+) -> None:
+    repo = _repo_with_eval(tmp_path)
+    _write_native_config(repo, native_exclude="not-a-list")
+
+    assert native_build_support(repo, ["python -m pytest -q tests/x.py"]) == ()
+
+
+def test_tree_over_the_limit_only_through_the_excluded_folder_is_seeded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo_with_eval(tmp_path)
+    rows = ["cmake --preset ci"]
+    monkeypatch.setattr(worker_workspace, "MAX_SEED_FILES", len(_FILES))
+
+    with pytest.raises(worker_workspace.WorkspaceError, match="seed_file_limit"):
+        native_build_support(repo, rows)
+
+    _write_native_config(repo, native_exclude=["eval/**"])
+    seeded = native_build_support(repo, rows)
+
+    assert len(seeded) == len(_FILES)
+    assert not [relative for relative in seeded if relative.startswith("eval/")]

@@ -93,6 +93,41 @@ a card tree.
 Limit: sandboxed commands can only read the directory. A command run on the
 host lane that installs into it writes into the repository's own copy.
 
+### Validation inputs and the native build seed
+
+A tracked `.aiworkhub/validation_inputs.json` (schema
+`aiworkhub.validation_inputs.v1`) tells AIWorkHub what a card tree needs
+beyond the files the card names. `include` is required and lists repo-relative
+globs of git-ignored files every card tree needs (test fixtures, for example).
+`native_exclude` is optional and lists repo-relative globs of tracked files
+that a native build never reads.
+
+A card whose validation runs a native build driver (`cmake`, `ctest`, `make`,
+`cargo`, ...) is seeded with every tracked file of its build root. A large
+tracked data folder no build reads makes every card tree that big, so name it:
+
+```json
+{
+  "schema_id": "aiworkhub.validation_inputs.v1",
+  "include": [],
+  "native_exclude": ["eval/**", "docs/media/*.mp4"]
+}
+```
+
+A project that needs only the exclusion writes `"include": []`. At most 256
+`native_exclude` entries, each a repo-relative POSIX glob: no absolute path or
+drive, no `..`, no private (dot-prefixed) path. Matching is per path segment:
+`*` stays inside one segment, `**` spans any number of segments. Without the
+file, or without the key, nothing changes, and a card with no native build row
+never reads the key.
+
+The exclusion applies only to that whole-tree seed. A file the card itself
+names (`allowed_writes`, `read_first`, an input a validation row names, an
+`include` match) is still seeded even when a pattern matches it.
+
+Do not exclude a folder the build does read: the build row then fails in the
+card tree because the files are missing.
+
 ### Toolchain registry
 
 Validation commands run inside the worker sandbox, which only reaches

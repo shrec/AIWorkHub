@@ -264,9 +264,11 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
     roots = native_build_roots(rows)
     if not roots:
         return ()
+    from .validation_inputs import native_exclude_patterns
     from .worker_workspace import (
         MAX_SEED_FILES,
         WorkspaceError,
+        _matches,
         _relative_repo_path,
         _tracked_repository_paths,
         seed_file_limit_error,
@@ -280,6 +282,12 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
         tracked |= listed
     if roots != (".",):
         tracked |= _makefile_include_closure(source_root, roots, tracked)
+    # NF-2026-03206: the project may declare tracked folders no build reads
+    # (``native_exclude``); they leave only this whole-tree seed, never a file
+    # the card itself names.
+    excluded = native_exclude_patterns(source_root)
+    if excluded:
+        tracked = {row for row in tracked if not _matches(row, excluded)}
     if len(tracked) > MAX_SEED_FILES:
         raise seed_file_limit_error(
             len(tracked), source="native seed", entry=",".join(roots), files=tracked

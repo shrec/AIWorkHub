@@ -10,6 +10,7 @@ from aiworkhub import worker_workspace as ww
 from aiworkhub.validation_inputs import (
     CONFIG_RELATIVE_PATH,
     SCHEMA_ID,
+    native_exclude_patterns,
     repo_validation_input_paths,
 )
 
@@ -177,3 +178,62 @@ def test_symlink_match_into_private_repo_state_is_refused(tmp_path: Path) -> Non
     _write_config(tmp_path, _config(["fx/**"]))
     with pytest.raises(ww.WorkspaceError, match="validation_inputs_private_target"):
         repo_validation_input_paths(tmp_path)
+
+
+# NF-2026-03206: the optional ``native_exclude`` key.
+def _with_exclude(value: object) -> dict[str, object]:
+    return {"schema_id": SCHEMA_ID, "include": [], "native_exclude": value}
+
+
+def test_native_exclude_absent_file_or_key_is_empty(tmp_path: Path) -> None:
+    assert native_exclude_patterns(tmp_path) == []
+    _write_config(tmp_path, _config([]))
+    assert native_exclude_patterns(tmp_path) == []
+
+
+def test_native_exclude_returns_normalised_patterns(tmp_path: Path) -> None:
+    _write_config(tmp_path, _with_exclude(["eval/**", "data/*.bin"]))
+    assert native_exclude_patterns(tmp_path) == ["eval/**", "data/*.bin"]
+    assert repo_validation_input_paths(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ("eval/**", "validation_inputs_native_exclude_not_list"),
+        ({"a": "b"}, "validation_inputs_native_exclude_not_list"),
+        (None, "validation_inputs_native_exclude_not_list"),
+        ([1], "validation_inputs_entry_not_str"),
+        ([None], "validation_inputs_entry_not_str"),
+        (["/etc/passwd"], "_repo_path"),
+        (["C:/Windows/x"], "validation_inputs_absolute_pattern"),
+        (["../outside/**"], "_repo_path"),
+        (["a/../b"], "_repo_path"),
+        ([""], "_repo_path"),
+        ([".hidden/x"], "validation_inputs_private_pattern"),
+        ([".aiworkhub/**"], "validation_inputs_private_pattern"),
+        (["ok"] * 257, "validation_inputs_native_exclude_too_many"),
+    ],
+)
+def test_invalid_native_exclude_fails_closed(
+    tmp_path: Path, value: object, reason: str
+) -> None:
+    _write_config(tmp_path, _with_exclude(value))
+    with pytest.raises(ww.WorkspaceError, match=reason):
+        native_exclude_patterns(tmp_path)
+
+
+def test_native_exclude_limit_is_inclusive(tmp_path: Path) -> None:
+    _write_config(tmp_path, _with_exclude(["ok"] * 256))
+    assert len(native_exclude_patterns(tmp_path)) == 256
+
+
+@pytest.mark.parametrize(
+    "payload", ["{not json", {"schema_id": "other.v1", "include": []}]
+)
+def test_native_exclude_shares_the_config_refusals(
+    tmp_path: Path, payload: object
+) -> None:
+    _write_config(tmp_path, payload)
+    with pytest.raises(ww.WorkspaceError):
+        native_exclude_patterns(tmp_path)
