@@ -1,5 +1,38 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.58 — 2026-12-26
+
+### Highlights
+
+- **Projects no longer stop on a full counter.** On Windows a worker process that had already exited could still be counted as running, until no worker or reviewer could start. The exit code decides now, and a full counter names the requests that hold it.
+- **Running workers survive a renewed Claude login.** When the login on your machine is renewed during a run, the isolated worker gets the new one. Before, the run ended.
+- **An index refresh does less work.** An automatic refresh repeats only what its changed files need, and the next index generation starts from the previous one and writes only the blocks that differ.
+- **A faster launch check.** The import closure of a card is resolved once instead of once per check command.
+- **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
+- **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
+
+### Added
+
+- `native_exclude`: tracked data folders that the whole-tree copy of a native build leaves out (NF-2026-03206)
+- `AWH_CHANGED_PATHS_FILE`: a check command can read which files the candidate changed (NF-2026-03208)
+- A full launch counter names the requests that hold its slots (NF-2026-03203)
+
+### Changed
+
+- An automatic index refresh repeats only the work its changed files need (NF-2026-03199)
+- The next index generation starts from the retired one and writes only the blocks that differ (NF-2026-03195)
+- The launch check resolves the import closure once per card (NF-2026-03204)
+- A failed native build or CTest check carries the lines that say why it failed (NF-2026-03209)
+
+### Fixed
+
+- An exited Windows process is never taken for a running one (NF-2026-03202)
+- A renewed Claude login on the host reaches running workers (NF-2026-03205)
+- The tree that proves a candidate is rebuilt when another accept changes one of its files during the build (NF-2026-03212)
+- A card launched in parallel by explicit choice keeps that choice for its rework (NF-2026-03210)
+- An automatic return names every red gate and does not reopen an inventory test (NF-2026-03201)
+- README: the proof list and the site carry dated lower bounds, and the `uvx` example runs the release wheel
+
 ## 0.13.57 — 2026-12-26
 
 0.13.56 has a tag but no published release; its highlights are in its own section below.

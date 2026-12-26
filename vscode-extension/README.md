@@ -96,27 +96,16 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.57
+## What's new in 0.13.58
 
-Highlights since the last published release (0.13.38):
+Highlights since 0.13.57:
 
-- **Manager Chat can carry the whole manager role.** It shows what a turn, a session and a day cost. A context, turn or money limit never stops it: the chat hands over to a fresh session that continues the work. Your messages and worker callbacks reach a turn that is already running. You can search in the chat, add a file or a selection with `@`, and click a file reference to open it at its line.
-- **Manager sessions cost less.** A Claude session in Manager Chat starts with only the tools it may use, replies of the manager tools are shorter, and an automatic hook keeps the summary of a long session short.
-- **Fewer stops during acceptance.** An automatic reviewer waits for a free worker slot instead of failing for good. Running accepts finish when the editor closes. Two additions at the end of the same file merge, also without a final newline. A check that was already red before a worker's change is not returned to that worker.
-- **Less waiting.** Worker and accept trees copy only what differs, a check stage reserves only the cores it uses, cards that share only an ignored build folder run in parallel, and dependent cards no longer get stuck behind a finished or replaced card.
-- **An index refresh reads far less from the disk.** Each changed or removed file touches only its own rows of the search table. Before, each one read the whole table: 218 GB in one measured refresh of a large repository.
-- **Read folders outside the repository.** Folders that a project's configuration names, such as a shared SDK, are readable inside the Windows sandbox without a change to the access rights on your disk.
-- **A new dashboard view.** The **New view** button opens a modern layout at full window width and without pop-up windows; the transcript of the worker opens with the chosen task. The classic view stays the default, and nothing was removed from it.
-- **The dashboard no longer freezes.** The storage scan that blocked it for 100–130 s at a time now runs separately. On large repositories usage, returns and statistics are filled in again.
-- **Correct cost figures.** Model prices are current, one-hour cache writes have their own price, and sessions that used two models are priced.
-- **More project types build and test inside the Windows sandbox.** Ninja and CTest builds, Node test runners that start child processes, and pytest itself now run there. Flutter and Dart checks, which the sandbox cannot run, go to the host lane instead of hanging. OpenCode and Kilo workers start on Windows again.
-- **SDKs and dependency folders are configuration, not code.** A machine can register its toolchains once for all its repositories, and a repository can name the installed dependency folders (`node_modules`, `vendor` or its own) that its checks may read. The manager is asked to declare a project's SDKs when it sets the project up.
-- **New repositories get useful first suggestions.** PHP, Dart/Flutter, .NET, Ruby and PlatformIO projects are recognized. Source files that are not UTF-8 are indexed and can be edited.
-- **The first index of a large repository is much faster.** Measured: VS Code 1354 → 109 s, Airflow 825 → 154 s, gRPC 673 → 373 s.
-- **Lower idle load and a smaller task database.** The background reconciler and the dashboard no longer redo unchanged work every few seconds: on our development machine this dropped from about 80% to 17% of one CPU core. A finished card stores a digest instead of its full file lists, and cleaning up a 1.29 GB task database takes 25 s instead of 148 s.
-- **Simpler acceptance.** Neighbour tests now use one selection and one run. The background sweep, the test-impact map in the accept path and partial result reuse are gone: in our measurements they cost hours and almost never gave a usable result. A repository can choose to auto-accept clean high-risk candidates too.
-- **Recorded lessons reach the workers.** Lessons and collected knowledge have their own space in the worker prompt, and a bad skill can be retired.
-- **Release gate on foreign code.** Every release replays a small task on four pinned open-source projects: Airflow, gRPC, VS Code and LLVM.
+- **Projects no longer stop on a full counter.** On Windows a worker process that had already exited could still be counted as running, until no worker or reviewer could start. The exit code decides now, and a full counter names the requests that hold it.
+- **Running workers survive a renewed Claude login.** When the login on your machine is renewed during a run, the isolated worker gets the new one. Before, the run ended.
+- **An index refresh does less work.** An automatic refresh repeats only what its changed files need, and the next index generation starts from the previous one and writes only the blocks that differ.
+- **A faster launch check.** The import closure of a card is resolved once instead of once per check command.
+- **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
+- **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
 
 ## Get started
 
