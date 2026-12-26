@@ -12066,6 +12066,7 @@ def run_validations(
     outer_validation_authority: bool = False,
     toolchain_authority_receipt: Mapping[str, Any] | None = None,
     toolchain_authority_card: Mapping[str, Any] | None = None,
+    on_row: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     rows = list(commands)
     if len(rows) > MAX_VALIDATION_COMMANDS:
@@ -12193,6 +12194,8 @@ def run_validations(
             if command.startswith("lane:"):
                 from .build_lane import run_lane_validation
                 results.append({**run_lane_validation(workspace, command), **receipt_refresh})
+                if on_row is not None:
+                    on_row(index, results[-1])
                 continue
             row_read_roots = validation_row_env.lane_read_roots(workspace, toolchain_authority_card)
             row_command = recipe_rows[index].command if index in recipe_rows else command
@@ -12742,6 +12745,8 @@ def run_validations(
                         "environment": _validation_environment_provenance(env),
                     }
             results.append(record)
+            if on_row is not None:  # NF-2026-03187: the caller may store a green row now
+                on_row(index, record)
         # NF-2026-02903: one hub:validation recipe receipt per pytest / ruff /
         # node --test row, before any verdict is raised; a receipt failure is
         # recorded on its row as ``recipe_receipt`` and never decides the verdict.

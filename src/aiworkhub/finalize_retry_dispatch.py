@@ -305,6 +305,34 @@ def dispatch(request_id: str, task_id: str, run: Callable[[], dict[str, Any]]) -
     return receipt(request_id, task_id, admitted=retry.admitted, already_in_flight=False)
 
 
+def _finalizer_section(latest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(status record, finalizer section)`` the supervisor status file holds now."""
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+
+    status_now = pl.read_supervisor_status(Path(str(latest.get("supervisor_status_path") or "")))
+    section = status_now.get(pl.FINALIZER_STATUS_SECTION)
+    return status_now, section if isinstance(section, dict) else {}
+
+
+def finalizer_event_fields(heartbeat: Any) -> dict[str, Any]:
+    """NF-2026-03187: the identity of the process that runs this finalization."""
+    ident = heartbeat.identity
+    fields: dict[str, Any] = {
+        "finalizer_pid": ident.get("pid"),
+        "finalizer_pid_start_ticks": ident.get("pid_start_ticks"),
+    }
+    return fields
+
+
+def reclaimed_finalizer_fields(latest: dict[str, Any]) -> dict[str, Any]:
+    """The dead finalizer a reclaim names; read BEFORE the new heartbeat overwrites it."""
+    dead = _finalizer_section(latest)[1]
+    return {
+        "reclaimed_finalizer_pid": dead.get("pid"),
+        "reclaimed_finalizer_pid_start_ticks": dead.get("pid_start_ticks"),
+    }
+
+
 def abandoned_finalizer_state(latest: dict[str, Any]) -> str:
     """Classify a ``finalizing`` row's finalizer: ``abandoned``, ``unknown`` or ``live``.
 
@@ -318,9 +346,7 @@ def abandoned_finalizer_state(latest: dict[str, Any]) -> str:
     """
     from . import process_launcher as pl  # lazy: process_launcher imports this module
 
-    status_now = pl.read_supervisor_status(Path(str(latest.get("supervisor_status_path") or "")))
-    section = status_now.get(pl.FINALIZER_STATUS_SECTION)
-    section = section if isinstance(section, dict) else {}
+    status_now, section = _finalizer_section(latest)
     finalizer_pid = section.get("pid")
     finalizer_ticks = section.get("pid_start_ticks")
     if (

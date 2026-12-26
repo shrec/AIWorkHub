@@ -233,6 +233,11 @@ def test_a_finalizing_row_whose_finalizer_is_gone_is_reclaimed_by_liveness(monke
     [finalized] = harness.finalized
     assert finalized["event"]["state"] == "finalizing"
     assert finalized["event"]["finalization_retry_reclaimed_abandoned"] is True
+    # NF-2026-03187: the row names the dead finalizer and the one that took over.
+    assert finalized["event"]["reclaimed_finalizer_pid_start_ticks"] == 1
+    assert isinstance(finalized["event"]["reclaimed_finalizer_pid"], int)
+    if process_launcher._pid_start_ticks(os.getpid()) is not None:
+        assert finalized["event"]["finalizer_pid"] == os.getpid()
 
 
 def test_a_finalizing_row_with_a_live_finalizer_is_never_reclaimed(monkeypatch, tmp_path):

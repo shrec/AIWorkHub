@@ -1372,6 +1372,10 @@ class _FinalizerHeartbeat:
             self._active.heartbeat = self._enclosing
             self.stop()
 
+    @property
+    def identity(self) -> dict[str, Any]:  # NF-2026-03187: empty until started
+        return dict(self._identity)
+
     def start(self, path: Path) -> None:
         if self._thread is not None or self._stopped.is_set():
             return
@@ -9962,6 +9966,7 @@ class ProcessManager:
                     "provider_process_alive": False,
                     "finalization_started_at": _utcnow(),
                     "worker_terminal_state": latest.get("worker_terminal_state"),
+                    **finalize_retry_dispatch.finalizer_event_fields(heartbeat),  # NF-2026-03187
                 })
             if terminate_supervisor:
                 _terminate_process_group(supervisor_pid, grace_seconds=5.0)
@@ -12398,6 +12403,8 @@ class ProcessManager:
                 write_json_0600(metadata_path, metadata)
             # The retry owns the finalizer heartbeat from the moment the request
             # reads as finalizing; the nested finalize shares it.
+            # NF-2026-03187: name the dead finalizer before the new heartbeat overwrites it.
+            dead_finalizer = finalize_retry_dispatch.reclaimed_finalizer_fields(latest) if retryable_abandoned else {}
             heartbeat.claim_epoch = finalize_retry_dispatch.fresh_finalizer_epoch(self, request_id)
             heartbeat.start(status_path)
             self._append_event({
@@ -12421,6 +12428,8 @@ class ProcessManager:
                 **({"toolchain_authority_receipt_refreshed": receipt_drift} if receipt_drift else {}),
                 **receipt_refresh,  # NF-2026-02615: drift code, both receipt digests, at
                 **({"finalization_retry_reclaimed_abandoned": True} if retryable_abandoned else {}),
+                **finalize_retry_dispatch.finalizer_event_fields(heartbeat),  # NF-2026-03187
+                **dead_finalizer,
             })
             finalize_retry_dispatch.mark_admitted(request_id, heartbeat.claim_epoch)  # NF-2026-02099/02478
         return finalize_retry_dispatch.settle_admitted(self, request_id, task_id)  # NF-2026-02099

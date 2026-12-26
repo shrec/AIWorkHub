@@ -863,8 +863,23 @@ def run_declared_validations(
         return materialized
 
     route = route_resolver(route_metadata)
+    # NF-2026-03187: only THIS candidate call may hand finished rows to the store;
+    # the baseline comparer, capability replay and xdist replay never get it.
+    sink = _DECLARED_ROW_SINK.get()
+    if sink is not None:
+        _DECLARED_ROW_SINK.set(None)
+
+    def on_row(index: int, row: dict[str, Any]) -> None:
+        try:
+            if sink is not None:
+                sink(index, {**row, "behavioral_role": roles[index], **lane_stamp})
+        except Exception:  # noqa: BLE001 -- the best-effort store never fails a run
+            return
+
     try:
-        results = run_validations(workspace, commands, **route)
+        results = run_validations(
+            workspace, commands, **route, **({"on_row": on_row} if sink is not None else {})
+        )
     except ValidationRunError as exc:
         rows = _stamp_signatures(with_roles(exc.results))
         if isinstance(exc, ValidationEnvironmentBlocked):
@@ -1482,9 +1497,23 @@ def run_full_snapshot_validations(
             )
             return rows
 
-        # No store inputs here: every declared row runs.
+        # NF-2026-03187: the accept's signed row store; an unknown input or a
+        # missing signing key means every row runs and nothing is stored.
         validations = _run_declared_incrementally(
-            workspace, authority, route_metadata, commands, None, run_all
+            workspace,
+            authority,
+            route_metadata,
+            commands,
+            _accept_reuse_inputs(
+                workspace,
+                authority,
+                route_metadata,
+                candidate,
+                identity=identity,
+                snapshot_base_oid=snapshot.base_oid,
+                route_resolver=route_resolver,
+            ),
+            run_all,
         )
         commands_ms = int((time.monotonic() - commands_started) * 1000)
         all_passed = not any(validation_runner._is_failing_row(row) for row in validations)
@@ -1569,6 +1598,11 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # into the full declared contract.
 _DECLARED_COMMAND_SUBSET: ContextVar[tuple[tuple[int, str], ...] | None] = ContextVar(
     "aiworkhub_declared_command_subset", default=None
+)
+# NF-2026-03187: the row sink of the same run, consumed by the first (candidate)
+# ``run_validations`` call only -- never the baseline comparer's or a replay's.
+_DECLARED_ROW_SINK: ContextVar[Callable[[int, dict[str, Any]], None] | None] = ContextVar(
+    "aiworkhub_declared_row_sink", default=None
 )
 
 
@@ -1922,6 +1956,25 @@ def _run_declared_incrementally(
         if reused
         else None
     )
+    # NF-2026-03187: each green row is stored the moment it finishes, so a
+    # finalizer that dies mid-run leaves the rows that already passed.
+    finished = dict(reused)
+
+    def store_row(position: int, row: Mapping[str, Any]) -> None:
+        try:
+            index = pending[position]
+            # A narrowing that did not line up maps to no command: store nothing.
+            if not _accept_row_passed(row) or row.get("command") != commands[index]:
+                return
+            finished[index] = dict(row)
+            order = sorted(finished)
+            _store_accept_reuse_rows(
+                location, [digests[i] for i in order], [finished[i] for i in order]
+            )
+        except Exception:  # noqa: BLE001 -- a failed store never fails the validation
+            return
+
+    sink_token = _DECLARED_ROW_SINK.set(store_row)
     narrowed_failure_unaligned = False
     try:
         executed = run_declared()
@@ -1939,6 +1992,7 @@ def _run_declared_incrementally(
         # Unaligned rows from a narrowed failing run prove nothing: run whole.
         narrowed_failure_unaligned = True
     finally:
+        _DECLARED_ROW_SINK.reset(sink_token)
         if token is not None:
             _DECLARED_COMMAND_SUBSET.reset(token)
     if narrowed_failure_unaligned:

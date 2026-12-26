@@ -308,8 +308,18 @@ def test_unchanged_candidate_is_memoized_unless_forced_or_changed(env) -> None:
         row["unchanged_since_last_run"] is True for row in second["results"]
     )
     assert reuse_mod.record_path(env.ledger).is_file()
+    # NF-2026-03187: force skips the whole-record memo only; the signed per-row
+    # store still serves rows whose every input is unchanged, so the run is not
+    # repeated. Dropping the store makes the forced run execute again.
+    forced = _full(env, counters, force=True)
+    assert forced["ok"] is True and "memoized" not in forced
+    assert counters.runs == 1
+    store = validation.accept_validation_reuse_record_path(env.ws, env.metadata)
+    assert store is not None and store[0].is_file()
+    store[0].unlink()
     _full(env, counters, force=True)
     assert counters.runs == 2
+    store[0].unlink(missing_ok=True)
     _full(env, counters, digest="e" * 64)
     assert counters.runs == 3
 
