@@ -17,10 +17,20 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+from aiworkhub import source_graph_insights as sginsights
 from aiworkhub.source_graph_insights import materialize_git_metrics
 
 METRIC_NAME = "git_metrics_membership_cost"
 METRIC_UNIT = "comparisons"
+
+
+def _patch_git(monkeypatch, fake_run) -> None:
+    """Route rev-parse (``subprocess.run``) and the log walk (its own seam)."""
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sginsights, "_run_git_walk",
+        lambda argv, cwd, timeout: fake_run(argv, timeout=timeout),
+    )
 
 
 def _make_conn() -> sqlite3.Connection:
@@ -77,7 +87,7 @@ def test_materialize_git_metrics_order_and_parity(tmp_path: Path, monkeypatch) -
             return _completed(args, 0, "deadbeef\n")
         return _completed(args, 0, stdout)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_git(monkeypatch, fake_run)
     conn = _make_conn()
     files = ["src/a.py", "src/b.py"]
     result = materialize_git_metrics(conn, repo_root, files)
@@ -119,7 +129,7 @@ def test_cached_head_short_circuits(tmp_path: Path, monkeypatch) -> None:
         log_calls[0] += 1
         return _completed(args, 0, "@@alice\n\n1\t1\tsrc/a.py\n")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_git(monkeypatch, fake_run)
     conn = _make_conn()
     files = ["src/a.py"]
 
@@ -166,7 +176,7 @@ def test_git_log_exit_reason(tmp_path: Path, monkeypatch) -> None:
             return _completed(args, 0, "head\n")
         return _completed(args, 128, "")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_git(monkeypatch, fake_run)
     result = materialize_git_metrics(_make_conn(), repo_root, ["src/a.py"])
     assert result == {"available": False, "window": "90d", "reason": "git_exit_128", "files": []}
 
@@ -181,7 +191,7 @@ def test_ten_thousand_file_cap(tmp_path: Path, monkeypatch) -> None:
             return _completed(args, 0, "head\n")
         return _completed(args, 0, "@@alice\n\n1\t1\tsrc/f00000.txt\n")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_git(monkeypatch, fake_run)
     conn = _make_conn()
     files = [f"src/f{i:05d}.txt" for i in range(10050)]
     result = materialize_git_metrics(conn, repo_root, files)

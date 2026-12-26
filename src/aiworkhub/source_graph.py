@@ -2528,6 +2528,8 @@ def _index_quality_scorecard(
         "schema_id": "aiworkhub.source_graph.index_quality.v1",
         "build_revision": BUILD_REVISION,
         "finished_at": finished_at,
+        "measured_at": finished_at,
+        "changed_since_measured": 0,
         "edges": {
             "total": total_edges,
             "resolved": resolved_edges,
@@ -4154,7 +4156,8 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
         for row in conn.execute(  # rule edges come from resolution, not extraction
             "SELECT file_path, extractor FROM entities "
             "UNION SELECT file_path, extractor FROM edges "
-            f"WHERE extractor NOT IN {sgxlang.extractor_sql_list()}"
+            f"WHERE extractor NOT IN {sgxlang.extractor_sql_list()} "
+            f"AND extractor<>'{_MCP_TOOL_PROTOCOL_EXTRACTOR}'"
         ):
             existing_extractors.setdefault(str(row["file_path"]), set()).add(
                 str(row["extractor"])
@@ -4672,18 +4675,17 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
         except (TypeError, json.JSONDecodeError):
             previous_quality = None
         quality_started = time.monotonic()
-        if (
-            changed == 0 and removed == 0
-            and isinstance(previous_quality, dict) and previous_quality
-        ):
-            # A true no-op generation -- nothing changed or removed, even
-            # after hash-authoritative reconciliation -- leaves the graph
-            # byte-for-byte identical to the prior generation. Re-running
-            # every graph-wide aggregation query would cost the same as a
-            # full rebuild for zero new truth; reuse the prior metrics
-            # verbatim and only align the receipt to this generation.
-            index_quality = {**previous_quality, "finished_at": finished_at}
-            quality_reused = True
+        # A no-op generation, or an incremental one that changed at most 1 %
+        # of the files since the scorecard was measured (less than an hour
+        # ago), carries the prior scorecard forward; anything else measures.
+        reused_quality = sginsights.reusable_quality_scorecard(
+            previous_quality, incremental=incremental, changed=changed,
+            removed=removed, files_seen=len(files_on_disk),
+            finished_at=finished_at, build_revision=BUILD_REVISION,
+        )
+        quality_reused = reused_quality is not None
+        if reused_quality is not None:
+            index_quality = reused_quality
         else:
             index_quality = _index_quality_scorecard(
                 conn,

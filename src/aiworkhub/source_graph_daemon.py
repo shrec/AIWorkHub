@@ -928,6 +928,8 @@ class SourceGraphDaemon:
         # last-seen handoff record identity.
         self._handoff_poll_seconds = _REFRESH_HANDOFF_POLL_SECONDS
         self._last_build_started_at = ""
+        # (end monotonic, wall-clock seconds) of the last build this daemon ran.
+        self._last_build_wall: tuple[float, float] | None = None
         self._handoff_path: Path | None = None
         self._handoff_seen_key: tuple[int, int, int] | None = None
         # Bound on how long a STANDBY refresh waits for the lease holder's
@@ -2253,6 +2255,7 @@ class SourceGraphDaemon:
         if not self._build_lock.acquire(blocking=False):
             return False
         claimed_requests: list[str] = []
+        build_wall_started: float | None = None
         try:
             if self._stop_event.is_set():
                 with self._state_lock:
@@ -2290,6 +2293,7 @@ class SourceGraphDaemon:
                 return True
             claimed_requests = self._claim_writer_requests()
             self._last_build_started_at = _utcnow()
+            build_wall_started = time.monotonic()
             with self._state_lock:
                 self._status = STATUS_INDEXING
             try:
@@ -2301,6 +2305,7 @@ class SourceGraphDaemon:
                 outcome = self._execute_build(incremental=incremental)
                 kind = outcome.get("kind")
                 if kind == "standby":
+                    build_wall_started = None  # no build ran in this process
                     with self._state_lock:
                         self._status = STATUS_STANDBY
                         self._last_error = ""
@@ -2443,6 +2448,11 @@ class SourceGraphDaemon:
             # Cross-process requests this build claimed learn its outcome
             # before the non-overlap guard opens for the next build (B953).
             self._settle_writer_requests(claimed_requests)
+            if build_wall_started is not None:
+                # NF-2026-03199: the nudge pace follows this build's duration,
+                # counted from its end; one tuple so readers see a pair.
+                build_ended = time.monotonic()
+                self._last_build_wall = (build_ended, build_ended - build_wall_started)
             self._build_lock.release()
             # Completion is an acquire-ready handoff, not merely a report
             # that parsing stopped.  Wake waiters only after releasing the
@@ -3117,6 +3127,15 @@ def _nudge_refresh_on_stale_read(
         last = _STALE_READ_NUDGE_LAST.get(key)
         if last is not None and now - last < STALE_READ_NUDGE_COALESCE_SECONDS:
             # Not recorded as seen: a read after the window nudges again.
+            return False
+        # NF-2026-03199: the window follows the last finished build (3 x its
+        # wall-clock duration, counted from its END) so a slow index gets
+        # idle time between automatic refreshes. Explicit requests are not
+        # paced here. ``(end_monotonic, duration)`` is read as one pair.
+        last_build = getattr(daemon, "_last_build_wall", None)
+        if isinstance(last_build, tuple) and now - last_build[0] < max(
+            STALE_READ_NUDGE_COALESCE_SECONDS, 3.0 * last_build[1]
+        ):
             return False
         _STALE_READ_NUDGE_SEEN[seen_key] = None
         while len(_STALE_READ_NUDGE_SEEN) > _STALE_READ_NUDGE_SEEN_MAX:

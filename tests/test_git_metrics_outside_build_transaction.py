@@ -49,8 +49,18 @@ NUMSTAT = (
 )
 
 _GIT_LOG_CMD = [
-    "git", "log", "--since=90 days", "--format=@@%an", "--numstat", "--", ".",
+    "git", "log", "--since=90 days", "--no-renames", "--format=@@%an", "--numstat",
+    "--", ".",
 ]
+
+
+def _install_git(monkeypatch, fake_run) -> None:
+    """Route rev-parse (``subprocess.run``) and the log walk (its own seam)."""
+    monkeypatch.setattr(sginsights.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sginsights, "_run_git_walk",
+        lambda argv, cwd, timeout: fake_run(argv, timeout=timeout, text=True),
+    )
 
 
 def _new_repo(tmp_path: Path, name: str) -> Path:
@@ -169,7 +179,7 @@ def test_git_subprocess_never_runs_inside_write_transaction(tmp_path, monkeypatc
             held_during_git.append(_write_transaction_held(db_path))
         return fake(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(sginsights.subprocess, "run", probing_run)
+    _install_git(monkeypatch, probing_run)
     sg.build_index(repo, incremental=False)
 
     assert calls, "the build must invoke git so the walk is exercised"
@@ -185,13 +195,13 @@ def test_unchanged_head_performs_no_git_walk(tmp_path, monkeypatch):
     _seed_repo(repo)
 
     first: list[list[str]] = []
-    monkeypatch.setattr(sginsights.subprocess, "run", _make_fake_git(first))
+    _install_git(monkeypatch, _make_fake_git(first))
     sg.build_index(repo, incremental=False)
     assert _GIT_LOG_CMD in first, "the first build must actually walk git"
 
     # HEAD unchanged and nothing on disk changed: no walk may happen again.
     second: list[list[str]] = []
-    monkeypatch.setattr(sginsights.subprocess, "run", _make_fake_git(second))
+    _install_git(monkeypatch, _make_fake_git(second))
     sg.build_index(repo, incremental=True)
     assert not any(c[:2] == ["git", "log"] for c in second), (
         "an unchanged HEAD must perform no git walk at all"
@@ -205,7 +215,7 @@ def test_unchanged_head_performs_no_git_walk(tmp_path, monkeypatch):
 def test_materialised_metrics_are_byte_identical(tmp_path, monkeypatch):
     repo = _new_repo(tmp_path, "parity")
     _seed_repo(repo)
-    monkeypatch.setattr(sginsights.subprocess, "run", _make_fake_git([]))
+    _install_git(monkeypatch, _make_fake_git([]))
     sg.build_index(repo, incremental=False)
 
     assert _file_history_row(repo, "m.py") == {
@@ -225,7 +235,7 @@ def test_repository_without_git_history_still_indexes(tmp_path, monkeypatch):
     _write(repo / "m.py", "def m():\n    return 1\n")  # no .git directory
 
     calls: list[list[str]] = []
-    monkeypatch.setattr(sginsights.subprocess, "run", _make_fake_git(calls))
+    _install_git(monkeypatch, _make_fake_git(calls))
     report = sg.build_index(repo, incremental=False)
 
     assert report.files_changed >= 1, "a repo without git history still indexes"
@@ -237,9 +247,7 @@ def test_repository_without_git_history_still_indexes(tmp_path, monkeypatch):
 def test_git_failure_degrades_to_absent_metrics(tmp_path, monkeypatch, failure):
     repo = _new_repo(tmp_path, "gitfail")
     _seed_repo(repo)
-    monkeypatch.setattr(
-        sginsights.subprocess, "run", _make_fake_git([], **failure),
-    )
+    _install_git(monkeypatch, _make_fake_git([], **failure))
     report = sg.build_index(repo, incremental=False)
 
     assert report.files_changed >= 1, "a git failure must not fail the build"

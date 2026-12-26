@@ -8,12 +8,17 @@ AIWorkHub graph rows, bounded source snippets, or bounded Git history reads.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import subprocess
+import time
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from . import platform_io
 
 
 _TEST_PATH_RE = re.compile(r"(^|/)(tests?|specs?)(/|$)|(^|/)(test_|spec_)", re.IGNORECASE)
@@ -180,23 +185,136 @@ def test_candidates(
     return _test_candidates(conn, files, matches, limit=limit)
 
 
+# NF-2026-03199: one walk may take a minute on a large history, so it is capped
+# well above the measured 9-14 s; it runs outside the write transaction.
+GIT_WALK_TIMEOUT_SECONDS = 60.0
+# A failed or timed-out walk, and a moved HEAD, are retried at most this often.
+GIT_WALK_RETRY_SECONDS = 6 * 3600.0
+_GIT_WALK_KILL_TIMEOUT_SECONDS = 2.0
+_GIT_ATTEMPT_META_KEY = "git_history_attempt"
+
+
+def _end_git_process_tree(proc: subprocess.Popen[str]) -> None:
+    """End the walk's whole process tree; the root is reaped, never left."""
+
+    def tree_alive(identity: int) -> bool:
+        # poll() reaps the root, so on POSIX only real survivors of its
+        # process group still count.
+        if proc.poll() is None:
+            return True
+        return not platform_io.is_windows() and platform_io.probe_process_group(identity)
+
+    if tree_alive(proc.pid):
+        platform_io.terminate_process_tree(
+            proc.pid, timeout=_GIT_WALK_KILL_TIMEOUT_SECONDS, probe=tree_alive,
+        )
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_git_walk(
+    argv: list[str], cwd: Path, timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run one git walk; on timeout the whole process tree ends before return.
+
+    ``subprocess.run`` kills only the root on timeout, and on Windows a child
+    that still holds the output pipe then blocks the call indefinitely. The
+    walk gets its own session (POSIX) so the tree is addressable as a group.
+    """
+
+    launch: dict[str, Any] = {} if platform_io.is_windows() else {"start_new_session": True}
+    with subprocess.Popen(
+        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+        **launch,
+    ) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except BaseException:
+            _end_git_process_tree(proc)
+            try:
+                proc.communicate(timeout=_GIT_WALK_KILL_TIMEOUT_SECONDS)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout or "", "")
+
+
+def _read_git_attempt(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The last recorded walk attempt, or None when absent or unreadable."""
+
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key=?", (_GIT_ATTEMPT_META_KEY,)
+        ).fetchone()
+        attempt = json.loads(row["value"]) if row is not None else None
+    except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+        return None
+    if (
+        not isinstance(attempt, dict)
+        or isinstance(attempt.get("at"), bool)
+        or not isinstance(attempt.get("at"), (int, float))
+        or not isinstance(attempt.get("ok"), bool)
+    ):
+        return None
+    return attempt
+
+
+def _git_walk_due(history_count: int, attempt: dict[str, Any] | None, now: float) -> bool:
+    """Whether a changed or unknown HEAD may start a new walk now.
+
+    With rows kept, a walk waits for the last attempt to age out; an unknown
+    attempt walks (fail closed to the full check). An empty table walks at
+    once unless a FAILED attempt is still younger than the retry window.
+    """
+
+    if attempt is None:
+        return True
+    age = now - float(attempt["at"])
+    recent = 0 <= age < GIT_WALK_RETRY_SECONDS
+    if history_count:
+        return not recent
+    return not (recent and attempt["ok"] is False)
+
+
+def _kept_plan(
+    head: str, reason: str, *, available: bool, attempt: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Plan that leaves the previous rows and head untouched."""
+
+    return {
+        "action": "kept", "delete_history": False, "rows": [], "head": head,
+        "attempt": attempt,
+        "result": {
+            "available": available, "window": "90d", "reason": reason, "files": [],
+        },
+    }
+
+
 def compute_git_metrics(
     conn: sqlite3.Connection,
     repo_root: Path,
     files: list[str],
     *,
     limit: int = 10000,
+    now: float | None = None,
+    walk_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run the bounded 90-day git walk OUTSIDE any held write transaction.
 
-    The git subprocess -- ``rev-parse`` and, only on a changed HEAD, the
+    The git subprocess -- ``rev-parse`` and, only when due, the
     ``git log --numstat`` walk -- happens here and nowhere else, so it never
     executes while the index write transaction holds the connection. The
-    recorded HEAD oid is the generation key: an unchanged HEAD returns a
-    ``cached`` plan that does no walk and touches no history. The returned plan
-    is pure data; :func:`persist_git_metrics` applies it with SQLite-only work.
-    Only reads run against ``conn`` here, never a write, so no writer lock is
-    taken across the subprocess.
+    recorded HEAD oid is the generation key: an unchanged HEAD with rows
+    returns a ``cached`` plan. A moved HEAD walks only when the last attempt
+    is older than :data:`GIT_WALK_RETRY_SECONDS`; a failed or timed-out walk
+    returns a ``kept`` plan that leaves the last good rows and head intact and
+    records the attempt, so the next refresh does not repeat it. The returned
+    plan is pure data; :func:`persist_git_metrics` applies it with SQLite-only
+    work. Only reads run against ``conn`` here, never a write.
     """
 
     selected = files[: max(1, min(limit, 10000))]
@@ -235,41 +353,31 @@ def compute_git_metrics(
             "action": "cached", "delete_history": False, "rows": [], "head": head,
             "result": {"available": True, "window": "90d", "cached": True, "files": []},
         }
+    started_at = time.time() if now is None else now
+    if not _git_walk_due(history_count, _read_git_attempt(conn), started_at):
+        # No walk, no attempt row: the retry clock counts from the last real walk.
+        return _kept_plan(
+            head, "git_walk_throttled", available=history_count > 0, attempt=None,
+        )
+    failed_attempt = {"head": head, "at": started_at, "ok": False}
     try:
-        result = subprocess.run(
+        result = _run_git_walk(
             [
-                "git", "log", "--since=90 days", "--format=@@%an", "--numstat",
-                "--", ".",
+                "git", "log", "--since=90 days", "--no-renames", "--format=@@%an",
+                "--numstat", "--", ".",
             ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=8,
-            check=False,
+            repo_root,
+            GIT_WALK_TIMEOUT_SECONDS if walk_timeout is None else walk_timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        # A cache miss already committed us to a rewrite; a failed walk must
-        # empty the stale history so metrics degrade to absent, matching the
-        # pre-split behaviour where DELETE ran before the walk.
-        return {
-            "action": "clear", "delete_history": True, "rows": [], "head": "",
-            "result": {
-                "available": False, "window": "90d",
-                "reason": type(exc).__name__, "files": [],
-            },
-        }
+        return _kept_plan(
+            head, type(exc).__name__, available=False, attempt=failed_attempt,
+        )
     if result.returncode != 0:
-        return {
-            "action": "clear", "delete_history": True, "rows": [], "head": "",
-            "result": {
-                "available": False,
-                "window": "90d",
-                "reason": f"git_exit_{result.returncode}",
-                "files": [],
-            },
-        }
+        return _kept_plan(
+            head, f"git_exit_{result.returncode}", available=False,
+            attempt=failed_attempt,
+        )
 
     commits: Counter[str] = Counter()
     additions: Counter[str] = Counter()
@@ -308,6 +416,7 @@ def compute_git_metrics(
         })
     return {
         "action": "write", "delete_history": True, "rows": rows, "head": head,
+        "attempt": {"head": head, "at": started_at, "ok": True},
         "result": {"available": True, "window": "90d", "files": rows},
     }
 
@@ -319,10 +428,11 @@ def persist_git_metrics(
 
     Pure SQLite work -- no subprocess. Rewriting ``file_history`` and the HEAD
     generation marker is fast, so this is the only git-metrics step that runs
-    while the index write transaction owns the connection. A ``cached``/``noop``
-    plan leaves history untouched; a ``clear`` plan empties it (a git failure
-    degrades to absent metrics, never a failed build); a ``write`` plan
-    rematerialises byte-identical rows and records the new HEAD generation key.
+    while the index write transaction owns the connection. A ``cached``/
+    ``noop``/``kept`` plan leaves history and head untouched (a failed walk
+    keeps the last good rows); a ``write`` plan rematerialises byte-identical
+    rows and records the new HEAD generation key. A plan carrying an
+    ``attempt`` stores it in the single ``git_history_attempt`` meta row.
     """
 
     if plan.get("delete_history"):
@@ -345,7 +455,67 @@ def persist_git_metrics(
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (plan["head"],),
         )
+    if plan.get("attempt"):
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_GIT_ATTEMPT_META_KEY, json.dumps(plan["attempt"], sort_keys=True)),
+        )
     return plan["result"]
+
+
+# NF-2026-03199: a scorecard measured within this age and with at most 1 % of
+# the files changed since is reused by an incremental build.
+QUALITY_REUSE_MAX_AGE_SECONDS = 3600.0
+QUALITY_REUSE_MAX_CHANGED_PERCENT = 1
+
+
+def reusable_quality_scorecard(
+    previous: Any,
+    *,
+    incremental: bool,
+    changed: int,
+    removed: int,
+    files_seen: int,
+    finished_at: str,
+    build_revision: str,
+) -> dict[str, Any] | None:
+    """The previous scorecard carried to this generation, or None to measure.
+
+    A full build, a missing or other-revision scorecard always measures. A
+    no-op generation reuses verbatim. Otherwise the files changed+removed since
+    the scorecard was MEASURED (cumulative, ``changed_since_measured``) must be
+    at most 1 % of ``files_seen`` and ``measured_at`` younger than one hour; an
+    unreadable ``measured_at`` or count measures. The reused scorecard keeps
+    its ``measured_at``, carries the new cumulative count and this generation's
+    ``finished_at``.
+    """
+
+    if (
+        not incremental
+        or not isinstance(previous, dict) or not previous
+        or previous.get("build_revision") != build_revision
+    ):
+        return None
+    if changed == 0 and removed == 0:
+        return {**previous, "finished_at": finished_at}
+    base = previous.get("changed_since_measured", 0)
+    if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+        return None
+    try:
+        age = (
+            datetime.fromisoformat(finished_at)
+            - datetime.fromisoformat(previous.get("measured_at"))
+        ).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    cumulative = base + max(0, changed) + max(0, removed)
+    if (
+        not 0 <= age < QUALITY_REUSE_MAX_AGE_SECONDS
+        or cumulative * 100 > QUALITY_REUSE_MAX_CHANGED_PERCENT * max(0, files_seen)
+    ):
+        return None
+    return {**previous, "finished_at": finished_at, "changed_since_measured": cumulative}
 
 
 def materialize_git_metrics(
