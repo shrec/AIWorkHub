@@ -391,6 +391,135 @@ def watch(
     return 0, result
 
 
+# -- NF-2026-03219: the ci-watch step of scripts/release_cut.py ---------------------------
+# One pushed commit followed until its CI is settled and its GitHub Release exists. The
+# state comes from the recipe ci_failures.collect (handed in as ``collect``), which owns the
+# run list; nothing here starts a process, so the step only reads and tests need no network.
+
+FOLLOW_EXCERPT_CHARS = 240
+FOLLOW_NAMED_FAILURES = 3
+RELEASE_PUBLISHED = "published"
+RELEASE_MISSING = "missing"
+RELEASE_DRAFT = "draft"
+RELEASE_UNAVAILABLE = "unavailable"
+# What collect answers while the commit's runs are not settled; no_runs is a push whose
+# runs GitHub has not registered yet, so it is polled on, never reported as green.
+FOLLOW_UNSETTLED_STATES = ("pending", "no_runs")
+
+Collect = Callable[[str], dict[str, Any]]
+ReleaseProbe = Callable[[], tuple[str, str]]
+
+
+def _followed(verdict: str, polls: int, payload: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {
+        "verdict": verdict,
+        "polls": polls,
+        "sha": str(payload.get("sha") or ""),
+        "state": payload.get("state"),
+        "runs": payload.get("runs") or [],
+        "failures": payload.get("failures") or [],
+        **extra,
+    }
+
+
+def follow(
+    collect: Collect,
+    release: ReleaseProbe,
+    *,
+    ref: str,
+    bound_seconds: float,
+    poll_seconds: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    progress: Callable[[str], None],
+) -> dict[str, Any]:
+    """Poll ``collect(ref)`` until the CI of ``ref`` settles, then check its Release exists.
+
+    ``verdict`` is ``green`` (every run succeeded and ``release()`` says published),
+    ``red`` (``failures`` name workflow, job, step and excerpt), ``unsettled`` (the bound
+    ended first; ``last`` names what was still awaited), ``unavailable`` (``reason``: the
+    state cannot be read, which is a skip, never a pass) or ``unknown_state`` (an answer
+    outside the recipe's vocabulary, never read as green). pending, no_runs and a green
+    run whose Release is not yet published are polled again. The first poll always runs;
+    the poll count is also capped by the bound, so a frozen clock cannot loop forever.
+    """
+
+    deadline = clock() + bound_seconds
+    max_polls = math.ceil(bound_seconds / poll_seconds) + 1
+    polls = 0
+    while True:
+        polls += 1
+        try:
+            payload = collect(ref)
+        except Exception as exc:  # the recipe never raises; a bug is a named unavailable
+            return _followed("unavailable", polls, {}, reason=f"collector_error:{type(exc).__name__}")
+        if not isinstance(payload, dict):
+            return _followed("unavailable", polls, {}, reason="collector_bad_payload")
+        if "unavailable" in payload:
+            return _followed("unavailable", polls, payload, reason=str(payload["unavailable"]))
+        state = payload.get("state")
+        if state == "red":
+            return _followed("red", polls, payload)
+        if state == "green":
+            released, detail = release()
+            if released == RELEASE_PUBLISHED:
+                return _followed("green", polls, payload, release=released)
+            if released == RELEASE_UNAVAILABLE:
+                return _followed("unavailable", polls, payload, reason=detail or "release_unreadable")
+            last = f"CI green, GitHub Release {released}"
+        elif state in FOLLOW_UNSETTLED_STATES:
+            last = f"CI {state}"
+        else:
+            return _followed("unknown_state", polls, payload, reason=repr(state))
+        remaining = deadline - clock()
+        if remaining <= 0 or polls >= max_polls:
+            return _followed("unsettled", polls, payload, last=last)
+        pause = min(poll_seconds, remaining)
+        progress(f"{last}; poll {polls}, next in {pause:g}s")
+        sleep(pause)
+
+
+def red_headline(result: dict[str, Any]) -> str:
+    """One line for a red verdict: the failing workflow / job / step, then a bounded excerpt.
+
+    The identifying fields come first, so a caller that cuts the line keeps them. The
+    excerpt is the first failure's last FOLLOW_EXCERPT_CHARS characters, where the cause is.
+    """
+
+    failures = result["failures"]
+    if not failures:
+        red = [
+            f"{run.get('workflow')} ({run.get('conclusion')}"
+            f"{', detail unavailable: ' + str(run['detail_unavailable']) if run.get('detail_unavailable') else ''})"
+            for run in result["runs"]
+            if run.get("status") == "completed" and run.get("conclusion") != GREEN_CONCLUSION
+        ]
+        return "; ".join(red) or "a run is red; the recipe named no failing job"
+    named = [f"{item['workflow']} / {item['job']} / {item['step']}" for item in failures]
+    shown = "; ".join(named[:FOLLOW_NAMED_FAILURES])
+    if len(named) > FOLLOW_NAMED_FAILURES:
+        shown += f"; +{len(named) - FOLLOW_NAMED_FAILURES} more"
+    first = failures[0]
+    lines = [line.strip() for line in str(first.get("excerpt") or "").splitlines() if line.strip()]
+    excerpt = " | ".join(lines)
+    if excerpt:
+        cut = excerpt[-FOLLOW_EXCERPT_CHARS:]
+        return f"{shown}: {'...' if len(cut) < len(excerpt) else ''}{cut}"
+    return f"{shown} (log unavailable: {first.get('detail_unavailable') or 'empty'})"
+
+
+def red_report(result: dict[str, Any]) -> str:
+    """Every failure of a red verdict with its whole excerpt, for the log the step writes."""
+
+    parts = [f"CI of {result['sha']} is red"]
+    for item in result["failures"]:
+        parts.append(f"{item['workflow']} / {item['job']} / {item['step']}: {item.get('url', '')}")
+        parts.append(str(item.get("excerpt") or f"(log unavailable: {item.get('detail_unavailable')})"))
+    for run in result["runs"]:
+        parts.append(f"run {run.get('workflow')}: {run.get('status')} {run.get('conclusion')} {run.get('url', '')}")
+    return "\n".join(parts) + "\n"
+
+
 def main(
     argv: list[str] | None = None,
     *,

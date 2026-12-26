@@ -562,7 +562,21 @@ CUT_STEPS: tuple[str, ...] = (
     "store_check",
     "push",
 )
-STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS
+# NF-2026-03219: the last step reads the CI of the pushed commit until it settles. It is not a
+# CUT_STEPS member: a failure there has pushed and tagged, so the recovery line (a restore
+# before a rerun) does not apply; a rerun resumes at this step instead (_ci_watch_resume).
+CI_WATCH_STEP = "ci-watch"
+WATCH_STEPS: tuple[str, ...] = (CI_WATCH_STEP,)
+STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS + WATCH_STEPS
+# The push step writes this record into the version's scratch directory; a rerun that finds it
+# with the tag still on its commit skips every step before ci-watch.
+CI_WATCH_RECORD = "ci_watch.json"
+CI_WATCH_SCHEMA_ID = "aiworkhub.release_cut.ci_watch.v1"
+CI_WATCH_DEFAULT_MINUTES = 90.0
+CI_WATCH_POLL_SECONDS = 60.0
+# Excerpt lines the recipe reads per failed job, and one ``gh release view`` read.
+CI_WATCH_MAX_LINES = 60
+CI_WATCH_GH_TIMEOUT_SECONDS = 120.0
 
 # The first_contact_replay step: this checkout's canary replays each tracked baseline against
 # a local clone of its corpus (docs/FIRST_CONTACT_CANARY.md); first_contact checks both first.
@@ -1111,6 +1125,12 @@ class Host:
     # What removes an earlier version's basetemp (BasetempPrune): shutil.rmtree, which a
     # test replaces with one that fails.
     rmtree: Callable[..., Any] = shutil.rmtree
+    # NF-2026-03219, what the ci-watch step reads time and CI state with: asked (ref) when a
+    # test injects one, else the recipe aiworkhub.recipes.ci_failures.collect; the clock
+    # and the sleep between two polls, which a test replaces so none waits.
+    ci_collector: Callable[[str], dict[str, Any]] | None = None
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
 
     @classmethod
     def current(cls) -> Host:
@@ -1137,6 +1157,8 @@ class Options:
     wsl_python: str = WSL_PYTHON
     full_suite: bool = False
     key_shapes_allowed: bool = False
+    # NF-2026-03219: how long the ci-watch step follows the pushed commit; 0 skips it.
+    ci_watch_minutes: float = CI_WATCH_DEFAULT_MINUTES
 
 
 @dataclass(frozen=True)
@@ -1976,6 +1998,9 @@ class ReleaseCut:
         self.tested_head: str | None = None
         # How the recovery line names the release commit once the commit step made it.
         self.release_commit: str | None = None
+        # NF-2026-03219: the commit the push step pushed, or the one a rerun resumed at
+        # ci-watch with (_ci_watch_resume); None until then.
+        self.pushed_sha: str | None = None
         # The ledger's size just before the receipt step appended its built line, which the
         # recovery line truncates back to; None until that step starts.
         self.ledger_bytes_before_receipt: int | None = None
@@ -2045,6 +2070,7 @@ class ReleaseCut:
             "tag": self._step_tag,
             "store_check": self._step_store_check,
             "push": self._step_push,
+            CI_WATCH_STEP: self._step_ci_watch,
         }
 
     @property
@@ -2122,17 +2148,25 @@ class ReleaseCut:
 
         dry_run = self.options.dry_run
         failed: StepResult | None = None
+        # NF-2026-03219: a rerun of a cut that pushed resumes at ci-watch alone.
+        resumed_at = self._ci_watch_resume()
         for name in STEPS:
             if failed is not None:
                 self.results.append(StepResult(name, "not_run", f"{failed.name} failed"))
-            elif dry_run and name in CUT_STEPS:
+            elif resumed_at is not None and name != CI_WATCH_STEP:
+                done = StepResult(
+                    name, "skipped", f"done by the cut that pushed {resumed_at[:12]}; resuming at {CI_WATCH_STEP}"
+                )
+                self.results.append(done)
+                self._emit(done.status, name, done.detail)
+            elif dry_run and name in CUT_STEPS + WATCH_STEPS:
                 self.results.append(StepResult(name, "planned", self._plan(name)))
             else:
                 if name == CUT_STEPS[0]:
                     # The cut starts: its own old basetemps are renamed aside before pytest
                     # sees them, and they and earlier versions' go while its suite runs.
                     self.basetemp_prune.start()
-                if name in CUT_STEPS:
+                if name in CUT_STEPS + WATCH_STEPS:
                     self._emit("run", name, self._plan(name))
                 result = self._run_step(name)
                 if result.status == "failed":
@@ -2405,8 +2439,10 @@ class ReleaseCut:
             return "skipped: --skip-wsl"
         if self.options.skip_first_contact and name in ("first_contact", "first_contact_replay"):
             return "skipped: --skip-first-contact"
-        if name == "push" and not self.options.push:
+        if name in ("push", CI_WATCH_STEP) and not self.options.push:
             return "skipped: --push not given"
+        if name == CI_WATCH_STEP and self.options.ci_watch_minutes <= 0:
+            return "skipped: --ci-watch-minutes 0"
         scratch = self._relative(self.scratch)
         baseline = str(self.options.wsl_baseline) if self.options.wsl_baseline else "none"
         plans = {
@@ -2473,6 +2509,12 @@ class ReleaseCut:
             "store that lost rows is restored from it (backup API, never git) and the cut "
             "fails naming the store and its counts",
             "push": shlex.join(["git", *self._push_args()]),
+            CI_WATCH_STEP: "aiworkhub.recipes.ci_failures.collect for the pushed release commit "
+            f"every {CI_WATCH_POLL_SECONDS:g} s for up to {self.options.ci_watch_minutes:g} min "
+            f"until its CI is settled, then gh release view {self.tag}; reads only, it never "
+            "pushes, tags, deletes or reruns anything; red names workflow, job and step, an "
+            "unsettled bound or a missing Release is not green, and gh missing or state "
+            f"unavailable is a skip; a rerun resumes here ({scratch}/{CI_WATCH_RECORD})",
         }
         return plans[name]
 
@@ -4146,7 +4188,160 @@ class ReleaseCut:
                     + " | ".join(refusal)
                 )
             self._require(done, "git push")
-        return f"{MAIN_BRANCH} and {self.tag} pushed to {REMOTE} together"
+        self.pushed_sha = self.release_commit if _is_commit_id(self.release_commit) else None
+        note = self._write_ci_watch_record()
+        return f"{MAIN_BRANCH} and {self.tag} pushed to {REMOTE} together{note}"
+
+    # -- ci-watch (NF-2026-03219) -------------------------------------------
+
+    def _write_ci_watch_record(self) -> str:
+        """Record what was pushed, so a rerun resumes at ci-watch; a note when it cannot.
+
+        The rerun of a pushed cut would otherwise start at the version step, which refuses
+        a VERSION that is already canonical. The record is read by _ci_watch_resume.
+        """
+
+        if self.pushed_sha is None:
+            return "; no id of the release commit, so a rerun cannot resume at ci-watch"
+        record = {
+            "schema_id": CI_WATCH_SCHEMA_ID,
+            "version": self.version,
+            "tag": self.tag,
+            "sha": self.pushed_sha,
+        }
+        try:
+            self.scratch.mkdir(parents=True, exist_ok=True)
+            path = self.scratch / CI_WATCH_RECORD
+            path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8", newline="")
+        except OSError as exc:
+            return f"; ci-watch resume record not written ({_one_line(str(exc) or type(exc).__name__)})"
+        return ""
+
+    def _ci_watch_resume(self) -> str | None:
+        """The pushed commit this rerun resumes at ci-watch with; None runs the cut from its start.
+
+        Only a --push run resumes, and only from a record this version's push wrote whose
+        tag still names the same commit; anything else, an unreadable record included, is
+        None and the ordinary steps decide, as before.
+        """
+
+        if not self.options.push or self.options.dry_run:
+            return None
+        if release_metadata.VALID_VERSION.fullmatch(self.version) is None:
+            return None
+        try:
+            record = json.loads((self.scratch / CI_WATCH_RECORD).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        sha = record.get("sha")
+        if (
+            record.get("schema_id") != CI_WATCH_SCHEMA_ID
+            or record.get("version") != self.version
+            or record.get("tag") != self.tag
+            or not _is_commit_id(sha)
+        ):
+            return None
+        done = self._git("rev-parse", "--verify", "--quiet", f"refs/tags/{self.tag}^{{commit}}")
+        if done.returncode != 0 or done.stdout.strip() != sha:
+            return None
+        self.pushed_sha = sha
+        return sha
+
+    def _release_state(self) -> tuple[str, str]:
+        """(state, detail) of the GitHub Release of the tag: one read of ``gh release view``."""
+
+        argv = ["gh", "release", "view", self.tag, "--json", "isDraft", "--jq", ".isDraft"]
+        try:
+            done = self._run(argv, timeout=CI_WATCH_GH_TIMEOUT_SECONDS)
+        except FileNotFoundError:
+            return "unavailable", "gh_not_found"
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "unavailable", f"gh_{type(exc).__name__}"
+        if done.returncode == 0:
+            answer = done.stdout.strip().lower()
+            if answer == "false":
+                return "published", ""
+            if answer == "true":
+                return "draft", ""
+            return "unavailable", f"gh release view answered {answer[:40]!r}"
+        if "release not found" in done.output.lower():
+            return "missing", ""
+        return "unavailable", f"gh release view failed: {_last_line(done.output)}"
+
+    def _step_ci_watch(self) -> str:
+        """Follow the pushed commit's CI until settled and its Release exists; read-only.
+
+        Starts no push, tag, release or rerun: the recipe's reads and one ``gh release
+        view`` per green poll. Green with the Release published is ok; a red run and the
+        bound reached unsettled fail this step alone (a rerun resumes here); gh missing,
+        not logged in or the state unavailable is a named skip, and the cut is finished.
+        """
+
+        if not self.options.push:
+            raise StepSkipped(f"--push not given; nothing was pushed, so no CI of {self.tag} to watch")
+        minutes = self.options.ci_watch_minutes
+        if minutes <= 0:
+            raise StepSkipped("--ci-watch-minutes 0")
+        sha = self.pushed_sha
+        if not _is_commit_id(sha):
+            raise StepFailed("no id of the pushed release commit is known, so its CI cannot be named")
+        try:
+            watcher = _load_sibling("release_ci_watch")
+        except (ImportError, OSError, SyntaxError) as exc:
+            raise StepSkipped(f"scripts/release_ci_watch.py cannot be loaded ({_one_line(str(exc))})") from exc
+        collector = self.host.ci_collector
+        if collector is None:
+            try:
+                recipe = _src_module("aiworkhub.recipes.ci_failures")
+            except Exception as exc:  # src/ missing or half-importable: a named skip, never a pass
+                raise StepSkipped(
+                    "aiworkhub.recipes.ci_failures cannot be imported "
+                    f"({type(exc).__name__}: {_one_line(str(exc))})"
+                ) from exc
+
+            def collector(ref: str) -> dict[str, Any]:
+                return recipe.collect(self.root, ref, CI_WATCH_MAX_LINES)
+
+        result = watcher.follow(
+            collector,
+            self._release_state,
+            ref=sha,
+            bound_seconds=minutes * 60.0,
+            poll_seconds=CI_WATCH_POLL_SECONDS,
+            clock=self.host.clock,
+            sleep=self.host.sleep,
+            progress=lambda line: self._emit("wait", CI_WATCH_STEP, line),
+        )
+        verdict, short = result["verdict"], sha[:12]
+        if verdict == "green":
+            runs = ", ".join(f"{run['workflow']} {run['conclusion']}" for run in result["runs"])
+            return (
+                f"CI green for {short} ({runs}); GitHub Release {self.tag} published; "
+                f"{result['polls']} poll(s)"
+            )
+        if verdict == "red":
+            log = self._write_log(CI_WATCH_STEP, Completed(1, watcher.red_report(result)))
+            raise StepFailed(
+                f"CI red for {short} ({self.tag}); whole excerpts in {log}; "
+                f"{watcher.red_headline(result)}"
+            )
+        if verdict == "unsettled":
+            raise StepFailed(
+                f"unsettled: CI of {short} ({self.tag}) is not settled after {minutes:g} min "
+                f"({result['polls']} polls; last: {result['last']}); this is not green, rerun "
+                f"the same command to resume at {CI_WATCH_STEP}"
+            )
+        if verdict == "unavailable":
+            raise StepSkipped(
+                f"CI state of {short} unavailable ({result['reason']}); the cut counts as "
+                "finished, check GitHub by hand"
+            )
+        raise StepFailed(
+            f"CI state {result['reason']} of {short} is not green, red, pending or no_runs; "
+            "never read as green"
+        )
 
 
 def _wsl_python_option(value: str) -> str:
@@ -4172,6 +4367,18 @@ def _wsl_python_option(value: str) -> str:
     raise argparse.ArgumentTypeError(
         f"{value!r} is not {WSL_PYTHON} or an absolute POSIX path: {cause}"
     )
+
+
+def _ci_watch_minutes_option(value: str) -> float:
+    """The --ci-watch-minutes value: a finite number of minutes, 0 or more, else a named refusal."""
+
+    try:
+        minutes = float(value)
+    except ValueError:
+        minutes = math.nan
+    if not (math.isfinite(minutes) and minutes >= 0):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a finite number of minutes >= 0")
+    return minutes
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -4231,6 +4438,17 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="paths that may be dirty; they stay out of the release commit",
     )
+    parser.add_argument(
+        "--ci-watch-minutes",
+        type=_ci_watch_minutes_option,
+        default=CI_WATCH_DEFAULT_MINUTES,
+        metavar="MINUTES",
+        help=(
+            "with --push: how long the last step polls the CI run of the pushed commit and "
+            f"the GitHub Release before it reports 'unsettled' (default {CI_WATCH_DEFAULT_MINUTES:g}); "
+            "0 skips the step"
+        ),
+    )
     return parser
 
 
@@ -4247,6 +4465,7 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
         allow_dirty=tuple(args.allow_dirty),
         full_suite=args.full_suite,
         key_shapes_allowed=args.key_shapes_allowed,
+        ci_watch_minutes=args.ci_watch_minutes,
     )
     if host is None:
         _bind_children_to_this_process()

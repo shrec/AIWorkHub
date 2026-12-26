@@ -104,6 +104,7 @@ STEP_ORDER = [
     "tag",
     "store_check",
     "push",
+    "ci-watch",
 ]
 PREFLIGHT = STEP_ORDER[: STEP_ORDER.index("bump")]
 CUT = STEP_ORDER[len(PREFLIGHT) :]
@@ -154,6 +155,7 @@ FULL_CUT = [
     "git rev-parse HEAD",  # the tag step's check (NF-2026-02865)
     "git tag",
     "git push",
+    "gh release view",  # ci-watch: the pushed tag's Release (NF-2026-03219)
 ]
 # The commands of a cut that stopped before private_names (wsl, first_contact, store_snapshot).
 READ_ONLY_BEFORE_PRIVATE_NAMES = [
@@ -252,6 +254,8 @@ def label(argv: Sequence[str]) -> str:
         return "wsl pytest" if "pytest" in inner else f"wsl {inner[0]}"
     if argv[0] == "npm":
         return "npm package"
+    if argv[0] == "gh":  # NF-2026-03219: the ci-watch step's one read of the tag's Release
+        return f"gh {argv[1]} {argv[2]}"
     if argv[1:3] == ["-m", "pytest"]:
         return "pytest"
     if len(argv) > 2 and argv[1] == release_cut.FIRST_CONTACT_SCRIPT:
@@ -358,6 +362,8 @@ class FakeRunner:
             return Completed(0)
         if name in ("pytest", "wsl pytest"):
             return Completed(0, "........\n12 passed in 1.00s\n")
+        if name == "gh release view":
+            return Completed(0, "false\n")  # the Release exists and is not a draft
         return Completed(0)
 
     @property
@@ -366,6 +372,13 @@ class FakeRunner:
 
     def argv_of(self, name: str) -> list[tuple[str, ...]]:
         return [call.argv for call in self.calls if label(call.argv) == name]
+
+
+def green_ci(ref: str) -> dict[str, Any]:
+    """NF-2026-03219: what the ci-watch step's collector answers for a settled green run."""
+
+    runs = [{"workflow": "CI", "status": "completed", "conclusion": "success", "url": ""}]
+    return {"state": "green", "sha": ref, "runs": runs, "failures": []}
 
 
 def _cut(
@@ -377,6 +390,7 @@ def _cut(
     windows: bool = True,
     selector: Any = None,
     rmtree: Any = shutil.rmtree,
+    ci_collector: Any = green_ci,
 ) -> tuple[int, dict[str, Any], list[str], FakeRunner]:
     runner = runner if runner is not None else FakeRunner(root)
     lines: list[str] = []
@@ -390,6 +404,9 @@ def _cut(
         out=lines.append,
         impact_selector=selector,
         rmtree=rmtree,
+        # No cut test reaches GitHub or waits: the collector answers, and a sleep is a no-op.
+        ci_collector=ci_collector,
+        sleep=lambda _seconds: None,
     )
     code = release_cut.main([version, *args], host=host)
     return code, json.loads(lines[-1]), lines, runner
@@ -1984,7 +2001,9 @@ def test_a_fresh_map_runs_one_selection_on_host_and_wsl_with_the_ratchet(tmp_pat
     code, summary, _, _ = _cut(root, runner=runner, selector=selector)
 
     assert code == 0, summary["reason"]
-    assert runner.labels == _with_key_scan([label for label in FULL_CUT if label != "git push"])
+    assert runner.labels == _with_key_scan(
+        [label for label in FULL_CUT if label not in ("git push", "gh release view")]
+    )
     assert runner.argv_of("git describe") == [DESCRIBE, DESCRIBE]  # private_names, then host_tests
     assert selector.calls == [(root, IMPACT_BASE)]
     host, wsl = _suite_targets(runner)
@@ -2942,7 +2961,7 @@ def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_
     assert runner.argv_of("first_contact") == expected
     # No --push: the cut ends before its last command. The replays run once, after both
     # suites and before the receipt (NF-2026-03138).
-    cut = FULL_CUT[:-1]
+    cut = FULL_CUT[:-2]  # without --push neither "git push" nor the ci-watch Release probe runs
     at = cut.index("receipt record")
     assert runner.labels == cut[:at] + ["first_contact"] * 2 + cut[at:]
     for call in runner.calls:
