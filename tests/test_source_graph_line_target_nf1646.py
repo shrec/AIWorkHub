@@ -270,7 +270,11 @@ def test_calls_line_target_returns_only_the_enclosing_symbols_edges(repo: Path) 
     assert payload["query_symbol"]["freshness"] == "fresh"
     assert payload["query_symbol"]["line_binding_unreliable"] is False
     assert payload["files"] == [SHAPES]
-    assert payload["coverage"]["returned"] == len(_edges(payload))
+    # ``REGISTRY`` holds ``alpha`` without calling it.
+    assert [row["line"] for row in payload["incoming_reads"]] == [
+        _line_of(repo, SHAPES, 'REGISTRY = {"alpha": alpha}')
+    ]
+    assert payload["coverage"]["returned"] == len(_edges(payload)) + 1
     assert payload["next_cursor"] is None
     assert not payload["truncated"]
 

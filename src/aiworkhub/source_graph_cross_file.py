@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     import sqlite3
     from pathlib import Path
 
+# Local name -> the import targets it can be; ``None`` when it may be anything.
+_Env = dict[str, "frozenset[str] | None"]
+
 __all__ = [
     "CROSS_FILE_RESOLUTION_STALL_SECONDS",
     "CROSS_FILE_RESOLUTION_WALL_CLOCK_CAP_SECONDS",
@@ -42,8 +45,7 @@ __all__ = [
     "PYTHON_DOTTED_CALLS_SEAM_NAMES",
     "PYTHON_IMPORTED_MEMBER_ACCESSES_SEAM_NAMES",
     "RESOLVE_CPP_CROSS_FILE_EDGES_SEAM_NAMES",
-    "RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES",
-    "RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES",
+    "RESOLVE_PYTHON_IMPORTED_NAMES_SEAM_NAMES",
     "RESOLVE_PYTHON_SELF_METHOD_CALLS_SEAM_NAMES",
     "SELF_CALL_RE_SEAM_NAMES",
 ]
@@ -59,8 +61,7 @@ MOVED_NAMES: tuple[str, ...] = (
     "_python_imported_member_accesses",
     "_python_owner_class",
     "_resolve_cpp_cross_file_edges",
-    "_resolve_python_imported_calls",
-    "_resolve_python_imported_references",
+    "_resolve_python_imported_names",
     "_resolve_python_self_method_calls",
 )
 
@@ -94,12 +95,7 @@ INDEXED_PYTHON_SOURCE_SEAM_NAMES: tuple[str, ...] = (
     "_open_authenticated_regular_file_snapshot",
     "_validate_single_file_path",
 )
-RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES: tuple[str, ...] = (
-    "_indexed_python_source",
-    "_python_imported_member_accesses",
-    "sgsi",
-)
-RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES: tuple[str, ...] = (
+RESOLVE_PYTHON_IMPORTED_NAMES_SEAM_NAMES: tuple[str, ...] = (
     "_indexed_python_source",
     "_python_imported_member_accesses",
     "sgsi",
@@ -355,7 +351,12 @@ def _python_dotted_calls(source_line: str) -> tuple[tuple[str, ...], ...]:
 def _python_imported_member_accesses(
     source: str,
 ) -> dict[tuple[object, ...], frozenset[str]]:
-    """Return lexically proven module targets for ``alias.member`` accesses."""
+    """Return what each called name, and the owner in ``owner.member``, is imported from.
+
+    A longer ``a.b.member`` has no owner name and carries its full target. More
+    than one target means the paths to that expression disagree, as after
+    ``try: from .a import f / except ImportError: from a import f``.
+    """
     # Seam preamble: ``PYTHON_IMPORTED_MEMBER_ACCESSES_SEAM_NAMES``.
     from . import source_graph as _sg
 
@@ -366,6 +367,7 @@ def _python_imported_member_accesses(
     ast = _sg.ast
     io = _sg.io
     tokenize = _sg.tokenize
+    import builtins
 
     # A Python code point occupies at most four UTF-8 bytes, so this character
     # ceiling also keeps reparsed source substantially below the authenticated
@@ -450,29 +452,43 @@ def _python_imported_member_accesses(
         collect(node)
         return names - scope_declarations(node)
 
-    def merge_envs(
-        env: dict[str, str | None],
-        paths: list[dict[str, str | None]],
-    ) -> None:
-        if not paths:
-            return
-        keys = set().union(*(path.keys() for path in paths))
-        env.clear()
-        for name in keys:
-            values = [path.get(name) for path in paths]
-            first = values[0]
-            env[name] = first if first is not None and all(value == first for value in values) else None
+    def merge_envs(env: _Env, paths: list[_Env]) -> None:
+        """A name is whatever any path left in it, and unknown once one path makes it so.
 
-    def invalidate(target: ast.AST | None, env: dict[str, str | None]) -> None:
+        A path that never bound the name cannot get as far as using it, unless
+        the name is a builtin or may come from a star import.
+        """
+
+        merged: _Env = {}
+        for name in set().union(*paths):
+            absent = None if hasattr(builtins, name) else frozenset()
+            values = [path.get(name, None if "*" in path else absent) for path in paths]
+            merged[name] = None if None in values else frozenset().union(*values)
+        env.clear()
+        env.update(merged)
+
+    def invalidate(target: ast.AST | None, env: _Env) -> None:
         if target is not None:
             for name in assigned_names(target):
                 env[name] = None
 
+    def imported(node: ast.AST | None, env: _Env) -> frozenset[str] | None:
+        """What ``node`` can be; empty where it is ``None``, which has no member and no call."""
+
+        if isinstance(node, ast.Constant) and node.value is None:
+            return frozenset()
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.Attribute):
+            owners = imported(node.value, env)
+            return owners and frozenset(f"{owner}.{node.attr}" for owner in owners)
+        return None
+
     def expression(
         node: ast.AST | None,
-        env: dict[str, str | None],
+        env: _Env,
         *,
-        lexical_env: dict[str, str | None] | None = None,
+        lexical_env: _Env | None = None,
         call_func: bool = False,
     ) -> None:
         if node is None:
@@ -517,48 +533,52 @@ def _python_imported_member_accesses(
             for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
                 expression(argument, env, lexical_env=nested_parent)
             return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and call_func:
-            target = env.get(node.id)
-            if target is not None:
-                key = ("calls", int(node.lineno), int(node.col_offset), node.id, "")
-                found.setdefault(key, set()).add(target)
-                found.setdefault((key[0], key[1], key[3]), set()).add(target)
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.ctx, ast.Load)
-            and isinstance(node.value, ast.Name)
-        ):
-            target = env.get(node.value.id)
-            if target is not None:
-                key = (
-                    "calls" if call_func else "references",
-                    int(node.lineno),
-                    int(node.col_offset),
-                    node.attr,
-                    node.value.id,
-                )
-                found.setdefault(key, set()).add(target)
-                found.setdefault((key[0], key[1], key[3]), set()).add(target)
-                if call_func:
-                    reference_key = (
-                        "references",
-                        int(node.lineno),
-                        int(node.col_offset),
-                        node.attr,
-                        node.value.id,
-                    )
-                    found.setdefault(reference_key, set()).add(target)
-                    found.setdefault(
-                        (reference_key[0], reference_key[1], reference_key[3]), set()
-                    ).add(target)
+        kinds, targets, receiver = (), None, ""
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            kinds, name = ("calls" if call_func else "references",), node.id
+            targets = env.get(name)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            kinds, name = ("calls", "references") if call_func else ("references",), node.attr
+            receiver = node.value.id if isinstance(node.value, ast.Name) else ""
+            targets = imported(node.value if receiver else node, env)
+        for kind in kinds if targets else ():
+            line = int(node.lineno)
+            keys = [(kind, line, int(node.col_offset), name, receiver), (kind, line, name)]
+            for key in keys[:1] if isinstance(node, ast.Name) and not call_func else keys:
+                found.setdefault(key, set()).update(targets)
         for child in ast.iter_child_nodes(node):
             expression(child, env, lexical_env=nested_parent)
 
+    later: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, _Env]] = []
+
+    def scope(statements: list[ast.stmt], env: _Env) -> None:
+        """One module or function body, then the functions defined in it.
+
+        A function runs after the code around its ``def``, so it sees a name
+        imported further down. One defined in a branch keeps that branch's names.
+        """
+
+        nonlocal later
+        outer, later = later, []
+        block(statements, env)
+        nested, later = later, outer
+        for function, branch in nested:
+            child_env = dict(env)
+            if branch is not env:
+                child_env.update((name, targets) for name, targets in branch.items() if targets)
+            # A local name that nothing has bound yet cannot be used.
+            child_env.update(dict.fromkeys(bound_names(function), frozenset()))
+            args = function.args
+            for argument in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+                if argument is not None:
+                    child_env[argument.arg] = None
+            scope(function.body, child_env)
+
     def block(
         statements: list[ast.stmt],
-        env: dict[str, str | None],
+        env: _Env,
         *,
-        lexical_env: dict[str, str | None] | None = None,
+        lexical_env: _Env | None = None,
     ) -> None:
         nested_parent = lexical_env if lexical_env is not None else env
         for statement in statements:
@@ -585,20 +605,12 @@ def _python_imported_member_accesses(
                     annotations.append(statement.returns)
                 for item in annotations:
                     expression(item, env, lexical_env=nested_parent)
-                child_env = dict(nested_parent)
-                for name in bound_names(statement):
-                    child_env[name] = None
-                for argument in arguments:
-                    child_env[argument.arg] = None
-                if statement.args.vararg:
-                    child_env[statement.args.vararg.arg] = None
-                if statement.args.kwarg:
-                    child_env[statement.args.kwarg.arg] = None
-                block(statement.body, child_env)
+                later.append((statement, nested_parent))
                 env[statement.name] = None
                 continue
             if isinstance(statement, ast.ClassDef):
-                for item in (*statement.decorator_list, *statement.bases):
+                keywords = (keyword.value for keyword in statement.keywords)
+                for item in (*statement.decorator_list, *statement.bases, *keywords):
                     expression(item, env, lexical_env=nested_parent)
                 class_env = dict(nested_parent)
                 block(statement.body, class_env, lexical_env=nested_parent)
@@ -606,19 +618,26 @@ def _python_imported_member_accesses(
                 continue
             if isinstance(statement, ast.Import):
                 for alias in statement.names:
-                    local = alias.asname or alias.name.split(".")[0]
-                    env[local] = alias.name if alias.asname else alias.name.split(".")[0]
+                    root = alias.name.split(".")[0]
+                    env[alias.asname or root] = frozenset({alias.name if alias.asname else root})
                 continue
             if isinstance(statement, ast.ImportFrom):
-                module = f"{statement.module}." if statement.module else ""
+                module = f"{'.' * statement.level}{statement.module or ''}"
+                dot = "." if statement.module else ""
                 for alias in statement.names:
-                    env[alias.asname or alias.name] = f"{'.' * statement.level}{module}{alias.name}"
+                    env[alias.asname or alias.name] = frozenset({f"{module}{dot}{alias.name}"})
                 continue
             if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                expression(getattr(statement, "value", None), env, lexical_env=nested_parent)
+                expression(statement.value, env, lexical_env=nested_parent)
                 targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                value = None if isinstance(statement, ast.AugAssign) else imported(statement.value, env)
+                if isinstance(statement, ast.AnnAssign):
+                    expression(statement.annotation, env, lexical_env=nested_parent)
                 for target in targets:
+                    expression(target, env, lexical_env=nested_parent)
                     invalidate(target, env)
+                    if isinstance(target, ast.Name):
+                        env[target.id] = value
                 continue
             if isinstance(statement, ast.Delete):
                 for target in statement.targets:
@@ -644,7 +663,7 @@ def _python_imported_member_accesses(
                 zero_env = dict(env)
                 body_env = dict(env)
                 block(statement.body, body_env, lexical_env=lexical_env)
-                else_env: dict[str, str | None] = {}
+                else_env: _Env = {}
                 merge_envs(else_env, [zero_env, body_env])
                 block(statement.orelse, else_env, lexical_env=lexical_env)
                 merge_envs(env, [zero_env, body_env, else_env])
@@ -665,6 +684,7 @@ def _python_imported_member_accesses(
                 paths = [dict(env)]
                 for case in statement.cases:
                     case_env = dict(env)
+                    expression(case.pattern, env, lexical_env=nested_parent)
                     for child in ast.walk(case.pattern):
                         if isinstance(child, ast.MatchAs) and child.name is not None:
                             case_env[child.name] = None
@@ -699,7 +719,7 @@ def _python_imported_member_accesses(
             expression(statement, env, lexical_env=nested_parent)
 
     try:
-        block(tree.body, {})
+        scope(tree.body, {})
     except (RecursionError, MemoryError):
         return {}
     return {key: frozenset(targets) for key, targets in found.items()}
@@ -740,7 +760,7 @@ def _indexed_python_source(
         return ""
 
 
-def _resolve_python_imported_references(
+def _resolve_python_imported_names(
     conn: sqlite3.Connection,
     repo_root: Path,
     *,
@@ -748,65 +768,37 @@ def _resolve_python_imported_references(
     affected_names: set[str] | None = None,
     links: Any = None,
 ) -> int:
-    """Bind ``alias.member`` reads to the one definition they name.
+    """Bind Python reads and calls of imported names to the definition they name.
 
-    The extractor cannot prove a cross-file module receiver while processing
-    one file. Here the import row proves what the alias is, the target module
-    proves what the member is, and reparsing the caller proves that this very
-    expression still sees that import, so a same-line unrelated attribute
-    cannot borrow the evidence. The lookup rules, and which edges are written,
-    are ``source_graph_suffix_index.PythonImportResolver``'s; ``links`` shares
-    one resolver, and its parsed callers, with the calls pass.
+    The extractor cannot prove what an import names while processing one file.
+    Here the import row proves what the name is, the target module proves what
+    its member is, and reparsing the caller proves that this very expression
+    still sees that import, so an unrelated name on the same line cannot borrow
+    the evidence. No receiver type is guessed, and the target must be exactly
+    one definition of the imported module, or of the module that one re-exports
+    it from. A binding that no longer holds -- the definition was renamed,
+    deleted or made ambiguous while the caller was untouched -- is cleared, so a
+    stale edge never reads as EXTRACTED. Without ``changed_files``/
+    ``affected_names`` every Python edge is looked at. The rules themselves are
+    ``source_graph_suffix_index.PythonImportResolver``'s.
     """
-    # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES``.
+    # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_NAMES_SEAM_NAMES``.
     from . import source_graph as _sg
 
     _indexed_python_source = _sg._indexed_python_source
     _python_imported_member_accesses = _sg._python_imported_member_accesses
     sgsi = _sg.sgsi
 
-    links = links or sgsi.PythonImportResolver(conn)
-    return links.bind(
-        "references",
-        lambda path: _indexed_python_source(conn, repo_root, path),
-        _python_imported_member_accesses,
-        files=changed_files,
-        names=affected_names,
-    )
-
-
-def _resolve_python_imported_calls(
-    conn: sqlite3.Connection,
-    repo_root: Path,
-    *,
-    changed_files: set[str] | None = None,
-    affected_names: set[str] | None = None,
-    links: Any = None,
-) -> int:
-    """Bind Python calls only when imports and exact call syntax agree.
-
-    A direct call must name the imported symbol and an attribute call must go
-    through the exact local import, with no receiver type guessed; the target
-    must be exactly one callable of the imported module, or of the module that
-    one re-exports it from. A binding that no longer holds -- the callee was
-    renamed, deleted or made ambiguous while the caller was untouched -- is
-    cleared, so a stale edge never reads as EXTRACTED. Without
-    ``changed_files``/``affected_names`` every Python call is looked at.
-    """
-    # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES``.
-    from . import source_graph as _sg
-
-    _indexed_python_source = _sg._indexed_python_source
-    _python_imported_member_accesses = _sg._python_imported_member_accesses
-    sgsi = _sg.sgsi
-
-    links = links or sgsi.PythonImportResolver(conn)
-    return links.bind(
-        "calls",
-        lambda path: _indexed_python_source(conn, repo_root, path),
-        _python_imported_member_accesses,
-        files=changed_files,
-        names=affected_names,
+    links = links or sgsi.PythonImportResolver(conn)  # Both kinds share its parsed callers.
+    return sum(
+        links.bind(
+            kind,
+            lambda path: _indexed_python_source(conn, repo_root, path),
+            _python_imported_member_accesses,
+            files=changed_files,
+            names=affected_names,
+        )
+        for kind in ("references", "calls")
     )
 
 

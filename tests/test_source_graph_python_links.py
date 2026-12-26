@@ -60,6 +60,10 @@ def run():
     return c.LIMIT
 
 
+def passes():
+    register(w)
+
+
 def shadowed(p):
     return p.work()
 """
@@ -119,6 +123,7 @@ def test_every_import_form_reaches_the_one_definition_it_names(tmp_path: Path) -
         "script_core.work()": "tools/core.py.work",
         "p.late()": "",
         "c.LIMIT": "pkg/core.py.LIMIT",
+        "register(w)": "pkg/core.py.work",
     }
     callers = {
         (row["caller_file"], row["caller_symbol"].rsplit(".", 1)[-1])
@@ -132,6 +137,115 @@ def test_every_import_form_reaches_the_one_definition_it_names(tmp_path: Path) -
         "work()": "pkg/core.py.work",
         "core.LIMIT": "pkg/core.py.LIMIT",
     }
+
+
+READER = """\
+import functools
+from pathlib import Path
+
+from pkg.core import Box
+
+try:
+    from pkg.core import LIMIT
+except ImportError:
+    from core import LIMIT
+
+if functools:
+    from pkg.core import work
+else:
+    work = None
+
+TOP = 1
+
+
+def reads(arg: Box = LIMIT, where: Path = None):
+    from pkg.star import star_fn as inside
+    register(work)
+    TABLE.get(1)
+    register(local_fn)
+    register(inside)
+    work()
+    return TOP
+
+
+def hidden(LIMIT, rows):
+    work = 2
+    pairs = work, LIMIT
+    return [TOP for TOP in rows], lambda Box: Box
+
+
+def nested():
+    def inner():
+        return LIMIT
+    try:
+        return inner
+    except Box:
+        return None
+
+
+def changes():
+    global TOP
+    TOP = TOP + 1
+
+
+def local_fn():
+    return 1
+
+
+from pkg.core import TABLE
+"""
+
+
+def test_a_name_read_without_a_call_is_linked_too(tmp_path: Path) -> None:
+    """A constant, a function passed as a value, a class in ``except``.
+
+    Only calls and ``module.NAME`` were recorded, so 521 of 525 imported
+    constants had no reader and a changed constant looked unused.
+    """
+
+    core = CORE + "\n\nTABLE = {}\n"
+    repo = _repo(tmp_path, "reads", {
+        "pkg/__init__.py": "", "pkg/core.py": core, "pkg/star.py": TREE["pkg/star.py"],
+        "use/reader.py": READER,
+    })
+
+    reads = {
+        (edge[2].partition("reader.py.")[2], edge[1], edge[3]): edge[4]
+        for edge in _edges(repo) if edge[0] == "use/reader.py" and edge[1] in ("calls", "references")
+    }
+    assert {key: target for key, target in reads.items() if target} == {
+        ("reads", "references", "Box"): "pkg/core.py.Box",
+        ("reads", "references", "LIMIT"): "pkg/core.py.LIMIT",
+        ("reads", "references", "work"): "pkg/core.py.work",
+        ("reads", "calls", "work"): "pkg/core.py.work",
+        ("reads", "references", "TABLE"): "pkg/core.py.TABLE",
+        ("reads", "references", "local_fn"): "use/reader.py.local_fn",
+        ("reads", "references", "inside"): "pkg/star.py.star_fn",
+        ("reads", "references", "TOP"): "use/reader.py.TOP",
+        ("nested", "references", "Box"): "pkg/core.py.Box",
+        ("nested.inner", "references", "LIMIT"): "pkg/core.py.LIMIT",
+        ("changes", "references", "TOP"): "use/reader.py.TOP",
+    }
+    assert not [key for key in reads if key[0] == "hidden" or key[2] == "Path"]
+
+    # The replies say so: by name for the one definition, and in all three modes.
+    readers = [
+        {"caller_symbol": f"use/reader.py.{name}", "caller_file": "use/reader.py", "line": line}
+        for name, line in (("nested.inner", 37), ("reads", 19))
+    ]
+    for reply in (
+        sg.analytics_query(repo, "calls", "LIMIT", 64),
+        sg.analytics_query(repo, "calls", "LIMIT", 64, target="pkg/core.py"),
+        sg.impact(repo, "LIMIT"),
+    ):
+        assert reply["query_symbol"]["resolved"] == "pkg/core.py.LIMIT"
+        assert sorted(reply["incoming_reads"], key=str) == readers
+        assert reply["incoming_reads_total"] == 2
+    dependents = sg.deps_query(repo, "LIMIT")["dependent_edges"]
+    assert {row["src_qualname"] for row in dependents} == {row["caller_symbol"] for row in readers}
+    assert "incoming_reads" not in sg.analytics_query(repo, "calls", "make", 64)
+    unused = sg.analytics_query(repo, "deadmethods", "", 64, target="use/reader.py")
+    assert "local_fn" not in str(unused["analysis"]["findings"])
 
 
 # (what changes, {path: new text or None for a deleted file}, use/caller.py line, its target)
@@ -150,8 +264,8 @@ STEPS = [
         "pkg/moved.py": "def work():\n    return 7\n",
         "pkg/__init__.py": "from .moved import work as public_fn\nfrom .star import *\n",
     }, "public_fn()", "pkg/moved.py.work"),
-    ("a second module takes the name", {"alt/pkg/core.py": CORE}, "w()", ""),
-    ("the second module goes", {"alt/pkg/core.py": None}, "w()", "pkg/core.py.work"),
+    ("a second module takes the name", {"alt/pkg/core.py": CORE}, "register(w)", ""),
+    ("the second module goes", {"alt/pkg/core.py": None}, "register(w)", "pkg/core.py.work"),
     ("a star import loses its module", {"pkg/star.py": None}, "star_fn()", ""),
     ("the package stops re-exporting", {"pkg/__init__.py": ""}, "public_fn()", ""),
     ("the target module goes", {"pkg/core.py": None}, "Box.make()", ""),

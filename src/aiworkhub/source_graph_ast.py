@@ -46,6 +46,7 @@ import bisect
 import hashlib
 import io
 import re
+import sys
 import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1972,6 +1973,89 @@ def _walk_enclosing_bindings(scope_node: ast.AST):
         yield from _walk_enclosing_bindings(child)
 
 
+def _module_name_reads(tree: ast.Module) -> list[tuple[ast.AST, ast.Name, bool]]:
+    """(scope, its first read, imported) of each module-level name a scope reads by name.
+
+    A constant, a function passed as a value, a class in ``except`` or in an
+    annotation. A direct call has its own edge. ``imported`` is a name bound by
+    ``from m import name``, wherever that stands; ``import m`` names no symbol, and
+    neither does a name of the standard library.
+    A name that the scope or a function around it binds is not the module's.
+    One that only a comprehension or lambda binds is left out of the whole scope.
+    """
+
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    called = {node.func for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    first: dict[tuple[ast.AST, str], tuple[ast.Name, bool]] = {}
+    pending: list[tuple[ast.AST, set[str], set[str]]] = [(tree, set(), set())]
+    while pending:
+        scope, hidden, imports = pending.pop()
+        body = set(scope.body)
+        header = [child for child in ast.iter_child_nodes(scope) if child not in body]
+        # The header runs in the scope around the definition, the body in its own.
+        for roots in (header, scope.body):
+            reads: list[ast.Name] = []
+            nested: list[ast.AST] = []
+            bound: set[str] = set()
+            inner: set[str] = set()
+            imported: set[str] = set()
+            shared: set[str] = set()
+            stack = list(roots)
+            while stack:
+                node = stack.pop()
+                if isinstance(node, definitions):
+                    nested.append(node)
+                    bound.add(node.name)
+                    continue
+                stack.extend(ast.iter_child_nodes(node))
+                if isinstance(node, ast.Name):
+                    if not isinstance(node.ctx, ast.Load):
+                        bound.add(node.id)
+                    elif node not in called:
+                        reads.append(node)
+                elif isinstance(node, ast.comprehension):
+                    inner.update(
+                        name.id for name in ast.walk(node.target) if isinstance(name, ast.Name)
+                    )
+                elif isinstance(node, ast.Lambda):
+                    inner.update(arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg))
+                elif isinstance(node, ast.ImportFrom):
+                    repository = node.level or node.module not in sys.stdlib_module_names
+                    (imported if repository else bound).update(
+                        alias.asname or alias.name for alias in node.names
+                    )
+                elif isinstance(node, ast.Import):
+                    bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.Global):
+                    shared.update(node.names)
+                elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                    bound.add(node.name)
+                elif isinstance(node, ast.MatchMapping) and node.rest:
+                    bound.add(node.rest)
+            around = hidden, imports
+            if roots is not header:
+                if scope is tree:
+                    bound = set()
+                elif not isinstance(scope, ast.ClassDef):
+                    bound.update(arg.arg for arg in ast.walk(scope.args) if isinstance(arg, ast.arg))
+                bound -= shared
+                hidden = (hidden | bound) - imported - shared
+                imports = (imports - bound) | imported
+                if isinstance(scope, ast.ClassDef):  # Its methods do not see its names.
+                    pending.extend((node, *around) for node in nested)
+                else:
+                    pending.extend((node, hidden, imports) for node in nested)
+            for read in reads:
+                if read.id in hidden or read.id in inner:
+                    continue
+                known = first.get((scope, read.id))
+                if known is None or (read.lineno, read.col_offset) < (
+                    known[0].lineno, known[0].col_offset
+                ):
+                    first[scope, read.id] = read, read.id in imports
+    return [(scope, read, imported) for (scope, _), (read, imported) in first.items()]
+
+
 def _extract_python_ast(rel: str, tree: ast.Module, source_hash: str, build_revision: str) -> FileExtraction:
     entities: list[Entity] = []
     edges: list[Edge] = []
@@ -2598,6 +2682,15 @@ def _extract_python_ast(rel: str, tree: ast.Module, source_hash: str, build_revi
                 )
 
     entities.extend(member_entities.values())
+
+    defined = {entity.qualname for entity in entities}
+    for scope, read, imported in _module_name_reads(tree):
+        destination = f"{module_qualname}.{read.id}"
+        owner = node_qualnames.get(scope, module_qualname)
+        if imported:  # The index binds it, as it binds a call of an imported name.
+            _edge("references", owner, read.id, None, read, INFERRED, 0.5)
+        elif destination in defined and f"{destination}~2" not in defined:
+            _edge("references", owner, read.id, destination, read)
 
     def _semantic_roles(node: ast.AST, lexical_owner: str) -> None:
         owner = node_qualnames.get(node, lexical_owner)

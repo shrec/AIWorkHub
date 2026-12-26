@@ -36,8 +36,7 @@ EXTRACTIONS: tuple[tuple[str, str], ...] = (
     ("_python_dotted_calls", "PYTHON_DOTTED_CALLS_SEAM_NAMES"),
     ("_python_imported_member_accesses", "PYTHON_IMPORTED_MEMBER_ACCESSES_SEAM_NAMES"),
     ("_indexed_python_source", "INDEXED_PYTHON_SOURCE_SEAM_NAMES"),
-    ("_resolve_python_imported_references", "RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES"),
-    ("_resolve_python_imported_calls", "RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES"),
+    ("_resolve_python_imported_names", "RESOLVE_PYTHON_IMPORTED_NAMES_SEAM_NAMES"),
     ("_SELF_CALL_RE", "SELF_CALL_RE_SEAM_NAMES"),
     ("_resolve_python_self_method_calls", "RESOLVE_PYTHON_SELF_METHOD_CALLS_SEAM_NAMES"),
 )
@@ -307,7 +306,7 @@ def test_references_resolver_observes_source_graph_monkeypatches(
 
     monkeypatch.setattr(source_graph, "_indexed_python_source", _patched_source)
     monkeypatch.setattr(source_graph, "_python_imported_member_accesses", _patched_accesses)
-    assert source_graph._resolve_python_imported_references(conn, Path(".")) == 0
+    assert source_graph._resolve_python_imported_names(conn, Path(".")) == 0
     assert seen == [("source", "a.py"), ("accesses", "patched-source")]
 
 

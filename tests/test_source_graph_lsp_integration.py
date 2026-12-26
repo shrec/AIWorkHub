@@ -1189,14 +1189,13 @@ def test_renamed_python_target_revokes_evidence_a_resolver_already_cleared(
 
 # --- edge ownership ------------------------------------------------------------
 
-# ``b.foo()`` on a module attribute puts two edges on one token: a ``calls``
-# edge the Python call resolver cannot bind (``foo`` is no function) and a
-# ``references`` edge the reference resolver binds lexically. The server's
-# answer binds the call; the reference is a sibling that binding never owns.
+# ``b.foo()`` puts two edges on one token: a ``calls`` edge and a ``references``
+# edge. ``b`` is a parameter, so no import says what it is and only the server
+# can bind the call; the reference is a sibling that binding never owns.
 ATTR_TARGET = (
     "def _make():\n    return len\n\n\nfoo = _make()\n\n\ndef bar():\n    return 1\n"
 )
-ATTR_CALLER = "import b\n\n\ndef caller():\n    return b.foo()\n"
+ATTR_CALLER = "def caller(b):\n    return b.foo()\n"
 # Exactly the ``foo`` identifier in ``foo = _make()``.
 ATTR_SPAN = [4, 0, 4, 3]
 ATTR_QUALNAME = "b.py.foo"
@@ -1241,13 +1240,13 @@ def _pin_sibling(fixture: _Lsp, target: str) -> None:
         raw.close()
 
 
-def _bound_call_beside_a_resolved_sibling(
-    tmp_path: Path, monkeypatch, name: str, sibling: str = "lexical"
+def _bound_call_beside_a_sibling(
+    tmp_path: Path, monkeypatch, name: str, sibling: str = "unresolved"
 ) -> tuple[_Lsp, dict[str, dict]]:
     """Bind ``a.py``'s ``b.foo()`` call; return each edge's pre-server state.
 
-    ``sibling`` is the ``references`` edge's own evidence: what lexical
-    resolution gives it (``lexical``), or EXTRACTED/1.0 on the binding's own
+    ``sibling`` is the ``references`` edge's own evidence: none, as extraction
+    left it (``unresolved``), or EXTRACTED/1.0 on the binding's own
     target (``same_target``) or on another declaration (``other_target``).
     The state is observed with no server configured, and ``a.py`` is never
     re-extracted afterwards, so the sibling keeps it unless a writer
@@ -1257,14 +1256,14 @@ def _bound_call_beside_a_resolved_sibling(
     fixture.write("b.py", ATTR_TARGET)
     fixture.write("a.py", ATTR_CALLER)
     sg.build_index(fixture.root)
-    if sibling != "lexical":
+    if sibling != "unresolved":
         _pin_sibling(fixture, ATTR_QUALNAME if sibling == "same_target" else "b.py.bar")
     lexical = _token_edges(fixture, "a.py", "foo")
     call, reference = lexical["calls"], lexical["references"]
     # Two edges on one token: one position, one reference name.
     assert (call["line"], call["source_col"]) == (reference["line"], reference["source_col"])
     assert call["dst_qualname"] is None
-    assert reference["dst_qualname"] is not None
+    assert (reference["dst_qualname"] is None) == (sibling == "unresolved")
     fixture.define_line(
         "a.py", call["line"] - 1, {"workspace_path": "b.py", "range": ATTR_SPAN}
     )
@@ -1284,21 +1283,21 @@ def _bound_call_beside_a_resolved_sibling(
     return fixture, lexical
 
 
-@pytest.mark.parametrize("sibling", ["lexical", "same_target", "other_target"])
+@pytest.mark.parametrize("sibling", ["unresolved", "same_target", "other_target"])
 @pytest.mark.parametrize("revocation", ["index_file", "incremental_build", "server_missing"])
 def test_revoking_a_binding_never_touches_a_sibling_on_the_same_token(
     tmp_path, monkeypatch, sibling, revocation
 ):
     """Revocation restores the one edge the binding owns, and only that edge.
 
-    The ``references`` sibling was resolved without any server -- to the
-    binding's own target or elsewhere, under whatever label. It keeps its
+    The ``references`` sibling has no destination, or one it got without any
+    server -- the binding's own target or another. It keeps its
     destination, label and confidence through a merge that revokes the
     binding (an edited target, via ``index_file`` or an incremental build)
     and through a pass that clears it (a server that is gone), while the
     call returns to exactly what extraction produced.
     """
-    fixture, lexical = _bound_call_beside_a_resolved_sibling(
+    fixture, lexical = _bound_call_beside_a_sibling(
         tmp_path, monkeypatch, f"sibling_{sibling}_{revocation}", sibling
     )
     if revocation == "server_missing":
@@ -1331,9 +1330,9 @@ def test_noop_reindex_reattaches_the_owned_edge_beside_an_unresolved_sibling(
     Re-indexing identical bytes re-extracts both edges on the token
     unresolved, before any resolver runs. The binding re-attaches to its own
     call by identity, so the receipt is reused and the server is not asked
-    again -- and the sibling still resolves lexically, exactly as before.
+    again -- and the sibling stays unresolved, exactly as before.
     """
-    fixture, _lexical = _bound_call_beside_a_resolved_sibling(
+    fixture, _lexical = _bound_call_beside_a_sibling(
         tmp_path, monkeypatch, "sibling_reattach"
     )
     bound = _token_edges(fixture, "a.py", "foo")
@@ -1357,8 +1356,8 @@ def test_a_sibling_on_the_target_never_counts_as_carrying_the_binding(
     next merge must see the binding as not carried and re-attach it to its
     own edge, rather than keep provenance no edge of its own backs.
     """
-    fixture, _lexical = _bound_call_beside_a_resolved_sibling(
-        tmp_path, monkeypatch, "sibling_carried"
+    fixture, _lexical = _bound_call_beside_a_sibling(
+        tmp_path, monkeypatch, "sibling_carried", "same_target"
     )
     bound = _token_edges(fixture, "a.py", "foo")
     raw = sqlite3.connect(str(sg.resolve_db_path(fixture.root)))
@@ -1420,8 +1419,8 @@ def test_legacy_provenance_fails_closed_on_a_token_it_cannot_attribute(
     -- the sibling least of all. Re-extracting the caller rewrites the whole
     token, and a server then binds it afresh under an edge identity.
     """
-    fixture, _lexical = _bound_call_beside_a_resolved_sibling(
-        tmp_path, monkeypatch, "legacy_provenance"
+    fixture, _lexical = _bound_call_beside_a_sibling(
+        tmp_path, monkeypatch, "legacy_provenance", "same_target"
     )
     fixture.write("c.py", "def other_caller():\n    return bar()\n")
     # Exactly the ``bar`` identifier in ``def bar():``.
@@ -1449,7 +1448,8 @@ def test_legacy_provenance_fails_closed_on_a_token_it_cannot_attribute(
     fixture.serve()
     assert fixture.index("a.py")["lsp"]["enriched"] == 1
 
-    assert _token_edges(fixture, "a.py", "foo") == bound
+    # The rewrite dropped the sibling's own evidence; the server binds the call alone.
+    assert _token_edges(fixture, "a.py", "foo")["calls"] == bound["calls"]
     (fresh,) = sg.lsp_provenance(fixture.root, source_path="a.py")
     assert json.loads(fresh["edge_identity"])[0] == "calls"
     _assert_evidence_agrees(fixture, "a.py")

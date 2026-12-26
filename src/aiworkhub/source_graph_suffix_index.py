@@ -257,10 +257,10 @@ class PythonImportResolver:
             for item in self._exported(path, name, depth)
         }
 
-    def candidates(self, importer: str, target: str, *, attributes: bool) -> set[str]:
+    def candidates(self, importer: str, target: str) -> set[str]:
         """Qualnames the dotted ``target`` of ``importer`` can be; one means exact."""
 
-        key = importer, target, attributes
+        key = importer, target
         found = self._candidates.get(key)
         if found is None:
             named = self._named(importer, target)
@@ -274,9 +274,9 @@ class PythonImportResolver:
                             "AND +kind IN ('method','class','attribute')", (member,),
                         )
                     }
-            found = {qualname for kind, qualname in named if kind != "attribute"}
-            if attributes and not found:
-                found = {qualname for _, qualname in named}
+            found = {qualname for kind, qualname in named if kind != "attribute"} or {
+                qualname for _, qualname in named
+            }
             self._candidates[key] = found
         return found
 
@@ -310,7 +310,6 @@ class PythonImportResolver:
                 "OR e.dst_name IN (SELECT value FROM json_each(?)))"
             )
             params += [json.dumps(sorted(files)), json.dumps(sorted(names))]
-        attributes = edge_kind == "references"
         in_doubt = []
         for edge, path, line, column, receiver, name, bound, label, confidence in (
             self._conn.execute(sql, params)
@@ -321,7 +320,7 @@ class PythonImportResolver:
             member = f".{name}" if receiver else ""
             current = {bound} if bound else set()
             if any(
-                self.candidates(path, signature + member, attributes=attributes) != current
+                self.candidates(path, signature + member) != current
                 for signature in signatures
             ):
                 access = (edge_kind, line, column, name, receiver)
@@ -336,7 +335,7 @@ class PythonImportResolver:
             proven = {
                 target
                 for signature in self._accesses[path].get(access, ())
-                for target in self.candidates(path, signature + member, attributes=attributes)
+                for target in self.candidates(path, signature + member)
             }
             if proven == current or (len(proven) != 1 and not current):
                 continue

@@ -92,8 +92,7 @@ from .source_graph_cross_file import (
     _python_imported_member_accesses,
     _python_owner_class,
     _resolve_cpp_cross_file_edges,
-    _resolve_python_imported_calls,
-    _resolve_python_imported_references,
+    _resolve_python_imported_names,
     _resolve_python_self_method_calls,
 )
 from .sqlite_readonly import connect_readonly
@@ -134,7 +133,7 @@ def atomic_replace(source: Path, destination: Path) -> None:
 SCHEMA_ID = "aiworkhub.source_graph.v1"
 # In the name of every private candidate, and of no other database.
 STAGING_NAME_MARK = ".building-"
-BUILD_REVISION = "aiworkhub.source_graph.semantic.v7"
+BUILD_REVISION = "aiworkhub.source_graph.semantic.v8"
 IGNORE_SCHEMA_ID = "aiworkhub.source_graph.ignore.v1"
 POLICY_SCHEMA_ID = "aiworkhub.source_graph.policy.v2"
 IGNORE_CONFIG_RELATIVE_PATH = Path(HUB_DIRNAME) / "config" / "source_graph.json"
@@ -3218,10 +3217,7 @@ def _resolve_python_imports(
 
     links = sgsi.PythonImportResolver(conn)
     files, names = links.scope(before, paths)
-    _resolve_python_imported_references(
-        conn, repo_root, changed_files=files, affected_names=names, links=links
-    )
-    _resolve_python_imported_calls(
+    _resolve_python_imported_names(
         conn, repo_root, changed_files=files, affected_names=names, links=links
     )
     _resolve_python_self_method_calls(
@@ -7472,7 +7468,7 @@ def deps_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, Any]:
         )]
         incoming = [dict(row) for row in conn.execute(
             edge_select
-            + f"WHERE kind IN ('calls','inherits') "
+            + f"WHERE kind IN ('calls','inherits','references') "
             f"AND dst_qualname IN ({placeholders}) "
             "ORDER BY confidence DESC, kind, file_path, line LIMIT ?",
             (*qualnames, budget + 1),
@@ -8054,8 +8050,8 @@ _FIT_DROP_ORDER: tuple[str, ...] = (
 )
 _FIT_SECONDARY_LISTS: tuple[str, ...] = (
     "neighbors", "cross_file_edges", "call_edges", "edges", "entities",
-    "dependency_edges", "impacted_files", "outgoing_calls", "incoming_calls",
-    "related_tests",
+    "dependency_edges", "impacted_files", "outgoing_calls", "incoming_reads",
+    "incoming_calls", "related_tests",
 )
 _FIT_PRIMARY_LISTS: tuple[str, ...] = (
     "matches", "sections", "contexts", "rows", "symbols", "results", "items",
@@ -9142,6 +9138,7 @@ def impact(repo_root: Path, query: str, budget: int = 64) -> dict[str, Any]:
             **insights,
             "affected_files": affected,
             "query_symbol": query_symbol,
+            **_incoming_reads(conn, str(query_symbol.get("resolved") or ""), limit=budget),
             "result_state": result_state,
             "incomplete_reason": incomplete_reason,
             "truncated": len(rows) > budget or len(incoming) > budget,
@@ -9160,7 +9157,7 @@ _ANALYTICS_RESULT_KEYS: dict[str, tuple[str, ...]] = {
     "auditmap": ("audit_queue",),
     "churn": ("files",),
     "ownership": ("files",),
-    "calls": ("outgoing_calls", "incoming_calls"),
+    "calls": ("outgoing_calls", "incoming_calls", "incoming_reads"),
     "symbols": ("symbols",),
     "reviewqueue": ("queue",),
     "todo": ("todos",),
@@ -9635,7 +9632,9 @@ def _resolve_calls_query_symbol(
     rows = conn.execute(
         "SELECT file_path, kind, name, qualname, line_start, line_end FROM entities "
         "WHERE " + " AND ".join(clauses)
-        + " ORDER BY file_path, line_start, qualname LIMIT ?",
+        # Mentions last: imports in earlier files must not fill the cap.
+        + " ORDER BY kind IN ('import', 'annotation', 'decorator') * 2 + (kind = 'attribute'), "
+        "file_path, line_start, qualname LIMIT ?",
         params,
     ).fetchall()
     by_qualname: dict[str, dict[str, Any]] = {}
@@ -9652,7 +9651,9 @@ def _resolve_calls_query_symbol(
     # binding it, which read as ambiguity where there was exactly one symbol.
     # Only when nothing in range is a definition does the wider set decide;
     # a code definition outranks a same-named SQL table/view (NF-2026-02507).
-    candidates = code_definitions or definitions or candidates
+    # A constant is an ``attribute`` row, which outranks the imports of it.
+    values = [row for row in candidates if row.get("kind") == "attribute"]
+    candidates = code_definitions or definitions or values or candidates
     if not candidates:
         return [], "no_exact_symbol_in_scope"
     if len(candidates) > 1:
@@ -9776,6 +9777,23 @@ def _calls_incoming_completeness(unattributed: dict[str, int]) -> dict[str, Any]
     return completeness
 
 
+def _incoming_reads(conn: sqlite3.Connection, qualname: str, *, limit: int) -> dict[str, Any]:
+    """Where ``qualname`` is read without a call: a constant, a function passed as a value.
+
+    Empty when nothing reads it, so a reply about a function only called stays as it was.
+    """
+
+    rows = conn.execute(
+        "SELECT DISTINCT src_qualname AS caller_symbol, file_path AS caller_file, line "
+        "FROM edges WHERE kind='references' AND dst_qualname=? ORDER BY file_path, line",
+        (qualname,),
+    ).fetchall()
+    return {
+        "incoming_reads": [dict(row) for row in rows[:limit]],
+        "incoming_reads_total": len(rows),
+    } if rows else {}
+
+
 def _bind_calls_to_query_symbol(
     payload: dict[str, Any], conn: sqlite3.Connection, *,
     query: str, scope: str, limit: int,
@@ -9811,6 +9829,7 @@ def _bind_calls_to_query_symbol(
         payload["outgoing_calls"] = outgoing
         payload["incoming_calls"] = incoming
         payload.update(_calls_incoming_completeness(unattributed))
+        payload.update(_incoming_reads(conn, str(symbol.get("qualname") or ""), limit=limit))
         payload["files"] = [str(symbol.get("file_path") or "")]
         query_symbol.update({
             "resolved": str(symbol.get("qualname") or ""),
@@ -9926,6 +9945,7 @@ def _bind_calls_to_line_target(
             "line_start": symbol.get("line_start"),
             "line_end": symbol.get("line_end"),
         })
+        payload.update(_incoming_reads(conn, query_symbol["resolved"], limit=limit))
     payload["outgoing_calls"] = outgoing
     payload["incoming_calls"] = incoming
     payload["files"] = files
@@ -11743,6 +11763,10 @@ def _lsp_unresolved_edge_at(
         "AND max(source_col, 0)=?",
         (binding.source_path, binding.source_line, binding.source_column),
     ).fetchall()
+    if len(rows) > 1:
+        # A call's own token also carries the read of the same name, and the
+        # server was asked for the call: its answer belongs to the call.
+        rows = [row for row in rows if str(row["kind"]) != "references"]
     if len(rows) != 1:
         return None
     if _lsp_terminal_name(str(rows[0]["dst_name"])) != binding.target_name:

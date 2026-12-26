@@ -5872,7 +5872,7 @@ def test_imported_direct_call_is_resolved_only_by_the_cross_file_index(tmp_path)
     finally:
         conn.close()
     assert indexed_calls["Worker"] == "pkg.py.Worker"
-    assert indexed_calls["value"] is None
+    assert indexed_calls["value"] == "pkg.py.value"
     assert indexed_calls["pkg"] is None
 
 

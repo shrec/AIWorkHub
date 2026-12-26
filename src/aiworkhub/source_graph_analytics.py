@@ -964,7 +964,8 @@ def _risk_views(
         elif mode == "deadmethods":
             qualname = str(row.get("qualname") or "")
             incoming = int(conn.execute(
-                "SELECT COUNT(*) FROM edges WHERE kind='calls' AND dst_qualname=?", (qualname,)
+                "SELECT COUNT(*) FROM edges WHERE kind IN ('calls', 'references') "
+                "AND dst_qualname=?", (qualname,)
             ).fetchone()[0])
             name = str(row.get("name") or "")
             if incoming == 0 and name != "__init__":
