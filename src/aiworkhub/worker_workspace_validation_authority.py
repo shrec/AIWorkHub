@@ -947,6 +947,7 @@ def preflight_validation_capabilities(repo: Path, card: Mapping[str, Any]) -> tu
         for value in (card.get("validation") or [])
         if isinstance(value, str) and value.strip()
     )
+    closure_rows: list[str] = []
     for command in rows:
         if command.startswith("lane:"):
             from .build_lane import preflight_requirements
@@ -985,12 +986,35 @@ def preflight_validation_capabilities(repo: Path, card: Mapping[str, Any]) -> tu
                     and _trusted_root_supplies_validator_module(executable, module)
                 ):
                     missing.add(f"module:{module}")
+        closure_rows.append(command)
+    # The real worktree provisioning resolves ONE closure over the whole card,
+    # so the launch check does the same: one closure over every row that
+    # parsed (measured 2-4x faster than one closure per row).  Only when that
+    # single resolution raises are the rows re-run alone, so each failing row
+    # keeps its own byte-identical ``repository_input:`` message.
+    if closure_rows:
         try:
             _declared_workspace_seed_closure(
-                repo, {**card, "validation": [command]}, allowed
+                repo, {**card, "validation": closure_rows}, allowed
             )
-        except WorkspaceError as exc:
-            missing.add(f"repository_input:{exc}")
+        except WorkspaceError as union_exc:
+            if len(closure_rows) == 1:
+                # With one row the union IS the row: no second identical run.
+                missing.add(f"repository_input:{union_exc}")
+            else:
+                row_failed = False
+                for command in closure_rows:
+                    try:
+                        _declared_workspace_seed_closure(
+                            repo, {**card, "validation": [command]}, allowed
+                        )
+                    except WorkspaceError as exc:
+                        row_failed = True
+                        missing.add(f"repository_input:{exc}")
+                if not row_failed:
+                    # Only the whole card trips it (e.g. a seed file limit):
+                    # provisioning would fail on it after the launch.
+                    missing.add(f"repository_input:{union_exc}")
     # Whether this host can provision a secure lane at all is knowable now, and
     # was previously discovered only inside ``run_validations`` -- after the model
     # had been paid for.  Emitting it here makes it a named, non-defect,

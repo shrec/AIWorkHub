@@ -1,7 +1,8 @@
 """NF-2026-00630: the rows of one launch preflight share the closure path memos.
 
-``preflight_validation_capabilities`` runs the seed closure once per validation
-row; every run used to re-probe the same filesystem paths.  The scope below
+``preflight_validation_capabilities`` resolves ONE seed closure over every row
+that parsed (the per-row closure is only the failure fallback); each run still
+re-probes the same filesystem paths.  The scope below
 shares the six per-call path memos for the duration of one preflight and
 nothing longer.  No assertion uses wall-clock time: costs are counted syscalls.
 """
@@ -201,3 +202,105 @@ def test_symlink_refusal_is_replayed_identically_on_every_row(
 
     assert messages == [str(unscoped.value)] * 3
     assert messages[0].startswith("symlink_path_component_forbidden:")
+
+
+_GOOD_ROWS = [
+    "python -m pytest -q tests/test_seed.py",
+    "python -m pytest -q -x tests/test_seed.py",
+    "python -m pytest -q -rA tests/test_seed.py",
+]
+
+
+def _record_closure_calls(
+    monkeypatch: pytest.MonkeyPatch, fail_when=None
+) -> list[list[str]]:  # type: ignore[no-untyped-def]
+    """Wrap the real closure, recording the ``validation`` rows of each call."""
+    from aiworkhub import worker_workspace
+
+    real = worker_workspace._declared_workspace_seed_closure
+    calls: list[list[str]] = []
+
+    def counting(repo, card, allowed):  # type: ignore[no-untyped-def]
+        calls.append(list(card["validation"]))
+        if fail_when is not None and fail_when(card["validation"]):
+            raise WorkspaceError("union_only_failure")
+        return real(repo, card, allowed)
+
+    monkeypatch.setattr(worker_workspace, "_declared_workspace_seed_closure", counting)
+    return calls
+
+
+def test_closure_runs_once_with_all_rows_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _tree(tmp_path)
+    calls = _record_closure_calls(monkeypatch)
+    card = {"allowed_writes": ["src/pkg/seed.py"], "validation": list(_GOOD_ROWS)}
+    preflight_validation_capabilities(repo, card)
+    assert calls == [_GOOD_ROWS]
+
+
+def test_lane_and_unparseable_rows_never_reach_the_closure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _tree(tmp_path)
+    calls = _record_closure_calls(monkeypatch)
+    unparseable = "python -m pytest -q 'unterminated"
+    card = {
+        "allowed_writes": ["src/pkg/seed.py"],
+        "validation": [
+            _GOOD_ROWS[0],
+            "lane:no-such-lane-nf03204",
+            unparseable,
+            _GOOD_ROWS[1],
+        ],
+    }
+    missing = preflight_validation_capabilities(repo, card)
+    assert any(entry.startswith("command:") for entry in missing)
+    assert calls == [[_GOOD_ROWS[0], _GOOD_ROWS[1]]]
+
+
+def test_missing_input_in_one_row_equals_union_of_per_row_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _tree(tmp_path)
+    rows = [
+        _GOOD_ROWS[0],
+        "python -m pytest -q tests/test_absent_nf03204.py",
+        _GOOD_ROWS[1],
+    ]
+    base_card = {"allowed_writes": ["src/pkg/seed.py"]}
+    per_row: set[str] = set()
+    for row in rows:
+        per_row.update(
+            preflight_validation_capabilities(repo, {**base_card, "validation": [row]})
+        )
+    shared = preflight_validation_capabilities(
+        repo, {**base_card, "validation": rows}
+    )
+    assert shared == tuple(sorted(per_row))
+    assert any(entry.startswith("repository_input:") for entry in shared)
+
+
+def test_failing_row_runs_the_closure_once_not_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _tree(tmp_path)
+    calls = _record_closure_calls(monkeypatch)
+    rows = ["python -m pytest -q tests/test_absent_nf03204.py"]
+    missing = preflight_validation_capabilities(
+        repo, {"allowed_writes": ["src/pkg/seed.py"], "validation": rows}
+    )
+    assert any(entry.startswith("repository_input:") for entry in missing)
+    assert calls == [rows]
+
+
+def test_union_only_failure_is_named_in_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _tree(tmp_path)
+    calls = _record_closure_calls(monkeypatch, fail_when=lambda rows: len(rows) > 1)
+    card = {"allowed_writes": ["src/pkg/seed.py"], "validation": list(_GOOD_ROWS)}
+    missing = preflight_validation_capabilities(repo, card)
+    assert "repository_input:union_only_failure" in missing
+    assert calls == [_GOOD_ROWS] + [[row] for row in _GOOD_ROWS]
