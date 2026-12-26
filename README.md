@@ -9,13 +9,13 @@
   An open-source control plane for multi-model AI coding agents: it splits a large project into work cards, sends each card to the cheapest model that can do it, reviews every change against tests before it lands in your tree — and it is building AIWorkHub itself.
 </p>
 
-**Proof, from this repository's own history:**
+**Proof, from this repository's own history** (December 2026):
 
-- 1,984 commits since 2026-07-20, written through its own task loop
-- 347 work cards accepted into its own tree
-- 651 times a worker's change was sent back with code-level findings
-- 621 independent reviewer passes
-- 620 test files, about 262k lines of Python
+- more than 4,000 commits since 2026-07-20
+- more than 2,000 work cards accepted into its own tree
+- more than 2,000 times a worker's change was sent back instead of accepted
+- more than 3,500 independent reviewer passes
+- more than 1,800 test files
 
 **What makes it different:**
 
@@ -225,7 +225,7 @@ flowchart LR
 
 ### MCP server
 - ✅ **stdio MCP server** — stdio only, with separate manager and worker tool surfaces and no cloud account.
-- ✅ **uvx and Docker** — run it with `uvx aiworkhub` or from the Docker image, with writes and launches off by default.
+- ✅ **uvx and Docker** — run it with `uvx` from the release wheel or from the Docker image, with writes and launches off by default.
 
 ## Install and quick start
 
@@ -253,14 +253,20 @@ queue itself; see [Callback delivery](docs/CALLBACKS.md#manager-transports).
 AIWorkHub speaks MCP over stdio, so any MCP client can run it against a
 repository.
 
-**Option A: uvx.** Add the server to your client's MCP configuration (until the PyPI package is published, use the release wheel: `"args": ["--from", "/path/to/aiworkhub-<version>-py3-none-any.whl", "aiworkhub"]`):
+**Option A: uvx.** Add the server to your client's MCP configuration. This runs
+the wheel of a [GitHub release](https://github.com/shrec/AIWorkHub/releases);
+take the newest version from there:
 
 ```json
 {
   "mcpServers": {
     "aiworkhub": {
       "command": "uvx",
-      "args": ["aiworkhub"],
+      "args": [
+        "--from",
+        "https://github.com/shrec/AIWorkHub/releases/download/v0.13.57/aiworkhub-0.13.57-py3-none-any.whl",
+        "aiworkhub"
+      ],
       "env": {
         "AIWORKHUB_REPO_ROOT": "/path/to/your/repo"
       }
@@ -268,6 +274,8 @@ repository.
   }
 }
 ```
+
+The package is not on PyPI yet, so a plain `uvx aiworkhub` does not work.
 
 **Option B: Docker.** Build the image from an AIWorkHub checkout, then run it
 from the repository you want managed:
@@ -290,8 +298,10 @@ inherit the manager's launch capability.
 - VS Code 1.93 or newer for the extension.
 - Python 3.12 or newer for the MCP runtime (the extension packages its own).
 - At least one authenticated model route: an editor Language Model provider or a
-  logged-in Codex or Claude Code CLI. AIWorkHub does not copy or proxy
-  credentials. The Dashboard's Preflight shows which routes are ready.
+  logged-in Codex or Claude Code CLI. AIWorkHub never uploads or proxies
+  credentials; an isolated worker gets a private copy of its CLI's login, which
+  is deleted when the run ends. The Dashboard's Preflight shows which routes
+  are ready.
 - Linux, macOS, native Windows, WSL and Remote-SSH are supported; Linux is the
   canonical development and validation host.
 
