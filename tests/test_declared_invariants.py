@@ -31,6 +31,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aiworkhub import declared_invariants as di  # noqa: E402
+from aiworkhub import quality_evidence  # noqa: E402
 
 _PACKAGE = _SRC / "aiworkhub"
 
@@ -311,7 +312,12 @@ def test_the_cli_exit_code_follows_the_verdict(tmp_path: Path, capsys):
     (pkg / "leaky.py").write_text("_X_CACHE: dict = {}\n", encoding="utf-8")
     assert di.main(["--src", str(pkg), "--repo", str(tmp_path)]) == 1
 
-    capsys.readouterr()
+    # The breach leads the bounded excerpt a gate keeps, however long the report is.
+    captured = capsys.readouterr()
+    summary = f"stdout:\n{captured.out}\nstderr:\n{captured.err}"
+    kept = quality_evidence._bounded_summary(summary, status=quality_evidence.STATUS_FAILED)
+    assert len(captured.out) > len(kept)
+    assert "FAILED module_level_caches_are_bounded" in kept[:500] and "leaky.py" in kept[:500]
     missing = tmp_path / "missing"
     assert di.main(["--src", str(missing), "--repo", str(tmp_path)]) == 1
     report = json.loads(capsys.readouterr().out)

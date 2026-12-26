@@ -1751,6 +1751,13 @@ def main(argv: Iterable[str] | None = None) -> int:
     report = check(Path(args.src), repo_root=Path(args.repo))
     json.dump(report, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
+    # A gate keeps a bounded excerpt of this output, led by its failure-marker
+    # lines; without these the excerpt held the head of the JSON and never the breach.
+    for row in report["violations"]:
+        members = f" members={','.join(row['members'])}" if row.get("members") else ""
+        sys.stderr.write(
+            f"FAILED {row['invariant']} {row['path']}:{row['line']}{members}: {row['detail']}\n"
+        )
     return 0 if report["passed"] else 1
 
 
