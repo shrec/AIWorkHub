@@ -697,19 +697,27 @@ def serialize_behind_overlap(
 
     NF-2026-03019.  Preflight calls this with the collision verdict it already
     holds, so the guard still runs once per launch.  It returns -- the launch
-    goes on -- when the launch asked for ``parallel_overlap``, when it is a
-    reserved (quality-review) launch, when the card is not pending (an attach
-    to its own claim must not grow a dependency), or when no open processing or
-    review card overlaps its source paths.  Otherwise it records the blocking
-    ids in the card's ``depends_on`` and raises ``LaunchRejected`` before any
-    claim or provisioning: ``serialized_behind:<ids>`` when edges were added,
+    goes on -- when the launch asked for ``parallel_overlap``, when the card
+    carries that choice as exactly ``True`` (NF-2026-03210: an earlier launch
+    of this card asked for it and ``override_launch_serialization`` recorded
+    it, so its rework or relaunch is not parked behind the cards it ran
+    beside), when it is a reserved (quality-review) launch, when the card is
+    not pending (an attach to its own claim must not grow a dependency), or
+    when no open processing or review card overlaps its source paths.  A card
+    that never had the choice and whose launch omits it serializes: it
+    records the blocking ids in the card's ``depends_on`` and raises
+    ``LaunchRejected`` before any claim or provisioning:
+    ``serialized_behind:<ids>`` when edges were added,
     ``serialization_cycle:<ids>`` when every edge would have closed a cycle.
+    The authored ``depends_on`` still faces the dependency gate either way.
     """
     from . import dependency_autolaunch, finalize_retry_dispatch
     from .process_launcher import LaunchRejected
 
     recorder = _ACTIVE.get()
     if reserved or (recorder is not None and recorder.parallel_overlap):
+        return
+    if card.get(dependency_autolaunch.PARALLEL_OVERLAP_CARD_KEY) is True:
         return
     # A validation-only replay writes nothing new: deferring its sealed candidate
     # behind running cards only lets canonical drift further under it.

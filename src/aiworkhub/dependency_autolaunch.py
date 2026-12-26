@@ -401,6 +401,9 @@ SERIALIZATION_RELEASE_RACE = "serialization_release_race"
 SERIALIZATION_RELEASED_KEY = "serialization_released"
 # NF-2026-03038: an explicit ``parallel_overlap`` launch dropped the edges.
 LAUNCH_SERIALIZATION_OVERRIDDEN_EVENT = "launch_serialization_overridden"
+# NF-2026-03210: boolean card field that keeps that explicit choice with the
+# card; ``serialize_behind_overlap`` honours it only when exactly ``True``.
+PARALLEL_OVERLAP_CARD_KEY = "parallel_overlap"
 # NF-2026-03049: why an accept's reconcile did not start this dependent.
 DEPENDENT_NOT_STARTED_KEY = "dependency_autolaunch_not_started"
 
@@ -1206,6 +1209,7 @@ def _release_serialization(
     *,
     event: str = LAUNCH_SERIALIZATION_RELEASED_EVENT,
     remember: bool = True,
+    record_choice: bool = False,
 ) -> tuple[_TaskRow | None, list[str]]:
     """NF-2026-03033: drop released, never-accepted serialization blockers.
 
@@ -1215,11 +1219,15 @@ def _release_serialization(
     ``depends_on`` and ``serialized_behind`` right before the launch.  One
     ``BEGIN IMMEDIATE`` transaction re-reads the row, drops only ids still
     recorded as serialized (never an authored one), compares-and-sets on
-    pending/unclaimed and records one ``event``.  ``release=None`` drops every
-    serialized id (NF-2026-03038, the ``parallel_overlap`` override);
-    ``remember`` adds the dropped ids to ``serialization_released`` so
-    ``reconcile`` keeps owning the launch.  Returns the updated row (``None``
-    when the card is no longer pending/unclaimed) and the dropped ids.
+    pending/unclaimed and records one ``event`` when it dropped an id.
+    ``release=None`` drops every serialized id (NF-2026-03038, the
+    ``parallel_overlap`` override); ``remember`` adds the dropped ids to
+    ``serialization_released`` so ``reconcile`` keeps owning the launch.
+    ``record_choice`` (NF-2026-03210) also sets ``PARALLEL_OVERLAP_CARD_KEY``
+    in the same update, also when nothing is dropped (no event then); a card
+    that already carries it exactly ``True`` and drops nothing writes nothing.
+    Returns the updated row (``None`` when the card is no longer
+    pending/unclaimed) and the dropped ids.
     """
     with _write_connection(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1239,16 +1247,21 @@ def _release_serialization(
         serialized = _serialized_behind(live.card)
         wanted = serialized if release is None else list(dict.fromkeys(release))
         drop = [dep for dep in wanted if dep in serialized]
-        if not drop:
+        # Only the exact boolean True counts as a recorded choice.
+        record = record_choice and live.card.get(PARALLEL_OVERLAP_CARD_KEY) is not True
+        if not drop and not record:
             conn.rollback()
             return live, []
         card = dict(live.card)
-        card["depends_on"] = [dep for dep in _depends_on(card) if dep not in drop]
-        card["serialized_behind"] = [dep for dep in serialized if dep not in drop]
-        if remember:
-            card[SERIALIZATION_RELEASED_KEY] = list(
-                dict.fromkeys([*_serialization_released(live.card), *drop])
-            )
+        if drop:
+            card["depends_on"] = [dep for dep in _depends_on(card) if dep not in drop]
+            card["serialized_behind"] = [dep for dep in serialized if dep not in drop]
+            if remember:
+                card[SERIALIZATION_RELEASED_KEY] = list(
+                    dict.fromkeys([*_serialization_released(live.card), *drop])
+                )
+        if record:
+            card[PARALLEL_OVERLAP_CARD_KEY] = True
         now = _now()
         cur = conn.execute(
             "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
@@ -1258,23 +1271,26 @@ def _release_serialization(
         if cur.rowcount != 1:
             conn.rollback()
             return None, []
-        conn.execute(
-            "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) VALUES(?,?,?,?,?)",
-            (
-                task_id,
-                event,
-                "codex",
-                json.dumps(
-                    {
-                        "schema_id": SCHEMA_ID,
-                        "released": drop,
-                        "depends_on": card["depends_on"],
-                    },
-                    ensure_ascii=False,
+        if drop:
+            # Recording the choice alone changes no edge and so has no event.
+            conn.execute(
+                "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    task_id,
+                    event,
+                    "codex",
+                    json.dumps(
+                        {
+                            "schema_id": SCHEMA_ID,
+                            "released": drop,
+                            "depends_on": card["depends_on"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
                 ),
-                now,
-            ),
-        )
+            )
         conn.commit()
     row = _TaskRow(
         task_id=live.task_id,
@@ -1297,8 +1313,14 @@ def override_launch_serialization(repo_root: Path | str, task_id: str) -> dict[s
     records under ``serialized_behind`` -- never an authored ``depends_on`` id,
     which the launch dependency gate still judges -- and records one
     ``launch_serialization_overridden`` event.  The dropped ids are not
-    remembered as released: the caller's own launch owns this card now, and a
-    later launch without the override serializes afresh.  Returns ``{"ok",
+    remembered as released: the caller's own launch owns this card now.
+    NF-2026-03210: the choice itself stays with the card
+    (``PARALLEL_OVERLAP_CARD_KEY`` true, same transaction and the same
+    pending/unclaimed compare-and-set, also when no edge was there to drop), so
+    a later launch of the returned card -- automatic rework, an owed relaunch,
+    a manager reject -- does not serialize it behind the cards it already ran
+    beside.  A card that never had the override serializes afresh, and a card
+    that already carries the choice writes nothing.  Returns ``{"ok",
     "dropped"}``; a missing task DB or a card no longer pending/unclaimed drops
     nothing (``reason`` names which), and a storage error is ``ok`` False with
     a named ``reason``.
@@ -1308,7 +1330,8 @@ def override_launch_serialization(repo_root: Path | str, task_id: str) -> dict[s
         return {"ok": True, "dropped": [], "reason": "task_db_missing"}
     try:
         row, dropped = _release_serialization(
-            db, task_id, None, event=LAUNCH_SERIALIZATION_OVERRIDDEN_EVENT, remember=False
+            db, task_id, None, event=LAUNCH_SERIALIZATION_OVERRIDDEN_EVENT, remember=False,
+            record_choice=True,
         )
     except sqlite3.Error as exc:
         return {"ok": False, "dropped": [], "reason": f"override:{type(exc).__name__}"}

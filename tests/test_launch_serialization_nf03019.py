@@ -321,12 +321,16 @@ def test_explicit_parallel_overlap_launches_in_parallel_with_merge_risks(repo, m
     assert _events(repo, "candidate", "launch_serialized") == []
 
 
-def test_the_override_is_scoped_to_one_launch(repo, manager):
+def test_the_override_is_scoped_to_the_card_that_asked_for_it(repo, manager):
+    # NF-2026-03210: the choice stays with the card that made it, so its own
+    # relaunch is not serialized; another card (or one that never asked) is.
     _launched(repo, "owner", ["src/shared.py"])
     _insert_card(repo, "candidate", allowed_writes=["src/shared.py"])
+    _insert_card(repo, "bystander", allowed_writes=["src/shared.py"])
 
     assert _launch(manager, parallel_overlap=True)["blocked_reason"] == "stop_after_preflight"
-    assert _launch(manager)["blocked_reason"] == "serialized_behind:owner"
+    assert _launch(manager)["blocked_reason"] == "stop_after_preflight"
+    assert _launch(manager, "bystander")["blocked_reason"] == "serialized_behind:owner"
 
 
 def test_test_or_doc_only_overlap_launches_in_parallel(repo, manager):
