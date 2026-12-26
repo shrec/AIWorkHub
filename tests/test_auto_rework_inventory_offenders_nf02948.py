@@ -94,3 +94,33 @@ def test_a_shared_tail_naming_another_unchanged_failing_file_refuses_both(card: 
                      changed_path_hashes=_CHANGED)
     assert record["cause"] == auto.OUT_OF_SCOPE_CAUSE
     assert record["proposed_allowed_writes_amendment"] == sorted([_INVENTORY, other])
+
+
+def _pytest_shaped(verdict: str) -> str:
+    """A tail shaped like a real pytest failure: echoed source, then the ``E   `` verdict."""
+    return (
+        '    assert {"tests/conftest.py", "tests/test_x.py"} <= set(scanned)\n'
+        ">       assert not offenders, (\n"
+        f"E       AssertionError: {verdict}\n"
+    )
+
+
+def test_echoed_test_source_naming_conftest_does_not_taint_an_own_file_offender(card: dict) -> None:
+    # NF-2026-03201: only the E lines are the verdict; the echoed source names tests/conftest.py.
+    record = _plan(_pytest_shaped(f"offenders: {_OWN_TEST}:12"))
+    assert record["decision"] == auto.DECISION_AUTO_RETURN
+    assert "auto_amend_allowed_writes" not in record
+    assert "base_comparison" not in record
+
+
+def test_an_e_line_naming_an_unchanged_canonical_file_still_refuses(card: dict) -> None:
+    record = _plan(_pytest_shaped("offenders: src/aiworkhub/untouched_module.py:9"))
+    assert record["decision"] == auto.DECISION_MANAGER
+    assert record["cause"] == auto.OUT_OF_SCOPE_CAUSE
+    assert record["proposed_allowed_writes_amendment"] == [_INVENTORY]
+
+
+def test_a_tail_without_e_lines_is_read_whole(card: dict) -> None:
+    # No E line: nothing to separate the echo from the verdict, so a named canonical file refuses.
+    record = _plan("    assert x in tests/conftest.py")
+    assert record["cause"] == auto.OUT_OF_SCOPE_CAUSE

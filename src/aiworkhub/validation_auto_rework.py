@@ -531,6 +531,19 @@ def _tail_named_paths(tail: str) -> set[str]:
     return named
 
 
+def _failure_verdict_lines(tail: str) -> str:
+    """The tail without the test source pytest echoes above its ``E   `` lines.
+
+    NF-2026-03201: the echoed source (lines starting with ``>`` or four spaces)
+    names files the test reads, not the files the failure blames. A tail with
+    no ``E   `` line is read whole.
+    """
+    lines = tail.splitlines()
+    if not any(line.startswith("E   ") for line in lines):
+        return tail
+    return "\n".join(line for line in lines if not line.startswith((">", "    ")))
+
+
 def inventory_offender_files(
     packet: Mapping[str, Any], evidence: Mapping[str, Any], out_of_scope: list[str], allowed_writes: Any
 ) -> set[str]:
@@ -556,7 +569,7 @@ def inventory_offender_files(
             if isinstance(entry, Mapping)
             and any(_scope_path(str(nodeid).split("::", 1)[0]) == path for nodeid in entry.get("failing_nodeids") or [])
         ]
-        named = set().union(*(_tail_named_paths(tail) for tail in tails)) - {path}
+        named = set().union(*(_tail_named_paths(_failure_verdict_lines(tail)) for tail in tails)) - {path}
         if named and all(item in own and _in_scope(item, scope) for item in named):
             qualified.add(path)
     return qualified
@@ -906,7 +919,9 @@ def _decide(
     reason, carried = reason_with_feedback(
         packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events),
         extra=auto_scope_paragraph(out_of_scope) if auto_scope else "",
-        gate_blockers=blockers,
+        # NF-2026-03201: name every red gate, also beside a failing command; the
+        # record's quality_gate_blockers and the signature keep using ``blockers``.
+        gate_blockers=quality_gate_blockers(evidence),
     )
     # NF-2026-02986: a gate-only failure whose packet lists the gate checks
     # (NF-2026-02985) records them too, so _with_gate_flake can judge it.

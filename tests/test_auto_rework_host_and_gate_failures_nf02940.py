@@ -265,7 +265,25 @@ def test_a_failing_row_keeps_its_signature_when_gate_blockers_are_also_present(h
     first, second = _plan(plain), _plan(with_gate)
     assert first["decision"] == second["decision"] == auto.DECISION_AUTO_RETURN
     assert first["signature"] == second["signature"]
-    assert "quality_gate_blockers" not in second and "quality gate blocker" not in second["reason"]
+    # NF-2026-03201: the reason names the red gate beside the failing command; the record does not.
+    assert "quality_gate_blockers" not in second
+    assert "- failing command: python -m pytest -q tests/test_x.py" in second["reason"]
+    assert "- quality gate blocker: lint:ruff" in second["reason"]
+    assert "message: E501" in second["reason"]
+    assert "quality gate blocker" not in first["reason"]
+
+
+def test_a_not_available_gate_check_beside_a_failing_row_is_not_listed(history: list) -> None:
+    rows = _green_rows()
+    rows[0].update(returncode=1, stdout_tail="FAILED tests/test_x.py::test_a - assert 1 == 2\n")
+    gate = {
+        "passed": False,
+        "blocking_checks": ["sandbox_check"],
+        "checks": [{"check_id": "sandbox_check", "status": "not_available", "summary": "sandbox runtime missing"}],
+    }
+    record = _plan({"request_id": _REQ, "validation": rows, "quality_gate": gate})
+    assert record["decision"] == auto.DECISION_AUTO_RETURN
+    assert "sandbox_check" not in record["reason"] and "quality gate blocker" not in record["reason"]
 
 
 # --- (3) neither a failing row, a failed host step nor a gate blocker: still held ---
