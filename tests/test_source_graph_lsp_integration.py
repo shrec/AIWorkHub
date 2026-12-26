@@ -2065,9 +2065,11 @@ def _count_staged_generations(monkeypatch) -> list[bool]:
     original = sg._staged_generation
 
     @contextlib.contextmanager
-    def counted(canonical_path, *, copy_existing):
+    def counted(canonical_path, *, copy_existing, **kwargs):
         opened.append(bool(copy_existing))
-        with original(canonical_path, copy_existing=copy_existing) as staging_path:
+        with original(
+            canonical_path, copy_existing=copy_existing, **kwargs
+        ) as staging_path:
             yield staging_path
 
     monkeypatch.setattr(sg, "_staged_generation", counted)

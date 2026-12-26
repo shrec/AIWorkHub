@@ -4111,6 +4111,115 @@ def _open_windows_lock_file(path: Path) -> int:
     return msvcrt.open_osfhandle(handle, os.O_RDWR | getattr(os, "O_BINARY", 0))
 
 
+def is_plain_regular_file(info: os.stat_result) -> bool:
+    """The one test that a stat result is a regular file, not a link or reparse point.
+
+    ``os.fstat`` of a handle opened with FILE_FLAG_OPEN_REPARSE_POINT reports a
+    reparse point as plain S_IFREG, so the Windows attribute is read as well.
+    """
+
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISREG(info.st_mode) and not (
+        attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def open_exclusive(path: Path) -> int:
+    """Return a read/write descriptor of an existing regular file nobody else holds.
+
+    The proof is taken at open time, so a caller that also verified the file
+    has a single name may rewrite it in place: no other process keeps a view
+    of the bytes it changes (NF-2026-03195).  Windows opens with share mode 0,
+    which fails while any other handle or mapped section of the file exists
+    and keeps every later open out until this descriptor closes.  Linux takes
+    a write lease -- granted only while no other open file description, an
+    mmap included, exists -- and drops it at once, before any write; F_SETSIG
+    SIGURG keeps a racing lease break from raising the default, fatal SIGIO.
+    A filesystem without leases (EINVAL on NFS, 9p or FUSE) and every other
+    platform raise OSError, so the caller takes its non-exclusive path.  The
+    descriptor is closed on every failure.
+    """
+
+    if is_windows():
+        descriptor = _open_windows_exclusive(path)
+    elif is_linux():
+        descriptor = _open_linux_exclusive(path)
+    else:
+        raise OSError(errno.ENOTSUP, "open_exclusive_unsupported_platform", str(path))
+    try:
+        if not is_plain_regular_file(os.fstat(descriptor)):
+            raise OSError(errno.EINVAL, "open_exclusive_not_regular_file", str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_linux_exclusive(path: Path) -> int:
+    """``open_exclusive``'s Linux path: a write lease taken and dropped at once."""
+
+    import fcntl
+
+    set_signal = getattr(fcntl, "F_SETSIG", None)
+    set_lease = getattr(fcntl, "F_SETLEASE", None)
+    lease_signal = getattr(signal, "SIGURG", None)
+    if set_signal is None or set_lease is None or lease_signal is None:
+        raise OSError(errno.ENOTSUP, "open_exclusive_lease_unsupported", str(path))
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(str(path), flags)
+    try:
+        fcntl.fcntl(descriptor, set_signal, lease_signal)
+        fcntl.fcntl(descriptor, set_lease, fcntl.F_WRLCK)
+        fcntl.fcntl(descriptor, set_lease, fcntl.F_UNLCK)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_windows_exclusive(path: Path) -> int:
+    """``open_exclusive``'s Windows path: share mode 0, reparse points not followed."""
+
+    from ctypes import wintypes
+
+    GENERIC_READ_WRITE = 0x80000000 | 0x40000000
+    SHARE_NOTHING = 0
+    FILE_ATTRIBUTE_NORMAL = 0x80
+
+    kernel32 = _windows_dll_loader()("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    handle = create_file(
+        str(path),
+        GENERIC_READ_WRITE,
+        SHARE_NOTHING,
+        None,
+        _OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle in (None, 0, _INVALID_HANDLE_VALUE):
+        raise _windows_error(_windows_last_error_getter()())
+    import msvcrt
+
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    except BaseException:
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle(handle)
+        raise
+
+
 def open_readonly_shared(path: Path, flags: int, *, nofollow: bool = False) -> int:
     """Open an existing file for reading without ever blocking its deletion.
 

@@ -73,6 +73,7 @@ from .source_graph_bodygrep_text import (
     _bodygrep_stream_file, _bodygrep_unquote,
 )
 from . import source_graph_analytics as sganalytics
+from . import source_graph_generation_spare as sgspare
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
 from . import source_graph_literal_index as sgliteral
@@ -1993,6 +1994,7 @@ class BuildReport:
     phase_seconds: dict[str, float] = field(default_factory=dict)
     gitignore_applied: bool = True
     gitignore_skip_reason: str = ""
+    staging: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -2028,6 +2030,7 @@ class BuildReport:
             "phase_seconds": self.phase_seconds,
             "gitignore_applied": self.gitignore_applied,
             "gitignore_skip_reason": self.gitignore_skip_reason,
+            "staging": self.staging,
         }
 
 
@@ -4104,7 +4107,10 @@ def _resolve_javascript_mcp_tool_calls(
     return resolved
 
 
-def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, incremental: bool = True) -> BuildReport:
+def _build_index_locked(
+    repo_root: Path, *, db_path: Path | None = None, incremental: bool = True,
+    staging: dict[str, Any] | None = None,
+) -> BuildReport:
     build_started = time.monotonic()
     repo_root = repo_root.resolve()
     resolved_db_path = db_path or resolve_db_path(repo_root)
@@ -4628,6 +4634,7 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
                     # visible to an operator after the fact.
                     "files_skipped": skipped,
                     "skipped_files": skipped_files,
+                    "staging": dict(staging or {}),
                 }),),
             )
         # Containment floor. Per-file skips exist so ONE bad file cannot take a
@@ -4749,6 +4756,7 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
         phase_seconds=phase_seconds,
         gitignore_applied=gitignore_scan.applied,
         gitignore_skip_reason=gitignore_scan.skip_reason,
+        staging=dict(staging or {}),
     )
 
 
@@ -4951,62 +4959,40 @@ def _compact_staged_generation(staging_path: Path, report: BuildReport) -> Build
 
 
 @contextmanager
-def _staged_generation(canonical_path: Path, *, copy_existing: bool):
-    """Yield an isolated candidate and remove it unless publication consumed it."""
+def _staged_generation(
+    canonical_path: Path, *, copy_existing: bool, receipt: dict[str, Any] | None = None
+):
+    """Yield an isolated candidate and remove it unless publication consumed it.
 
-    staging_path = canonical_path.with_name(
-        f"{_staging_prefix(canonical_path)}{secrets.token_hex(16)}"
-    )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(staging_path, flags, 0o600)
-    try:
-        if copy_existing:
-            if not canonical_path.is_file():
-                raise SourceGraphError(
-                    f"source_graph_generation_missing:{canonical_path}"
-                )
-            compact_copy = False
-            try:
-                live_freelist_ratio = _generation_freelist_ratio(canonical_path)
-            except sqlite3.Error:
-                # A generation that cannot be probed read-only (for example a
-                # hot recovery journal beside it) keeps the byte-for-byte copy
-                # the recovery path has always relied on.
-                live_freelist_ratio = 0.0
-            if live_freelist_ratio >= SOURCE_GRAPH_STAGED_COMPACT_FREELIST_RATIO:
-                # A bloated generation is copied compact (live pages only)
-                # instead of byte for byte, so the free pages are neither
-                # read nor written on every refresh.
-                os.close(descriptor)
-                descriptor = -1
-                compact_copy = _vacuum_generation_into(canonical_path, staging_path)
-                if not compact_copy:
-                    descriptor = os.open(
-                        staging_path,
-                        os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-                    )
-            if not compact_copy:
-                with canonical_path.open("rb") as source, os.fdopen(
-                    descriptor, "wb", closefd=True
-                ) as destination:
-                    descriptor = -1
-                    shutil.copyfileobj(source, destination)
-        else:
-            os.close(descriptor)
-            descriptor = -1
+    A bloated generation is copied compact, any other from the retired spare
+    or in full (NF-2026-03195); ``receipt`` names the source and its cost.
+    """
+
+    compact = None
+    if copy_existing:
+        if not canonical_path.is_file():
+            raise SourceGraphError(f"source_graph_generation_missing:{canonical_path}")
+        try:
+            live_freelist_ratio = _generation_freelist_ratio(canonical_path)
+        except sqlite3.Error:
+            # A generation that cannot be probed read-only (for example a
+            # hot recovery journal beside it) keeps the byte-for-byte copy
+            # the recovery path has always relied on.
+            live_freelist_ratio = 0.0
+        if live_freelist_ratio >= SOURCE_GRAPH_STAGED_COMPACT_FREELIST_RATIO:
+            # A bloated generation is copied compact (live pages only)
+            # instead of byte for byte, so the free pages are neither
+            # read nor written on every refresh.
+            compact = _vacuum_generation_into
+    with sgspare.staged_candidate(
+        canonical_path, _staging_prefix(canonical_path), copy_existing=copy_existing,
+        compact=compact, receipt=receipt,
+    ) as staging_path:
         # A candidate's integrity verdict belongs to the generation it is
         # about to replace, not to the private staging file that is unlinked
         # either way -- so bind the target here, once, for every staged writer.
         with integrity_state_target(canonical_path):
             yield staging_path
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
-            staging_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _probe_candidate_with_fts_self_repair(
@@ -5085,6 +5071,9 @@ def _publish_staged_generation(
         != (staging_stat.st_dev, staging_stat.st_ino)
     ):
         raise SourceGraphError("source_graph_generation_probe:staging_identity_changed")
+    if canonical_path.exists():
+        # What this rename retires seeds the next candidate (NF-2026-03195).
+        sgspare.keep_retired(canonical_path)
     try:
         atomic_replace(staging_path, canonical_path)
     except PublicationDurabilityError as exc:
@@ -5212,13 +5201,15 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
         # through it instead of inventing a second quarantine.
         replaces_corrupt = generation_marked_corrupt(canonical_path)
         rebuild_incremental = incremental and not replaces_corrupt
+        staging_receipt: dict[str, Any] = {}
         with _staged_generation(
-            canonical_path,
-            copy_existing=rebuild_incremental and canonical_path.exists(),
+            canonical_path, copy_existing=rebuild_incremental and canonical_path.exists(),
+            receipt=staging_receipt,
         ) as staging_path:
             try:
                 report = _build_index_locked(
-                    repo_root, db_path=staging_path, incremental=rebuild_incremental
+                    repo_root, db_path=staging_path, incremental=rebuild_incremental,
+                    staging=staging_receipt,
                 )
             except SourceGraphBuildFailedError as exc:
                 try:

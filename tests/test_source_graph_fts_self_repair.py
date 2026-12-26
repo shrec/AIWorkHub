@@ -35,6 +35,7 @@ if str(_SRC) not in sys.path:
 
 from aiworkhub import source_graph as sg  # noqa: E402
 from aiworkhub import source_graph_daemon as sgd  # noqa: E402
+from aiworkhub import source_graph_generation_spare as sgspare  # noqa: E402
 from aiworkhub.repository_state import bootstrap_repository  # noqa: E402
 
 
@@ -336,11 +337,16 @@ def test_self_repair_adds_no_lock_file_and_no_second_quarantine(tmp_path):
     sg.build_index(root)
 
     after = sorted(entry.name for entry in canonical.parent.iterdir())
-    # The only artefact a repair leaves behind is the integrity verdict health
-    # reads; the writer lease file is the pre-existing one it ran under.
-    assert [name for name in after if name not in before] == [
-        sg.integrity_state_path(canonical).name
-    ]
+    # The only artefacts a repair leaves behind are the integrity verdict health
+    # reads and the retired generation its publication keeps as the next build's
+    # spare (NF-2026-03195); the writer lease file is the pre-existing one it ran
+    # under.
+    new_names = [name for name in after if name not in before]
+    assert sg.integrity_state_path(canonical).name in new_names, new_names
+    assert set(new_names) <= {
+        sg.integrity_state_path(canonical).name,
+        sgspare.spare_path(canonical).name,
+    }, new_names
     assert [name for name in after if "quarantine" in name.lower()] == []
 
 
