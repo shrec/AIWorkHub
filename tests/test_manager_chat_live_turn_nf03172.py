@@ -344,7 +344,7 @@ def test_a_background_job_silent_for_the_window_ends_the_turn_with_its_held_resu
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ended = _end_spy(monkeypatch)
-    rig = Rig(tmp_path, "silent", timeout_seconds=2.0)
+    rig = Rig(tmp_path, "silent", timeout_seconds=2.0 * wall_clock_scale())
 
     began = time.monotonic()
     events = list(rig.cli.send("go"))
