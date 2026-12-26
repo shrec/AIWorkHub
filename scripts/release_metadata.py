@@ -610,6 +610,44 @@ def draft_notes(
     return result
 
 
+def _read_document(root: Path, relative: str) -> str:
+    """The text of one release document, or a ValueError naming why it cannot be read."""
+    try:
+        return (root / relative).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{relative} is unreadable: {exc}") from exc
+
+
+def _lf_text(relative: str, original: str) -> str:
+    """``original`` with LF endings; a file that mixes CRLF and LF is refused."""
+    if "\r\n" in original and "\n" in original.replace("\r\n", ""):
+        raise ValueError(f"{relative} mixes CRLF and LF line endings; nothing written")
+    return original.replace("\r\n", "\n")
+
+
+def _write_documents(
+    root: Path,
+    updated: dict[str, str],
+    originals: dict[str, str],
+    version: str,
+    subject: str,
+) -> list[str]:
+    """Write ``updated``; a failed write or a failed release check restores every file touched."""
+    written: list[str] = []
+    try:
+        for relative, text in updated.items():
+            written.append(relative)  # before the write, so a partial write is restored too
+            _write_text_preserving_newlines(root / relative, text)
+        leftover = narrative_mismatches(root, version)
+        if leftover:
+            raise ValueError(f"{subject} do not satisfy the release check: {leftover}")
+    except (OSError, ValueError):
+        for relative in written:
+            _write_text_preserving_newlines(root / relative, originals[relative])
+        raise
+    return written
+
+
 def _write_draft(
     root: Path, version: str, sections: dict[str, str], has_notes: bool
 ) -> list[str]:
@@ -618,20 +656,13 @@ def _write_draft(
         raise ValueError("no commit resolves a NeedFix; refusing to write empty release notes")
     if version in changelog_versions(root):
         raise ValueError(f"CHANGELOG.md already has a section for {version}; nothing written")
-    originals: dict[str, str] = {}
-    for relative in sections:
-        try:
-            originals[relative] = (root / relative).read_bytes().decode("utf-8")
-        except OSError as exc:
-            raise ValueError(f"{relative} is unreadable: {exc}") from exc
+    originals = {relative: _read_document(root, relative) for relative in sections}
     extension_marker = dict(NARRATIVE_PROJECTIONS)[EXTENSION_CHANGELOG].format(version=version)
     if extension_marker in originals[EXTENSION_CHANGELOG]:
         raise ValueError(f"{EXTENSION_CHANGELOG} already has a section for {version}; nothing written")
     updated: dict[str, str] = {}
     for relative, original in originals.items():
-        if "\r\n" in original and "\n" in original.replace("\r\n", ""):
-            raise ValueError(f"{relative} mixes CRLF and LF line endings; nothing written")
-        text = original.replace("\r\n", "\n")
+        text = _lf_text(relative, original)
         if relative == "CHANGELOG.md":
             text = _insert_section(
                 text, sections[relative], re.compile(r"^## \[(?!Unreleased\])")
@@ -641,19 +672,152 @@ def _write_draft(
         else:
             text = _replace_whats_new(text, sections[relative])
         updated[relative] = _with_newlines_of(original, text)
-    written: list[str] = []
+    return _write_documents(root, updated, originals, version, "drafted notes")
+
+
+class HighlightsMissing(ValueError):
+    """The CHANGELOG section of a release has no ``### Highlights`` bullet to project."""
+
+
+HIGHLIGHTS_HEADING = "### Highlights"
+BULLET_LINE = re.compile(r"^[-*+] \S")
+CHANGELOG_RELEASE_HEADING = re.compile(r"^## \[([^\]]+)\]")
+# The documents project_notes fills from the CHANGELOG.md section, in report order.
+PROJECTED_DOCUMENTS: tuple[str, ...] = (EXTENSION_CHANGELOG, "README.md", EXTENSION_README)
+
+
+def _trim_blank_edges(lines: list[str]) -> list[str]:
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return lines[start:end]
+
+
+def _changelog_release(
+    root: Path, version: str
+) -> tuple[list[str], list[str], str, str]:
+    """The (body, highlight bullets, date, previous version) of ``version`` in CHANGELOG.md.
+
+    Raises ValueError, naming the cause, when the section, its ``### Highlights`` bullets
+    (HighlightsMissing), its ``- YYYY-MM-DD`` date or the release before it are absent.
+    """
+    lines = _lf_text("CHANGELOG.md", _read_document(root, "CHANGELOG.md")).split("\n")
+    heading = CHANGELOG_HEADING.format(version=version)
+    start = next((i for i, line in enumerate(lines) if line.startswith(f"{heading}")), None)
+    if start is None:
+        raise ValueError(f"CHANGELOG.md has no {heading!r} section for {version}")
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")), len(lines)
+    )
+    body = _trim_blank_edges(lines[start + 1 : end])
+    if not body:
+        raise ValueError(f"CHANGELOG.md section {heading!r} is empty; a release needs notes")
+    marker = next((i for i, line in enumerate(body) if line.rstrip() == HIGHLIGHTS_HEADING), None)
+    bullets: list[str] = []
+    if marker is not None:
+        for line in body[marker + 1 :]:
+            if line.startswith("## ") or line.startswith("### "):
+                break
+            bullets.append(line)
+        bullets = _trim_blank_edges(bullets)
+    if not any(BULLET_LINE.match(line) for line in bullets):
+        raise HighlightsMissing(
+            f"CHANGELOG.md section {heading!r} has no '{HIGHLIGHTS_HEADING}' with at least "
+            "one bullet to project into the other release documents"
+        )
+    dated = re.fullmatch(
+        rf"{re.escape(heading)} - ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})", lines[start].rstrip()
+    )
+    date = dated.group(1) if dated is not None else ""
     try:
-        for relative, text in updated.items():
-            written.append(relative)  # before the write, so a partial write is restored too
-            _write_text_preserving_newlines(root / relative, text)
-        leftover = narrative_mismatches(root, version)
-        if leftover:
-            raise ValueError(f"drafted notes do not satisfy the release check: {leftover}")
-    except (OSError, ValueError):
-        for relative in written:
-            _write_text_preserving_newlines(root / relative, originals[relative])
-        raise
-    return written
+        datetime.date.fromisoformat(date)
+    except ValueError:
+        raise ValueError(
+            f"CHANGELOG.md heading {lines[start]!r} is not '{heading} - YYYY-MM-DD' with a real date"
+        ) from None
+    previous = ""
+    for line in lines[end:]:
+        named = CHANGELOG_RELEASE_HEADING.match(line)
+        if named is not None and named.group(1) != "Unreleased":
+            previous = named.group(1)
+            break
+    if not previous:
+        raise ValueError(
+            f"CHANGELOG.md has no release before {version}; 'Highlights since' needs one"
+        )
+    return body, bullets, date, previous
+
+
+def _replace_extension_section(text: str, section: str, prefix: str) -> str:
+    """Replace the one ``prefix`` section; with none, insert ``section`` before the first ``## ``."""
+    lines = text.split("\n")
+    starts = [index for index, line in enumerate(lines) if line.startswith(prefix)]
+    if len(starts) > 1:
+        raise ValueError(
+            f"{EXTENSION_CHANGELOG} has more than one {prefix!r} section; refusing to guess "
+            "which to replace"
+        )
+    if not starts:
+        return _insert_section(text, section, re.compile(r"^## "))
+    start = starts[0]
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
+        len(lines),
+    )
+    lines[start:end] = section.split("\n")
+    return "\n".join(lines)
+
+
+def project_notes(root: Path, version: str, *, write: bool = False) -> dict[str, object]:
+    """Fill the extension CHANGELOG and both READMEs from the CHANGELOG.md section of ``version``.
+
+    Without ``write`` nothing is written and ``differs`` names the documents that would
+    change; with it only those are written (and restored together on a failed write).
+    """
+    if VALID_VERSION.fullmatch(version) is None:
+        raise ValueError(f"release version is not release-safe: {version!r}")
+    body, bullets, date, previous = _changelog_release(root, version)
+    templates = dict(NARRATIVE_PROJECTIONS)
+    extension_prefix = templates[EXTENSION_CHANGELOG].format(version=version)
+    readme_heading = "## " + templates["README.md"].format(version=version)
+    extension_section = "\n".join([f"{extension_prefix} {date}", "", *body, ""])
+    readme_section = "\n".join(
+        [readme_heading, "", f"Highlights since {previous}:", "", *bullets, ""]
+    )
+    originals = {relative: _read_document(root, relative) for relative in PROJECTED_DOCUMENTS}
+    updated: dict[str, str] = {}
+    for relative, original in originals.items():
+        text = _lf_text(relative, original)
+        if relative == EXTENSION_CHANGELOG:
+            text = _replace_extension_section(text, extension_section, extension_prefix)
+        else:
+            try:
+                text = _replace_whats_new(text, readme_section)
+            except ValueError as refusal:
+                raise ValueError(f"{relative}: {refusal}") from refusal
+        updated[relative] = _with_newlines_of(original, text)
+    differs = [relative for relative in PROJECTED_DOCUMENTS if updated[relative] != originals[relative]]
+    result: dict[str, object] = {
+        "version": version,
+        "date": date,
+        "previous": previous,
+        "differs": differs,
+    }
+    if write:
+        result["written"] = (
+            _write_documents(
+                root,
+                {relative: updated[relative] for relative in differs},
+                originals,
+                version,
+                "projected notes",
+            )
+            if differs
+            else []
+        )
+    return result
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -676,6 +840,9 @@ def _parser() -> argparse.ArgumentParser:
     draft_parser.add_argument("--since", default="")
     draft_parser.add_argument("--date", default="")
     draft_parser.add_argument("--write", action="store_true")
+    project_parser = subparsers.add_parser("project-notes")
+    project_parser.add_argument("--version", required=True)
+    project_parser.add_argument("--write", action="store_true")
     return parser
 
 
@@ -698,6 +865,10 @@ def main(argv: list[str] | None = None) -> int:
                 date=args.date,
             )
             print(json.dumps(drafted, indent=2, sort_keys=True))
+            return 0
+        elif args.command == "project-notes":
+            projected = project_notes(root, args.version, write=args.write)
+            print(json.dumps(projected, indent=2, sort_keys=True))
             return 0
         elif args.command == "notes":
             write_release_notes(root, args.tag, args.output)

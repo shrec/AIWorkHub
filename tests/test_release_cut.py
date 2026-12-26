@@ -676,9 +676,30 @@ def test_release_metadata_has_a_bump_subcommand(
 # -- release documents -------------------------------------------------------
 
 
+NOTES_CHANGELOG = (
+    f"# Changelog\n\n## [{VERSION}] - 2026-11-07\n\n### Highlights\n\n- One release cut script.\n\n"
+    f"### Fixed\n\n- A thing.\n\n## [{CURRENT}] - 2026-11-06\n\n- Older.\n"
+)
+PROJECTED_README = (
+    f"# AIWorkHub\n\n## What's new in {VERSION}\n\nHighlights since {CURRENT}:\n\n"
+    "- One release cut script.\n"
+)
+PROJECTED_EXTENSION_CHANGELOG = (
+    f"# Changelog\n\n## {VERSION} — 2026-11-07\n\n### Highlights\n\n- One release cut script.\n\n"
+    f"### Fixed\n\n- A thing.\n\n## {CURRENT} — 2026-11-06\n\n- Older.\n"
+)
+
+
+def _with_highlights(root: Path) -> Path:
+    """``root`` whose CHANGELOG.md section of VERSION has a ``### Highlights`` bullet."""
+
+    _write(root / "CHANGELOG.md", NOTES_CHANGELOG)
+    return root
+
+
 @pytest.mark.parametrize("readme", ["README.md", "vscode-extension/README.md"])
 def test_a_readme_with_two_whats_new_sections_is_refused(tmp_path: Path, readme: str) -> None:
-    root = _repo(tmp_path)
+    root = _with_highlights(_repo(tmp_path))
     path = root / readme
     _write(path, path.read_text(encoding="utf-8") + f"\n## What's new in {CURRENT}\n\n- Older.\n")
 
@@ -689,27 +710,41 @@ def test_a_readme_with_two_whats_new_sections_is_refused(tmp_path: Path, readme:
     assert runner.calls == []
 
 
-@pytest.mark.parametrize(
-    ("text", "why"),
-    [
-        (f"# AIWorkHub\n\nWhat's new in {VERSION} is below.\n", "no '## What's new in"),
-        (
-            f"# AIWorkHub\n\n## What's new in {CURRENT}\n\nWhat's new in {VERSION} soon.\n",
-            f"names '{CURRENT}', not {VERSION}",
-        ),
-        (f"# AIWorkHub\n\n## What's new in {VERSION}1\n", f"names '{VERSION}1'"),
-    ],
-)
-def test_the_single_whats_new_section_must_name_the_version(
-    tmp_path: Path, text: str, why: str
+SINGLE_WHATS_NEW_TEXTS = [
+    f"# AIWorkHub\n\nWhat's new in {VERSION} is below.\n",
+    f"# AIWorkHub\n\n## What's new in {CURRENT}\n\nWhat's new in {VERSION} soon.\n",
+    f"# AIWorkHub\n\n## What's new in {VERSION}1\n",
+]
+
+
+@pytest.mark.parametrize("text", SINGLE_WHATS_NEW_TEXTS)
+def test_a_readme_that_does_not_name_the_version_is_filled_by_the_projection(
+    tmp_path: Path, text: str
 ) -> None:
-    root = _repo(tmp_path)
+    root = _with_highlights(_repo(tmp_path))
     _write(root / "README.md", text)
 
     code, summary, _, _ = _cut(root)
 
+    assert code == 0, summary["reason"]
+    assert (root / "README.md").read_text(encoding="utf-8").endswith(
+        f"## What's new in {VERSION}\n\nHighlights since {CURRENT}:\n\n- One release cut script.\n"
+    )
+
+
+@pytest.mark.parametrize("text", SINGLE_WHATS_NEW_TEXTS)
+def test_a_readme_gap_without_highlights_is_refused_with_the_projections_reason(
+    tmp_path: Path, text: str
+) -> None:
+    root = _repo(tmp_path)
+    _write(root / "README.md", text)
+
+    code, summary, _, runner = _cut(root)
+
     assert code == 1 and summary["failed_step"] == "readme"
-    assert summary["reason"].startswith("README.md: ") and why in summary["reason"]
+    assert summary["reason"].startswith("README.md: ") and "### Highlights" in summary["reason"]
+    assert runner.calls == []
+    assert (root / "README.md").read_text(encoding="utf-8") == text
 
 
 def test_a_changelog_without_a_section_for_the_version_is_refused(tmp_path: Path) -> None:
@@ -723,14 +758,72 @@ def test_a_changelog_without_a_section_for_the_version_is_refused(tmp_path: Path
     assert runner.calls == []
 
 
-def test_the_extension_changelog_must_name_the_version_too(tmp_path: Path) -> None:
+def test_the_extension_changelog_must_name_the_version_or_be_projectable(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     _write(root / "vscode-extension" / "CHANGELOG.md", f"# Changelog\n\n## {CURRENT} — x\n")
 
-    code, summary, _, _ = _cut(root)
+    code, summary, _, runner = _cut(root)
 
     assert code == 1 and summary["failed_step"] == "changelog"
-    assert summary["reason"].startswith("vscode-extension/CHANGELOG.md: missing")
+    assert summary["reason"].startswith("vscode-extension/CHANGELOG.md: ")
+    assert "### Highlights" in summary["reason"]
+    assert runner.calls == []
+
+
+def test_a_cut_with_only_the_changelog_updated_projects_and_commits_all_four_documents(
+    tmp_path: Path,
+) -> None:
+    # NF-2026-03222: the CHANGELOG.md section is the one hand-written release document.
+    root = _with_highlights(_repo(tmp_path))
+    _write(root / "README.md", f"# AIWorkHub\n\n## What's new in {CURRENT}\n\n- Older.\n")
+    _write(
+        root / "vscode-extension" / "README.md",
+        f"# AIWorkHub\n\n## What's new in {CURRENT}\n\n- Older.\n",
+    )
+    _write(
+        root / "vscode-extension" / "CHANGELOG.md",
+        f"# Changelog\n\n## {CURRENT} — 2026-11-06\n\n- Older.\n",
+    )
+    runner = FakeRunner(root, {"git status": _status(" M CHANGELOG.md")})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 0, summary["reason"]
+    assert (root / "README.md").read_text(encoding="utf-8") == PROJECTED_README
+    assert (root / "vscode-extension" / "README.md").read_text(encoding="utf-8") == PROJECTED_README
+    assert (root / "vscode-extension" / "CHANGELOG.md").read_text(
+        encoding="utf-8"
+    ) == PROJECTED_EXTENSION_CHANGELOG
+    (commit,) = runner.argv_of("git commit")
+    assert set(release_metadata.RELEASE_DOCUMENTS) <= set(commit[5:])
+    assert len(release_metadata.RELEASE_DOCUMENTS) == 4
+    bump = next(step for step in summary["steps"] if step["name"] == "bump")
+    assert "projected the CHANGELOG.md notes into" in bump["detail"]
+
+
+def test_a_cut_without_highlights_in_the_changelog_refuses_a_document_it_cannot_fill(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _write(root / "vscode-extension" / "README.md", "# AIWorkHub\n")
+
+    code, summary, _, runner = _cut(root)
+
+    assert code == 1 and summary["failed_step"] == "readme"
+    assert "vscode-extension/README.md: " in summary["reason"]
+    assert "'### Highlights'" in summary["reason"]
+    assert runner.calls == []
+
+
+def test_the_dry_run_plan_of_the_bump_step_names_the_projection(tmp_path: Path) -> None:
+    root = _with_highlights(_repo(tmp_path))
+
+    code, summary, _, _ = _cut(root, "--dry-run")
+
+    assert code == 0, summary["reason"]
+    bump = next(step for step in summary["steps"] if step["name"] == "bump")
+    assert bump["status"] == "planned" and "project_notes" in bump["detail"]
+    assert (root / "README.md").read_text(encoding="utf-8") != PROJECTED_README
 
 
 # -- WSL suite ----------------------------------------------------------------

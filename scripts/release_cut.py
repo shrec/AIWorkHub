@@ -2463,7 +2463,9 @@ class ReleaseCut:
             f"clone in {'/'.join(FIRST_CONTACT_SOURCE_PARTS)}/CORPUS_ID, artifacts in "
             f"{scratch}/first_contact_CORPUS_ID.json, once the host and the WSL suite passed; "
             "token-free, never --with-card; skipped without baselines",
-            "bump": f"release_metadata.bump {self.version}",
+            "bump": f"release_metadata.bump {self.version}, then release_metadata.project_notes "
+            f"{self.version} --write fills the extension CHANGELOG and both READMEs from the "
+            "CHANGELOG.md section",
             "metadata_check": f"release_metadata.check --tag {self.tag}",
             "host_tests": f"{shlex.join(self._host_test_argv())}; faulthandler dumps every "
             "thread and ends the worker of a test still running "
@@ -2581,12 +2583,28 @@ class ReleaseCut:
         )
 
     def _narrative_gaps(self, *, readmes: bool) -> str:
+        """Why a release document is not ready, or "" when each is, or the projection fills it.
+
+        NF-2026-03222: the bump step projects the CHANGELOG.md section into a document that
+        does not yet name the version, so such a gap is none when ``project_notes`` succeeds
+        and its refusal is the reason when it does not.
+        """
         gaps = release_metadata.narrative_mismatches(self.root, self.version)
-        return "; ".join(
-            f"{relative}: {why}"
-            for relative, why in sorted(gaps.items())
+        wanted = sorted(
+            relative
+            for relative in gaps
             if (relative in release_metadata.SINGLE_WHATS_NEW_READMES) == readmes
         )
+        if not wanted:
+            return ""
+        try:
+            release_metadata.project_notes(self.root, self.version)
+        except ValueError as refusal:
+            reason = str(refusal)
+            if any(reason.startswith(f"{relative}:") for relative in wanted):
+                return reason
+            return f"{'; '.join(wanted)}: {reason}"
+        return ""
 
     def _step_changelog(self) -> str:
         notes = release_metadata.changelog_section(self.root, self.tag)
@@ -2666,9 +2684,21 @@ class ReleaseCut:
 
     def _step_bump(self) -> str:
         release_metadata.bump(self.root, self.version)
+        # NF-2026-03222: the CHANGELOG.md section fills the three other release documents.
+        note = ""
+        try:
+            projected = release_metadata.project_notes(self.root, self.version, write=True)
+        except release_metadata.HighlightsMissing as missing:
+            # Named, never silent: the preflight steps already refused a document that still
+            # lacked this version, so a section without Highlights leaves hand-written ones.
+            note = f"; no notes projected: {missing}"
+        else:
+            written = projected["written"]
+            if isinstance(written, list) and written:
+                note = f"; projected the CHANGELOG.md notes into {_listing([str(p) for p in written])}"
         return (
             f"{release_metadata.CANONICAL_VERSION_FILE} and "
-            f"{len(release_metadata.PROJECTION_FILES)} projections carry {self.version}"
+            f"{len(release_metadata.PROJECTION_FILES)} projections carry {self.version}{note}"
         )
 
     def _step_metadata_check(self) -> str:
