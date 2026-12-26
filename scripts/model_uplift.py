@@ -33,6 +33,7 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import types
 from collections import Counter
@@ -351,18 +352,32 @@ def export_tree(
     """``git archive <rev> [-- paths]`` written over ``dest``; returns the executable paths."""
     work.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
-    archive = work / f"export-{secrets.token_hex(4)}.tar"
-    # No end-of-line conversion on the way out: a user's core.autocrlf / core.eol must not
-    # change the bytes of the base tree (the start tree is verified against the base tree).
-    args = [*RAW_BYTES_CONFIG, "archive", "--format=tar", "-o", str(archive), rev]
-    if paths:
-        args += ["--", *paths]
-    try:
-        _git_out(args, Path(source))
+    src = Path(source)
+    commit = _git_out(["rev-parse", "--verify", f"{rev}^{{commit}}"], src)
+    objects = _git_out(["rev-parse", "--path-format=absolute", "--git-path", "objects"], src)
+    object_format = _git_out(["rev-parse", "--show-object-format"], src)
+    with tempfile.TemporaryDirectory(dir=work, prefix="export-", ignore_cleanup_errors=True) as tmp:
+        # The start tree is verified against the base tree, so no byte may change on the way out:
+        # neither by the user's core.autocrlf / core.eol nor by the project's own .gitattributes
+        # (eol=crlf, export-ignore, export-subst). Only info/attributes outranks that file, and the
+        # source repository is never written, so an empty repository borrowing its objects holds it.
+        bare = Path(tmp) / "bare"
+        _git_out(["init", "-q", "--bare", f"--object-format={object_format}", str(bare)], work)
+        try:
+            (bare / "objects" / "info").mkdir(parents=True, exist_ok=True)
+            (bare / "objects" / "info" / "alternates").write_bytes(f"{objects}\n".encode("utf-8"))
+            (bare / "info").mkdir(exist_ok=True)
+            (bare / "info" / "attributes").write_bytes(
+                b"* -text -eol -filter -ident -working-tree-encoding -export-ignore -export-subst\n"
+            )
+        except OSError as exc:
+            raise Refused("git_failed", f"attributes:{_cause(exc)}") from None
+        archive = Path(tmp) / "tree.tar"
+        args = [*RAW_BYTES_CONFIG, "archive", "--format=tar", "-o", str(archive), commit]
+        if paths:
+            args += ["--", *paths]
+        _git_out(args, bare)
         return _extract_tar(archive, dest)
-    finally:
-        with contextlib.suppress(OSError):
-            archive.unlink()
 
 
 def resolve_revs(task: dict[str, Any]) -> tuple[str, str]:

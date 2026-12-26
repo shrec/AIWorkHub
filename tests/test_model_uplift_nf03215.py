@@ -74,7 +74,10 @@ def world(tmp_path_factory):
         _git(src, "commit", "-q", "-m", name)
         shas[name] = _git(src, "rev-parse", "HEAD")
 
-    commit("root", {"README.md": "# tiny\n", "pkg/__init__.py": "", "pkg/calc.py": BUGGY, "tests/check_unchanged.py": "pass\n"})
+    commit("root", {
+        "README.md": "# tiny\n", "pkg/__init__.py": "", "pkg/calc.py": BUGGY, "tests/check_unchanged.py": "pass\n",
+        ".gitattributes": "*.cmd text eol=crlf\nunshipped.txt export-ignore\n", "run.cmd": "echo\n", "unshipped.txt": "u\n",
+    })
     commit("fix", {"pkg/calc.py": FIXED, "tests/check_calc.py": HIDDEN})
     commit("pass_on_base", {"tests/check_true.py": "pass\n"})
     commit("fail_on_fix", {"tests/check_false.py": "raise SystemExit(1)\n"})
@@ -223,7 +226,9 @@ def test_start_repo_is_one_commit_with_the_base_tree_and_no_fix(mu, world, tmp_p
     assert subprocess.run(["git", "-C", str(dest), "cat-file", "-e", blob], capture_output=True).returncode != 0
     assert not (dest / "tests" / "check_calc.py").exists()
     assert (dest / "pkg" / "calc.py").read_bytes() == BUGGY.encode()
-    assert not (tmp_path / "tmp" / "x").exists() and not list((dest).glob("*.tar"))
+    # The project's own .gitattributes (eol=crlf, export-ignore) changes no byte and drops no file.
+    assert (dest / "run.cmd").read_bytes() == b"echo\n" and (dest / "unshipped.txt").is_file()
+    assert not list((tmp_path / "tmp").iterdir()) and not list((dest).glob("*.tar"))
 
 
 # --------------------------------------------------------------------------
