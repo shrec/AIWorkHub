@@ -772,6 +772,12 @@ def _bounded_tail(text: str) -> str:
 
 
 def _pick_tail(*sources: Any) -> tuple[str, str | None]:
+    # NF-2026-03209: a row's own ``failure_excerpt`` (the cause lines read from
+    # the FULL output) beats every cut tail; ``tail_source`` is only reported.
+    for source in sources:
+        value = source.get("failure_excerpt") if isinstance(source, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip().encode("utf-8")[:FIRST_FAILURE_TAIL_BYTES].decode("utf-8", "ignore"), "failure_excerpt"
     # NF-2026-02084: the first failure-marker line (and its context) of either
     # stream beats an unrelated stderr line; the plain tail is the fallback.
     for label in ("stderr", "stdout"):

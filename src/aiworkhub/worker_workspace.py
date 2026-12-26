@@ -12183,6 +12183,7 @@ def run_validations(
             tmp_env_value = str(batch_short_tmp)
         from . import metadata_broker_status, toolchain_authority as _ta, validation_row_env
         from . import validation_runner
+        from .validation_failure_markers import row_failure_excerpt  # NF-2026-03209
         version_probes = _ta.ExecutableProbeCache()  # one --version probe per path per run
         for index, command in enumerate(rows):
             if results and results[-1].get("timed_out") is True:  # NF-2026-02096: never
@@ -12660,6 +12661,7 @@ def run_validations(
                 timeout_record["failure_receipt"] = _validation_failure_receipt(
                     timeout_record
                 )
+                timeout_record.update(row_failure_excerpt(_is_pytest_validation_command(tokens), stdout, stderr))  # NF-2026-03209
                 results.append(timeout_record)
                 continue
             except OSError as exc:
@@ -12744,6 +12746,8 @@ def run_validations(
                         "traceback_tail": _bounded_mypy_traceback(stderr),
                         "environment": _validation_environment_provenance(env),
                     }
+            if result.returncode != 0:
+                record.update(row_failure_excerpt(_is_pytest_validation_command(tokens), stdout, stderr))  # NF-2026-03209: after every verdict field
             results.append(record)
             if on_row is not None:  # NF-2026-03187: the caller may store a green row now
                 on_row(index, record)

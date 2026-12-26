@@ -11187,6 +11187,29 @@ def _validation_digest(
     }
 
 
+def _attach_receipt_excerpt(
+    receipt: dict[str, Any], *, row: dict[str, Any] | None = None, text: str = ""
+) -> None:
+    """NF-2026-03209: a failed non-pytest receipt's cause lines (evidence only, never the class).
+
+    Sandbox path: copied from the finalizer row. Direct path: read from the full
+    output by the one shared reader. A green or pytest receipt stays unchanged.
+    """
+    if receipt.get("returncode") == 0 and not receipt.get("timed_out"):
+        return
+    from . import validation_failure_markers, worker_workspace
+
+    if worker_workspace._is_pytest_validation_command([str(arg) for arg in receipt.get("argv") or ()]):
+        return
+    excerpt = (
+        row.get("failure_excerpt")
+        if row is not None
+        else validation_failure_markers.cause_excerpt(text.splitlines())
+    )
+    if isinstance(excerpt, str) and excerpt.strip():
+        receipt["failure_excerpt"] = excerpt[:MAX_VALIDATION_DIAGNOSTIC_TAIL_CHARS]
+
+
 def _validation_run_dir(ctx: WorkerToolContext, repo: Any = None) -> Path:
     """The request-private directory this server may write full logs into.
 
@@ -11764,6 +11787,7 @@ def _run_one_validation(
         "unchanged_since_last_run": False,
         **digest,
     }
+    _attach_receipt_excerpt(receipt, text=text)  # NF-2026-03209
     _remember_validation_receipt(memo_key, receipt)
     # Recorded with a purely advisory authority so it can never be counted as a
     # satisfying canonical call: ``verify_audit_ledger`` only counts an entry
@@ -12048,6 +12072,7 @@ def _contained_validation_receipt(
             text=text, returncode=returncode, timed_out=timed_out, total_bytes=len(raw)
         ),
     }
+    _attach_receipt_excerpt(receipt, row=row)  # NF-2026-03209
     if not feedback_only:  # NF-2026-03061: a worker command never enters a row memo
         _remember_validation_receipt(memo_key, receipt)
     _append_audit(

@@ -1079,6 +1079,8 @@ def _packet_validation_rows(evidence: dict[str, Any]) -> list[dict[str, Any]]:
                 for key, value in pytest_outcomes.items()
                 if isinstance(value, int) and not isinstance(value, bool)
             }
+        if isinstance(row.get("failure_excerpt"), str) and row["failure_excerpt"]:  # NF-2026-03209
+            packet_row["failure_excerpt"] = _packet_text(row["failure_excerpt"], _PACKET_TAIL_CHARS)
         first_failure = row.get("pytest_first_failure")
         if isinstance(first_failure, str) and first_failure:
             packet_row["pytest_first_failure"] = _packet_text(

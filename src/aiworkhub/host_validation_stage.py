@@ -65,7 +65,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import hub_resource_queue, platform_io
+from . import hub_resource_queue, platform_io, validation_failure_markers
 
 RESULT_SCHEMA_ID = "aiworkhub.host_validation_stage.v1"
 SECTION_SCHEMA_ID = "aiworkhub.host_validation_section.v1"
@@ -153,14 +153,11 @@ _TRACE_LOCATION = re.compile(r"(?P<path>(?:[A-Za-z]:)?[^\s:]+\.py):\d+:(?:\s|$)"
 # NF-2026-03071: a FAILED row's ``failure_excerpt``: the cause lines read from
 # the full output (pytest ``E `` lines and error-like lines of any tool), in
 # output order and deduplicated, each line and the whole string bounded.
-MAX_FAILURE_EXCERPT_CHARS = 6000
-MAX_FAILURE_EXCERPT_LINE_CHARS = 300
+MAX_FAILURE_EXCERPT_CHARS = validation_failure_markers.MAX_EXCERPT_CHARS
+MAX_FAILURE_EXCERPT_LINE_CHARS = validation_failure_markers.MAX_EXCERPT_LINE_CHARS
 _EXCERPT_READ_BYTES = 64 * 1024
-_EXCERPT_PYTEST_LINE = re.compile(r"E\s")
-_EXCERPT_CAUSE = re.compile(
-    r"\b(?:errors?|fatal|denied|refused)\b|\bnot found\b|\bno such file\b|\bdoes not exist\b",
-    re.IGNORECASE,
-)
+_EXCERPT_PYTEST_LINE = validation_failure_markers.EXCERPT_PYTEST_LINE
+_EXCERPT_CAUSE = validation_failure_markers.EXCERPT_CAUSE
 # Shown in an accept refusal's ``host_stage`` detail (NF-2026-01176).
 MAX_REFUSAL_FAILED_TESTS = 8
 MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
@@ -1180,20 +1177,8 @@ def _bounded_lines(handle: Any) -> Iterator[bytes]:
         yield raw
 
 
-def failure_excerpt(*paths: Path) -> str:
-    """NF-2026-03071: the cause lines of a failed run, read from the FULL output files.
-
-    The stored tails keep only :data:`SECTION_TAIL_CHARS`, so a cause printed
-    above the summary (``CMake Error: ... does not exist``) would be lost. In
-    output order and deduplicated: pytest ``E `` lines and lines matching
-    :data:`_EXCERPT_CAUSE`, of any tool. Each line is cut to
-    :data:`MAX_FAILURE_EXCERPT_LINE_CHARS`; the joined string never exceeds
-    :data:`MAX_FAILURE_EXCERPT_CHARS`. Empty when nothing matches; an
-    unreadable file adds nothing.
-    """
-    kept: list[str] = []
-    seen: set[str] = set()
-    used = 0
+def _excerpt_lines(paths: Sequence[Path]) -> Iterator[str]:
+    """Decoded lines of each readable file of ``paths``; an empty line ends each file."""
     for path in paths:
         try:
             handle = open(path, "rb")
@@ -1201,19 +1186,21 @@ def failure_excerpt(*paths: Path) -> str:
             continue
         with handle:
             for raw in _bounded_lines(handle):
-                text = raw.decode("utf-8", "replace").rstrip()
-                if not (_EXCERPT_PYTEST_LINE.match(text) or _EXCERPT_CAUSE.search(text)):
-                    continue
-                line = text.strip()[:MAX_FAILURE_EXCERPT_LINE_CHARS]
-                if not line or line in seen:
-                    continue
-                cost = len(line) + (1 if kept else 0)
-                if used + cost > MAX_FAILURE_EXCERPT_CHARS:
-                    return "\n".join(kept)
-                seen.add(line)
-                kept.append(line)
-                used += cost
-    return "\n".join(kept)
+                yield raw.decode("utf-8", "replace")
+        yield ""
+
+
+def failure_excerpt(*paths: Path) -> str:
+    """NF-2026-03071: the cause lines of a failed run, read from the FULL output files.
+
+    The stored tails keep only :data:`SECTION_TAIL_CHARS`, so a cause printed
+    above the summary (``CMake Error: ... does not exist``) would be lost. The
+    selection is :func:`validation_failure_markers.cause_excerpt` (NF-2026-03209:
+    the one owner, shared with the declared rows); this function only streams
+    the files into it, each line cut to :data:`_EXCERPT_READ_BYTES`. Empty when
+    nothing matches; an unreadable file adds nothing.
+    """
+    return validation_failure_markers.cause_excerpt(_excerpt_lines(paths))
 
 
 TREE_EXIT_WAIT_SECONDS = 3.0
