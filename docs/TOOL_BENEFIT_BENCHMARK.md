@@ -120,3 +120,43 @@ The current checked-in preliminary result and its explicit non-claim status are
 documented in [AIWorkHub Benchmarks](BENCHMARKS.md). The raw pilot ledger is
 machine checked in CI; it does not yet satisfy this protocol's public claim
 gate.
+
+## Model uplift: `scripts/model_uplift.py`
+
+One stdlib script measures, per model, what AIWorkHub adds on real past fixes.
+Arm A0 is the bare model (`claude -p`, isolated, no MCP, no permission bypass).
+Arm A3 is full AIWorkHub, run through `first_contact_canary.py`. Both arms start
+from a new one-commit repository holding the parent of the fix commit, so neither
+the fix commit nor the fixed test bytes are reachable.
+
+```
+python scripts/model_uplift.py qualify TASK.json [TASK.json ...]
+python scripts/model_uplift.py run --tasks TASK.json ... --models M[=RUNNER] ... \
+    --repeats N --seed S --max-cost USD --unit-budget USD --deadline-seconds SEC \
+    --out DIR [--dry-run]
+python scripts/model_uplift.py report DIR
+```
+
+- `qualify` runs the hidden tests on the base and on the fix. They must fail on the
+  base and pass on the fix, otherwise the task is refused by name. Run it before `run`.
+- `run` plans every task x model x repeat x arm unit, orders them from `--seed`, and
+  writes one digest-keyed file per unit under `DIR/units`. A rerun skips finished
+  units and stops starting new ones once `--max-cost` is reached. `--dry-run` lists
+  the units and starts nothing.
+- `report` reads the unit files and writes `DIR/report.json`.
+
+A task file is JSON with `id`, `source`, `fix_commit`, `objective`, `acceptance`,
+`allowed_writes`, `hidden_tests`, `test_argv` and an optional `validation`. The base
+is the parent of `fix_commit`. A unit counts as solved when `test_argv` exits 0 after
+the hidden tests are copied over the delivered tree.
+
+What the numbers mean: solved/started is intention to treat, so a timeout or a
+failed start stays in the denominator, with a Wilson 95% interval. Uplift is
+A3 minus A0 over complete pairs. Uplift, spread and leveling read `INSUFFICIENT`
+below 10 complete pairs per model, and a report where every arm solved everything
+reads `ceiling`. A false accept is a change AIWorkHub accepted that fails the
+hidden tests. Contaminated A0 units (an `mcp__` tool or a path outside the room)
+are listed apart and excluded.
+
+What they do not mean: no causal multiplier. The tasks are the past fixes the task
+files point at, so the result says nothing about other code bases.
