@@ -470,6 +470,7 @@ def test_the_recipe_is_catalogued_with_a_full_suite_bound():
     assert tr.build_argv(recipe, {}) == (
         "python", "-m", "aiworkhub.recipes.posix_replay",
         "--ref", "HEAD", "--tests", "all", "--interpreter", "python3", "--wsl-user", "all",
+        "--candidate", "all", "--patch", "all", "--where", "posix",
     )
     assert ("aiworkhub.operator.posix_replay", "aiworkhub.recipes.posix_replay") in (
         mrt.OPERATOR_SCRIPT_PATHS

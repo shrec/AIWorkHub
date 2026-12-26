@@ -1732,7 +1732,7 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
     ),
     tr.Recipe(
         id="aiworkhub.operator.posix_replay",
-        version="1.0.0",
+        version="1.1.0",
         purpose=(
             "Replay the test suite on Linux against one COMMITTED ref before a "
             "release tag: git archive of the resolved commit is extracted into "
@@ -1745,7 +1745,19 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             "never touches the working tree, but declares CAPABILITY_WRITE "
             "because it executes repository test code. Parameter 'tests' is "
             "space-separated repo-relative test paths ('all' = whole tests/ "
-            "suite); 'wsl_user' 'all' = the default WSL user. Catalogue: "
+            "suite); 'wsl_user' 'all' = the default WSL user. Parameter "
+            "'candidate' is a review_ready request id ('all' = none): HEAD "
+            "plus canonical's uncommitted delta plus the candidate's sealed "
+            "files are tested instead of the bare commit (ref must be HEAD; an "
+            "unknown, not review_ready or drifted candidate is refused by name "
+            "before any test starts). Parameter 'patch' is a repo-relative "
+            "patch file under .scratch/ or .aiworkhub/runtime/ ('all' = none), "
+            "applied after the candidate with git apply. Parameter 'where' is "
+            "posix (default: WSL on Windows), local (this host's interpreter, "
+            "PYTHONPATH=src) or both (one sub-result per side with its own "
+            "exit_code, counts and tail; ok only when both pass). The temp "
+            "tree is always removed; the repository and the candidate "
+            "worktree are only read. Catalogue: "
             "src/aiworkhub/manager_recipe_tools.py."
         ),
         task_kind=tr.TaskKind.TEST,
@@ -1754,6 +1766,9 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             tr.ParamSpec(name="tests", type=tr.ParamType.STR, default="all"),
             tr.ParamSpec(name="interpreter", type=tr.ParamType.STR, default="python3"),
             tr.ParamSpec(name="wsl_user", type=tr.ParamType.STR, default="all"),
+            tr.ParamSpec(name="candidate", type=tr.ParamType.STR, default="all"),
+            tr.ParamSpec(name="patch", type=tr.ParamType.STR, default="all"),
+            tr.ParamSpec(name="where", type=tr.ParamType.STR, default="posix"),
         ),
         outputs=(_STDOUT_JSON,),
         capabilities=(tr.CAPABILITY_WRITE,),
@@ -1772,6 +1787,12 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             tr.slot("interpreter"),
             tr.lit("--wsl-user"),
             tr.slot("wsl_user"),
+            tr.lit("--candidate"),
+            tr.slot("candidate"),
+            tr.lit("--patch"),
+            tr.slot("patch"),
+            tr.lit("--where"),
+            tr.slot("where"),
         ),
     ),
     tr.Recipe(

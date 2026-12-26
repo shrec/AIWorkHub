@@ -5,8 +5,11 @@ tag the suite has to be replayed on Linux. This module does that mechanically:
 ``git archive`` of one commit goes into a fresh temporary directory OUTSIDE the
 repository, is extracted there (inside WSL on a Windows host), and
 ``<interpreter> -m pytest -q -p no:cacheprovider -o pythonpath=`` runs with
-``PYTHONPATH=src``. It tests the committed ref only: it never reads an
-uncommitted working-tree file and never writes inside the repository. The
+``PYTHONPATH=src``. By default it tests the committed ref only: it never reads
+an uncommitted working-tree file and never writes inside the repository. The
+optional ``candidate``/``patch``/``where`` parameters (see
+``posix_replay_candidate``) lay a sealed review candidate and a patch over
+HEAD in the temporary tree and can run the suite locally as well. The
 temporary directory is removed on success and on failure.
 
 Every subprocess is an argv list; nothing here uses a shell.
@@ -47,6 +50,8 @@ SETUP_TIMEOUT_SECONDS = 300.0
 # The recipe framework caps a run at 1800s; leave room to clean up and emit.
 PYTEST_TIMEOUT_SECONDS = 1650.0
 NO_VALUE = "all"
+# ``where``: which side runs the tests (see posix_replay_candidate for the others).
+DEFAULT_WHERE = "posix"
 # Newest python-version leg of the CI test matrix (.github/workflows/ci.yml). The
 # WSL gate reports a distro interpreter that is not this version; it never fails.
 CI_NEWEST_PYTHON = "3.14"
@@ -274,8 +279,14 @@ def _wsl_failure(done: Completed, reason: str) -> Refusal:
     return Refusal("unavailable", "wsl_timeout" if done.timed_out else reason, detail)
 
 
-def _pytest_native(tree: Path, interpreter: str, tests: list[str]) -> Completed:
+def _pytest_native(
+    tree: Path, interpreter: str, tests: list[str], *, scrub_repo_env: bool = False
+) -> Completed:
     env = {**os.environ, "PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"}
+    if scrub_repo_env:
+        # The suite under test must not be bound to the canonical repository.
+        for name in ("AIWORKHUB_REPO_ROOT", "AIWORKHUB_REPO"):
+            env.pop(name, None)
     try:
         return run_argv(
             pytest_argv(interpreter, tests),
@@ -329,7 +340,13 @@ def _wsl_python_version(user: str | None, cd: str, interpreter: str) -> str | No
 
 
 def _run_in_wsl(
-    archive: Path, scratch: Path, user: str | None, interpreter: str, tests: list[str]
+    archive: Path,
+    scratch: Path,
+    user: str | None,
+    interpreter: str,
+    tests: list[str],
+    *,
+    report_exit_code: bool = False,
 ) -> dict[str, Any]:
     made = _wsl(user, "~", ["mktemp", "-d"], SETUP_TIMEOUT_SECONDS)
     lines = [line.strip() for line in made.out.splitlines() if line.strip()]
@@ -350,12 +367,18 @@ def _run_in_wsl(
         done = _wsl(user, directory, inner, PYTEST_TIMEOUT_SECONDS)
         if done.rc in (-1, 0xFFFFFFFF):
             raise _wsl_failure(done, "wsl_error")
-        return {**_verdict(done), **python_version_report(version)}
+        verdict = {**_verdict(done), **python_version_report(version)}
+        return {**verdict, "exit_code": done.rc} if report_exit_code else verdict
     finally:
         try:
             _wsl(user, "~", ["rm", "-rf", "--", directory], SETUP_TIMEOUT_SECONDS)
         except Refusal:
             pass
+
+
+def _is_blank(raw: str) -> bool:
+    """An optional string parameter left at its ``all`` sentinel (or empty)."""
+    return raw.strip() in ("", NO_VALUE)
 
 
 def replay(
@@ -365,10 +388,16 @@ def replay(
     wsl_user_raw: str,
     *,
     repo: str | Path | None = None,
+    candidate_raw: str = NO_VALUE,
+    patch_raw: str = NO_VALUE,
+    where_raw: str = DEFAULT_WHERE,
 ) -> dict[str, Any]:
     """One replay of ``ref``; ``repo`` names the repository (``None``: the cwd's).
 
     A background caller passes ``repo`` so the replay never depends on cwd.
+    ``candidate_raw``/``patch_raw``/``where_raw`` select the composed replay of
+    ``posix_replay_candidate``; left at their defaults the run is the plain
+    archive replay and nothing of that module is imported.
     """
     started = time.monotonic()
     payload: dict[str, Any] = {
@@ -390,16 +419,37 @@ def replay(
         interpreter = _check_interpreter(interpreter)
         user = _check_wsl_user(wsl_user_raw)
         windows = _is_windows()
-        if windows and shutil.which("wsl") is None:
+        composed = not (
+            _is_blank(candidate_raw) and _is_blank(patch_raw) and where_raw.strip() == DEFAULT_WHERE
+        )
+        if windows and not composed and shutil.which("wsl") is None:
             raise Refusal("unavailable", "wsl_not_found")
         root, sha = resolve_commit(ref, repo=repo)
         payload["commit_sha"] = sha
+        plan = None
+        if composed:
+            from . import posix_replay_candidate as composer
+
+            plan = composer.prepare(ref, candidate_raw, patch_raw, where_raw, root)
         scratch = Path(tempfile.mkdtemp(prefix="aiworkhub-posix-replay-")).resolve()
         if scratch == root.resolve() or root.resolve() in scratch.parents:
             raise Refusal("error", "temp_inside_repository", str(scratch))
         archive = scratch / "archive.tar"
         export_archive(root, sha, archive)
-        if windows:
+        if plan is not None:
+            payload.update(
+                composer.run(
+                    plan,
+                    root,
+                    scratch=scratch,
+                    archive=archive,
+                    tests=tests,
+                    interpreter=interpreter,
+                    user=user,
+                    windows=windows,
+                )
+            )
+        elif windows:
             payload.update(_run_in_wsl(archive, scratch, user, interpreter, tests))
         else:
             tree = scratch / "tree"
@@ -425,11 +475,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tests", default=NO_VALUE)
     parser.add_argument("--interpreter", default="python3")
     parser.add_argument("--wsl-user", default=NO_VALUE)
+    parser.add_argument("--candidate", default=NO_VALUE)
+    parser.add_argument("--patch", default=NO_VALUE)
+    parser.add_argument("--where", default=DEFAULT_WHERE)
     args = parser.parse_args(argv)
-    payload = replay(args.ref, args.tests, args.interpreter, args.wsl_user)
+    payload = replay(
+        args.ref,
+        args.tests,
+        args.interpreter,
+        args.wsl_user,
+        candidate_raw=args.candidate,
+        patch_raw=args.patch,
+        where_raw=args.where,
+    )
     answered = payload["state"] in ("passed", "failed")
-    return emit(payload, ok=answered, code=0 if answered else 2)
+    # ``both`` is green only when both sides passed; one side's verdict never speaks for the other.
+    green = payload["state"] == "passed" if payload.get("where") == "both" else answered
+    return emit(payload, ok=green, code=0 if answered else 2)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module itself, not this ``__main__`` copy: the composer
+    # imports ``Refusal`` from the package module and must raise the class
+    # ``replay`` catches.
+    from aiworkhub.recipes.posix_replay import main as _package_main
+
+    sys.exit(_package_main())
