@@ -151,6 +151,18 @@ def test_a_raising_packet_builder_is_a_warning_and_leaves_the_reply(monkeypatch,
     assert recorded[0][1].facts_failed is True
 
 
+def test_waiting_for_the_host_validation_is_not_recorded_as_a_failed_accept(monkeypatch):
+    """NF-2026-03217: 762 of about 950 recorded failures were this wait."""
+    recorded: list = []
+
+    reply = _run(None, monkeypatch, error="host_validation_pending", recorded=recorded)
+    assert reply["error"] == "host_validation_pending"
+    assert recorded == []
+
+    _run(None, monkeypatch, error="host_validation_stage_failed", recorded=recorded)
+    assert [error for error, _results in recorded] == ["host_validation_stage_failed"]
+
+
 def test_a_successful_accept_is_untouched():
     accept = cause.record_accept_failures(
         lambda self, request_id, task_id, **_kw: {"ok": True, cause.PRIVATE_RESULTS_KEY: [_row("a::b")]}

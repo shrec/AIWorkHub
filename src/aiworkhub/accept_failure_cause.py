@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Mapping, TypeVar, cast
 
 from . import base_drift_proof as base_drift_proof_module
-from . import task_store
+from . import host_validation_stage, task_store
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,11 @@ _ERROR_NAMES_CHARS = 400
 _NAMES_FIELD = ":failed_tests="
 # Another accept holds this request, or its marker is unreadable: this call
 # attempted nothing and must write nothing (NF-2026-01626), so it gets no row.
-_NOT_A_FAILED_ACCEPT = frozenset({"accept_in_progress", "accept_in_flight_marker_unreadable"})
+# NF-2026-03217: nor does the wait for the background host validation. It judged
+# nothing, and as the newest row it hid an earlier real refusal from the reject.
+_NOT_A_FAILED_ACCEPT = frozenset(
+    {"accept_in_progress", "accept_in_flight_marker_unreadable", host_validation_stage.PENDING_REFUSAL}
+)
 # NF-2026-02189: the reject causes that leave the sealed candidate sound, so one
 # provider-free validation replay is the recovery.  Named as strings because
 # task_store reads this and must not import learning_commit; a test pins them
