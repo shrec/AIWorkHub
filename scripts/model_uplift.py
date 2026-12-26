@@ -542,10 +542,14 @@ def _is_tool_artifact(path: str) -> bool:
     return any(part in TOOL_ARTIFACT_PARTS for part in parts) or path.endswith(".pyc") or path == ".coverage"
 
 
-def changed_paths(tree: Path, start_commit: str) -> list[str]:
-    """Files that differ from the start commit, tool caches left out."""
+def changed_paths(tree: Path, start_commit: str, accepted_commit: str | None = None) -> list[str]:
+    """Files the model changed, tool caches left out.
+
+    An accepted commit is the model's change by itself; the rest of that tree is AIWorkHub's own setup.
+    """
     _git_out(["add", "-A"], tree)
-    raw = canary._git(["diff", "--cached", "--name-only", "-z", start_commit], cwd=tree).stdout
+    revs = [f"{accepted_commit}^", accepted_commit] if accepted_commit else ["--cached", start_commit]
+    raw = canary._git(["diff", "--name-only", "-z", *revs], cwd=tree).stdout
     return sorted(name for name in raw.split("\0") if name and not _is_tool_artifact(name))
 
 
@@ -942,7 +946,7 @@ def _apply_result(record: dict[str, Any], task: dict[str, Any], result: dict[str
     if tree is None or not Path(tree).is_dir():
         raise Refused("delivered_tree_unavailable")
     tree = Path(tree)
-    changed = changed_paths(tree, ctx.start_commit)
+    changed = changed_paths(tree, ctx.start_commit, record["accepted_commit"])
     record["changed_paths"] = changed[:MAX_LISTED]
     record["outside_allowed_writes"] = outside_allowed(changed, task["allowed_writes"])[:MAX_LISTED]
     score = score_tree(task, tree, ctx.unit_dir / "score")

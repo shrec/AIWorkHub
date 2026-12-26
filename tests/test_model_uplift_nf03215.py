@@ -624,6 +624,8 @@ if scenario in ("accepted_fixed", "accepted_wrong"):
     git("add", "-A")
     git("commit", "-q", "-m", "accept")
     commit = git("rev-parse", "HEAD")
+    with open(os.path.join(room, "AGENTS.md"), "w", encoding="utf-8") as handle:
+        handle.write("AIWorkHub's own setup, not the model's change\n")
 with open(args.launch_card, encoding="utf-8") as handle:
     card = json.load(handle)
 outcome = {
@@ -675,6 +677,7 @@ def test_a3_takes_decision_cost_and_time_from_the_canary_artifact(
         assert record["reason"] == "declined:risk_tier_high"
     else:
         assert record["accepted_commit"]
+        assert record["changed_paths"] == ["pkg/calc.py"] and record["outside_allowed_writes"] == []
     seen = json.loads(fake_canary.read_text(encoding="utf-8"))
     argv = seen["argv"]
     for flag in ("--source", "--launch-card", "--runner", "--adapter-id", "--model", "--deadline-seconds", "--out"):
