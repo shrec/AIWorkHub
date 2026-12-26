@@ -267,6 +267,7 @@ def test_a_failing_store_write_never_fails_the_validation(env, monkeypatch) -> N
 def _status_file(tmp_path: Path) -> Path:
     path = tmp_path / "status.json"
     path.write_text(json.dumps({"state": "running"}), encoding="utf-8")
+    path.chmod(0o600)  # POSIX readers trust an owner-only status file alone
     return path
 
 
