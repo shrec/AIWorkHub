@@ -1,5 +1,26 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.57 — 2026-12-26
+
+0.13.56 has a tag but no published release; its highlights are in its own section below.
+
+### Highlights
+
+- **A limit no longer stops Manager Chat.** When a session reaches its context, turn or money limit, also in the middle of a turn, the chat hands over to a fresh session that continues the work. A reached day limit is only a warning. Only your Stop ends the work.
+- **An index refresh reads far less from the disk.** Each changed or removed file now touches only its own rows of the search table. Before, each one read the whole table: 218 GB in one measured refresh of a large repository.
+- **Less repeated checking.** When another process has to finish a worker's result, it reuses the checks that already passed.
+
+### Changed
+
+- Manager Chat: every limit rotates the session, also inside a turn, and no limit refuses a message (NF-2026-03188)
+- Manager Chat panel: a reached day limit is only a warning (NF-2026-03189)
+- A finalization that is taken over reuses the validation rows that already passed (NF-2026-03187)
+
+### Fixed
+
+- Removing a file's rows from the index is a row lookup instead of a scan of the whole search table (NF-2026-03190)
+- Tests that failed the 0.13.56 CI because of the Python version or the test order
+
 ## 0.13.56 — 2026-12-26
 
 0.13.55 has a tag but no published release; its highlights are in its own section below.
