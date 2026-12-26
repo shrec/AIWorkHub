@@ -392,6 +392,169 @@ def test_combined_tree_gives_up_when_head_moves_on_every_attempt(
         cleanup_workspace(candidate.repo, candidate.path, candidate.home)
 
 
+_SHARED = "shared.txt"
+_SHARED_BASE = "".join(f"{name}\n" for name in "abcdefg")
+
+
+def _shared_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, dict, object]:
+    """A candidate that edits line ``a`` of a file tracked in canonical."""
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write(repo, _SHARED, _SHARED_BASE)
+    _commit_all(repo, "C1")
+    worktree_root = tmp_path / "worktrees"
+    monkeypatch.setenv("AIWORKHUB_WORKTREE_ROOT", str(worktree_root))
+    card = {
+        "allowed_writes": [_SHARED],
+        "read_first": [],
+        "immutable_inputs": [],
+        "required_outputs": [],
+    }
+    candidate = create_workspace(repo, "candidate_request", card, "validation")
+    (candidate.path / _SHARED).write_bytes(
+        _SHARED_BASE.replace("a\n", "a-candidate\n", 1).encode("utf-8")
+    )
+    return repo, worktree_root, card, candidate
+
+
+def _count_union_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every combined-tree attempt (one ``union2_`` workspace each)."""
+
+    real_create = worker_workspace.create_workspace
+    builds: list[str] = []
+
+    def _counting(repo, request_id, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if str(request_id).startswith("union2_"):
+            builds.append(str(request_id))
+        return real_create(repo, request_id, *args, **kwargs)
+
+    monkeypatch.setattr(worker_workspace, "create_workspace", _counting)
+    return builds
+
+
+def _union_leftovers(worktree_root: Path) -> list[Path]:
+    return [
+        path for path in worktree_root.glob("union2_*")
+        if (path / "worktree").exists() or (path / "home").exists()
+    ]
+
+
+@requires_git
+def test_combined_tree_restarts_when_a_candidate_file_changes_in_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NF-2026-03212: another accept rewrote a candidate path mid-build."""
+
+    repo, worktree_root, card, candidate = _shared_fixture(tmp_path, monkeypatch)
+    builds = _count_union_builds(monkeypatch)
+    real_overlay = worker_workspace._overlay_regular_path
+    edited_by_other_accept = _SHARED_BASE.replace("g\n", "g-other\n", 1)
+    fired: list[int] = []
+
+    def _overlay_then_rewrite(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        if not fired:
+            fired.append(1)
+            _write(repo, _SHARED, edited_by_other_accept)  # HEAD stays put
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_rewrite)
+    try:
+        combined, _evidence = create_combined_validation_workspace(
+            candidate, card, [_SHARED],
+        )
+        try:
+            assert fired
+            assert len(builds) == 2  # the first attempt was discarded
+            assert len(_union_leftovers(worktree_root)) == 1  # only the returned tree
+            merged = (combined.path / _SHARED).read_text(encoding="utf-8")
+            assert merged == edited_by_other_accept.replace("a\n", "a-candidate\n", 1)
+        finally:
+            cleanup_workspace(combined.repo, combined.path, combined.home)
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+def test_combined_tree_ignores_a_canonical_file_outside_the_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NF-2026-03212: a non-candidate canonical change causes no restart."""
+
+    repo, _root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    builds = _count_union_builds(monkeypatch)
+    real_overlay = worker_workspace._overlay_regular_path
+    fired: list[int] = []
+
+    def _overlay_then_touch_other(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        fired.append(1)
+        _write(repo, "base.txt", f"base changed {len(fired)}\n")
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_touch_other)
+    try:
+        combined, _evidence = create_combined_validation_workspace(
+            candidate, card, ["feature.txt"],
+        )
+        try:
+            assert fired
+            assert len(builds) == 1
+        finally:
+            cleanup_workspace(combined.repo, combined.path, combined.home)
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+def test_combined_tree_gives_up_when_a_candidate_file_changes_on_every_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NF-2026-03212: three rewritten attempts raise and leave no union worktree."""
+
+    repo, worktree_root, card, candidate = _shared_fixture(tmp_path, monkeypatch)
+    builds = _count_union_builds(monkeypatch)
+    real_overlay = worker_workspace._overlay_regular_path
+    rewrites: list[int] = []
+
+    def _overlay_then_rewrite(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        rewrites.append(1)
+        _write(repo, _SHARED, _SHARED_BASE.replace("g\n", f"g-{len(rewrites)}\n", 1))
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_rewrite)
+    try:
+        with pytest.raises(WorkspaceError, match="combined_tree_head_moved:attempts=3"):
+            create_combined_validation_workspace(candidate, card, [_SHARED])
+        assert len(builds) == 3
+        assert _union_leftovers(worktree_root) == []
+        assert "union2_" not in _git(repo, "worktree", "list", "--porcelain")
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+def test_combined_tree_new_candidate_file_causes_no_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NF-2026-03212: a candidate path absent from canonical is stable."""
+
+    _repo, _root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    builds = _count_union_builds(monkeypatch)
+    try:
+        combined, evidence = create_combined_validation_workspace(
+            candidate, card, ["feature.txt"],
+        )
+        try:
+            assert len(builds) == 1
+            assert evidence["candidate_paths"] == ["feature.txt"]
+        finally:
+            cleanup_workspace(combined.repo, combined.path, combined.home)
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
 @requires_git
 @pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_blob_read_failure_fails_closed_and_writes_nothing(

@@ -117,6 +117,27 @@ def wait_for_promotion_clear(repo: Path) -> None:
             time.sleep(min(PROMOTION_WAIT_POLL_SECONDS, remaining))
 
 
+def candidate_file_state(repo: Path, candidate: Iterable[str]) -> dict[str, str | None]:
+    """Content digest of each candidate path in canonical (``None`` if absent).
+
+    NF-2026-03212: only the candidate paths are compared, never the whole
+    canonical delta (tracked databases and logs change all the time). A path
+    that cannot be read yields a never-equal marker, so the attempt restarts
+    (bounded by ``COMBINED_TREE_HEAD_ATTEMPTS``) instead of passing unproven.
+    The candidate set is a handful of files, so this stays sequential.
+    """
+
+    from . import worker_workspace as ws
+
+    state: dict[str, str | None] = {}
+    for relative in sorted({ws._relative_repo_path(value) for value in candidate}):
+        try:
+            state[relative] = ws._hash_path(repo / relative)
+        except OSError as exc:
+            state[relative] = f"unreadable:{type(exc).__name__}:{time.monotonic_ns()}"
+    return state
+
+
 def restart_on_head_move(
     source_workspace: WorkerWorkspace,
     card: Mapping[str, Any],
@@ -141,6 +162,9 @@ def restart_on_head_move(
         # to finish instead of refusing the whole accept.
         wait_for_promotion_clear(repo)
         head_before = canonical_head(repo)
+        # NF-2026-03212: the candidate paths' canonical bytes are read while the
+        # tree is built, so they must be the same bytes before and after.
+        files_before = candidate_file_state(repo, candidate)
         try:
             combined, evidence = ws.create_combined_validation_workspace(
                 source_workspace, card, candidate, head_before=head_before,
@@ -152,7 +176,10 @@ def restart_on_head_move(
                 continue  # a promotion began mid-build; wait and rebuild
             raise
         try:
-            if canonical_head(repo) == head_before:
+            if (
+                canonical_head(repo) == head_before
+                and candidate_file_state(repo, candidate) == files_before
+            ):
                 try:
                     ws._refuse_if_promotion_in_flight(repo)
                     return combined, evidence
