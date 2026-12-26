@@ -2527,9 +2527,9 @@ def test_caller_validated_bugfix_card_carries_its_role_contract():
 
 def test_caller_validated_card_still_fails_closed_without_its_contract():
     card = _caller_validated_card("src/app.php", ["php -l src/app.php"])
-    with pytest.raises(TaskTemplateError, match="template_unclassified"):
+    with pytest.raises(TaskTemplateError, match="template_unclassified.*caller_validation_requires_required_outputs"):
         classify_task_card(**{**card, "required_outputs": []})
-    with pytest.raises(TaskTemplateError, match="template_unclassified"):
+    with pytest.raises(TaskTemplateError, match="template_unclassified.*caller_validation_requires_validation"):
         classify_task_card(**{**card, "validation": [], "validation_roles": []})
     # An omitted reading hint is not part of the contract: the template fills it.
     filled = classify_task_card(**{**card, "read_first": []})

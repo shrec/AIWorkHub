@@ -2861,6 +2861,7 @@ def _classify_task_card_unbound(
     closest_field: str | None = None
     closest_expected: Any = None
     closest_rank = -1
+    caller_error = ""
     field_rank = {
         "expand_error": 0,
         "allowed_writes": 1,
@@ -2886,7 +2887,11 @@ def _classify_task_card_unbound(
                     mandatory_changed_outputs=outputs,
                     js_package_dirs=_stored_js_package_dirs(commands),
                 )
-        except TaskTemplateError:
+        except TaskTemplateError as exc:
+            if name == CALLER_VALIDATION_TEMPLATE_NAME:
+                # The template for a card with its own commands: what it lacks is the
+                # caller's next step, not the closest built-in's command list.
+                caller_error = str(exc)
             rank = field_rank["expand_error"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "expand_error", rank
@@ -2988,10 +2993,11 @@ def _classify_task_card_unbound(
     )
     if auto_selected is not None:
         return auto_selected
+    own = f"; custom_validation: {caller_error}" if caller_error else ""
     message = (
         f"template_unclassified:no registered template matched; closest "
         f"{closest_template}: {closest_field} differs"
-        f"{_expected_list_suffix(closest_expected)}; or pass "
+        f"{_expected_list_suffix(closest_expected)}{own}; or pass "
         f"custom_template_escape='audited_custom_unclassified'"
     )
     raise TaskTemplateError(message[:512])
