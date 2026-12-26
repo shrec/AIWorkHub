@@ -148,9 +148,11 @@ python scripts/model_uplift.py report DIR
 - `report` reads the unit files and writes `DIR/report.json`.
 
 A task file is JSON with `id`, `source`, `fix_commit`, `objective`, `acceptance`,
-`allowed_writes`, `hidden_tests`, `test_argv` and an optional `validation`. The base
-is the parent of `fix_commit`. A unit counts as solved when `test_argv` exits 0 after
-the hidden tests are copied over the delivered tree.
+`allowed_writes`, `hidden_tests`, `test_argv` and `validation`, the command both arms
+may run to check their work. Both arms are told to change every `allowed_writes` file
+that is not a hidden test, so the fix must change each of them. The base is the parent
+of `fix_commit`. A unit counts as solved when `test_argv` exits 0 after the hidden
+tests are copied over the delivered tree.
 
 What the numbers mean: solved/started is intention to treat, so a timeout or a
 failed start stays in the denominator, with a Wilson 95% interval. Uplift is

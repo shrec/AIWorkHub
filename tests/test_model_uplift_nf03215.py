@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from aiworkhub.task_templates import CALLER_VALIDATION_TEMPLATE_NAME, classify_task_card
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "model_uplift.py"
 DOC = ROOT / "docs" / "TOOL_BENEFIT_BENCHMARK.md"
@@ -79,8 +81,8 @@ def world(tmp_path_factory):
         ".gitattributes": "*.cmd text eol=crlf\nunshipped.txt export-ignore\n", "run.cmd": "echo\n", "unshipped.txt": "u\n",
     })
     commit("fix", {"pkg/calc.py": FIXED, "tests/check_calc.py": HIDDEN})
-    commit("pass_on_base", {"tests/check_true.py": "pass\n"})
-    commit("fail_on_fix", {"tests/check_false.py": "raise SystemExit(1)\n"})
+    commit("pass_on_base", {"tests/check_true.py": "pass\n", "one.txt": "1\n"})
+    commit("fail_on_fix", {"tests/check_false.py": "raise SystemExit(1)\n", "two.txt": "2\n"})
     commit("readme", {"README.md": "# changed\n"})
     _git(src, "checkout", "-q", "-b", "side")
     commit("side", {"side.txt": "s\n"})
@@ -136,9 +138,12 @@ def test_qualify_accepts_a_task_whose_hidden_tests_fail_on_base_and_pass_on_fix(
 
 REFUSALS = {
     "hidden_tests_pass_on_base": lambda w, t: {
-        "fix_commit": w.shas["pass_on_base"], "hidden_tests": ["tests/check_true.py"], "test_argv": ["python", "tests/check_true.py"]},
+        "fix_commit": w.shas["pass_on_base"], "allowed_writes": ["one.txt"],
+        "hidden_tests": ["tests/check_true.py"], "test_argv": ["python", "tests/check_true.py"]},
     "hidden_tests_fail_on_fix": lambda w, t: {
-        "fix_commit": w.shas["fail_on_fix"], "hidden_tests": ["tests/check_false.py"], "test_argv": ["python", "tests/check_false.py"]},
+        "fix_commit": w.shas["fail_on_fix"], "allowed_writes": ["two.txt"],
+        "hidden_tests": ["tests/check_false.py"], "test_argv": ["python", "tests/check_false.py"]},
+    "allowed_file_unchanged_by_fix": lambda w, t: {"allowed_writes": ["pkg/calc.py", "README.md"]},
     "hidden_test_unchanged_by_fix": lambda w, t: {
         "fix_commit": w.shas["readme"], "hidden_tests": ["tests/check_unchanged.py"], "test_argv": ["python", "tests/check_unchanged.py"]},
     "hidden_test_missing_in_fix": lambda w, t: {"hidden_tests": ["tests/nope.py"]},
@@ -184,6 +189,8 @@ def test_qualify_refuses_a_hidden_test_command_that_times_out(mu, world, monkeyp
         ({"fix_commit": "--output=x"}, "task_field_invalid"),
         ({"test_argv": []}, "task_field_invalid"),
         ({"id": "bad id"}, "task_field_invalid"),
+        ({"validation": " "}, "task_field_invalid"),
+        ({"allowed_writes": ["tests/check_calc.py"]}, "task_field_invalid"),
     ],
 )
 def test_task_shapes_are_refused_by_name(mu, plain, over, name):
@@ -203,11 +210,12 @@ def test_task_file_errors_are_named(mu, plain, tmp_path):
     with pytest.raises(mu.Refused) as caught:
         mu.load_task(bad)
     assert caught.value.name == "task_not_json"
-    task = make_task(world)
-    del task["objective"]
-    with pytest.raises(mu.Refused) as caught:
-        mu.load_task(write_task(tmp_path, task))
-    assert caught.value.name == "task_missing_keys"
+    for key in ("objective", "validation"):
+        task = make_task(world)
+        del task[key]
+        with pytest.raises(mu.Refused) as caught:
+            mu.load_task(write_task(tmp_path, task))
+        assert caught.value.name == "task_missing_keys"
 
 
 # --------------------------------------------------------------------------
@@ -435,14 +443,24 @@ def test_both_arms_get_the_same_objective_acceptance_and_allowed_files(mu, plain
     spec = mu.contract(task)
     card, prompt = mu.build_card(spec), mu.build_prompt(spec)
     mu.canary._validate_card(card)
-    assert set(card) == set(mu.canary.CARD_REQUIRED_KEYS)
+    assert set(card) == {*mu.canary.CARD_REQUIRED_KEYS, "validation_roles"}
     assert not set(card) & set(mu.canary.CARD_CANARY_KEYS)
     assert card["objective"] == task["objective"] and card["acceptance"] == task["acceptance"]
     assert card["allowed_writes"] == task["allowed_writes"] and card["validation"] == [task["validation"]]
+    assert "Your change must include these files:\n- pkg/calc.py\n" in prompt
     for text in [task["objective"], *task["acceptance"], *task["allowed_writes"], task["validation"]]:
         assert text in prompt
     for secret in (task["hidden_tests"][0], task["fix_commit"]):
         assert secret not in prompt and secret not in json.dumps(card)
+
+
+def test_the_card_of_a_task_is_one_the_product_accepts(mu, plain):
+    """A refused card would score AIWorkHub as unsolved on every task without launching a worker."""
+    task = mu.validate_task(make_task(plain, allowed_writes=["pkg/calc.py", "tests/check_calc.py"]))
+    card = mu.build_card(mu.contract(task))
+    assert card["required_outputs"] == ["pkg/calc.py"]  # a hidden test is never demanded
+    keys = ("allowed_writes", "required_outputs", "validation", "validation_roles")
+    assert classify_task_card(**{key: card[key] for key in keys})["template_name"] == CALLER_VALIDATION_TEMPLATE_NAME
 
 
 def _events(room: Path, *tools, servers=(), listed=("Read", "Edit")) -> list[dict]:
@@ -613,8 +631,12 @@ outcome = {
     "decline_reasons": [] if commit else ["risk_tier_high"], "cost_usd": 1.5, "tokens": 1234,
     "elapsed_seconds": {"create_launch": 1.0, "worker": 10.0, "review": 2.0, "accept": 0.5},
 }
+steps = [{"name": "card", "state": "pass", "reason": ""}]
+if scenario == "card_refused":
+    outcome = {"decision": None, "accepted_commit": None, "request_ids": [], "cost_usd": None}
+    steps.append({"name": "outcome_card", "state": "fail", "reason": "task_create_refused:why"})
 with open(args.out, "w", encoding="utf-8") as handle:
-    json.dump({"run_id": run_id, "outcome": outcome}, handle)
+    json.dump({"run_id": run_id, "outcome": outcome, "steps": steps}, handle)
 with open(os.environ["FAKE_LOG"], "w", encoding="utf-8") as handle:
     json.dump({"argv": sys.argv[1:], "card": card, "env": sorted(os.environ)}, handle)
 '''
@@ -675,6 +697,15 @@ def test_a3_without_an_artifact_is_a_failed_unit(mu, world, tmp_path, monkeypatc
     script.write_text("import sys\nprint('refused: source_x:why', file=sys.stderr)\nsys.exit(2)\n", encoding="utf-8")
     record = mu.execute_unit(task, _unit_of(mu, task, "A3"), SETTINGS, mu.run_a3, "d")
     assert record["reason"] == "canary_refused:source_x:why" and record["cost_usd"] == 0
+
+
+def test_a3_that_never_reaches_a_decision_names_the_step_that_stopped_it(mu, world, fake_canary, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "card_refused")
+    task = mu.validate_task(make_task(world))
+    record = mu.execute_unit(task, _unit_of(mu, task, "A3"), SETTINGS, mu.run_a3, "d")
+    assert record["status"] == "failed" and not record["solved"]
+    assert record["reason"] == "no_decision:outcome_card:task_create_refused:why"
+    assert record["cost_usd"] == 0  # no worker was launched
 
 
 # --------------------------------------------------------------------------

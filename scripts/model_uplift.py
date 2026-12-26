@@ -76,8 +76,9 @@ A0_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "Bash")
 A0_FILE_TOOLS = ("Read", "Edit", "Write", "Glob", "Grep")
 TOOL_ARTIFACT_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 HEADROOM_FRACTION = 0.25  # qualify leaves a quarter of the cores free for the interactive host
-TASK_REQUIRED = ("id", "source", "fix_commit", "objective", "acceptance", "allowed_writes", "hidden_tests", "test_argv")
-TASK_OPTIONAL = ("validation",)
+TASK_REQUIRED = (
+    "id", "source", "fix_commit", "objective", "acceptance", "allowed_writes", "hidden_tests", "test_argv", "validation",
+)
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _REV = re.compile(r"[0-9a-fA-F]{7,64}")
 _RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
@@ -171,7 +172,7 @@ def validate_task(raw: Any) -> dict[str, Any]:
     """One task object -> a checked copy; any other shape is refused by name."""
     if not isinstance(raw, dict):
         raise Refused("task_not_object")
-    unknown = sorted(set(raw) - set(TASK_REQUIRED) - set(TASK_OPTIONAL))
+    unknown = sorted(set(raw) - set(TASK_REQUIRED))
     if unknown:
         raise Refused("task_unknown_keys", ",".join(unknown))
     missing = [key for key in TASK_REQUIRED if key not in raw]
@@ -189,8 +190,10 @@ def validate_task(raw: Any) -> dict[str, Any]:
     task["allowed_writes"] = _str_list(task, "allowed_writes", safe=True)
     task["hidden_tests"] = _str_list(task, "hidden_tests", safe=True)
     task["test_argv"] = _str_list(task, "test_argv")
-    if "validation" in task and (not isinstance(task["validation"], str) or not task["validation"].strip()):
+    if not isinstance(task["validation"], str) or not task["validation"].strip():
         raise Refused("task_field_invalid", "validation")
+    if not required_outputs(task):
+        raise Refused("task_field_invalid", "allowed_writes:only_hidden_tests")
     return task
 
 
@@ -208,8 +211,9 @@ def load_task(path: Path) -> dict[str, Any]:
     return validate_task(raw)
 
 
-def visible_command(task: dict[str, Any]) -> str:
-    return str(task.get("validation") or "")
+def required_outputs(task: dict[str, Any]) -> list[str]:
+    """The allowed files the change has to touch: every one that is not a hidden test."""
+    return [path for path in task["allowed_writes"] if path not in task["hidden_tests"]]
 
 
 def contract(task: dict[str, Any]) -> dict[str, Any]:
@@ -219,7 +223,8 @@ def contract(task: dict[str, Any]) -> dict[str, Any]:
         "objective": task["objective"],
         "acceptance": list(task["acceptance"]),
         "allowed_writes": list(task["allowed_writes"]),
-        "validation": visible_command(task),
+        "required_outputs": required_outputs(task),
+        "validation": task["validation"],
     }
 
 
@@ -236,21 +241,29 @@ def build_prompt(spec: dict[str, Any]) -> str:
         "",
         "You may change only these files:",
         *[f"- {item}" for item in spec["allowed_writes"]],
+        "",
+        "Your change must include these files:",
+        *[f"- {item}" for item in spec["required_outputs"]],
+        "",
+        f"Check your work with: {spec['validation']}",
     ]
-    if spec["validation"]:
-        lines += ["", f"Check your work with: {spec['validation']}"]
     return "\n".join(lines) + "\n"
 
 
 def build_card(spec: dict[str, Any]) -> dict[str, Any]:
-    """The aiworkhub_task_create fields of the A3 card (first_contact_canary CARD_REQUIRED_KEYS)."""
+    """The aiworkhub_task_create fields of the A3 card (first_contact_canary CARD_REQUIRED_KEYS).
+
+    A card with its own validation command is only accepted with a required output and a role
+    for each command, so an empty ``required_outputs`` would refuse the whole arm.
+    """
     return {
         "title": f"model_uplift {spec['id']}",
         "objective": spec["objective"],
         "acceptance": list(spec["acceptance"]),
         "allowed_writes": list(spec["allowed_writes"]),
-        "required_outputs": [],
-        "validation": [spec["validation"]] if spec["validation"] else [],
+        "required_outputs": list(spec["required_outputs"]),
+        "validation": [spec["validation"]],
+        "validation_roles": ["generic"],
     }
 
 
@@ -426,6 +439,10 @@ def qualify_task(task: dict[str, Any]) -> None:
     fix, base = resolve_revs(task)
     hidden_blobs(task, fix, base)
     source = Path(task["source"])
+    for path in required_outputs(task):
+        if _git_try(["diff", "--quiet", base, fix, "--", path], source) is not None:
+            # The card names every such file as one the worker must change.
+            raise Refused("allowed_file_unchanged_by_fix", path)
     run_dir = rooms_base() / f"qualify-{task['id']}-{secrets.token_hex(4)}"
     try:
         for label, rev in (("base", base), ("fix", fix)):
@@ -573,7 +590,7 @@ def claude_command() -> list[str]:
 
 def a0_argv(command: list[str], task: dict[str, Any], model: str, unit_budget: float) -> list[str]:
     """Isolation flags only: no MCP, no session, no permission bypass; Bash only for the visible command."""
-    visible = visible_command(task)
+    visible = task["validation"]
     allowed = [*A0_FILE_TOOLS, *([f"Bash({visible})"] if visible else [])]
     return [
         *command,
@@ -766,6 +783,14 @@ def run_a3(ctx: Any) -> dict[str, Any]:
         "tree": None,
     }
     decision, commit = result["decision"], result["accepted_commit"]
+    if decision is None and not run["timed_out"]:
+        # No decision at all: the canary stopped at a step; its reason is the finding.
+        steps = [step for step in artifact.get("steps") or [] if isinstance(step, dict)]
+        broken = next((step for step in steps if step.get("state") == "fail"), {})
+        if outcome.get("request_ids") == []:
+            result["cost_usd"] = 0.0  # no worker was ever launched
+        reason = f"no_decision:{broken.get('name') or 'unknown_step'}:{str(broken.get('reason') or '')[:400]}"
+        return {**result, "status": "failed", "reason": reason.rstrip(":")}
     if decision == "accepted" and commit and cleanup:
         room = cleanup[0] / "repo"
         try:
@@ -776,7 +801,7 @@ def run_a3(ctx: Any) -> dict[str, Any]:
     if run["timed_out"] or decision == "deadline":
         return {**result, "status": "timeout", "reason": "deadline_reached"}
     reasons = ",".join(str(r) for r in outcome.get("decline_reasons") or [])[:200]
-    return {**result, "status": "not_delivered", "reason": f"{decision or 'no_decision'}:{reasons}".rstrip(":")}
+    return {**result, "status": "not_delivered", "reason": f"{decision}:{reasons}".rstrip(":")}
 
 
 ARM_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {"A0": run_a0, "A3": run_a3}
