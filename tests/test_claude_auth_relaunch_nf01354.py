@@ -174,6 +174,12 @@ def test_nf01354_auth_relaunch_replays_the_first_attempts_exact_prompt_bytes(
     first_spec, retry_spec = _spec_writes(harness)
     assert retry_spec[runtime_adapters.WORKER_PROMPT_BYTES_SPEC_KEY] == len(_PROMPT_BYTES)
     assert retry_spec == first_spec
+    # NF-2026-03205: both carry the fields the supervisor's live login update reads.
+    login_fields = worker_workspace.claude_login_spec_fields(
+        "claude_cli", harness.workspace.home
+    )
+    assert login_fields
+    assert {key: first_spec[key] for key in login_fields} == login_fields
 
     # The 401 evidence is rotated beside the request, never deleted.
     rotated = {

@@ -1675,6 +1675,11 @@ def test_claude_auth_refresh_retry_reuses_request_and_identical_worker_argv(
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     assert spec["argv"] == worker_argv
     assert spec["stdin_text_bytes"] == len(stdin_payload)
+    # NF-2026-03205: a relaunch spec saved before the login fields existed gains
+    # them, so the relaunched supervisor keeps the worker's login copy current.
+    login_fields = worker_workspace.claude_login_spec_fields("claude_cli", workspace.home)
+    assert login_fields
+    assert {key: spec[key] for key in login_fields} == login_fields
     assert popen_calls[0]["stdin"] == subprocess.PIPE
     assert bytes(delivered) == stdin_payload
     updated = json.loads(metadata_path.read_text(encoding="utf-8"))

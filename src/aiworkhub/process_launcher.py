@@ -9095,7 +9095,11 @@ class ProcessManager:
                 status_path=status_path,
                 spec_path=spec_path,
                 stdin_payload=stdin_payload,
-                relaunch_spec=relaunch_spec,
+                # NF-2026-03205: a spec saved before the login fields gets them.
+                relaunch_spec={
+                    **_worker_workspace.claude_login_spec_fields("claude_cli", workspace.home),
+                    **relaunch_spec,
+                },
                 rejected_token_evidence=retry_evidence,
             )
         if refusal:

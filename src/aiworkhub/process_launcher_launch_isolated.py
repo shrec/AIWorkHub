@@ -740,6 +740,9 @@ def launch_isolated(
     write_json_0600 = _pl.write_json_0600
     # NF-2026-02932: imported, not a ``_pl`` seam -- the gate lives in ext12.
     from . import process_launcher_ext12 as _cancel_gate
+    # NF-2026-03205: imported, not a ``_pl`` seam -- the login fields live in
+    # worker_workspace next to the projection they describe.
+    from .worker_workspace import claude_login_spec_fields as _claude_login_spec_fields
 
     if not launch_gates_open():
         return self._blocked(
@@ -2185,6 +2188,10 @@ def launch_isolated(
                     else {}
                 ),
                 **deny_read_spec,
+                # NF-2026-03205: the supervisor keeps a claude_cli child's login
+                # copy current; {} for every other adapter.  The relaunch spec
+                # below is this same dict, so it carries the same fields.
+                **_claude_login_spec_fields(adapter_id, workspace.home),
             }
             write_json_0600(spec_path, supervisor_spec)
             if adapter_id == "claude_cli" and stdin_payload is not None:

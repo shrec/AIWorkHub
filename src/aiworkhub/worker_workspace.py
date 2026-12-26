@@ -2589,57 +2589,34 @@ def _credential_home(home: Path, adapter_id: str, project_root: Path | None = No
             raise WorkspaceError(f"opencode_auth_unavailable:{exc.reason}") from None
 
 
-def _copy_regular_file_atomic(source: Path, destination: Path) -> None:
-    source_info = source.lstat()
-    if not stat.S_ISREG(source_info.st_mode):
-        raise WorkspaceError("claude_credential_source_not_regular")
-    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        chmod_path(destination.parent, 0o700)
-    except OSError:
-        pass
-    if destination.parent.is_symlink() or destination.is_symlink():
-        raise WorkspaceError("claude_credential_destination_symlink_forbidden")
-    temporary = destination.with_name(
-        f".{destination.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    )
-    try:
-        read_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            write_fd = os.open(
-                temporary,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
-            try:
-                with os.fdopen(read_fd, "rb") as source_stream:
-                    read_fd = -1
-                    with os.fdopen(write_fd, "wb") as destination_stream:
-                        write_fd = -1
-                        shutil.copyfileobj(source_stream, destination_stream)
-                        destination_stream.flush()
-                        os.fsync(destination_stream.fileno())
-                atomic_replace(temporary, destination)
-                try:
-                    chmod_path(destination, 0o600)
-                except OSError:
-                    pass
-            finally:
-                if write_fd >= 0:
-                    os.close(write_fd)
-        finally:
-            if read_fd >= 0:
-                os.close(read_fd)
-    except OSError as exc:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise WorkspaceError(f"claude_credential_projection_failed:{type(exc).__name__}") from exc
+def host_claude_login_path() -> Path:
+    """The host Claude login file every claude_cli projection reads."""
+
+    return _resolve_source_home() / _CLAUDE_CREDENTIAL_RELATIVE
+
+
+def claude_login_spec_fields(adapter_id: str, home: Path) -> dict[str, str]:
+    """Supervisor spec fields that keep a claude_cli worker's login current.
+
+    Empty for every other adapter, whose supervisor spec is unchanged
+    (NF-2026-03205).
+    """
+
+    if adapter_id != "claude_cli":
+        return {}
+    from . import claude_login_projection
+
+    return claude_login_projection.spec_fields(host_claude_login_path(), home)
 
 
 def refresh_claude_credential_projection(home: Path) -> dict[str, Any]:
-    """Refresh only Claude's narrow request-local credential projection."""
+    """Refresh only Claude's narrow request-local credential projection.
+
+    NF-2026-03205: the copy is the ``claudeAiOauth`` object without its refresh
+    token (an unknown shape stays a byte copy), written by the same
+    ``claude_login_projection`` writer the supervisor's live update uses, so
+    launch, auth relaunch and live update write the same bytes.
+    """
 
     selected_home = _verify_owner_private_directory(home, "claude_projection_home")
     source_root_path = _resolve_source_home() / ".claude"
@@ -2661,12 +2638,30 @@ def refresh_claude_credential_projection(home: Path) -> dict[str, Any]:
                 f"claude_credential_projection_remove_failed:{type(exc).__name__}"
             ) from exc
         return {"refreshed": False, "source_present": False}
-    _copy_regular_file_atomic(source, destination)
+    from . import claude_login_projection as projection
+
+    try:
+        kind, data = projection.project(projection.read_host_login(source))
+    except OSError as exc:
+        raise WorkspaceError(
+            f"claude_credential_projection_failed:{type(exc).__name__}"
+        ) from exc
+    if kind == projection.KIND_UNPROJECTABLE:
+        raise WorkspaceError(f"claude_credential_projection_failed:{kind}")
+    # The home as given, not resolved: a symlink or junction on the way to the
+    # copy is refused, never followed into the host login.
+    reason = projection.write_worker_copy(home, data, source, replace=atomic_replace)
+    if reason == projection.REFUSED_HOST_DIR:
+        raise WorkspaceError("claude_credential_destination_is_host_login")
+    if reason in projection.REFUSALS:
+        raise WorkspaceError("claude_credential_destination_symlink_forbidden")
+    if reason:
+        raise WorkspaceError(f"claude_credential_projection_failed:{reason}")
     return {
         "refreshed": True,
         "source_present": True,
-        "destination_bytes": destination.stat().st_size,
-        "destination_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+        "destination_bytes": len(data),
+        "destination_sha256": hashlib.sha256(data).hexdigest(),
     }
 
 

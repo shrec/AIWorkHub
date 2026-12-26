@@ -715,14 +715,12 @@ def _probe_auth_status(
     }
 
 
-def _status_without_probe(
-    executable: str | None, *, force: bool = False
-) -> tuple[str, float, dict[str, Any] | None]:
-    """Return (path, checked at, the status when it needs no CLI process)."""
+def _resolved_executable(executable: str | None) -> tuple[str, dict[str, Any] | None]:
+    """Return (resolved CLI path, the status refusing it when it is unusable)."""
 
     resolved = executable or shutil.which("claude") or ""
     if not resolved:
-        return "", 0.0, {
+        return "", {
             "ok": False,
             "authenticated": False,
             "launchable": False,
@@ -732,7 +730,7 @@ def _status_without_probe(
     try:
         path = str(Path(resolved).resolve(strict=True))
     except (OSError, RuntimeError, ValueError):
-        return "", 0.0, {
+        return "", {
             "ok": False,
             "authenticated": False,
             "launchable": False,
@@ -740,13 +738,24 @@ def _status_without_probe(
             "blocker_reason": "claude_executable_invalid",
         }
     if _is_editor_launcher(str(resolved)) or _is_editor_launcher(path):
-        return path, 0.0, {
+        return path, {
             "ok": False,
             "authenticated": False,
             "launchable": False,
             "status": "not_installed",
             "blocker_reason": "claude_executable_is_editor_launcher",
         }
+    return path, None
+
+
+def _status_without_probe(
+    executable: str | None, *, force: bool = False
+) -> tuple[str, float, dict[str, Any] | None]:
+    """Return (path, checked at, the status when it needs no CLI process)."""
+
+    path, refusal = _resolved_executable(executable)
+    if refusal is not None:
+        return path, 0.0, refusal
     now = time.monotonic()
     with _lock:
         # NF-2026-01183: a rejected env token keeps the lane closed until the
@@ -1121,12 +1130,202 @@ def clear_runtime_auth_failure(executable: str | None = None) -> bool:
     return True
 
 
+# NF-2026-03205: a worker holds a login copy WITHOUT the refresh token and
+# re-reads it after a 401, so the host login is renewed before it lapses --
+# once per host, by whichever hub takes the lock -- instead of by each worker
+# from its own copy.  ``claude auth status --json`` renews a login with less
+# than about 5 minutes left and leaves one with hours left alone (measured
+# with CLI 2.1.352).
+RENEWAL_LEAD_SECONDS = 300.0
+RENEWAL_RETRY_SECONDS = 60.0
+RENEWAL_LOCK_FILENAME = "claude_login_renewal.lock"
+# Byte 0 of the lock file is the Windows lock byte; the host-wide "no attempt
+# before" epoch that an unchanged attempt leaves for every hub follows it.
+_RENEWAL_STAMP_OFFSET = 1
+_RENEWAL_STAMP_MAX_BYTES = 64
+# At most one entry: the lock path -> this process's "no attempt before" epoch.
+_renewal_retry_at: dict[str, float] = {}
+
+
+def _host_login_expiry(login_path: Path) -> tuple[str, float | None]:
+    """(reason, epoch seconds) of the host login's ``expiresAt``; never content."""
+
+    from .claude_login_projection import expires_at_epoch, read_host_login
+
+    try:
+        raw = read_host_login(login_path)
+    except FileNotFoundError:
+        return "no_login", None
+    except OSError as exc:
+        return f"login_unreadable:{type(exc).__name__}", None
+    expires = expires_at_epoch(raw)
+    return ("", expires) if expires is not None else ("expiry_unknown", None)
+
+
+def _read_renewal_stamp(fd: int) -> float:
+    """The host-wide back-off epoch kept in the held lock file, or 0.0."""
+
+    try:
+        os.lseek(fd, _RENEWAL_STAMP_OFFSET, os.SEEK_SET)
+        raw = os.read(fd, _RENEWAL_STAMP_MAX_BYTES)
+        value = float(raw.strip(b"\x00 \t\r\n").decode("ascii") or "0")
+    except (OSError, UnicodeDecodeError, ValueError):
+        return 0.0
+    # NaN, an infinity or an absurd value reads as no stamp at all.
+    return value if 0.0 <= value < 1e12 else 0.0
+
+
+def _write_renewal_stamp(fd: int, retry_at: float) -> None:
+    """Best effort: a stamp that cannot be written only allows an earlier retry."""
+
+    payload = repr(float(retry_at)).encode("ascii")
+    with contextlib.suppress(OSError):
+        os.lseek(fd, _RENEWAL_STAMP_OFFSET, os.SEEK_SET)
+        os.write(fd, payload)
+        os.ftruncate(fd, _RENEWAL_STAMP_OFFSET + len(payload))
+
+
+def _backing_off(retry_at: float, now: float) -> bool:
+    """False past ``retry_at``, or when it lies further ahead than one back-off.
+
+    A clock set back leaves such a stamp; believing it would stop every hub's
+    renewal until the clock catches up.
+    """
+
+    return now < retry_at <= now + RENEWAL_RETRY_SECONDS
+
+
+def _renew_under_lock(
+    fd: int,
+    login_path: Path,
+    probe: Callable[[str], object],
+    clock: Callable[[], float],
+    executable: str | None,
+) -> tuple[dict[str, str], float]:
+    """One pass with the host lock held: (outcome, this hub's back-off epoch)."""
+
+    stamp = _read_renewal_stamp(fd)
+    if _backing_off(stamp, clock()):
+        # Another hub's attempt changed nothing; its back-off holds here too.
+        return {"state": "skipped", "reason": "renewal_backoff"}, stamp
+    reason, before = _host_login_expiry(login_path)
+    if before is None:
+        return {"state": "skipped", "reason": reason}, 0.0
+    if before - clock() > RENEWAL_LEAD_SECONDS:
+        # Renewed meanwhile, by another hub or by a CLI.
+        return {"state": "skipped", "reason": "not_due"}, 0.0
+    path, refusal = _resolved_executable(executable)
+    if refusal is not None:
+        # Not an attempt: only this hub waits, the stamp stays for the others.
+        blocker = str(refusal.get("blocker_reason") or "")
+        return (
+            {"state": "skipped", "reason": f"probe_not_run:{blocker}"},
+            clock() + RENEWAL_RETRY_SECONDS,
+        )
+    outcome = {"state": "attempted", "reason": "expiry_unchanged"}
+    try:
+        probe(path)
+    except Exception as exc:  # noqa: BLE001 - retried after the back-off
+        outcome = {"state": "attempted", "reason": f"probe_failed:{type(exc).__name__}"}
+    _after_reason, after = _host_login_expiry(login_path)
+    if after is not None and after > before:
+        return {"state": "renewed", "reason": "expiry_extended"}, 0.0
+    retry_at = clock() + RENEWAL_RETRY_SECONDS
+    _write_renewal_stamp(fd, retry_at)
+    return outcome, retry_at
+
+
+def _renew_host_login(
+    login_path: Path,
+    lock_path: Path | None,
+    probe: Callable[[str], object],
+    clock: Callable[[], float],
+    executable: str | None,
+) -> dict[str, str]:
+    lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else _failure_state_path().with_name(RENEWAL_LOCK_FILENAME)
+    )
+    key = str(lock)
+    with _lock:
+        retry_at = _renewal_retry_at.get(key, 0.0)
+    if _backing_off(retry_at, clock()):
+        return {"state": "skipped", "reason": "renewal_backoff"}
+    reason, expires = _host_login_expiry(login_path)
+    if expires is None:
+        return {"state": "skipped", "reason": reason}
+    if expires - clock() > RENEWAL_LEAD_SECONDS:
+        return {"state": "skipped", "reason": "not_due"}
+    from . import platform_io
+
+    try:
+        fd = platform_io.open_lock_file(lock)
+    except OSError as exc:
+        return {"state": "skipped", "reason": f"lock_unavailable:{type(exc).__name__}"}
+    try:
+        try:
+            platform_io.lock_fd(fd, blocking=False)
+        except OSError as exc:
+            # The contended spellings are platform_io's own, per platform.
+            contended = (
+                platform_io._WINDOWS_LOCK_CONTENDED_ERRNOS
+                if platform_io.is_windows()
+                else platform_io._POSIX_LOCK_CONTENDED_ERRNOS
+            )
+            if exc.errno in contended:
+                return {"state": "skipped", "reason": "lock_busy"}
+            return {"state": "skipped", "reason": f"lock_unavailable:{type(exc).__name__}"}
+        try:
+            outcome, retry_at = _renew_under_lock(fd, login_path, probe, clock, executable)
+        finally:
+            platform_io.unlock_fd(fd)
+    finally:
+        os.close(fd)
+    if retry_at:
+        with _lock:
+            _renewal_retry_at.clear()
+            _renewal_retry_at[key] = retry_at
+    return outcome
+
+
+def renew_host_login_if_due(
+    login_path: Path,
+    *,
+    lock_path: Path | None = None,
+    probe: Callable[[str], object] | None = None,
+    clock: Callable[[], float] = time.time,
+    executable: str | None = None,
+) -> dict[str, str]:
+    """NF-2026-03205: renew the host Claude login once when it is about to lapse.
+
+    Due means ``expiresAt`` is less than ``RENEWAL_LEAD_SECONDS`` away or
+    already past.  A due login takes the host-wide NON-blocking lock beside
+    the failure state file, re-reads ``expiresAt`` and, when still due, runs
+    the bounded status probe exactly once; the CLI renews the login itself.
+    An attempt that did not move ``expiresAt`` holds every hub on this host
+    off for ``RENEWAL_RETRY_SECONDS``.  No login, a login not due, a busy lock
+    or a back-off costs at most one read of the login and starts no process.
+
+    Returns only ``state`` and a short ``reason``.  Never raises, never marks
+    the login rejected and never touches the launch cache or its circuit.
+    """
+
+    try:
+        return _renew_host_login(
+            login_path, lock_path, probe or _probe_auth_status, clock, executable
+        )
+    except Exception as exc:  # noqa: BLE001 - the reconciler scan never sees it
+        return {"state": "skipped", "reason": f"renewal_failed:{type(exc).__name__}"}
+
+
 def invalidate() -> None:
     with _lock:
         _cache.clear()
         _runtime_failures.clear()
         _probe_latencies.clear()
         _env_oauth_rejections.clear()
+        _renewal_retry_at.clear()
 
 
 __all__ = [
@@ -1141,6 +1340,7 @@ __all__ = [
     "invalidate",
     "refresh_subscription_session_for_retry",
     "record_runtime_auth_failure",
+    "renew_host_login_if_due",
     "status_probe_timeouts",
 ]
 

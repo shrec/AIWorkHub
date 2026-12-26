@@ -1136,6 +1136,28 @@ def _token_budget_config(spec: dict[str, Any]) -> tuple[int | None, str]:
     return cap, str(spec.get("adapter_id") or "")
 
 
+def _claude_login_updater(spec: dict[str, Any], adapter_id: str) -> Any:
+    """NF-2026-03205: the live login updater of a claude_cli child, else None.
+
+    Only a spec carrying the launcher's login fields gets one; every other
+    adapter, and a claude_cli spec written before those fields, keeps the
+    pre-NF behaviour.  A missing module degrades to that behaviour as well
+    rather than ending the worker.
+    """
+    if adapter_id != "claude_cli":
+        return None
+    try:
+        from . import claude_login_projection
+    except ImportError:
+        return None
+    return claude_login_projection.updater_from_spec(spec, now=time.monotonic())
+
+
+def _claude_login_status(updater: Any) -> dict[str, Any]:
+    """The updater's counters and short reasons for a status record, never content."""
+    return {} if updater is None else {"claude_login_projection": updater.status()}
+
+
 class _BoundedTailWriter:
     """Continuously drain a pipe while bounding its on-disk tail file."""
 
@@ -1497,6 +1519,9 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
         final_state = "exited"
         provider_stalled = False
         provider_stalled_error = ""
+        # NF-2026-03205: a claude_cli child gets a renewed host login while it
+        # runs; checked only inside this loop, so never after the child ended.
+        login_updater = _claude_login_updater(spec, adapter_id)
         while True:
             returncode = child.poll()
             if returncode is not None:
@@ -1548,6 +1573,8 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                     returncode = _terminate_child(child)
                     break
             now_monotonic = time.monotonic()
+            if login_updater is not None:
+                login_updater.check(now_monotonic)
             if now_monotonic >= next_heartbeat_monotonic:
                 # Heartbeat is a supervisor-owned liveness signal only --
                 # it never touches task lifecycle/updated_at and is
@@ -1595,6 +1622,7 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                         ),
                         "byte_labels_are_token_truth": False,
                     },
+                    **_claude_login_status(login_updater),
                 })
                 next_heartbeat_monotonic = now_monotonic + heartbeat_interval
             time.sleep(POLL_SECONDS)
@@ -1672,6 +1700,7 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 "stderr_received_bytes": stderr_capture.received_bytes,
                 "byte_labels_are_token_truth": False,
             },
+            **_claude_login_status(login_updater),
             **bridge_diagnostics,
             "error": provider_stalled_error,
         })

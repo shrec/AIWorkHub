@@ -515,6 +515,33 @@ def _staleness(record: dict[str, Any]) -> tuple[bool, float | None]:
     return age > budget, age
 
 
+def _renew_claude_login(mgr: Any) -> dict[str, Any]:
+    """NF-2026-03205: one bounded renewal step for the host Claude login.
+
+    Only a repository with a live claude_cli request takes part.  The check is
+    the in-memory ledger projection the reconcile pass just used, so a hub
+    without one reads no file and starts no process.  Never raises.
+    """
+
+    latest = getattr(mgr, "_latest_by_request", None)
+    if not callable(latest):
+        return {"state": "skipped", "reason": "no_process_ledger"}
+    try:
+        live = any(
+            isinstance(event, Mapping)
+            and event.get("adapter_id") == "claude_cli"
+            and event.get("state") in process_launcher.ACTIVE_PROCESS_STATES
+            for event in latest().values()
+        )
+        if not live:
+            return {"state": "skipped", "reason": "no_live_claude_request"}
+        from .worker_workspace import host_claude_login_path
+
+        return claude_auth.renew_host_login_if_due(host_claude_login_path())
+    except Exception as exc:  # noqa: BLE001 -- a scan must never fail on login renewal
+        return {"state": "skipped", "reason": f"{type(exc).__name__}"[:80]}
+
+
 @trim_heap_after
 def run_scan(
     manager: process_launcher.ProcessManager | None = None,
@@ -561,6 +588,10 @@ def run_scan(
 
     with _phase("reconcile"):
         result = mgr.reconcile(include_gc=include_gc)
+    # NF-2026-03205: renew the host Claude login before it lapses while this
+    # repository runs a Claude worker.  Bounded and never raising; outside the
+    # timed phases because an idle hub spends no I/O on it.
+    claude_login_renewal = _renew_claude_login(mgr)
     callback_prune: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
     task_hygiene: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
     review_chain_audit: dict[str, Any] = {"state": "skipped", "reason": "gc_not_included"}
@@ -660,6 +691,7 @@ def run_scan(
         "operational_retry_relaunch": operational_retry_relaunch,
         "orphan_claim_release": orphan_claim_release,
         "sdlc_sync": sdlc,
+        "claude_login_renewal": claude_login_renewal,
         "phase_durations_ms": phase_ms,
     }
 
