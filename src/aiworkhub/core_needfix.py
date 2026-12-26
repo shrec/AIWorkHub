@@ -737,7 +737,11 @@ def needfix_preview_convert(
     if requirement is not None:
         preview["validation_roles_requirement"] = requirement
     if isinstance(previewed, Mapping) and previewed:
-        preview["contract_advice"] = card_contract_advice.contract_advice(repo_root(), previewed)
+        # NF-2026-03216: a drafting preview already ran it once (testmap ~11 s); reuse that.
+        if not isinstance(preview.get("contract_advice"), dict):
+            preview["contract_advice"] = card_contract_advice.contract_advice(
+                repo_root(), previewed
+            )
     return preview
 
 

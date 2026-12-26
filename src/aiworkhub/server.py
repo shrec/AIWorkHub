@@ -944,7 +944,7 @@ from . import quality_calibration
 from . import mcp_summary_folds
 from . import evidence_paging
 from . import server_ext5
-from . import manager_card_amend
+from . import card_contract_advice, manager_card_amend
 from . import validation_failed_packet
 from . import repo_policy
 from . import shared_router
@@ -13147,7 +13147,9 @@ def _needfix_one_call_convert(
         reply["committed"] = False
     else:
         reply = dict(core.needfix_convert(
-            needfix_id, task_plan=plan, plan_digest=str(digest),
+            # NF-2026-03216: the digest signs the drafted plan, so commit that plan.
+            needfix_id, task_plan=card_contract_advice.committed_plan(preview, plan),
+            plan_digest=str(digest),
             **({"evidence": evidence} if evidence is not None else {}),
         ))
         reply["plan_digest"] = digest

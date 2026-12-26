@@ -125,6 +125,7 @@ def test_allowed_writes_mode_signs_the_merged_plan(store: _RecordingStore) -> No
         "score_floor": 100,
         "added_allowed_writes": [HIGH_A, HIGH_B],
         "added_validation": [],
+        "drafted": False,
     }
     # The flag never reaches the store; the last preview is the one that signed.
     assert len(store.calls) == 2
@@ -152,6 +153,7 @@ def test_allowed_writes_plus_validation_appends_one_regression_command(
         "score_floor": card_contract_advice.APPLY_ADVICE_SCORE_FLOOR,
         "added_allowed_writes": [HIGH_A, HIGH_B],
         "added_validation": [command],
+        "drafted": False,
     }
     assert preview["validation_roles_requirement"]["satisfied"] is True
 
@@ -191,6 +193,7 @@ def test_nothing_above_the_floor_previews_once_and_reports_empty(
         "score_floor": 100,
         "added_allowed_writes": [],
         "added_validation": [],
+        "drafted": False,
     }
 
 
@@ -212,10 +215,13 @@ def test_unknown_flag_value_is_refused_with_a_stable_reason(
     assert store.calls == []
 
 
-def test_without_the_flag_the_preview_is_unchanged(store: _RecordingStore) -> None:
+def test_none_leaves_the_preview_unchanged(store: _RecordingStore) -> None:
+    # NF-2026-03216: no flag now drafts by default; "none" is the undrafted preview.
     plan = _plan()
 
-    preview = core.needfix_preview_convert("NF-2026-01791", task_plan=plan)
+    preview = core.needfix_preview_convert(
+        "NF-2026-01791", task_plan=_plan(apply_contract_advice="none")
+    )
 
     bare = _RecordingStore().preview_convert(None, "NF-2026-01791", task_plan=plan)
     expected = {

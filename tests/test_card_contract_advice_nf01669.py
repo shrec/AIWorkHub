@@ -173,7 +173,7 @@ def test_module_exposes_only_the_advice_and_apply_functions() -> None:
     ]
     assert public == [
         "declared_allowed_writes", "contract_advice", "module_destination_grants",
-        "preview_convert_applying_advice",
+        "preview_convert_applying_advice", "committed_plan",
     ]
 
 

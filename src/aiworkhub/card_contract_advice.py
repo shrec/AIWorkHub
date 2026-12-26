@@ -52,6 +52,22 @@ MODULE_OWN_LIMITS: dict[str, tuple[str, str]] = {
         "tests/test_process_launcher_extraction_seams_nf01729.py",
         "PROCESS_LAUNCHER_MAX_LINES",
     ),
+    "src/aiworkhub/worker_workspace.py": (
+        "tests/test_worker_workspace_extraction_seams_nf02649.py",
+        "WORKER_WORKSPACE_MAX_LINES",
+    ),
+    "src/aiworkhub/core.py": (
+        "tests/test_core_extraction_seams_nf02650.py",
+        "CORE_MAX_LINES",
+    ),
+    "src/aiworkhub/source_graph.py": (
+        "tests/test_source_graph_extraction_seams_nf02651.py",
+        "SOURCE_GRAPH_MAX_LINES",
+    ),
+    "src/aiworkhub/core_needfix.py": (
+        "tests/test_core_needfix_extraction_seams.py",
+        "CORE_NEEDFIX_MAX_LINES",
+    ),
 }
 TESTMAP_BUDGET = 40
 MAX_VALIDATION_PATHS = 64
@@ -59,10 +75,15 @@ _PARTS = ("testmap", "ratchet", "validation_paths")
 MAX_PRODUCTION_PATHS = 16
 MAX_SUGGESTED_TESTS = 10
 APPLY_CONTRACT_ADVICE_KEY = "apply_contract_advice"
-APPLY_CONTRACT_ADVICE_MODES = ("allowed_writes", "allowed_writes+validation")
-# Merging writes a card without a manager reading it, so only far stronger
-# evidence than RELATED_TEST_SCORE_FLOOR is applied automatically.
+APPLY_CONTRACT_ADVICE_NONE = "none"
+APPLY_CONTRACT_ADVICE_MODES = ("allowed_writes", "allowed_writes+validation", "none")
+# Merging writes a card without a manager reading it, so an explicit mode applies only
+# far stronger evidence than RELATED_TEST_SCORE_FLOOR.
 APPLY_ADVICE_SCORE_FLOOR = 100
+# NF-2026-03216: the default (no key) drafts from this floor; measured on 44 widened
+# cards, 100 named 19 of 71 hand-added tests and 32 named 29.
+DEFAULT_DRAFT_SCORE_FLOOR = 32
+_DEFAULT_MODE = "default"
 APPLIED_VALIDATION_PREFIX = "python -m pytest -q -p no:cacheprovider"
 
 _FRESHNESS_REASONS = {
@@ -449,10 +470,12 @@ def _ratchet_part(
         except (OSError, UnicodeDecodeError):
             unreadable.append(path)
             continue
-        headroom = ceiling - lines
+        # The module's own limit (MODULE_OWN_LIMITS) when lower, else the global ceiling.
+        limit = _effective_module_limit(root, path, (ceiling, reason))[0] or ceiling
+        headroom = limit - lines
         if headroom <= RATCHET_HEADROOM_WARN_LINES:
             warnings.append(
-                {"path": path, "lines": lines, "ceiling": ceiling, "headroom": headroom}
+                {"path": path, "lines": lines, "ceiling": limit, "headroom": headroom}
             )
     part: dict[str, Any] = {
         "status": "partial" if unreadable else "ok",
@@ -708,49 +731,168 @@ def preview_convert_applying_advice(
     needfix_id: str,
     task_plan: Mapping[str, Any] | None,
 ) -> Any:
-    """``store.preview_convert``, merging high-score testmap tests when the plan opts in.
+    """``store.preview_convert`` that drafts the related tests into the plan it signs.
 
-    Without ``apply_contract_advice`` this is exactly ``store.preview_convert``.
-    With it, the flag is stripped from a copy (the store refuses unknown keys),
-    the plan is previewed, every suggested test scoring at least
-    ``APPLY_ADVICE_SCORE_FLOOR`` is appended to ``allowed_writes`` (add-only,
-    order kept), ``allowed_writes+validation`` also appends one ``regression``
-    command naming them, and the merged plan is previewed again so
-    ``plan_digest`` signs it. An unknown mode is refused before any preview.
+    Without ``apply_contract_advice`` (NF-2026-03216) every suggested test scoring at
+    least ``DEFAULT_DRAFT_SCORE_FLOOR`` (strongest first, at most ``MAX_SUGGESTED_TESTS``)
+    and the seam test of each own-limit module the plan names are appended to
+    ``allowed_writes``; a plan with no validation rows also gets one ``regression``
+    row naming them. ``allowed_writes`` and ``allowed_writes+validation`` keep their
+    floor of ``APPLY_ADVICE_SCORE_FLOOR``; ``none`` previews the plan as typed.
+    Drafting only appends: a typed entry is never removed, reordered or replaced and
+    a typed validation list is never touched. The flag is stripped from a copy (the
+    store refuses unknown keys), the merged plan is previewed again so ``plan_digest``
+    signs it, and the testmap runs once: its ``contract_advice`` result is returned
+    on the preview, minus the tests drafted. An unknown mode is refused before any preview.
     """
-    if not isinstance(task_plan, Mapping) or APPLY_CONTRACT_ADVICE_KEY not in task_plan:
+    if not isinstance(task_plan, Mapping):
         return store.preview_convert(repo_root, needfix_id, task_plan=task_plan)
-    mode = task_plan[APPLY_CONTRACT_ADVICE_KEY]
-    if not isinstance(mode, str) or mode not in APPLY_CONTRACT_ADVICE_MODES:
-        return {
-            "needfix_id": needfix_id,
-            "convertible": False,
-            "refusal_reason": "apply_contract_advice_unknown_mode",
-            "allowed_apply_contract_advice": list(APPLY_CONTRACT_ADVICE_MODES),
-        }
-    plan = {key: value for key, value in task_plan.items() if key != APPLY_CONTRACT_ADVICE_KEY}
+    plan: Mapping[str, Any] = task_plan
+    mode = _DEFAULT_MODE
+    if APPLY_CONTRACT_ADVICE_KEY in task_plan:
+        mode = task_plan[APPLY_CONTRACT_ADVICE_KEY]
+        if not isinstance(mode, str) or mode not in APPLY_CONTRACT_ADVICE_MODES:
+            return {
+                "needfix_id": needfix_id,
+                "convertible": False,
+                "refusal_reason": "apply_contract_advice_unknown_mode",
+                "allowed_apply_contract_advice": list(APPLY_CONTRACT_ADVICE_MODES),
+            }
+        plan = {k: v for k, v in task_plan.items() if k != APPLY_CONTRACT_ADVICE_KEY}
+        if mode == APPLY_CONTRACT_ADVICE_NONE:
+            return store.preview_convert(repo_root, needfix_id, task_plan=plan)
     preview = store.preview_convert(repo_root, needfix_id, task_plan=plan)
     previewed = preview.get("task_plan") if isinstance(preview, dict) else None
     if not isinstance(previewed, Mapping) or not previewed:
         return preview
-    merged, applied = _merged_advice(repo_root, previewed, mode)
+    try:
+        advice = contract_advice(repo_root, previewed)
+        merged, applied = _merged_advice(repo_root, previewed, mode, advice)
+    except Exception as exc:  # advisory: a failing drafter keeps the typed plan and says why
+        reason = f"drafting_failed:{type(exc).__name__}"
+        advice = {"advisory": True, "testmap": _unavailable(reason), "findings": []}
+        merged, applied = {}, _applied_report(mode, [], [], reason)
     if applied["added_allowed_writes"] or applied["added_validation"]:
-        preview = store.preview_convert(repo_root, needfix_id, task_plan={**plan, **merged})
-    if isinstance(preview, dict):
-        preview["contract_advice_applied"] = applied
+        preview, applied = _preview_merged(
+            store, repo_root, needfix_id, plan, preview, merged, applied
+        )
+    preview["contract_advice_applied"] = applied
+    preview["contract_advice"] = _advice_after_draft(advice, applied["added_allowed_writes"])
     return preview
 
 
+def _applied_report(
+    mode: str, added_writes: list[str], added_validation: list[str], reason: str = ""
+) -> dict[str, Any]:
+    drafted = mode == _DEFAULT_MODE
+    report: dict[str, Any] = {
+        "score_floor": DEFAULT_DRAFT_SCORE_FLOOR if drafted else APPLY_ADVICE_SCORE_FLOOR,
+        "added_allowed_writes": added_writes,
+        "added_validation": added_validation,
+        "drafted": drafted,
+    }
+    if reason:
+        report["reason"] = reason
+    return report
+
+
+def _preview_merged(
+    store: Any,
+    repo_root: Path | str,
+    needfix_id: str,
+    plan: Mapping[str, Any],
+    preview: dict[str, Any],
+    merged: Mapping[str, Any],
+    applied: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Preview ``plan`` with ``merged`` on top; default drafting never makes a refusal.
+
+    An explicit mode keeps its earlier behaviour (the second preview stands). When
+    the drafted plan is refused or raises although the typed one was convertible,
+    the typed preview is kept and the report names the refusal.
+    """
+    try:
+        second = store.preview_convert(repo_root, needfix_id, task_plan={**plan, **merged})
+    except Exception as exc:
+        if not applied["drafted"]:
+            raise
+        return preview, _applied_report(
+            _DEFAULT_MODE, [], [], f"draft_refused:{type(exc).__name__}"
+        )
+    if (
+        applied["drafted"]
+        and preview.get("convertible")
+        and not (isinstance(second, dict) and second.get("convertible"))
+    ):
+        why = str(second.get("refusal_reason") or "not_convertible") if isinstance(
+            second, dict
+        ) else "preview_not_a_mapping"
+        return preview, _applied_report(_DEFAULT_MODE, [], [], f"draft_refused:{why}")
+    return second, applied
+
+
+def _advice_after_draft(advice: Any, drafted: Sequence[str]) -> Any:
+    """``advice`` with the drafted tests no longer listed as missing from ``allowed_writes``."""
+    testmap = advice.get("testmap") if isinstance(advice, Mapping) else None
+    if not drafted or not isinstance(testmap, Mapping):
+        return advice
+    out = dict(advice)
+    out["testmap"] = {
+        **testmap,
+        "allowed_writes_missing_tests": [
+            test for test in _items(testmap.get("allowed_writes_missing_tests"))
+            if test not in drafted
+        ],
+    }
+    if isinstance(advice.get("findings"), list):
+        out["findings"] = [
+            row for row in advice["findings"]
+            if not (
+                isinstance(row, Mapping)
+                and row.get("code") == "testmap_test_not_writable"
+                and row.get("path") in drafted
+            )
+        ]
+    return out
+
+
+def committed_plan(preview: Any, typed_plan: Any) -> Any:
+    """The plan a commit must carry for ``preview``'s digest: the drafted one, else the typed one.
+
+    ``plan_digest`` signs the plan after drafting, so a typed plan resent with that
+    digest would no longer match; the signed ``task_plan`` is what the digest binds.
+    """
+    applied = preview.get("contract_advice_applied") if isinstance(preview, Mapping) else None
+    signed = preview.get("task_plan") if isinstance(preview, Mapping) else None
+    if (
+        isinstance(applied, Mapping)
+        and (applied.get("added_allowed_writes") or applied.get("added_validation"))
+        and isinstance(signed, Mapping)
+        and signed
+    ):
+        return dict(signed)
+    return typed_plan
+
+
+def _own_limit_seam_tests(root: Path, entries: Sequence[str]) -> list[str]:
+    """Seam tests of the own-limit modules ``entries`` name, when they exist on disk."""
+    return [
+        test for path, (test, _name) in sorted(MODULE_OWN_LIMITS.items())
+        if path in entries and (root / test).is_file()
+    ]
+
+
 def _merged_advice(
-    repo_root: Path | str, previewed: Mapping[str, Any], mode: str
+    repo_root: Path | str, previewed: Mapping[str, Any], mode: str, advice: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Plan fields with the applied suggestions merged in, and the report of what was added."""
-    advice = contract_advice(repo_root, previewed)
+    drafted = mode == _DEFAULT_MODE
+    floor = DEFAULT_DRAFT_SCORE_FLOOR if drafted else APPLY_ADVICE_SCORE_FLOOR
     testmap = advice.get("testmap") if isinstance(advice, Mapping) else None
     entries: list[Any] = []
     if isinstance(testmap, Mapping):
         entries = _items(testmap.get("suggested_validation_tests"))
-    tests: list[str] = []
+    found: list[tuple[str, Any]] = []
     for entry in entries:
         test = _normalize_path(entry.get("test")) if isinstance(entry, Mapping) else ""
         score = entry.get("score") if isinstance(entry, Mapping) else None
@@ -759,26 +901,34 @@ def _merged_advice(
             and not any(char.isspace() for char in test)
             and not isinstance(score, bool)
             and isinstance(score, (int, float))
-            and score >= APPLY_ADVICE_SCORE_FLOOR
-            and test not in tests
+            and score >= floor
+            and all(test != known for known, _score in found)
         ):
-            tests.append(test)
+            found.append((test, score))
+    if drafted:
+        found.sort(key=lambda item: (-item[1], item[0]))
+    tests = [test for test, _score in found][:MAX_SUGGESTED_TESTS]
     allowed = _items(previewed.get("allowed_writes"))
     covered = [path for path in map(_normalize_path, allowed) if path]
+    if drafted:
+        # An own-limit module's seam test is certain evidence: no score floor, no index.
+        seams = _own_limit_seam_tests(Path(repo_root), covered)
+        tests = [*seams, *(test for test in tests if test not in seams)][:MAX_SUGGESTED_TESTS]
     added_writes = [test for test in tests if not _covers(covered, test)]
     merged: dict[str, Any] = {"allowed_writes": allowed + added_writes}
     added_validation: list[str] = []
-    if mode == APPLY_CONTRACT_ADVICE_MODES[1] and tests:
-        commands = _items(previewed.get("validation"))
-        roles = _items(previewed.get("validation_roles")) or [
-            VALIDATION_ROLE_GENERIC for _ in commands
-        ]
+    commands = _items(previewed.get("validation"))
+    roles = _items(previewed.get("validation_roles"))
+    # Default drafting only fills an empty validation list; a typed one is never touched.
+    fills_empty = drafted and not commands and not roles
+    if tests and (mode == APPLY_CONTRACT_ADVICE_MODES[1] or fills_empty):
+        roles = roles or [VALIDATION_ROLE_GENERIC for _ in commands]
         added_validation = [f"{APPLIED_VALIDATION_PREFIX} {' '.join(tests)}"]
         merged["validation"] = commands + added_validation
         merged["validation_roles"] = roles + [VALIDATION_ROLE_REGRESSION]
-    applied = {
-        "score_floor": APPLY_ADVICE_SCORE_FLOOR,
-        "added_allowed_writes": added_writes,
-        "added_validation": added_validation,
-    }
-    return merged, applied
+    status = testmap.get("status") if isinstance(testmap, Mapping) else None
+    reason = ""
+    if status not in ("ok", "partial"):
+        why = testmap.get("reason") if isinstance(testmap, Mapping) else ""
+        reason = f"testmap_{status or 'missing'}:{why or 'no_reason'}"
+    return merged, _applied_report(mode, added_writes, added_validation, reason)
