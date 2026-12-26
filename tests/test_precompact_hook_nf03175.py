@@ -34,6 +34,21 @@ _WORKER_LINE = {
     },
 }
 _FOLDER_REL = ".aiworkhub/runtime/compact_summaries"
+_REAL_WORKTREE_PARTS = tool_guard_hook._REQUEST_WORKTREE_PARTS
+
+
+@pytest.fixture(autouse=True)
+def _marker_outside_pytest_tmp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pytest's own temp root from reading as a request worktree.
+
+    A worker's validation run has its basetemp below ``.aiworkhub/runtime/worktrees``,
+    which would make every ``tmp_path`` root a worker. The test that means a
+    worktree puts ``_REAL_WORKTREE_PARTS`` back.
+    """
+
+    monkeypatch.setattr(
+        tool_guard_hook, "_REQUEST_WORKTREE_PARTS", (".aiworkhub", "runtime", "worktrees-under-test")
+    )
 
 
 class _Stdin:
@@ -172,12 +187,38 @@ def test_without_a_summary_the_instructions_carry_no_path(
 def test_other_seats_and_missing_transcripts_print_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    worker = _write_transcript(tmp_path / "w.jsonl", [_MANAGER_LINE, _WORKER_LINE, _summary("s")])
+    worker = _write_transcript(tmp_path / "w.jsonl", [_WORKER_LINE, _MANAGER_LINE, _summary("s")])
     absent = _write_transcript(tmp_path / "a.jsonl", [{"type": "user"}, _summary("s")])
     for transcript in (worker, absent, tmp_path / "missing.jsonl", None):
         code, out = _run(monkeypatch, capsys, tmp_path, transcript)
         assert (code, out) == (0, "")
     assert not (tmp_path / ".aiworkhub").exists()
+
+
+def test_a_manager_that_later_quotes_a_worker_name_gets_instructions_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl", [_MANAGER_LINE, _WORKER_LINE, _summary("kept summary")]
+    )
+    code, out = _run(monkeypatch, capsys, tmp_path, transcript)
+    assert code == 0
+    assert "20000" in out and "sess-1" in out
+    assert [f.read_text(encoding="utf-8") for f in _files(tmp_path)] == ["kept summary"]
+
+
+def test_a_worker_in_a_request_worktree_prints_and_stores_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The same transcript as above; only the worktree location makes it a worker.
+    monkeypatch.setattr(tool_guard_hook, "_REQUEST_WORKTREE_PARTS", _REAL_WORKTREE_PARTS)
+    root = tmp_path.joinpath(*_REAL_WORKTREE_PARTS, "abc", "worktree")
+    root.mkdir(parents=True)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl", [_MANAGER_LINE, _WORKER_LINE, _summary("kept summary")]
+    )
+    assert _run(monkeypatch, capsys, root, transcript) == (0, "")
+    assert not (root / ".aiworkhub").exists()
 
 
 @pytest.mark.parametrize("session_id", ["../evil", "a/b", "a\\b", "", "x.y", None, 7, "s" * 129])

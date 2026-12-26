@@ -28,6 +28,21 @@ from aiworkhub import tool_recipes_store as store  # noqa: E402
 
 GATE_REL = Path(*tool_guard_hook.RECIPE_GATE_HAND_COMMANDS_PARTS)
 PYTEST_RECIPE_ID = "aiworkhub.validation.pytest"
+_REAL_WORKTREE_PARTS = tool_guard_hook._REQUEST_WORKTREE_PARTS
+
+
+@pytest.fixture(autouse=True)
+def _marker_outside_pytest_tmp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pytest's own temp root from reading as a request worktree.
+
+    A worker's validation run has its basetemp below ``.aiworkhub/runtime/worktrees``,
+    which would make every ``tmp_path`` root a worker. The tests that mean a
+    worktree put ``_REAL_WORKTREE_PARTS`` back.
+    """
+
+    monkeypatch.setattr(
+        tool_guard_hook, "_REQUEST_WORKTREE_PARTS", (".aiworkhub", "runtime", "worktrees-under-test")
+    )
 
 # (tool, command, class) -- one allowed command per HAND_COMMAND_CLASSES row.
 MATCHED: list[tuple[str, str, str]] = [
@@ -256,14 +271,8 @@ def test_the_gate_patterns_do_not_backtrack_on_repetitive_input(command: str) ->
         (b'{"name":"mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_exit_preflight"}\n', False),
         (b'{"type":"user","message":{"content":"run the tests"}}\n', False),
         (None, True),  # no readable transcript: unknown keeps the hint
-        # A worker prompt quoting a manager tool name is still a worker.
-        (
-            b'{"type":"user","message":{"content":"call mcp__AIWorkHub__aiworkhub_manager_recipe_run"}}\n'
-            b'{"name":"mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_exit_preflight"}\n',
-            False,
-        ),
     ],
-    ids=["manager", "worker", "mcp_absent", "unknown", "worker_quoting_manager"],
+    ids=["manager", "worker", "mcp_absent", "unknown"],
 )
 def test_only_a_manager_or_unknown_session_gets_the_hint_and_the_row(
     hub_root: Path,
@@ -279,6 +288,114 @@ def test_only_a_manager_or_unknown_session_gets_the_hint_and_the_row(
 
     assert bool(capsys.readouterr().out) is hinted
     assert (hub_root / GATE_REL).exists() is hinted
+
+
+_WORKER_QUOTING_MANAGER = (
+    b'{"type":"user","message":{"content":"call mcp__AIWorkHub__aiworkhub_manager_recipe_run"}}\n'
+    b'{"name":"mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_exit_preflight"}\n'
+)
+_MANAGER_QUOTING_WORKER = (
+    b'{"name":"mcp__AIWorkHub__aiworkhub_manager_bootstrap"}\n'
+    b'{"type":"tool_result","content":"mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_x"}\n'
+)
+
+
+def test_a_manager_that_later_quotes_a_worker_tool_name_still_gets_hint_and_one_row(
+    hub_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (hub_root.parent / "transcript.jsonl").write_bytes(_MANAGER_QUOTING_WORKER)
+
+    _run_hook(hub_root, monkeypatch, "Bash", "python -m pytest tests/a.py")
+
+    assert capsys.readouterr().out
+    rows = (hub_root / GATE_REL).read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1
+
+
+def test_a_worker_in_a_request_worktree_gets_neither_hint_nor_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tool_guard_hook, "_REQUEST_WORKTREE_PARTS", _REAL_WORKTREE_PARTS)
+    root = tmp_path.joinpath(*_REAL_WORKTREE_PARTS, "abc", "worktree")
+    (root / ".aiworkhub").mkdir(parents=True)
+    (root.parent / "transcript.jsonl").write_bytes(_WORKER_QUOTING_MANAGER)
+
+    _run_hook(root.resolve(), monkeypatch, "Bash", "python -m pytest tests/a.py")
+
+    assert capsys.readouterr().out == ""
+    assert not (root / GATE_REL).exists()
+
+
+def test_the_same_transcript_outside_a_worktree_counts_as_a_manager(
+    hub_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (hub_root.parent / "transcript.jsonl").write_bytes(_WORKER_QUOTING_MANAGER)
+
+    _run_hook(hub_root, monkeypatch, "Bash", "python -m pytest tests/a.py")
+
+    assert capsys.readouterr().out
+    assert (hub_root / GATE_REL).exists()
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (("C:\\r\\.AIWorkHub\\Runtime\\Worktrees\\x\\worktree",), True),
+        (("/r/.aiworkhub/runtime/worktrees/x",), True),
+        ((None, 7, "", "  ", "/r/.aiworkhub/runtime/worktrees"), True),
+        (("/r/.aiworkhub/runtime/compact_summaries",), False),
+        (("/r/.aiworkhub/runtime/worktrees2/x", "/r/.aiworkhub/worktrees/x"), False),
+        ((None, 7, "", "  "), False),
+        ((), False),
+    ],
+)
+def test_in_request_worktree_compares_path_parts(
+    paths: tuple[object, ...], expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tool_guard_hook, "_REQUEST_WORKTREE_PARTS", _REAL_WORKTREE_PARTS)
+    assert _REAL_WORKTREE_PARTS == (".aiworkhub", "runtime", "worktrees")
+    assert tool_guard_hook._in_request_worktree(*paths) is expected
+
+
+class _CountingFile:
+    def __init__(self, handle: Any, sink: list[int]) -> None:
+        self._handle = handle
+        self._sink = sink
+
+    def __enter__(self) -> "_CountingFile":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self._handle.close()
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._handle.read(size)
+        self._sink.append(len(data))
+        return data
+
+
+def test_the_seat_scan_of_a_manager_transcript_stops_after_the_first_hit_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "big.jsonl"
+    body = (
+        b"mcp__AIWorkHub__aiworkhub_manager_x\n"
+        + b"." * 4096
+        + b"mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_x\n"
+    )
+    transcript.write_bytes(body)
+    monkeypatch.setattr(tool_guard_hook, "_TRANSCRIPT_CHUNK_BYTES", 64)
+    reads: list[int] = []
+    monkeypatch.setattr(
+        tool_guard_hook,
+        "open",
+        lambda path, mode="r": _CountingFile(open(path, mode), reads),
+        raising=False,
+    )
+
+    assert tool_guard_hook._session_mcp_seat(str(transcript)) == "manager"
+    assert 0 < sum(reads) <= 64 + len(b"_worker_") < len(body)
 
 
 def test_a_worker_server_name_split_across_scan_chunks_is_still_a_worker(

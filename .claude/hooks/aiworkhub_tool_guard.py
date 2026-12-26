@@ -3538,7 +3538,11 @@ def _precompact_main() -> int:
     try:
         payload = _session_start_payload()
         transcript = payload.get("transcript_path")
-        if _session_mcp_seat(transcript, worker_wins=True) != "manager":
+        if _in_request_worktree(
+            os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd"), transcript
+        ):
+            return 0
+        if _session_mcp_seat(transcript) != "manager":
             return 0
     except Exception:
         return 0
@@ -3582,16 +3586,34 @@ _MCP_REDIRECT_RULES = frozenset({"R1", "R2", "R3", "R4", "R5", "R6", "R7"})
 _AIWORKHUB_MCP_NAME = re.compile(
     rb"mcp__[A-Za-z0-9_-]{0,64}?aiworkhub(_worker_)?", re.IGNORECASE
 )
-# A worker MCP tool name only: with ``worker_wins`` it overrides a manager hit.
-_AIWORKHUB_WORKER_MCP_NAME = re.compile(
-    rb"mcp__[A-Za-z0-9_-]{0,64}?aiworkhub_worker_", re.IGNORECASE
-)
+# The first AIWorkHub tool name in a transcript names the seat; a manager that
+# later quotes a worker tool name stays a manager. A launched worker is told
+# apart by where it runs (``_in_request_worktree``), not by its transcript.
 _TRANSCRIPT_CHUNK_BYTES = 1 << 20
 _TRANSCRIPT_SCAN_MAX_BYTES = 64 << 20
 _TRANSCRIPT_OVERLAP_BYTES = 128
+_REQUEST_WORKTREE_PARTS = (".aiworkhub", "runtime", "worktrees")
 
 
-def _session_mcp_seat(transcript_path: object, *, worker_wins: bool = False) -> str:
+def _in_request_worktree(*paths: object) -> bool:
+    """True when any path has the parts ``.aiworkhub/runtime/worktrees`` in a row.
+
+    Parts are compared case-insensitively with ``/`` and ``\\`` both accepted;
+    no file system access. A non-string or empty value is ignored.
+    """
+
+    width = len(_REQUEST_WORKTREE_PARTS)
+    for value in paths:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        parts = [part.lower() for part in re.split(r"[\\/]+", value) if part]
+        for start in range(len(parts) - width + 1):
+            if tuple(parts[start : start + width]) == _REQUEST_WORKTREE_PARTS:
+                return True
+    return False
+
+
+def _session_mcp_seat(transcript_path: object) -> str:
     """Which AIWorkHub MCP this session has: ``manager``, ``worker``, ``absent`` or ``unknown``.
 
     The signal is the session's own Claude Code transcript (``transcript_path``
@@ -3600,14 +3622,11 @@ def _session_mcp_seat(transcript_path: object, *, worker_wins: bool = False) -> 
     called one, its ``mcp__<server>__`` name is in that file. It is bound to the
     session by construction, needs no marker anyone must remember to write, and
     a guard installed mid-session (NF-2026-01014) sees exactly what the session
-    can use. The scan stops at the first hit, whose server names the seat, and
-    reads at most ``_TRANSCRIPT_SCAN_MAX_BYTES``.
-
-    ``worker_wins``: a manager hit no longer ends the scan, because a worker
-    prompt may quote a manager tool name. Reading continues and any worker MCP
-    name answers ``worker``; at end of file or the byte cap a seen manager hit
-    answers ``manager``. Without it the first hit decides, so the redirect
-    check never reads a whole manager transcript.
+    can use. The first hit decides and the scan stops there, so a manager that
+    later quotes a worker tool name stays a manager and at most the chunk of the
+    first hit is read; the scan reads at most ``_TRANSCRIPT_SCAN_MAX_BYTES``.
+    A worker prompt may quote a manager tool name first, so the hooks that must
+    stay silent for workers decide by ``_in_request_worktree`` before this scan.
 
     ``unknown``: a missing, empty or non-string ``transcript_path``, a path that
     does not exist, any ``OSError`` while reading, and a scan that hits its byte
@@ -3616,7 +3635,6 @@ def _session_mcp_seat(transcript_path: object, *, worker_wins: bool = False) -> 
 
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         return "unknown"
-    manager_seen = False
     try:
         with open(os.path.expanduser(transcript_path), "rb") as handle:
             tail = b""
@@ -3624,27 +3642,20 @@ def _session_mcp_seat(transcript_path: object, *, worker_wins: bool = False) -> 
             while scanned < _TRANSCRIPT_SCAN_MAX_BYTES:
                 chunk = handle.read(_TRANSCRIPT_CHUNK_BYTES)
                 if not chunk:
-                    return "manager" if manager_seen else "absent"
+                    return "absent"
                 scanned += len(chunk)
                 window = tail + chunk
-                if not manager_seen:
-                    hit = _AIWORKHUB_MCP_NAME.search(window)
-                    if hit is not None:
-                        if len(window) - hit.end() < len(b"_worker_"):
-                            # The chunk may end inside the server name: finish it.
-                            window += handle.read(len(b"_worker_"))
-                            hit = _AIWORKHUB_MCP_NAME.search(window) or hit
-                        if hit.group(1):
-                            return "worker"
-                        if not worker_wins:
-                            return "manager"
-                        manager_seen = True
-                if manager_seen and _AIWORKHUB_WORKER_MCP_NAME.search(window) is not None:
-                    return "worker"
+                hit = _AIWORKHUB_MCP_NAME.search(window)
+                if hit is not None:
+                    if len(window) - hit.end() < len(b"_worker_"):
+                        # The chunk may end inside the server name: finish it.
+                        window += handle.read(len(b"_worker_"))
+                        hit = _AIWORKHUB_MCP_NAME.search(window) or hit
+                    return "worker" if hit.group(1) else "manager"
                 tail = window[-_TRANSCRIPT_OVERLAP_BYTES:]
     except OSError:
         return "unknown"
-    return "manager" if manager_seen else "unknown"
+    return "unknown"  # the byte cap was reached without a hit
 
 
 def aiworkhub_mcp_loaded(transcript_path: object) -> bool:
@@ -3713,9 +3724,14 @@ def main(argv: list[str] | None = None) -> int:
             if (
                 match is not None
                 and Path(root, ".aiworkhub").is_dir()
-                and _session_mcp_seat(
-                    payload.get("transcript_path"), worker_wins=True
-                ) not in ("worker", "absent")
+                and (
+                    "worker"
+                    if _in_request_worktree(
+                        root, payload.get("cwd"), payload.get("transcript_path")
+                    )
+                    else _session_mcp_seat(payload.get("transcript_path"))
+                )
+                not in ("worker", "absent")
             ):
                 _record_hand_command(root, match)
                 _emit({"hookEventName": "PreToolUse", "additionalContext": recipe_gate_hint(match)})
