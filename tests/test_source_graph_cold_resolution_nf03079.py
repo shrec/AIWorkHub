@@ -156,6 +156,16 @@ class _LinearPythonModuleIndex:
     def files_at(self, suffix: str) -> list[str]:
         return _old_python_import_suffix_files(self.modules, suffix)
 
+    def ending_at(self, suffix: str) -> list[str]:
+        """The old rule without its refusal of a bare name (the caller's job now)."""
+
+        def named(path: str) -> bool:
+            stem = "/" + path.casefold().removesuffix(".py")
+            needle = "/" + suffix.casefold()
+            return stem.endswith((needle, needle + "/__init__"))
+
+        return [path for path in self.modules if named(path)]
+
 
 class _LinearImportFileIndex:
     def __init__(self, file_forms) -> None:
@@ -413,7 +423,7 @@ def test_incremental_build_equals_full_rebuild_after_add_rename_delete(
 def test_suffix_index_module_is_standalone() -> None:
     index_source = Path(str(sgsi.__file__)).read_text(encoding="utf-8")
     assert "import source_graph" not in index_source
-    assert "from . import" not in index_source
+    assert "from .source_graph import" not in index_source
 
 
 def test_per_file_queries_do_not_walk_a_whole_repository_index(

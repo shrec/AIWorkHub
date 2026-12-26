@@ -134,7 +134,7 @@ def atomic_replace(source: Path, destination: Path) -> None:
 SCHEMA_ID = "aiworkhub.source_graph.v1"
 # In the name of every private candidate, and of no other database.
 STAGING_NAME_MARK = ".building-"
-BUILD_REVISION = "aiworkhub.source_graph.semantic.v6"
+BUILD_REVISION = "aiworkhub.source_graph.semantic.v7"
 IGNORE_SCHEMA_ID = "aiworkhub.source_graph.ignore.v1"
 POLICY_SCHEMA_ID = "aiworkhub.source_graph.policy.v2"
 IGNORE_CONFIG_RELATIVE_PATH = Path(HUB_DIRNAME) / "config" / "source_graph.json"
@@ -174,10 +174,10 @@ MIN_PARALLEL_HASH_FILES = 8
 MIN_PARALLEL_HASH_BYTES = 256 * 1024
 SOURCE_GRAPH_HASH_STABLE_READ_ATTEMPTS = 3
 SOURCE_GRAPH_AUTHENTICATED_FILE_BYTE_LIMIT = 64 * 1024 * 1024
-PYTHON_IMPORT_REPARSE_MAX_NODES = 100_000
+PYTHON_IMPORT_REPARSE_MAX_NODES = 250_000
 PYTHON_IMPORT_REPARSE_MAX_DEPTH = 256
 PYTHON_IMPORT_REPARSE_MAX_SOURCE_CHARS = 4 * 1024 * 1024
-PYTHON_IMPORT_REPARSE_MAX_TOKENS = 25_000
+PYTHON_IMPORT_REPARSE_MAX_TOKENS = 250_000
 _PYTHON_DOTTED_CALL_RE = re.compile(
     r"\b([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)+)\s*\("
 )
@@ -2138,18 +2138,7 @@ def _source_graph_extraction_telemetry(
     return selection.to_dict()
 
 
-def _spawn_bootstrap_in_progress() -> bool:
-    """True while the current process is inside multiprocessing spawn bootstrap.
-
-    ``multiprocessing`` sets ``current_process()._inheriting`` only during the
-    handshake a freshly spawned child re-executes before importing and running
-    its target.  Constructing a nested ``ProcessPoolExecutor`` from inside that
-    window would re-enter the spawn bootstrap and deadlock or corrupt the
-    pickle protocol, so callers must detect it *before* pool construction and
-    fall back to deterministic sequential extraction.
-    """
-
-    return bool(getattr(multiprocessing.current_process(), "_inheriting", False))
+_spawn_bootstrap_in_progress = parallelism.spawn_bootstrap_in_progress
 
 
 def _source_graph_hash_workers(
@@ -3217,6 +3206,29 @@ def _resolver_scope(
     )
 
 
+def _resolve_python_imports(
+    conn: sqlite3.Connection, repo_root: Path,
+    before: set[tuple[str, ...]] | None, paths: set[str],
+) -> None:
+    """Re-link every Python import, call and read a rewrite of ``paths`` can move.
+
+    ``before`` is ``sgsi.python_exports`` of ``paths`` read before the rewrite;
+    ``None`` looks at every Python edge (a full build).
+    """
+
+    links = sgsi.PythonImportResolver(conn)
+    files, names = links.scope(before, paths)
+    _resolve_python_imported_references(
+        conn, repo_root, changed_files=files, affected_names=names, links=links
+    )
+    _resolve_python_imported_calls(
+        conn, repo_root, changed_files=files, affected_names=names, links=links
+    )
+    _resolve_python_self_method_calls(
+        conn, repo_root, changed_files=files, affected_names=names
+    )
+
+
 def _python_import_context(conn: sqlite3.Connection) -> tuple[
     sgsi.PythonModuleIndex, dict[str, str], dict[tuple[str, str], list[str]],
 ]:
@@ -4121,6 +4133,12 @@ def _resolve_javascript_mcp_tool_calls(
     return resolved
 
 
+def revision_is_current(recorded: object) -> bool:
+    """Whether this runtime can use what build revision ``recorded`` wrote."""
+
+    return sgverified.covers(recorded, BUILD_REVISION)
+
+
 def _build_index_locked(
     repo_root: Path, *, db_path: Path | None = None, incremental: bool = True,
     staging: dict[str, Any] | None = None,
@@ -4134,6 +4152,7 @@ def _build_index_locked(
         connect, resolved_db_path, enter_candidate, BUILD_REVISION, SCHEMA,
         probe=lambda: probe_generation(resolved_db_path),  # damaged live: repair path
     )
+    revision = sgverified.continued_revision(conn, BUILD_REVISION) if incremental else BUILD_REVISION
     gitignore_scan = _scan_git_ignored_paths(repo_root)
     files_on_disk = iter_source_files(repo_root, gitignore_scan=gitignore_scan)
     seen_rel: set[str] = set()
@@ -4171,7 +4190,7 @@ def _build_index_locked(
             files_seen=len(files_on_disk), files_changed=changed, files_unchanged=unchanged,
             files_removed=removed, entities_written=entities_written, edges_written=edges_written,
             files_skipped=skipped,
-            errors=errors, build_revision=BUILD_REVISION, finished_at=finished_at,
+            errors=errors, build_revision=revision, finished_at=finished_at,
             compaction_performed=compaction_performed,
             database_bytes_before_compaction=bytes_before_compaction,
             database_bytes_after_compaction=bytes_after_compaction,
@@ -4252,7 +4271,7 @@ def _build_index_locked(
                 expected_extractors_by_suffix[capability_key] = expected_extractors
             if (
                 incremental and prior is not None
-                and prior[1] == BUILD_REVISION
+                and revision_is_current(prior[1])
                 and file_size >= 0 and mtime_ns >= 0
                 and prior[2] == file_size and prior[3] == mtime_ns
                 and existing_extractors.get(rel, set()) == expected_extractors
@@ -4407,7 +4426,7 @@ def _build_index_locked(
             if (
                 incremental and prior is not None
                 and prior[0] == extraction.source_hash
-                and prior[1] == BUILD_REVISION
+                and revision_is_current(prior[1])
                 and existing_extractors.get(extraction.file_path, set())
                 == expected_extractors
             ):
@@ -4440,38 +4459,10 @@ def _build_index_locked(
             if entity.kind in _LEXICAL_TARGET_KINDS
         )
         affected_lexical_names = {name for _, name, _, _ in lexical_identities}
-        affected_python_names: set[str] = set()
-        if python_changed_paths:
-            # Only an added/removed/renamed function identity can change a
-            # cross-file binding.  A body-only edit keeps the same qualname and
-            # must not fan out to every caller of every function in a large
-            # module.  Compare old/new identities before invalidation; deleted
-            # and parse-failed files naturally have an empty new set.
-            old_python_functions = {
-                (str(row["file_path"]), str(row["name"]), str(row["qualname"]))
-                for row in conn.execute(
-                    "SELECT e.file_path, e.name, e.qualname FROM entities e "
-                    "JOIN files f ON f.file_path=e.file_path "
-                    "WHERE f.language='python' AND +e.kind='function' "
-                    "AND e.file_path IN (SELECT value FROM json_each(?))",
-                    (json.dumps(sorted(python_changed_paths)),),
-                )
-            }
-            new_python_functions: set[tuple[str, str, str]] = set()
-            for extraction, _, _ in pending_extractions:
-                if extraction.file_path not in python_changed_paths:
-                    continue
-                new_python_functions.update(
-                    (extraction.file_path, entity.name, entity.qualname)
-                    for entity in extraction.entities
-                    if entity.kind == "function"
-                )
-            affected_python_names.update(
-                name
-                for _, name, _ in old_python_functions.symmetric_difference(
-                    new_python_functions
-                )
-            )
+        # What other Python files can bind to, likewise read before the rewrite.
+        python_before = (
+            sgsi.python_exports(conn, python_changed_paths) if incremental else None
+        )
 
         # Recompute the bounded 90-day git history for the changed corpus
         # BEFORE opening the write transaction. The walk shells out to
@@ -4634,22 +4625,8 @@ def _build_index_locked(
                     affected_names=affected_lexical_names,
                 )
                 if python_changed_paths:
-                    _resolve_python_imported_references(
-                        conn, repo_root,
-                        changed_files=python_changed_paths,
-                        affected_names=affected_python_names,
-                    )
-                    _resolve_python_imported_calls(
-                        conn,
-                        repo_root,
-                        changed_files=python_changed_paths,
-                        affected_names=affected_python_names,
-                    )
-                    _resolve_python_self_method_calls(
-                        conn,
-                        repo_root,
-                        changed_files=python_changed_paths,
-                        affected_names=affected_python_names,
+                    _resolve_python_imports(
+                        conn, repo_root, python_before, python_changed_paths
                     )
                 _resolve_scoped_edges(
                     conn, repo_root,
@@ -4691,7 +4668,7 @@ def _build_index_locked(
                 (json.dumps({
                     "finished_at": finished_at, "incremental": incremental,
                     "files_seen": len(files_on_disk), "files_changed": changed,
-                    "files_removed": removed, "build_revision": BUILD_REVISION,
+                    "files_removed": removed, "build_revision": revision,
                     # Persist the skip outcome so a partially-failed build cannot
                     # be mistaken for a clean one by any consumer that reads meta
                     # rather than the in-memory BuildReport. ``files_skipped`` > 0
@@ -4753,7 +4730,7 @@ def _build_index_locked(
         reused_quality = sginsights.reusable_quality_scorecard(
             previous_quality, incremental=incremental, changed=changed,
             removed=removed, files_seen=len(files_on_disk),
-            finished_at=finished_at, build_revision=BUILD_REVISION,
+            finished_at=finished_at, build_revision=revision,
         )
         quality_reused = reused_quality is not None
         if reused_quality is not None:
@@ -4765,6 +4742,7 @@ def _build_index_locked(
                 finished_at=finished_at,
                 previous=previous_quality if isinstance(previous_quality, dict) else None,
             )
+            index_quality["build_revision"] = revision
         phase_seconds["quality"] = max(0.0, time.monotonic() - quality_started)
         with conn:
             conn.execute(
@@ -4777,7 +4755,7 @@ def _build_index_locked(
                 "(finished_at, build_revision, payload) VALUES(?,?,?)",
                 (
                     finished_at,
-                    BUILD_REVISION,
+                    revision,
                     json.dumps(index_quality, ensure_ascii=False, sort_keys=True),
                 ),
             )
@@ -8934,8 +8912,9 @@ def _impact_symbol_call_edges(
     Same rule as ``calls``: only an exact definition is bound.  An ambiguous
     name is not guessed, and an unresolved edge is not given a target.  The
     fourth item is the ``query_symbol`` receipt (``requested``, ``resolved``,
-    ``resolution`` in ``calls`` vocabulary) so an empty edge list can be told
-    apart from a symbol nobody calls; the fifth is the count of same-name
+    ``resolution`` in ``calls`` vocabulary, and for an exact symbol the same
+    completeness keys as ``calls``) so an empty edge list can be told apart
+    from a symbol nobody calls; the fifth is the count of same-name
     unresolved callers that could not be attributed to the symbol.
     """
 
@@ -8952,9 +8931,10 @@ def _impact_symbol_call_edges(
         conn, symbol, limit=limit,
     )
     query_symbol["resolved"] = str(symbol.get("qualname") or "")
+    query_symbol.update(_calls_incoming_completeness(unattributed))
     return (
         outgoing, incoming, str(symbol.get("file_path") or ""),
-        query_symbol, unattributed,
+        query_symbol, sum(unattributed.values()),
     )
 
 
@@ -9699,13 +9679,13 @@ def _calls_edges_for_symbol(
 def _calls_edges_and_unattributed_count(
     conn: sqlite3.Connection, symbol: dict[str, Any], *, limit: int,
     include_incoming: bool = True,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     """``_calls_edges_for_symbol`` plus the unresolved same-name callers it withheld.
 
-    The third item counts unresolved call edges naming ``symbol``'s name that
-    were NOT attributed to it because the name does not identify it. Without
-    that count an empty ``incoming`` list could not be told apart from a
-    symbol nobody calls.
+    The third item counts, per caller file, unresolved call edges naming
+    ``symbol``'s name that were NOT attributed to it because the name does not
+    identify it. Without them an empty ``incoming`` list could not be told
+    apart from a symbol nobody calls.
     """
 
     cap = max(1, int(limit))
@@ -9718,7 +9698,7 @@ def _calls_edges_and_unattributed_count(
         (qualname, cap),
     )))
     if not include_incoming:
-        return outgoing[:cap], [], 0
+        return outgoing[:cap], [], {}
     incoming = list(_calls_edge_rows(conn.execute(
         _CALLS_EDGE_SELECT
         + "WHERE e.kind='calls' AND e.dst_qualname = ? "
@@ -9726,7 +9706,7 @@ def _calls_edges_and_unattributed_count(
         (qualname, cap),
     )))
     if not name:
-        return outgoing[:cap], incoming[:cap], 0
+        return outgoing[:cap], incoming[:cap], {}
     # An unresolved call edge records its callee's NAME but not the owner that
     # name refers to, so it is attributed to this symbol only when the name
     # identifies it. Production code never calls into test files: a caller
@@ -9740,7 +9720,7 @@ def _calls_edges_and_unattributed_count(
         if not _is_test_source_path(path)
     } == {qualname}
     attributable_files: set[str] = set()
-    unattributed = 0
+    unattributed: dict[str, int] = {}
     for caller_file, count in conn.execute(
         "SELECT file_path, COUNT(*) FROM (SELECT DISTINCT src_qualname, "
         "file_path, line FROM edges WHERE kind='calls' AND dst_qualname IS NULL "
@@ -9754,7 +9734,7 @@ def _calls_edges_and_unattributed_count(
         if attributable:
             attributable_files.add(path)
         else:
-            unattributed += int(count)
+            unattributed[path] = int(count)
     if attributable_files and len(incoming) < cap:
         seen = {_calls_edge_key(row) for row in incoming}
         for edge in _calls_edge_rows(conn.execute(
@@ -9773,16 +9753,27 @@ def _calls_edges_and_unattributed_count(
     return outgoing[:cap], incoming[:cap], unattributed
 
 
-def _calls_incoming_completeness(unattributed: int) -> dict[str, Any]:
-    """Say whether ``incoming_calls`` is every caller the index could attribute."""
+_UNATTRIBUTED_CALLER_FILES = 12
 
-    return {
+
+def _calls_incoming_completeness(unattributed: dict[str, int]) -> dict[str, Any]:
+    """Say whether ``incoming_calls`` is every caller the index could attribute.
+
+    When it is not, name the files to look in, production code first.
+    """
+
+    completeness: dict[str, Any] = {
         "incoming_completeness": (
-            "complete" if unattributed <= 0
-            else "unresolved_same_name_edges_not_attributed"
+            "unresolved_same_name_edges_not_attributed" if unattributed else "complete"
         ),
-        "unresolved_same_name_incoming_count": max(0, int(unattributed)),
+        "unresolved_same_name_incoming_count": sum(unattributed.values()),
     }
+    if unattributed:
+        completeness["unresolved_same_name_incoming_files"] = sorted(
+            unattributed,
+            key=lambda path: (_is_test_source_path(path), -unattributed[path], path),
+        )[:_UNATTRIBUTED_CALLER_FILES]
+    return completeness
 
 
 def _bind_calls_to_query_symbol(
@@ -12736,19 +12727,7 @@ def index_file(
             conn = connect(staging_path)
             try:
                 conn.execute("BEGIN EXCLUSIVE")
-                python_file = extraction.language == "python"
-                old_python_functions = (
-                    {
-                        (str(row["name"]), str(row["qualname"]))
-                        for row in conn.execute(
-                            "SELECT name, qualname FROM entities "
-                            "WHERE file_path=? AND +kind='function'",
-                            (rel,),
-                        )
-                    }
-                    if python_file
-                    else set()
-                )
+                python_before = sgsi.python_exports(conn, {rel})
                 lexical_identities = _lexical_target_identities(conn, {rel})
                 _invalidate_file(conn, rel)
                 inserted_entities, inserted_edges, _dropped = _write_extraction(
@@ -12782,32 +12761,8 @@ def index_file(
                     changed_files={rel} | lsp_restored,
                     affected_names={name for _, name, _, _ in lexical_identities},
                 )
-                if python_file:
-                    new_python_functions = {
-                        (entity.name, entity.qualname)
-                        for entity in extraction.entities
-                        if entity.kind == "function"
-                    }
-                    _resolve_python_imported_calls(
-                        conn,
-                        repo_root,
-                        changed_files={rel},
-                        affected_names={
-                            name
-                            for name, _ in old_python_functions.symmetric_difference(
-                                new_python_functions
-                            )
-                        },
-                    )
-                    _resolve_python_imported_references(
-                        conn, repo_root, changed_files={rel},
-                        affected_names={
-                            name
-                            for name, _ in old_python_functions.symmetric_difference(
-                                new_python_functions
-                            )
-                        },
-                    )
+                if extraction.language == "python":
+                    _resolve_python_imports(conn, repo_root, python_before, {rel})
                 # ``lexical_identities`` is now this file's identity delta.
                 _resolve_scoped_edges(
                     conn, repo_root,
@@ -12885,9 +12840,23 @@ def remove_file(repo_root: Path, path: str) -> dict[str, Any]:
                 entity_count = conn.execute(
                     "SELECT COUNT(*) FROM entities WHERE file_path=?", (rel,)
                 ).fetchone()[0]
+                python_before = sgsi.python_exports(conn, {rel})
+                lexical_identities = _lexical_target_identities(conn, {rel})
                 _invalidate_file(conn, rel)
-                # NF-2026-02507: drop the rule edges other files aimed at ``rel``.
-                _resolve_cross_language_rule_edges(conn, repo_root, changed_paths={rel})
+                # What other files aimed at ``rel`` moves or loses its target
+                # now, as in ``index_file``: a later build sees no change.
+                _resolve_cpp_cross_file_edges(
+                    conn,
+                    changed_files={rel},
+                    affected_names={name for _, name, _, _ in lexical_identities},
+                )
+                if python_before:
+                    _resolve_python_imports(conn, repo_root, python_before, {rel})
+                _resolve_scoped_edges(
+                    conn, repo_root,
+                    scope=_resolver_scope({rel}, lexical_identities),
+                    changed_paths={rel},
+                )
                 # A deleted source revokes its own receipt and, in this same
                 # generation, every caller binding that named it as a target.
                 # Waiting for each caller to be re-indexed would leave those

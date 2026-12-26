@@ -278,7 +278,18 @@ def test_references_resolver_observes_source_graph_monkeypatches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = _edge_db()
-    conn.execute("INSERT INTO files VALUES ('a.py', 'python', 'h')")
+    conn.executemany(
+        "INSERT INTO files VALUES (?, 'python', 'h')", [("a.py",), ("x.py",)]
+    )
+    conn.executemany(
+        "INSERT INTO entities (file_path, name, qualname, kind, signature, extractor)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("a.py", "x", "a.py.x", "import", "x", sgast.EXTRACTOR_ID),
+            ("x.py", "x", "x.py", "module", "", sgast.EXTRACTOR_ID),
+            ("x.py", "y", "x.py.y", "function", "def y()", sgast.EXTRACTOR_ID),
+        ],
+    )
     conn.execute(
         "INSERT INTO edges (extractor, kind, file_path, line, source_col, receiver_name, dst_name)"
         " VALUES (?, 'references', 'a.py', 1, 0, 'x', 'y')",

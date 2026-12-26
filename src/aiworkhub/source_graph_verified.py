@@ -79,6 +79,33 @@ def record_verified(db_path: Path, report: Any, *, verified_at: str) -> dict[str
     return record
 
 
+def covers(recorded: object, own: str) -> bool:
+    """True for ``own`` and for a later revision of its series (``x.v8`` covers ``x.v7``).
+
+    One repository can be open in two runtimes, e.g. in a window not reloaded
+    since an upgrade. The older one reads the newer index and re-extracts only
+    what changed; were it to rebuild all of it, each runtime would undo the
+    other's index at every refresh.
+    """
+
+    series, _, number = own.rpartition(".v")
+    name, _, later = str(recorded).rpartition(".v")
+    return recorded == own or (
+        name == series and later.isdecimal() and number.isdecimal() and int(later) >= int(number)
+    )
+
+
+def continued_revision(conn: sqlite3.Connection, own: str) -> str:
+    """The revision an incremental build keeps in its receipts: a later live one, else ``own``.
+
+    The rows it re-extracts still say ``own``, so the later runtime redoes them.
+    """
+
+    row = conn.execute("SELECT value FROM meta WHERE key='last_build'").fetchone()
+    recorded = (_json_dict(row[0]) or {}).get("build_revision") if row else None
+    return str(recorded) if covers(recorded, own) else own
+
+
 def _json_dict(value: Any) -> dict[str, Any] | None:
     if isinstance(value, dict):
         return value
@@ -192,7 +219,7 @@ def _live_identity(
     finished_at = last_build.get("finished_at")
     skipped = last_build.get("files_skipped")
     if (
-        last_build.get("build_revision") != build_revision
+        not covers(last_build.get("build_revision"), build_revision)
         or last_build.get("status") == "failed"
         or type(skipped) is not int
         or skipped != 0

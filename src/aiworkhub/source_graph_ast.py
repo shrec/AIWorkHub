@@ -2053,8 +2053,8 @@ def _extract_python_ast(rel: str, tree: ast.Module, source_hash: str, build_revi
                 _collect(child, qualname, "method", qualname)
             elif isinstance(child, (ast.Import, ast.ImportFrom)):
                 for alias in child.names:
-                    dst = (alias.name if isinstance(child, ast.Import)
-                           else f"{'.' * (child.level or 0)}{child.module or ''}.{alias.name}")
+                    module = getattr(child, "module", None)  # None: ``import a`` or ``from . import a``
+                    dst = "." * (getattr(child, "level", 0) or 0) + (module + "." if module else "") + alias.name
                     local_name = alias.asname or alias.name.split(".")[0]
                     bound_names.add(local_name)
                     import_targets[local_name] = dst

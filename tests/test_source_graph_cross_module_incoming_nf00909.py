@@ -137,6 +137,15 @@ def test_line_target_gets_the_same_attribution_and_signal(repo: Path) -> None:
     assert payload["unresolved_same_name_incoming_count"] >= 1
 
 
+def test_the_files_of_unattributed_callers_are_named(repo: Path) -> None:
+    calls = _calls(repo, "shut_down", "pkg/alpha.py")
+    assert calls["unresolved_same_name_incoming_files"] == ["pkg/seam.py"]
+
+    symbol = sg.impact(repo, "pkg/alpha.py.Alpha.shut_down")["query_symbol"]
+    assert symbol["incoming_completeness"] == "unresolved_same_name_edges_not_attributed"
+    assert symbol["unresolved_same_name_incoming_files"] == ["pkg/seam.py"]
+
+
 @pytest.mark.parametrize(("path", "expected"), [
     ("tests/test_fake.py", True),
     ("pkg/test/helpers.py", True),

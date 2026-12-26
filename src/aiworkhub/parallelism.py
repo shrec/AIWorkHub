@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import multiprocessing
 import os
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, TypeVar
 
+
+_Job = TypeVar("_Job")
+_Result = TypeVar("_Result")
 
 _POOL_DEPTH: ContextVar[int] = ContextVar("aiworkhub_pool_depth", default=0)
 
@@ -111,3 +118,55 @@ def compute_worker_count(
         reason=reason,
     )
     return int(workers), selection
+
+
+def spawn_bootstrap_in_progress() -> bool:
+    """True while the current process is inside multiprocessing spawn bootstrap.
+
+    ``multiprocessing`` sets ``current_process()._inheriting`` only during the
+    handshake a freshly spawned child re-executes before importing and running
+    its target.  Constructing a nested ``ProcessPoolExecutor`` from inside that
+    window would re-enter the spawn bootstrap and deadlock or corrupt the
+    pickle protocol, so callers must detect it *before* pool construction and
+    fall back to deterministic sequential work.
+    """
+
+    return bool(getattr(multiprocessing.current_process(), "_inheriting", False))
+
+
+def process_map(
+    function: Callable[[_Job], _Result],
+    jobs: Sequence[_Job],
+    *,
+    min_jobs: int,
+    bootstrap_busy: Callable[[], bool] = spawn_bootstrap_in_progress,
+) -> tuple[list[_Result], dict[str, Any]]:
+    """``[function(job) for job in jobs]`` on a core-count-sized spawn pool, else inline.
+
+    For CPU-bound work: ``function`` is a module-level callable that writes
+    nothing. A quarter of the visible CPUs is held back, and below ``min_jobs``
+    the pool's start-up would cost more than the work. Every fallback is named
+    in the returned telemetry; the results are the same either way.
+    """
+
+    workers, selection = compute_worker_count(
+        candidate_count=len(jobs),
+        reserve=max(1, -(-get_cpu_capacity() // 4)),
+        min_candidates=min_jobs,
+    )
+    telemetry: dict[str, Any] = {"backend": "sequential", **selection.to_dict()}
+    reason = "fallback_spawn_bootstrap_in_progress"
+    if workers > 1 and not bootstrap_busy():
+        try:
+            with worker_pool_scope(), concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+            ) as executor:
+                results = list(executor.map(
+                    function, jobs, chunksize=max(1, len(jobs) // (workers * 4)),
+                ))
+            return results, {**telemetry, "backend": "process_pool"}
+        except (OSError, BrokenProcessPool) as exc:
+            reason = f"fallback_{type(exc).__name__}"
+    if workers > 1:
+        telemetry.update(backend="sequential_fallback", selected_workers=1, reason=reason)
+    return [function(job) for job in jobs], telemetry

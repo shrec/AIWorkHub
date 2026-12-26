@@ -3,8 +3,9 @@
 NF-2026-02651: ``source_graph.py`` sat within 86 lines of the module size
 ratchet.  The lexical-language resolver (``_resolve_cpp_cross_file_edges``)
 and the Python imported-name resolvers moved here with their private helpers.
-The bodies are byte-for-byte what they were in ``source_graph``; the only
-addition is the seam preamble below.
+The lexical bodies are byte-for-byte what they were in ``source_graph``, plus
+the seam preamble below; what an imported Python name binds to is decided by
+``source_graph_suffix_index.PythonImportResolver``.
 
 Module level collaborators are re-bound from the ``source_graph`` module object
 on entry rather than imported here, for two reasons: ``source_graph`` imports
@@ -94,19 +95,13 @@ INDEXED_PYTHON_SOURCE_SEAM_NAMES: tuple[str, ...] = (
     "_validate_single_file_path",
 )
 RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES: tuple[str, ...] = (
-    "_import_target_matches_file",
     "_indexed_python_source",
     "_python_imported_member_accesses",
-    "json",
-    "sgast",
+    "sgsi",
 )
 RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES: tuple[str, ...] = (
     "_indexed_python_source",
-    "_normalized_candidate_file",
-    "_normalized_import_target",
     "_python_imported_member_accesses",
-    "json",
-    "sgast",
     "sgsi",
 )
 SELF_CALL_RE_SEAM_NAMES: tuple[str, ...] = ("re",)
@@ -378,11 +373,14 @@ def _python_imported_member_accesses(
     if len(source) > PYTHON_IMPORT_REPARSE_MAX_SOURCE_CHARS:
         return {}
     try:
-        token_count = 0
-        for _token in tokenize.generate_tokens(io.StringIO(source).readline):
-            token_count += 1
-            if token_count > PYTHON_IMPORT_REPARSE_MAX_TOKENS:
-                return {}
+        # A token takes a character, and what needs none (NEWLINE at the end of
+        # the file, DEDENT) at most doubles that: only a longer source is counted.
+        if len(source) > PYTHON_IMPORT_REPARSE_MAX_TOKENS // 2:
+            token_count = 0
+            for _token in tokenize.generate_tokens(io.StringIO(source).readline):
+                token_count += 1
+                if token_count > PYTHON_IMPORT_REPARSE_MAX_TOKENS:
+                    return {}
         tree = ast.parse(source)
         pending: list[tuple[ast.AST, int]] = [(tree, 0)]
         visited = 0
@@ -612,9 +610,9 @@ def _python_imported_member_accesses(
                     env[local] = alias.name if alias.asname else alias.name.split(".")[0]
                 continue
             if isinstance(statement, ast.ImportFrom):
+                module = f"{statement.module}." if statement.module else ""
                 for alias in statement.names:
-                    module = f"{'.' * statement.level}{statement.module or ''}"
-                    env[alias.asname or alias.name] = f"{module}.{alias.name}"
+                    env[alias.asname or alias.name] = f"{'.' * statement.level}{module}{alias.name}"
                 continue
             if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 expression(getattr(statement, "value", None), env, lexical_env=nested_parent)
@@ -748,96 +746,33 @@ def _resolve_python_imported_references(
     *,
     changed_files: set[str] | None = None,
     affected_names: set[str] | None = None,
+    links: Any = None,
 ) -> int:
-    """Resolve ``alias.member`` reads to unique indexed module attributes.
+    """Bind ``alias.member`` reads to the one definition they name.
 
-    The extractor deliberately cannot prove a cross-file module receiver while
-    processing one file.  Here, the import entity proves the local alias and
-    its signature proves the module.  We additionally reparse the caller so a
-    same-line unrelated attribute (or a call) cannot borrow that evidence.
+    The extractor cannot prove a cross-file module receiver while processing
+    one file. Here the import row proves what the alias is, the target module
+    proves what the member is, and reparsing the caller proves that this very
+    expression still sees that import, so a same-line unrelated attribute
+    cannot borrow the evidence. The lookup rules, and which edges are written,
+    are ``source_graph_suffix_index.PythonImportResolver``'s; ``links`` shares
+    one resolver, and its parsed callers, with the calls pass.
     """
     # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES``.
     from . import source_graph as _sg
 
-    _import_target_matches_file = _sg._import_target_matches_file
     _indexed_python_source = _sg._indexed_python_source
     _python_imported_member_accesses = _sg._python_imported_member_accesses
-    json = _sg.json
-    sgast = _sg.sgast
+    sgsi = _sg.sgsi
 
-    conn.execute(
-        "UPDATE edges SET dst_qualname=NULL "
-        "WHERE extractor=? AND kind='references' AND dst_qualname IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM entities en WHERE en.qualname=edges.dst_qualname)",
-        (sgast.EXTRACTOR_ID,),
+    links = links or sgsi.PythonImportResolver(conn)
+    return links.bind(
+        "references",
+        lambda path: _indexed_python_source(conn, repo_root, path),
+        _python_imported_member_accesses,
+        files=changed_files,
+        names=affected_names,
     )
-    unresolved_sql = (
-        "SELECT e.id, e.file_path, e.line, e.source_col, e.receiver_name, "
-        "e.dst_name FROM edges e "
-        "JOIN files f ON f.file_path=e.file_path "
-        "WHERE e.extractor=? AND f.language='python' AND e.kind='references' "
-        "AND +e.dst_qualname IS NULL "
-    )
-    unresolved_params: list[Any] = [sgast.EXTRACTOR_ID]
-    if changed_files is not None and affected_names is not None:
-        unresolved_sql += (
-            "AND (e.file_path IN (SELECT value FROM json_each(?)) "
-            "OR e.dst_name IN (SELECT value FROM json_each(?))) "
-        )
-        unresolved_params.extend(
-            (json.dumps(sorted(changed_files)), json.dumps(sorted(affected_names)))
-        )
-    unresolved_sql += "ORDER BY e.id"
-    unresolved = conn.execute(unresolved_sql, unresolved_params).fetchall()
-    accesses_by_file: dict[
-        str, dict[tuple[object, ...], frozenset[str]]
-    ] = {}
-    candidates_by_name: dict[str, list[sqlite3.Row]] = {}
-    resolved = 0
-    for edge in unresolved:
-        file_path = str(edge["file_path"])
-        accesses = accesses_by_file.get(file_path)
-        if accesses is None:
-            source = _indexed_python_source(conn, repo_root, file_path)
-            accesses = _python_imported_member_accesses(source)
-            accesses_by_file[file_path] = accesses
-        name = str(edge["dst_name"])
-        targets = accesses.get(
-            (
-                "references",
-                int(edge["line"] or 0),
-                int(edge["source_col"]),
-                name,
-                str(edge["receiver_name"]),
-            ),
-            frozenset(),
-        )
-        if len(targets) != 1:
-            continue
-        module_target = next(iter(targets))
-        candidates = candidates_by_name.get(name)
-        if candidates is None:
-            candidates = conn.execute(
-                "SELECT e.file_path, e.qualname FROM entities e "
-                "JOIN files f ON f.file_path=e.file_path "
-                "WHERE e.name=? AND e.kind IN ('attribute','function','class') "
-                "AND f.language='python' AND e.qualname=e.file_path || '.' || e.name "
-                "ORDER BY e.file_path, e.qualname",
-                (name,),
-            ).fetchall()
-            candidates_by_name[name] = candidates
-        matched = [
-            candidate for candidate in candidates
-            if _import_target_matches_file(module_target, str(candidate["file_path"]))
-        ]
-        if len(matched) != 1:
-            continue
-        cur = conn.execute(
-            "UPDATE edges SET dst_qualname=? WHERE id=? AND dst_qualname IS NULL",
-            (matched[0]["qualname"], edge["id"]),
-        )
-        resolved += int(cur.rowcount or 0)
-    return resolved
 
 
 def _resolve_python_imported_calls(
@@ -846,213 +781,33 @@ def _resolve_python_imported_calls(
     *,
     changed_files: set[str] | None = None,
     affected_names: set[str] | None = None,
+    links: Any = None,
 ) -> int:
     """Bind Python calls only when imports and exact call syntax agree.
 
-    Python AST extraction intentionally leaves cross-file targets unresolved.
-    This pass resolves imported functions without guessing receiver types: a
-    direct call must name the imported symbol, while an attribute call must
-    use the exact local import alias on its recorded source line.  The target
-    must map to exactly one Python callable entity in the imported module.
-
-    Like the C++ resolver, recomputing after every build must also clear a
-    binding whose target has disappeared. A Python call edge only fills when
-    its ``dst_qualname`` resolves to a real entity, so any managed edge whose
-    ``dst_qualname`` no longer names an existing entity -- an incremental build
-    renamed/deleted the callee while the caller file was untouched -- is reset
-    to NULL first, then re-resolved below. Without this, a stale binding to a
-    vanished symbol would read as EXTRACTED against an entity that is gone.
+    A direct call must name the imported symbol and an attribute call must go
+    through the exact local import, with no receiver type guessed; the target
+    must be exactly one callable of the imported module, or of the module that
+    one re-exports it from. A binding that no longer holds -- the callee was
+    renamed, deleted or made ambiguous while the caller was untouched -- is
+    cleared, so a stale edge never reads as EXTRACTED. Without
+    ``changed_files``/``affected_names`` every Python call is looked at.
     """
     # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES``.
     from . import source_graph as _sg
 
     _indexed_python_source = _sg._indexed_python_source
-    _normalized_candidate_file = _sg._normalized_candidate_file
-    _normalized_import_target = _sg._normalized_import_target
     _python_imported_member_accesses = _sg._python_imported_member_accesses
-    json = _sg.json
-    sgast = _sg.sgast
     sgsi = _sg.sgsi
 
-    incremental_scope = changed_files is not None and affected_names is not None
-    changed_files_json = json.dumps(sorted(changed_files or ()))
-    affected_names_json = json.dumps(sorted(affected_names or ()))
-
-    # A changed caller is invalidated and rewritten before this pass.  A
-    # changed/removed callee can only invalidate bindings with the same
-    # extracted destination name.  Restricting the reset to those names avoids
-    # a repository-wide edge scan for every one-file incremental refresh while
-    # retaining exact rename/delete semantics.  Full/legacy callers keep the
-    # conservative global pass by omitting the scope arguments.
-    if not incremental_scope:
-        conn.execute(
-            "UPDATE edges SET dst_qualname=NULL "
-            "WHERE extractor=? AND kind='calls' AND dst_qualname IS NOT NULL "
-            "AND evidence_label IN (?, ?, ?) "
-            "AND NOT EXISTS (SELECT 1 FROM entities en WHERE en.qualname = edges.dst_qualname)",
-            (
-                sgast.EXTRACTOR_ID,
-                sgast.EXTRACTED,
-                sgast.INFERRED,
-                sgast.AMBIGUOUS,
-            ),
-        )
-    elif affected_names:
-        conn.execute(
-            "UPDATE edges SET dst_qualname=NULL "
-            "WHERE extractor=? AND kind='calls' AND dst_qualname IS NOT NULL "
-            "AND evidence_label IN (?, ?, ?) "
-            "AND dst_name IN (SELECT value FROM json_each(?)) "
-            "AND NOT EXISTS (SELECT 1 FROM entities en WHERE en.qualname = edges.dst_qualname)",
-            (
-                sgast.EXTRACTOR_ID,
-                sgast.EXTRACTED,
-                sgast.INFERRED,
-                sgast.AMBIGUOUS,
-                affected_names_json,
-            ),
-        )
-
-    unresolved_sql = (
-        "SELECT e.id, e.file_path, e.line, e.source_col, e.receiver_name, "
-        "e.dst_name, e.evidence_label "
-        "FROM edges e JOIN files f ON f.file_path=e.file_path "
-        "WHERE e.extractor=? AND f.language='python' AND e.kind='calls' "
-        "AND +e.dst_qualname IS NULL AND e.evidence_label IN (?, ?, ?) "
+    links = links or sgsi.PythonImportResolver(conn)
+    return links.bind(
+        "calls",
+        lambda path: _indexed_python_source(conn, repo_root, path),
+        _python_imported_member_accesses,
+        files=changed_files,
+        names=affected_names,
     )
-    unresolved_params: list[Any] = [
-        sgast.EXTRACTOR_ID,
-        sgast.EXTRACTED,
-        sgast.INFERRED,
-        sgast.AMBIGUOUS,
-    ]
-    if incremental_scope:
-        unresolved_sql += (
-            "AND (e.file_path IN (SELECT value FROM json_each(?)) "
-            "OR e.dst_name IN (SELECT value FROM json_each(?))) "
-        )
-        unresolved_params.extend((changed_files_json, affected_names_json))
-    unresolved_sql += "ORDER BY e.id"
-    unresolved = conn.execute(unresolved_sql, unresolved_params).fetchall()
-    imports_by_file: dict[str, list[sqlite3.Row]] = {}
-    accesses_by_file: dict[
-        str, dict[tuple[object, ...], frozenset[str]]
-    ] = {}
-    # Per target name: its candidate rows and one suffix index over their files.
-    candidates_by_name: dict[str, tuple[list[sqlite3.Row], sgsi.ImportFileIndex]] = {}
-    resolved = 0
-
-    for edge in unresolved:
-        file_path = str(edge["file_path"])
-        imports = imports_by_file.get(file_path)
-        if imports is None:
-            imports = conn.execute(
-                "SELECT name, signature FROM entities WHERE file_path=? "
-                "AND +kind='import' AND extractor=? ORDER BY id",
-                (file_path, sgast.EXTRACTOR_ID),
-            ).fetchall()
-            imports_by_file[file_path] = imports
-        if not imports:
-            continue
-
-        name = str(edge["dst_name"])
-        matching_imports: list[str] = []
-        if str(edge["evidence_label"]) == sgast.EXTRACTED:
-            matching_imports = [
-                str(item["signature"])
-                for item in imports
-                if str(item["name"]) == name
-                and str(item["signature"]).lstrip(".").rsplit(".", 1)[-1] == name
-            ]
-        else:
-            accesses = accesses_by_file.get(file_path)
-            if accesses is None:
-                source = _indexed_python_source(conn, repo_root, file_path)
-                accesses = _python_imported_member_accesses(source)
-                accesses_by_file[file_path] = accesses
-            line_number = int(edge["line"] or 0)
-            matching_imports.extend(
-                accesses.get(
-                    (
-                        "calls",
-                        line_number,
-                        int(edge["source_col"]),
-                        name,
-                        str(edge["receiver_name"]),
-                    ),
-                    frozenset(),
-                )
-            )
-        if not matching_imports:
-            continue
-
-        target_names = (
-            {name}
-            if str(edge["receiver_name"])
-            else {
-                target.lstrip(".").rsplit(".", 1)[-1]
-                for target in matching_imports
-            }
-        )
-        if len(target_names) != 1:
-            continue
-        target_name = next(iter(target_names))
-        candidates = candidates_by_name.get(target_name)
-        if candidates is None:
-            candidate_rows = conn.execute(
-                "SELECT e.file_path, e.qualname FROM entities e "
-                "JOIN files f ON f.file_path=e.file_path "
-                "WHERE e.name=? AND e.kind IN ('function','class') "
-                "AND f.language='python' "
-                "ORDER BY e.file_path, e.qualname",
-                (target_name,),
-            ).fetchall()
-            candidates = candidate_rows, sgsi.ImportFileIndex(
-                _normalized_candidate_file(str(row["file_path"])) for row in candidate_rows
-            )
-            candidates_by_name[target_name] = candidates
-
-        candidate_rows, candidate_index = candidates
-        positions: set[int] = set()
-        for target in matching_imports:
-            module_target = target
-            if not str(edge["receiver_name"]):
-                module_target = target.rsplit(".", 1)[0]
-            positions.update(candidate_index.matching(_normalized_import_target(module_target)))
-        matched_candidates = [candidate_rows[position] for position in sorted(positions)]
-        if len(matched_candidates) != 1:
-            continue
-        if str(edge["evidence_label"]) == sgast.AMBIGUOUS:
-            cur = conn.execute(
-                "UPDATE edges SET dst_qualname=?, evidence_label=?, confidence=1.0 "
-                "WHERE id=? AND dst_qualname IS NULL",
-                (
-                    matched_candidates[0]["qualname"],
-                    sgast.EXTRACTED,
-                    edge["id"],
-                ),
-            )
-        else:
-            cur = conn.execute(
-                "UPDATE edges SET dst_qualname=? WHERE id=? AND dst_qualname IS NULL",
-                (matched_candidates[0]["qualname"], edge["id"]),
-            )
-        resolved += int(cur.rowcount or 0)
-        if str(edge["receiver_name"]):
-            conn.execute(
-                "UPDATE edges SET dst_qualname=? WHERE file_path=? "
-                "AND kind='references' AND line=? AND source_col=? "
-                "AND receiver_name=? AND dst_name=? AND dst_qualname IS NULL",
-                (
-                    matched_candidates[0]["qualname"],
-                    file_path,
-                    int(edge["line"] or 0),
-                    int(edge["source_col"]),
-                    str(edge["receiver_name"]),
-                    name,
-                ),
-            )
-    return resolved
 
 
 @functools.lru_cache(maxsize=2048)

@@ -739,7 +739,7 @@ def _verify_pinned_generation(pin_path: Path) -> None:
     except (json.JSONDecodeError, TypeError):
         recorded = None
     revision = recorded.get("build_revision") if isinstance(recorded, dict) else ""
-    if revision != sg.BUILD_REVISION:
+    if not sg.revision_is_current(revision):
         raise PartitionBasePinError(
             f"composed_base_pin_wrong_revision:{str(revision)[:96]}"
         )

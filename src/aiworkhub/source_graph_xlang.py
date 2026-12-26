@@ -28,16 +28,13 @@ table -> method impact.
 from __future__ import annotations
 
 import bisect
-import concurrent.futures
 import functools
 import hashlib
 import json
-import multiprocessing
 import os
 import re
 import sqlite3
 from collections.abc import Iterator
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, NamedTuple
@@ -416,12 +413,6 @@ def scan_file(job: ScanJob) -> ScanResult:
         line_start = newlines[line_index - 1] + 1 if line_index else 0
         findings.append((link, rule_index, line_index + 1, offset - line_start, value))
     return rel, status, tuple(findings)
-
-
-def run_sequential(jobs: list[ScanJob]) -> tuple[list[ScanResult], dict[str, Any]]:
-    """Inline runner: every job in order on the calling thread."""
-
-    return [scan_file(job) for job in jobs], {"backend": "sequential", "selected_workers": 1}
 
 
 # --------------------------------------------------------------------------
@@ -851,48 +842,16 @@ def resolve_rule_edges(
 def run_scan_jobs(
     jobs: list[ScanJob], *, bootstrap_busy: Callable[[], bool],
 ) -> tuple[list[ScanResult], dict[str, Any]]:
-    """Run rule-file scans on a core-count-sized spawn pool, else inline.
+    """Run rule-file scans through ``parallelism.process_map``.
 
-    Width comes from ``parallelism.compute_worker_count`` with a quarter of
-    the visible CPUs held back; below ``POOL_MIN_FILES`` files the pool's
-    start-up would cost more than the scan, so it stays inline. Workers only
-    read files and return findings; the parent stays the sole DB writer.
-    ``bootstrap_busy`` is the Source Graph's spawn-bootstrap probe: inside a
-    spawn child's bootstrap no nested pool starts. Every fallback is named in
-    the returned telemetry, which the rule state records.
+    Workers only read files and return findings; the parent stays the sole DB
+    writer. ``bootstrap_busy`` is the Source Graph's spawn-bootstrap probe.
+    The returned telemetry is what the rule state records.
     """
 
-    capacity = parallelism.get_cpu_capacity()
-    workers, selection = parallelism.compute_worker_count(
-        candidate_count=len(jobs),
-        reserve=max(1, -(-capacity // 4)),
-        min_candidates=POOL_MIN_FILES,
+    return parallelism.process_map(
+        scan_file, jobs, min_jobs=POOL_MIN_FILES, bootstrap_busy=bootstrap_busy,
     )
-    telemetry: dict[str, Any] = {"backend": "sequential", **selection.to_dict()}
-    if workers > 1 and not bootstrap_busy():
-        try:
-            with parallelism.worker_pool_scope():
-                with concurrent.futures.ProcessPoolExecutor(
-                    max_workers=workers,
-                    mp_context=multiprocessing.get_context("spawn"),
-                ) as executor:
-                    results = list(executor.map(
-                        scan_file, jobs,
-                        chunksize=max(1, len(jobs) // (workers * 4)),
-                    ))
-            return results, {**telemetry, "backend": "process_pool"}
-        except (OSError, BrokenProcessPool) as exc:
-            telemetry.update(
-                backend="sequential_fallback", selected_workers=1,
-                reason=f"fallback_{type(exc).__name__}",
-            )
-    elif workers > 1:
-        telemetry.update(
-            backend="sequential_fallback", selected_workers=1,
-            reason="fallback_spawn_bootstrap_in_progress",
-        )
-    results, _inline = run_sequential(jobs)
-    return results, telemetry
 
 
 def resolve_configured_rule_edges(

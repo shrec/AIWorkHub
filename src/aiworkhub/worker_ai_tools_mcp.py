@@ -1699,7 +1699,7 @@ def _canonical_source_graph_binding_for_repo(authority_repo: Path) -> AuthorityB
     )
     if not identity["finished_at"]:
         raise WorkerToolError("authority_source_graph_db_generation_unrecorded")
-    if identity["build_revision"] != _source_graph_mod.BUILD_REVISION:
+    if not _source_graph_mod.revision_is_current(identity["build_revision"]):
         raise WorkerToolError(
             f"authority_source_graph_db_wrong_revision:{identity['build_revision']}"
         )
