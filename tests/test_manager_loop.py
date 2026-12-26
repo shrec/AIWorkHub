@@ -1036,7 +1036,7 @@ def test_a_raise_logging_the_empty_turn_error_still_uses_the_turn_number(make) -
     assert harness.store.sessions()[0].turn_count == 1
 
 
-def test_an_event_capped_turn_closes_its_backend_and_the_session_stays_usable(make, monkeypatch) -> None:
+def test_an_event_capped_turn_closes_its_backend_and_rotates_without_an_error(make, monkeypatch) -> None:
     monkeypatch.setattr(ml, "MAX_TURN_EVENTS", 2)
     harness = make()
     harness.orch.start("fake", "model-a")
@@ -1046,7 +1046,9 @@ def test_an_event_capped_turn_closes_its_backend_and_the_session_stays_usable(ma
 
     capped = harness.orch.send("hello")
 
-    assert {"source": "loop", "error": "turn_event_limit"} in capped["errors"]
+    assert capped["ok"] is True and capped["errors"] == []
+    assert capped["rotation_basis"] == "turn_event_limit"
+    assert capped["rotation"]["reason"] == "turn_event_limit"
     assert harness.backends[0].closed is True
     assert harness.orch.send("again")["turn"] == 2
 

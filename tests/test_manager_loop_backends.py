@@ -25,6 +25,7 @@ import pytest
 from aiworkhub import manager_loop as ml
 from aiworkhub import manager_loop_backends as mlb
 from aiworkhub import runtime_adapters, workforce_catalog
+from conftest import wall_clock_scale
 
 REPO_ID = "repo_manager_backend_fixture"
 BRIEF_SOURCES: dict[str, Callable[[], Any]] = {
@@ -677,11 +678,15 @@ def test_a_turn_streaming_past_the_timeout_in_total_is_not_killed(tmp_path: Path
     def line(text: str) -> dict:
         return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
 
+    # The fake CLI's own start-up counts inside the first silence window, so a loaded
+    # host stretches the window and the gaps by the same factor (ratio kept: total > window).
+    scale = wall_clock_scale()
+    gap = f"@sleep:{1.2 * scale:g}"
     fake = FakeCli(
         tmp_path,
-        [[line("one"), "@sleep:1.2", line("two"), "@sleep:1.2", line("three"), "@sleep:1.2", line("four")]],
+        [[line("one"), gap, line("two"), gap, line("three"), gap, line("four")]],
     )
-    cli = backend(fake, timeout_seconds=3.0)
+    cli = backend(fake, timeout_seconds=3.0 * scale)
     cli.start("brief")
     events = drain(cli.send("go"))
 

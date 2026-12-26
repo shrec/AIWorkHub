@@ -1,7 +1,7 @@
-"""NF-2026-03155: the session and day money limits of Manager Chat are enforced.
+"""NF-2026-03188: the money limits of Manager Chat rotate the session and never stop a turn.
 
-No limit set = no change of behaviour; a session limit hands over, a day limit stops,
-and one Claude turn is capped by ``--max-budget-usd``.
+The session limit hands the work over; the day limit is only reported.  Whatever the
+spend, a user turn, a wake and a handoff all run.
 """
 
 from __future__ import annotations
@@ -18,13 +18,11 @@ from aiworkhub import manager_loop_service as svc
 from aiworkhub import manager_loop_wake as wake
 from test_manager_loop import Harness
 from test_manager_loop_backends import FakeCli, backend, drain
-from test_manager_loop_wake import _FakeClock, _parking_consumer
 
 DAY = "2026-12-25"
-BUDGET_TEXT = "ManagerLoopError: manager_day_budget_reached"
 
 
-# ------------------------------------------------------------- the turn budget
+# ------------------------------------------------------------------ the helpers
 
 
 def _status(**fields: Any) -> dict[str, Any]:
@@ -33,37 +31,14 @@ def _status(**fields: Any) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    ("fields", "handoff", "expected"),
-    [
-        ({}, False, None),
-        ({"day_limit_usd": 10, "day_usd": 9, "session_limit_usd": 5, "session_usd": 1}, False, 1.0),
-        ({"session_limit_usd": 5, "session_usd": 4.9}, False, 1.0),  # never below 20 % of the limit
-        ({"session_limit_usd": 5, "session_usd": 1}, False, 4.0),
-        ({"session_limit_usd": 5, "session_usd": 1}, True, None),  # the handoff ignores the session
-        ({"day_limit_usd": 10, "day_usd": 9.5, "session_limit_usd": 5}, True, 0.5),
-        ({"day_limit_usd": 10, "day_usd": 12}, False, 0.0),
-    ],
-)
-def test_the_turn_budget_is_the_smaller_of_the_day_and_the_session_allowance(
-    fields: dict[str, Any], handoff: bool, expected: float | None
-) -> None:
-    got = budget.turn_budget_usd(_status(**fields), handoff=handoff)
-    if expected is None:
-        assert got is None
-    else:
-        assert got == pytest.approx(expected)
-
-
-def test_reached_means_at_or_over_a_limit_that_is_set() -> None:
-    assert not budget.day_reached(_status(day_usd=99)) and not budget.session_reached(_status(session_usd=99))
-    assert budget.day_reached(_status(day_limit_usd=1, day_usd=1))
-    assert not budget.day_reached(_status(day_limit_usd=1, day_usd=0.99))
+def test_the_session_is_reached_at_or_over_a_limit_that_is_set() -> None:
+    assert not budget.session_reached(_status(session_usd=99))
     assert budget.session_reached(_status(session_limit_usd=1, session_usd=1.02))
+    assert not budget.session_reached(_status(session_limit_usd=1, session_usd=0.99))
+    assert not hasattr(budget, "day_reached")
 
 
 # ------------------------------------------------------------------- backends
-
 
 STOP = {
     "type": "result", "subtype": "error_max_budget_usd", "is_error": True,
@@ -72,42 +47,18 @@ STOP = {
 }
 
 
-def test_the_flag_is_claude_only_two_decimals_at_least_a_cent_and_for_one_turn(tmp_path: Path) -> None:
-    fake = FakeCli(tmp_path, [[{"type": "result", "usage": {}}]])
-    cli = backend(fake)
-    cli.turn_budget_usd = 1.0
-    drain(cli.send("one"))
-    cli.turn_budget_usd = 0.004
-    drain(cli.send("two"))
-    drain(cli.send("three"))
-    assert fake.argv_calls[0][-2:] == ["--max-budget-usd", "1.00"]
-    assert fake.argv_calls[1][-2:] == ["--max-budget-usd", "0.01"]
-    assert "--max-budget-usd" not in fake.argv_calls[2]
-    for other in ("codex_cli", "opencode_cli"):
-        fake = FakeCli(tmp_path, [[]])
-        cli = backend(fake, backend_id=other)
-        cli.turn_budget_usd = 1.0
-        drain(cli.send("x"))
-        assert "--max-budget-usd" not in fake.argv_calls[0]
-
-
-def test_a_budget_stop_with_exit_code_1_is_one_delivered_turn_end(tmp_path: Path) -> None:
-    fake = FakeCli(tmp_path, [[STOP]], exit_code=1)
-    cli = backend(fake)
-    events = drain(cli.send("work"))
-    assert [event["type"] for event in events] == ["turn_end"]
-    payload = events[0]["payload"]
-    assert payload["stopped"] == "budget"
-    assert payload["usage"]["cost_usd"] == pytest.approx(1.02) and payload["usage"]["output"] == 2
-    assert cli._cost_total == 1.02  # the next turn's difference starts from it
-
-
-@pytest.mark.parametrize("subtype", ["error_during_execution", "error_max_turns"])
-def test_every_other_error_subtype_is_still_a_provider_error(tmp_path: Path, subtype: str) -> None:
+@pytest.mark.parametrize("subtype", ["error_max_budget_usd", "error_during_execution", "error_max_turns"])
+def test_a_provider_error_subtype_is_a_provider_error_and_never_a_stop(tmp_path: Path, subtype: str) -> None:
     result = {**STOP, "subtype": subtype, "errors": ["boom"]}
     events = drain(backend(FakeCli(tmp_path, [[result]], exit_code=1)).send("work"))
     assert events and events[-1]["type"] == "error"
     assert not any(event["payload"].get("stopped") for event in events if event["type"] == "turn_end")
+
+
+def test_no_turn_is_given_a_money_cap(tmp_path: Path) -> None:
+    fake = FakeCli(tmp_path, [[{"type": "result", "usage": {}}]])
+    drain(backend(fake).send("one"))
+    assert not any("budget" in part for part in fake.argv_calls[0])
 
 
 # ---------------------------------------------------------------- orchestrator
@@ -164,15 +115,14 @@ def _closing_reasons(harness: Harness, session: Any) -> list[str]:
     ]
 
 
-def test_without_a_limit_nothing_is_capped_refused_or_rotated(limits) -> None:
+def test_without_a_limit_nothing_is_rotated(limits) -> None:
     harness = limits({0: [_cost(500.0)]})
     harness.orch.start("fake", "model-a")
     result = harness.orch.send("work")
     assert result["ok"] and result["rotation"] is None
-    assert harness.backends[0].turn_budget_usd is None
 
 
-def test_a_session_limit_hands_over_and_the_successor_gets_its_one_continue_turn(limits) -> None:
+def test_a_session_limit_hands_over_and_the_successor_gets_its_continue_turn(limits) -> None:
     harness = limits({0: [_cost(1.02), _handoff()]}, session_limit_usd=1)
     harness.orch.start("fake", "model-a")
     result = harness.orch.send("work")
@@ -182,129 +132,69 @@ def test_a_session_limit_hands_over_and_the_successor_gets_its_one_continue_turn
     assert _closing_reasons(harness, rotation["session"]) == ["session_budget"]
     assert rotation["mechanical"] is False and rotation["continue"]["ok"] is True
     assert harness.backends[1].messages[0].startswith("Continue after rotation for session_budget")
-    assert harness.backends[0].turn_budget_usd is None  # the handoff exchange answers to the day only
 
 
-def test_a_continue_turn_over_the_limit_opens_its_successor_without_another_continue(limits) -> None:
+def test_a_continue_turn_over_the_limit_opens_its_successor(limits) -> None:
     harness = limits({0: [_cost(1.02), _handoff()], 1: [_cost(1.02), _handoff()]}, session_limit_usd=1)
     harness.orch.start("fake", "model-a")
     rotation = harness.orch.send("work")["rotation"]
 
     nested = rotation["continue"]["rotation"]
     assert _closing_reasons(harness, nested["session"]) == ["session_budget"]
-    assert nested["continue"] == {"ok": False, "skipped": "nested_rotation"}
     assert nested["successor"] is not None and len(harness.backends) == 3
 
 
-def test_a_turn_gets_the_budget_of_its_remainder(limits) -> None:
-    harness = limits({0: [_cost(4.0)]}, session_limit_usd=5, day_limit_usd=100)
-    harness.orch.start("fake", "model-a")
-    harness.orch.send("one")
-    assert harness.backends[0].turn_budget_usd == pytest.approx(5.0)
-    harness.orch.send("two")
-    assert harness.backends[0].turn_budget_usd == pytest.approx(1.0)
-
-
-def test_a_reached_day_limit_refuses_before_recording_or_sending(limits) -> None:
+def test_a_reached_day_limit_still_runs_the_user_turn_and_is_reported(limits) -> None:
     harness = limits(day_limit_usd=1, session_limit_usd=1)
     harness.orch.start("fake", "model-a")
     budget.add_spend(harness.store.root, DAY, 1.0, 0)
     session = harness.orch.session
 
-    with pytest.raises(ml.ManagerLoopError, match="manager_day_budget_reached"):
-        harness.orch.send("hello", images=("a.png",))
-    assert harness.backends[0].messages == [] and harness.backends[0].images == ()
-    assert not [e for e in harness.store.events(session.session_id) if e["type"] == "user_message"]
-    assert harness.orch.session.turn_count == 0
-    assert harness.orch.day_budget_reached() is True
+    result = harness.orch.send("hello")
+    assert result["ok"] and result["reply"] == "ack: hello"
+    assert harness.backends[0].messages == ["hello"]
+    assert [e for e in harness.store.events(session.session_id) if e["type"] == "user_message"]
+    status = harness.orch.budget(session)
+    assert status["day_limit_usd"] == 1 and status["day_usd"] >= status["day_limit_usd"]
 
 
-def test_a_rotate_under_a_reached_day_limit_is_mechanical_without_a_model_call(limits) -> None:
+def test_a_rotate_under_a_reached_day_limit_asks_the_model_for_its_handoff(limits) -> None:
     harness = limits({0: [_handoff()]}, day_limit_usd=1)
     harness.orch.start("fake", "model-a")
     budget.add_spend(harness.store.root, DAY, 1.5, 0)
     rotation = harness.orch.rotate("operator_request")
 
-    assert rotation["mechanical"] is True
-    assert harness.backends[0].messages == []
-    assert "day_budget" in rotation["handoff"]
+    assert rotation["mechanical"] is False
+    assert harness.backends[0].messages
+    assert "HANDOFF" in rotation["handoff"]
 
 
-def test_a_day_limit_reached_by_the_turn_does_not_rotate_for_the_session(limits) -> None:
-    harness = limits({0: [_cost(1.02)]}, session_limit_usd=1, day_limit_usd=1)
+def test_the_session_limit_still_rotates_when_the_day_limit_is_reached(limits) -> None:
+    harness = limits({0: [_cost(1.02), _handoff()]}, session_limit_usd=1, day_limit_usd=1)
     harness.orch.start("fake", "model-a")
     result = harness.orch.send("work")
-    assert result["ok"] and result["rotation"] is None
-    with pytest.raises(ml.ManagerLoopError, match="manager_day_budget_reached"):
-        harness.orch.send("again")
-
-
-def test_a_raised_day_limit_works_on_the_next_send_without_a_restart(limits) -> None:
-    harness = limits(day_limit_usd=1)
-    harness.orch.start("fake", "model-a")
-    budget.add_spend(harness.store.root, DAY, 1.0, 0)
-    with pytest.raises(ml.ManagerLoopError):
-        harness.orch.send("blocked")
-    limits.settings["day_limit_usd"] = 50
-    assert harness.orch.send("now")["reply"] == "ack: now"
+    assert result["ok"] and result["rotation_basis"] == "session_budget"
+    assert harness.orch.send("again")["ok"] is True
 
 
 # ------------------------------------------------------------- wake and service
 
 
-def test_a_budget_park_waits_300_seconds_keeps_the_wake_and_never_counts_as_failed() -> None:
-    assert wake.classify_failure([BUDGET_TEXT, "rate limit"]) == wake.PARKED_BUDGET  # checked first
-    clock = _FakeClock(0.0)
-    consumer, dispatch, ack_calls = _parking_consumer(["A"], clock)
-    consumer.start()
-    try:
-        assert dispatch.wait_calls(1)
-        dispatch.dones[0](False, [BUDGET_TEXT])
-        status = consumer.status()
-        assert (status["parked_reason"], status["failed_turns"], status["queued"]) == ("budget", 0, 1)
-        assert status["retry_in_seconds"] == 300.0 and ack_calls == []
-
-        clock.value += 300.0  # the next local day, or a raised limit, is found by the retry
-        assert dispatch.wait_calls(2)
-        dispatch.dones[1](False, [BUDGET_TEXT])
-        assert consumer.status()["failed_turns"] == 0 and consumer.resume() is True
-        assert dispatch.wait_calls(3)
-        dispatch.dones[2](True)
-        assert ack_calls == [("b1", "l1")]
-        assert consumer.status()["parked_reason"] is None
-    finally:
-        consumer.stop()
-
-
-def test_the_budget_is_not_a_provider_failure() -> None:
-    assert svc._provider_failure({"ok": False, "errors": [BUDGET_TEXT]}) is None
+def test_a_day_limit_text_is_a_generic_failure_to_the_wake_and_the_service() -> None:
+    assert wake.classify_failure(["ManagerLoopError: manager_day_budget_reached"]) is None
+    assert wake.classify_failure(["rate limit"]) == wake.PARKED_PROVIDER_LIMIT
+    assert not hasattr(wake, "PARKED_BUDGET")
     assert svc._provider_failure({"ok": False, "errors": ["usage limit"]}) == "provider_limit"
+    assert svc._provider_failure({"ok": False, "errors": ["boom"]}) is None
 
 
-def test_a_direct_send_is_answered_at_once_before_images_or_dispatch(monkeypatch: Any) -> None:
-    reached = SimpleNamespace(orchestrator=SimpleNamespace(day_budget_reached=lambda: True))
-    monkeypatch.setattr(svc, "_entry_or_error", lambda repo: (reached, None))
-
-    def forbidden(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("a refused send reached storage or dispatch")
-
-    monkeypatch.setattr(svc, "_store_images", forbidden)
-    monkeypatch.setattr(svc, "_dispatch_turn", forbidden)
-    answer = svc.send("repo", "hi", images=[{"name": "a.png", "data": "AAAA"}])
-    assert answer == {"ok": False, "error": "manager_day_budget_reached"}
-
-
-def test_a_queued_message_refused_by_the_day_limit_is_recorded_with_its_text() -> None:
+def test_a_queued_message_that_fails_is_recorded_with_its_text() -> None:
     recorded: list[dict[str, Any]] = []
     entry = SimpleNamespace(orchestrator=SimpleNamespace(session=None, record_error=recorded.append))
 
-    def refused(_orchestrator: Any) -> dict[str, Any]:
-        raise ml.ManagerLoopError("manager_day_budget_reached")
+    def failed(_orchestrator: Any) -> dict[str, Any]:
+        raise ml.ManagerLoopError("boom")
 
-    delivered, errors = svc._run_turn(entry, refused, record_last_turn=False, queued_text="owner words")
-    assert delivered is False and errors == [BUDGET_TEXT]
-    assert recorded == [{"source": "send_queue", "error": BUDGET_TEXT, "text": "owner words"}]
-
-
-def test_the_wake_marker_is_the_one_refusal_text_the_orchestrator_raises() -> None:
-    assert wake._BUDGET_MARKER is budget.DAY_BUDGET_ERROR
+    delivered, errors = svc._run_turn(entry, failed, record_last_turn=False, queued_text="owner words")
+    assert delivered is False and errors == ["ManagerLoopError: boom"]
+    assert recorded == [{"source": "send_queue", "error": "ManagerLoopError: boom", "text": "owner words"}]

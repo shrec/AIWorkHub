@@ -81,10 +81,6 @@ CLOSE_GRACE_SECONDS = 1.0
 # The stdout lines read ahead of the turn; a full queue back-pressures the reader.
 MAX_PENDING_LINES = 1024
 _PUMP_FULL_RECHECK_SECONDS = 0.1
-# NF-2026-03155: the claude result subtype of its own ``--max-budget-usd`` stop, and the
-# smallest value the flag is given (the CLI counts in cents).
-BUDGET_STOP_SUBTYPE = "error_max_budget_usd"
-MIN_TURN_BUDGET_USD = 0.01
 # The ``error`` detail of a turn ended by close() (the loop records it as turn_stopped).
 TURN_STOPPED_DETAIL = "manager_turn_stopped"
 # NF-2026-03172: a claude manager turn takes stream-json input on stdin, and the CLI echoes
@@ -224,17 +220,23 @@ def _tool_result(call_id: str, name: str, output: Any, failed: bool) -> dict[str
     }}
 
 
-def _turn_end(
-    usage: Mapping[str, Any] | None, context: TurnContext | None = None, *, stopped: str | None = None,
-) -> dict[str, Any]:
-    """The turn's final event; ``usage`` appears only when the provider reported it,
-    ``reasoning_redacted`` only when the turn had thinking blocks with no text, and
-    ``stopped`` (``"budget"``) only when the CLI stopped the turn at its money cap."""
+def _call_tokens(usage: Mapping[str, Any]) -> int | None:
+    """The context one Claude model call held (input + cache read + cache write); ``None`` without usage."""
+    if not usage:
+        return None
+    return (
+        _count(usage.get("input_tokens"))
+        + _count(usage.get("cache_read_input_tokens"))
+        + _count(usage.get("cache_creation_input_tokens"))
+    )
+
+
+def _turn_end(usage: Mapping[str, Any] | None, context: TurnContext | None = None) -> dict[str, Any]:
+    """The turn's final event; ``usage`` appears only when the provider reported it and
+    ``reasoning_redacted`` only when the turn had thinking blocks with no text."""
     payload: dict[str, Any] = {"usage": dict(usage)} if usage else {}
     if context is not None and context.reasoning_redacted:
         payload["reasoning_redacted"] = context.reasoning_redacted
-    if stopped:
-        payload["stopped"] = stopped
     return {"type": "turn_end", "payload": payload}
 
 
@@ -270,14 +272,7 @@ def _claude_usage(event: Mapping[str, Any], context: TurnContext) -> dict[str, A
     else:
         windows = [_count(_mapping(entry).get("contextWindow")) for entry in model_usage.values()]
         window = max(windows, default=0)
-    last = context.last_usage
-    fill = None
-    if last:
-        fill = (
-            _count(last.get("input_tokens"))
-            + _count(last.get("cache_read_input_tokens"))
-            + _count(last.get("cache_creation_input_tokens"))
-        )
+    fill = _call_tokens(context.last_usage)
     # NF-2026-03154: ``total_cost_usd`` is cumulative over the conversation, also across
     # ``--resume``; this turn's cost is the difference to what the turns before reported.
     # A missing, invalid or zero total is "not reported": no cost, ``cost_total`` untouched.
@@ -356,8 +351,7 @@ def _claude_events(event: Mapping[str, Any], context: TurnContext) -> list[dict[
     if kind == "stream_event":
         return _claude_delta(event)
     if kind == "result":
-        stopped = "budget" if _budget_stop_result(event) else None
-        return [_turn_end(_claude_usage(event, context), context, stopped=stopped)]
+        return [_turn_end(_claude_usage(event, context), context)]
     if kind == "system" and event.get("subtype") == "compact_boundary":
         return [_claude_compacted(event)]
     message = _mapping(event.get("message"))
@@ -679,20 +673,6 @@ def _provisional_claude_result(backend_id: str, event: Mapping[str, Any]) -> boo
     )
 
 
-def _budget_stop_result(event: Mapping[str, Any]) -> bool:
-    """NF-2026-03155: a Claude ``result`` of the CLI's own ``--max-budget-usd`` stop.
-
-    It carries ``is_error: true`` and ends the process with exit code 1, yet the turn
-    ran and was priced: it is a delivered turn, not a provider failure.
-    """
-    return str(event.get("type") or "") == "result" and event.get("subtype") == BUDGET_STOP_SUBTYPE
-
-
-def _budget_stopped(event: Mapping[str, Any]) -> bool:
-    """Whether a loop ``turn_end`` is the one a budget stop produced."""
-    return _mapping(event.get("payload")).get("stopped") == "budget"
-
-
 def _failed_result_subtype(event: Mapping[str, Any]) -> bool:
     """A Claude ``result`` whose subtype is not ``success`` (``error_during_execution``,
     ``error_max_turns``, ...) is a failure even when it carries ``is_error: false``."""
@@ -704,8 +684,6 @@ def _failed_result_subtype(event: Mapping[str, Any]) -> bool:
 
 def _provider_error(event: Mapping[str, Any]) -> dict[str, Any] | None:
     """The provider's own failure report, or ``None`` when the event is not one."""
-    if _budget_stop_result(event):
-        return None
     failed = str(event.get("type") or "") == "error" or event.get("is_error")
     if not failed and not _failed_result_subtype(event):
         return None
@@ -1191,8 +1169,8 @@ class CliManagerBackend:
         self.reasoning_level = ""
         # Stored image paths for the next turn only; the orchestrator sets them per send.
         self.images: tuple[str, ...] = ()
-        # NF-2026-03155: what the next turn may still spend; claude only, ``None`` = no cap.
-        self.turn_budget_usd: float | None = None
+        # NF-2026-03188: the running turn's translator state, read by ``context_tokens``.
+        self._context: TurnContext | None = None
         self._process: Any = None
         self._slot = threading.Lock()
         # The running turn's cancel control, set and cleared under ``_slot``.
@@ -1283,11 +1261,21 @@ class CliManagerBackend:
         """The uuids injected into the last turn that the CLI never replayed."""
         return list(self._undelivered)
 
+    def context_tokens(self) -> int | None:
+        """NF-2026-03188: the context the running turn's CURRENT model call holds, in tokens.
+
+        Claude reports it with every assistant line (``TurnContext.last_usage``); ``None``
+        before the first call, between turns and for a CLI that reports no per-call usage.
+        """
+        context = self._context
+        return _call_tokens(context.last_usage) if context is not None else None
+
     def _turn(self, message: str, control: _TurnControl) -> Iterator[dict[str, Any]]:
         """One turn under the cancel control ``send`` registered for ``close()``."""
         try:
             yield from self._run_turn(message, control)
         finally:
+            self._context = None
             with self._slot:
                 if self._turn_control is control:
                     self._turn_control = None
@@ -1296,7 +1284,6 @@ class CliManagerBackend:
         self, message: str, control: _TurnControl, *, retried: bool = False
     ) -> Iterator[dict[str, Any]]:
         images, self.images = tuple(self.images), ()
-        budget, self.turn_budget_usd = _cost_value(self.turn_budget_usd), None
         if images and self.backend_id == "opencode_cli":
             yield _turn_error("images", f"manager_images_unsupported:{self.backend_id}")
             return
@@ -1321,9 +1308,6 @@ class CliManagerBackend:
             identity = cli_identity(argv[0]) if self.backend_id == "claude_cli" else None
             self.thinking_display = thinking_display_state(identity) if identity is not None else None
             argv = apply_manager_stream_tokens(self.backend_id, argv, self.reasoning_level, identity)
-            if budget is not None and self.backend_id == "claude_cli":
-                # NF-2026-03155: the CLI counts per process, so this caps this one turn.
-                argv = [*argv, "--max-budget-usd", f"{max(budget, MIN_TURN_BUDGET_USD):.2f}"]
             if images and self.backend_id == "codex_cli":
                 # The attached --image=<path> form, before the positional prompt
                 # (`-`): a bare `-i <path> -` swallows the `-` as one more image.
@@ -1362,7 +1346,7 @@ class CliManagerBackend:
         threading.Thread(
             target=_pump_lines, args=(getattr(process, "stdout", None), lines, stop_pump), daemon=True
         ).start()
-        context = TurnContext(cost_before=self._cost_total)
+        context = self._context = TurnContext(cost_before=self._cost_total)
         # NF-2026-03172: token counts of the results a live turn held and then superseded.
         carried: dict[str, int] = {}
         ended = False
@@ -1418,7 +1402,7 @@ class CliManagerBackend:
                             continue
                         if translated["type"] == "turn_end" and (
                             is_provisional
-                            or (live is not None and not _budget_stopped(translated) and not live.settle())
+                            or (live is not None and not live.settle())
                         ):
                             # NF-2026-02424 / NF-2026-03172: the turn goes on (an injected line is
                             # not answered yet, or a background job still runs); no exit grace,
@@ -1490,13 +1474,12 @@ class CliManagerBackend:
             # NF-2026-01353 / NF-2026-01977: retry once without the flag; the rejection
             # is remembered for this one binary only (images are already in message).
             record_thinking_display_rejection(identity)
-            self.turn_budget_usd = budget  # the retry is still this turn
             yield from self._run_turn(message, control, retried=True)
             return
         if ending == "expired":
             yield _turn_error("timeout", f"manager_turn_timeout_seconds={self.timeout_seconds:g}")
-        elif held is not None and (ending in ("lingered", "cancelled") or _budget_stopped(held)):
-            # NF-2026-03155: the CLI exits 1 after its own budget stop; that turn was delivered.
+        elif held is not None and ending in ("lingered", "cancelled"):
+            # A turn that closed with its own terminal event was delivered, whatever the exit code.
             self._commit_cost(context)
             yield self._closing(held)
         elif code != 0:

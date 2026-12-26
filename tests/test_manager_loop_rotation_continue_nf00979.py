@@ -113,9 +113,10 @@ class _ScriptedHarness(Harness):
         return backend
 
 
-def test_a_continue_turn_that_compacts_rotates_once_more_without_a_third_continue(tmp_path: Path) -> None:
+def test_a_continue_turn_that_compacts_without_tool_work_ends_the_chain_at_its_successor(tmp_path: Path) -> None:
     # start opens backend 0: its compacted turn and its handoff. Backend 1 is the successor: its
-    # continue turn compacts too, so its handoff rotates into backend 2, which gets no continue.
+    # continue turn compacts too, so its handoff rotates into backend 2; that continue turn did no
+    # tool work, so the chain ends there (NF-2026-03188: a chain that did work goes on).
     harness = _ScriptedHarness(tmp_path, [
         [_compacting_step(), _handoff_step("HANDOFF-ONE")],
         [_compacting_step(), _handoff_step("HANDOFF-TWO")],

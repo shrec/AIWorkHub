@@ -33,7 +33,6 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from .manager_callback_wait import CALLBACK_LEASE_SECONDS
-from .manager_chat_budget import DAY_BUDGET_ERROR
 
 ClaimFn = Callable[[], Optional[Mapping[str, Any]]]
 AckFn = Callable[[str, str], bool]
@@ -53,10 +52,6 @@ _MAX_BACKOFF_DOUBLINGS = 32
 PARKED_PROVIDER_LIMIT = "provider_limit"
 PARKED_PROVIDER_AUTH = "provider_auth"
 PARKED_BACKOFF = "backoff"
-# NF-2026-03155: the owner's day limit (the orchestrator's refusal text), re-checked every 5 minutes.
-PARKED_BUDGET = "budget"
-BUDGET_PARK_SECONDS = 300.0
-_BUDGET_MARKER = DAY_BUDGET_ERROR
 
 _LIMIT_MARKERS = ("session limit", "usage limit", "rate limit", "rate_limit")
 _AUTH_MARKERS = (
@@ -86,11 +81,9 @@ def failure_text(errors: Sequence[Any]) -> str:
 
 
 def classify_failure(errors: Sequence[Any]) -> str | None:
-    """``budget``, ``provider_limit``, ``provider_auth`` or None (a generic failure) for a failed turn."""
+    """``provider_limit``, ``provider_auth`` or None (a generic failure) for a failed turn."""
 
     text = failure_text(errors).lower()
-    if _BUDGET_MARKER in text:
-        return PARKED_BUDGET
     if any(marker in text for marker in _LIMIT_MARKERS):
         return PARKED_PROVIDER_LIMIT
     if any(marker in text for marker in _AUTH_MARKERS):
@@ -267,14 +260,14 @@ class WakeConsumer:
             }
 
     def resume(self) -> bool:
-        """Un-park an authentication or budget failure so the queued callback is retried now.
+        """Un-park an authentication failure so the queued callback is retried now.
 
         The owner's next send/start/continue calls this. A limit or backoff park
         runs its course instead; returns whether anything was un-parked.
         """
 
         with self._state_lock:
-            if self._parked_reason not in (PARKED_PROVIDER_AUTH, PARKED_BUDGET):
+            if self._parked_reason != PARKED_PROVIDER_AUTH:
                 return False
             self._parked_reason = None
             self._retry_at = float("-inf")
@@ -415,10 +408,6 @@ class WakeConsumer:
 
     def _park_after_failure_locked(self, errors: Sequence[Any]) -> None:
         kind = classify_failure(errors)
-        if kind == PARKED_BUDGET:
-            self._parked_reason = kind
-            self._retry_at = self._clock() + BUDGET_PARK_SECONDS
-            return
         if kind == PARKED_PROVIDER_AUTH:
             self._parked_reason = kind
             self._retry_at = math.inf
@@ -453,9 +442,7 @@ class WakeConsumer:
                 self._leave_queue_locked(turn)
                 if not delivered:
                     self._queue.insert(0, turn.queued)
-                    # NF-2026-03155: a budget park is the owner's limit, not a failing turn.
-                    if classify_failure(errors) != PARKED_BUDGET:
-                        self._failed_turns += 1
+                    self._failed_turns += 1
                     self._park_after_failure_locked(errors)
                     return
                 self._turn_times.append(self._clock())

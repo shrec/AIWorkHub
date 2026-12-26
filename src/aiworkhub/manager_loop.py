@@ -55,6 +55,14 @@ EVENT_TYPES = frozenset({
 })
 # NF-2026-03172: the owner events a backend yields when the CLI replays a line injected mid-turn.
 INJECTED_EVENT_TYPES = frozenset({"user_message", "callback"})
+# NF-2026-03188: the loop's own request to end a running turn at a context limit; recorded as
+# its own event, never as ``user_message``, and never part of what the turn was asked.
+ROTATION_REQUEST_EVENT = "rotation_request"
+ROTATION_REQUEST_PROMPT = (
+    "Context limit reached ({basis}). Finish the step you are on, start nothing new and end "
+    "this turn now: the session rotates and a successor continues the work from your handoff."
+)
+ECHOED_EVENT_TYPES = INJECTED_EVENT_TYPES | {ROTATION_REQUEST_EVENT}
 OPEN_CARD_STATUSES = ("pending", "processing", "review", "blocked")
 DEFAULT_BRIEF_BYTES = 12 * 1024
 MIN_BRIEF_BYTES = 256
@@ -433,6 +441,18 @@ def _valid_bound(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
+
+
+def _stored_baseline(session: ManagerSession) -> int | None:
+    """The session's recorded baseline reading (its first context reading); ``None`` before one."""
+    value = session.context_baseline_tokens
+    return None if isinstance(value, bool) or not isinstance(value, int) else value
+
+
+def _carried_bound(session: ManagerSession) -> tuple[int | None, int | None]:
+    """The session's carried compaction point and the window it was observed under."""
+    bound = _valid_bound(session.provider_compact_tokens)
+    return bound, _valid_bound(session.provider_compact_window) if bound is not None else None
 
 
 def _compaction_observation(events: Iterable[Mapping[str, Any]]) -> tuple[int, int | None] | None:
@@ -1199,8 +1219,15 @@ class ManagerOrchestrator:
         # NF-2026-02420: the session whose missing compaction bound was already looked up in
         # the store, so a chain that never compacted scans the store once, not every turn.
         self._bound_seeded: str | None = None
-        # NF-2026-00979: True while a successor's continue turn runs; see ``_rotate``.
+        # NF-2026-00979: True while a continue chain runs; see ``_rotate``.
         self._continuing: bool = False
+        # NF-2026-03188: per exchange, the basis a running turn was asked to rotate for, the last
+        # context reading checked and the session's first one; and the newest window seen as
+        # (backend_id, model, window), the one a turn knows before its own turn_end arrives.
+        self._rotation_asked: str | None = None
+        self._watched: int | None = None
+        self._first_reading: int | None = None
+        self._window_seen: tuple[str, str, int] | None = None
 
     @property
     def partial(self) -> dict[str, Any] | None:
@@ -1255,9 +1282,68 @@ class ManagerOrchestrator:
             today=self._spend_day(),
         )
 
-    def day_budget_reached(self) -> bool:
-        """Whether today's spend reached ``day_limit_usd``, read now (NF-2026-03155)."""
-        return chat_budget.day_reached(self.budget(None))
+    def _context_basis(
+        self, tokens: int | None, baseline: int | None, window: int | None,
+        bound: int | None, bound_window: int | None,
+    ) -> str | None:
+        """NF-2026-03188: the one rotation rule over a context reading; ``None`` while it fits.
+
+        ``_turn`` asks it with the closing reading, ``_watch_context`` with every model call's
+        reading while the turn runs. ``window`` is what the provider reports it can hold
+        (unknown means only growth over the baseline can decide), ``bound``/``bound_window`` the
+        compaction point observed under that window.
+        """
+        if tokens is None:
+            return None
+        if window is not None:
+            if tokens / window >= self.rotate_fraction:
+                return "provider_context_fill"
+            # NF-2026-02420: a provider that reports a window far larger than the point where it
+            # compacts on its own never reaches rotate_fraction of that window; the observed
+            # compaction point is then the effective window, so rotation precedes the lossy summary.
+            # The bound applies only under the window it was observed with: another provider's
+            # compaction point says nothing about this one, and a stale bound would never be replaced.
+            if window == bound_window and bound is not None and tokens >= self.rotate_fraction * min(window, bound):
+                return "provider_compaction_bound"
+        # NF-2026-01873: the ceiling measures growth over the session's first context reading. A
+        # successor starts at its brief plus handoff, often past the ceiling already; an absolute
+        # ceiling rotated it after one or two turns, every rotation re-billing that start.
+        ceiling = self.effective_rotate_at_tokens()
+        if ceiling and baseline is not None and tokens - baseline >= ceiling:
+            return "absolute_token_ceiling"
+        return None
+
+    def _watch_context(self, session: ManagerSession, backend: ManagerBackend) -> None:
+        """NF-2026-03188: ask the running owner turn to end once its context crossed a limit.
+
+        Reads the context of the backend's CURRENT model call (a backend that does not report
+        it keeps the after-turn decision only), keeps the session's first reading as its
+        baseline, and on the first crossing marks the turn for rotation and injects one request.
+        """
+        reader = getattr(backend, "context_tokens", None)
+        tokens = _valid_bound(reader()) if callable(reader) else None
+        if tokens is None or tokens == self._watched:
+            return
+        self._watched = tokens
+        baseline = _stored_baseline(session)
+        if baseline is None:
+            if self._first_reading is None:
+                self._first_reading = tokens
+            baseline = self._first_reading
+        seen = self._window_seen
+        window = seen[2] if seen is not None and seen[:2] == (session.backend_id, session.model) else None
+        bound, bound_window = _carried_bound(session)
+        basis = self._context_basis(tokens, baseline, window, bound, bound_window)
+        if basis is None:
+            return
+        self._rotation_asked = basis
+        inject = getattr(backend, "inject", None)
+        if not self._inject_open or inject is None:
+            return  # no live input: the after-turn rotation applies
+        uid = str(uuid.uuid4())
+        event = {"type": ROTATION_REQUEST_EVENT, "payload": {"basis": basis, "tokens": tokens}, "uuid": uid}
+        with contextlib.suppress(Exception):  # a request the CLI never takes leaves the after-turn rotation
+            inject(uid, ROTATION_REQUEST_PROMPT.format(basis=basis), event)
 
     def _charge(
         self, session: ManagerSession, turn: int, events: Iterable[Mapping[str, Any]]
@@ -2035,11 +2121,7 @@ class ManagerOrchestrator:
     def _turn(
         self, message: str, inbound: str, task_id: str, *, images: int = 0, client_id: str = ""
     ) -> dict[str, Any]:
-        session, backend = self._active()
-        # NF-2026-03155: a reached day limit refuses every turn before anything is recorded or sent.
-        if chat_budget.day_reached(self.budget(session)):
-            backend.images = ()  # the refused turn's images must not ride a later turn
-            raise ManagerLoopError(chat_budget.DAY_BUDGET_ERROR)
+        session, _backend = self._active()
         turn = session.turn_count + 1
         asked = _inbound_payload(message, task_id=task_id, images=images, client_id=client_id)
         try:
@@ -2102,20 +2184,23 @@ class ManagerOrchestrator:
         errors.extend(failure["payload"] for failure in spend_failures)
         grown += len(message.encode("utf-8"))
         tokens = _measured_tokens(events)
-        baseline = session.context_baseline_tokens
-        if isinstance(baseline, bool) or not isinstance(baseline, int):
-            baseline = tokens
+        baseline = _stored_baseline(session)
+        if baseline is None:
+            # NF-2026-03188: the baseline is the session's first context reading, the first model
+            # call of its first turn; a provider that reports none falls back to this turn's end.
+            baseline = self._first_reading if self._first_reading is not None else tokens
         # NF-2026-02420: the provider's observed auto-compaction point bounds the usable context,
         # paired with the context_window it was observed under. This turn's observation wins;
         # else the carried pair; else, once per session, the newest bound the store already
         # holds for this turn's window.
         window = _measured_window(events)
+        if window is not None:
+            self._window_seen = (session.backend_id, session.model, window)
         observed = _compaction_observation(events)
         if observed is not None:
             bound, bound_window = observed
         else:
-            bound = _valid_bound(session.provider_compact_tokens)
-            bound_window = _valid_bound(session.provider_compact_window) if bound is not None else None
+            bound, bound_window = _carried_bound(session)
             # A turn that reports no window cannot key the seed, so it leaves it for the next turn.
             if bound is None and window is not None and self._bound_seeded != session.session_id:
                 self._bound_seeded = session.session_id
@@ -2146,47 +2231,42 @@ class ManagerOrchestrator:
         }
         # NF-2026-01238 (a): the provider's measured fill decides when it reports one; the
         # byte estimate only stands in, labelled as such, and an unreported fill stays None.
+        # NF-2026-03188: the fill, compaction-bound and growth rules are ``_context_basis``,
+        # the one predicate ``_watch_context`` also asks while the turn runs.
         if result["context_fill"] is not None:
-            full = result["context_fill"] >= self.rotate_fraction
+            basis = self._context_basis(tokens, baseline, window, bound, bound_window)
+            full = basis is not None
+            if basis is not None:
+                result["rotation_basis"] = basis
         else:
             result["rotation_basis"] = "byte_estimate"
             full = session.context_estimate_bytes >= self.rotate_at_bytes
-        # NF-2026-02420: a provider that reports a window far larger than the point where it
-        # compacts on its own never reaches rotate_fraction of that window; the observed
-        # compaction point is then the effective window, so rotation precedes the lossy summary.
-        # The bound applies only under the window it was observed with: another provider's
-        # compaction point says nothing about this one, and a stale bound would never be replaced.
-        if not full and bound is not None and tokens is not None and window is not None:
-            if window == bound_window and tokens >= self.rotate_fraction * min(window, bound):
-                result["rotation_basis"] = "provider_compaction_bound"
-                full = True
-        # NF-2026-01873: the ceiling measures growth over the first measured turn. A successor
-        # starts at its brief plus handoff, often past the ceiling already; an absolute
-        # ceiling rotated it after one or two turns, every rotation re-billing that start.
-        ceiling = self.effective_rotate_at_tokens()
-        if not full and ceiling and tokens is not None and baseline is not None and tokens - baseline >= ceiling:
-            result["rotation_basis"] = "absolute_token_ceiling"
+        # NF-2026-03188: the running turn was asked to end for a limit it crossed mid-turn
+        # (or hit the event cap); the session rotates even if the closing reading fell back.
+        asked = self._rotation_asked
+        if asked is not None and not full:
+            result["rotation_basis"] = asked
             full = True
         # NF-2026-02329: the provider compacted its own context mid-turn; its summary is lossy,
         # so the session hands off to a successor instead of continuing on that summary.
         compacted = any(event.get("type") == "provider_compacted" for event in events)
         if compacted:
             result["rotation_basis"] = "provider_compaction"
-        # NF-2026-03155: the session's money limit hands over like a full context does; a
-        # reached day limit does not (the next turn is refused and a handoff is mechanical).
+        # NF-2026-03155: the session's money limit hands over like a full context does, also
+        # with the day limit reached (the day limit is only reported, never a stop).
         over_budget = False
-        if not full and not compacted:
-            status = self.budget(session)
-            if chat_budget.session_reached(status) and not chat_budget.day_reached(status):
-                result["rotation_basis"] = "session_budget"
-                over_budget = full = True
+        if not full and not compacted and chat_budget.session_reached(self.budget(session)):
+            result["rotation_basis"] = "session_budget"
+            over_budget = full = True
         # NF-2026-01915: a turn that died on an expired login or a usage limit did no work;
         # rotating here only re-bills a handoff and mislabels the close as context_threshold.
         # NF-2026-02197: the owner's Stop never starts a model call; the next completed turn rotates.
         # NF-2026-02318: an empty provider turn did no work either.
         if (full or compacted) and not stopped and not empty and (reply or not classify_failure(errors)):
             reason = "provider_compaction" if compacted else "context_threshold"
-            result["rotation"] = self._rotate("session_budget" if over_budget else reason, successor=True)
+            if over_budget or result["rotation_basis"] == "turn_event_limit":
+                reason = result["rotation_basis"]
+            result["rotation"] = self._rotate(reason, successor=True)
         return result
 
     def _exchange(
@@ -2207,6 +2287,8 @@ class ManagerOrchestrator:
         events: list[dict[str, Any]] = []
         texts: list[str] = []
         grown = 0
+        # NF-2026-03188: what this exchange measured and asked; ``_turn`` reads it after the turn.
+        self._rotation_asked = self._watched = self._first_reading = None
         # A stop belongs to the turn it was asked for: one left over from an earlier
         # turn is dropped here, one armed before this exchange began stops it at once.
         stopping = False
@@ -2225,10 +2307,6 @@ class ManagerOrchestrator:
                 events.append(self._record(session, turn, "turn_stopped", {"by": "owner"}))
                 finished = True
                 return events, grown, ""
-            # NF-2026-03155: what this one turn may still spend (Claude only reads it).
-            backend.turn_budget_usd = chat_budget.turn_budget_usd(
-                self.budget(session), handoff=not owner_turn
-            )
             # NF-2026-03172: only an owner or callback exchange takes injected messages.
             self._inject_open = owner_turn
             stream = iter(backend.send(message))
@@ -2240,7 +2318,7 @@ class ManagerOrchestrator:
                 if isinstance(raw, Mapping) and raw.get("type") == "delta":
                     self._grow_partial(session, turn, raw.get("payload"))
                     continue
-                if isinstance(raw, Mapping) and raw.get("type") in INJECTED_EVENT_TYPES:
+                if isinstance(raw, Mapping) and raw.get("type") in ECHOED_EVENT_TYPES:
                     # NF-2026-03172: a message the CLI took up mid-turn; it is recorded here, in
                     # stream order, and only then reported delivered (never during the cap).
                     taken = dict(raw["payload"]) if isinstance(raw.get("payload"), Mapping) else {}
@@ -2252,8 +2330,8 @@ class ManagerOrchestrator:
                             delivered()
                     continue
                 if len(events) >= MAX_TURN_EVENTS:
-                    capped = {"source": "loop", "error": "turn_event_limit"}
-                    events.append(self._record(session, turn, "error", capped))
+                    # NF-2026-03188: the cap rotates the session; it is not an error end.
+                    self._rotation_asked = "turn_event_limit"
                     break
                 kind, payload = _normalize(raw)
                 if kind == "error" and self._stop_requested:
@@ -2265,6 +2343,8 @@ class ManagerOrchestrator:
                 # The final event is logged before its streamed partial is cleared, so a
                 # poll between the two sees one of them, never neither.
                 self._settle_partial(kind)
+                if owner_turn and self._rotation_asked is None:
+                    self._watch_context(session, backend)
             else:
                 finished = True
         except Exception as exc:  # noqa: BLE001 - a failed turn is an error event, not a dead session
@@ -2311,16 +2391,11 @@ class ManagerOrchestrator:
         if keep or drop:
             request.update(keep=keep, drop=drop)
             prompt += rotation_keep_drop_clause(keep, drop)
-        # NF-2026-03155: a reached day limit writes the handoff mechanically, with no model call.
-        capped = chat_budget.day_reached(self.budget(session))
-        if capped:
-            events, reply = [], ""
-        else:
-            self._record(session, turn, "handoff_request", request)
-            events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
+        self._record(session, turn, "handoff_request", request)
+        events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
         # NF-2026-03154: the handoff exchange's cost belongs to the session it closes.
         session, _spend_failures = self._charge(session, turn, events)
-        failures = ["day_budget"] if capped else [
+        failures = [
             str(event["payload"].get("error") or event["payload"])
             for event in events if event["type"] == "error"
         ]
@@ -2342,6 +2417,7 @@ class ManagerOrchestrator:
             self._release_lock()
         rotation: dict[str, Any] = {
             "session": closed,
+            "reason": reason,
             "handoff": self.store.read_handoff(closed.session_id),
             "mechanical": mechanical,
             "writer": written,
@@ -2359,8 +2435,8 @@ class ManagerOrchestrator:
                 failed = {"source": "successor_open", "error": rotation["successor_error"]}
                 self._record(closed, closed.turn_count, "error", failed)
             else:
-                # NF-2026-00979: the successor's one automatic continue turn, worded from its handoff.
-                # A continue turn that rotates again opens its successor without another continue.
+                # NF-2026-00979: the successor's automatic continue turn, worded from its handoff.
+                # Inside a continue chain the chain loop runs the next continue, not this call.
                 if self._continuing:
                     rotation["continue"] = {"ok": False, "skipped": "nested_rotation"}
                 else:
@@ -2376,15 +2452,41 @@ class ManagerOrchestrator:
         return rotation
 
     def _continue_successor(self, reason: str, handoff: str, *, mechanical: bool) -> dict[str, Any]:
-        """Run the successor's one automatic continue turn, worded from the handoff it opened on.
+        """Run the successor's automatic continue turn, worded from the handoff it opened on.
 
-        A mechanical rotation's handoff is the event log's own summary, so the turn says so.
-        A failed continue is recorded on the successor and returned; the rotation stands either way.
+        A continue turn that itself rotated and opened a successor is followed by that
+        successor's continue turn, and so on: a limit never stops the chat. The chain ends
+        when a continue turn did not rotate, did no tool work, failed, or the owner stopped.
+        Each nested continue result is attached to the rotation that opened its session.
+        A failed continue is recorded on its session and returned; every rotation stands.
         """
+        # The flag marks a chain in flight: a rotation inside it leaves the next continue to this loop.
+        self._continuing = True
+        try:
+            first = result = self._continue_turn(reason, handoff, mechanical=mechanical)
+            while (rotation := self._chain_link(result)) is not None:
+                result = self._continue_turn(
+                    str(rotation["reason"]), str(rotation["handoff"]), mechanical=bool(rotation["mechanical"])
+                )
+                rotation["continue"] = result
+            return first
+        finally:
+            self._continuing = False
+
+    def _chain_link(self, result: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The rotation whose successor must continue, or ``None`` when the chain ends here."""
+        rotation = result.get("rotation")
+        if not result.get("ok") or not isinstance(rotation, dict) or self._stop_armed or self._stop_requested:
+            return None
+        if rotation.get("successor") is None or rotation.get("successor_error"):
+            return None
+        worked = any(event.get("type") in _TOOL_EVENT_TYPES for event in result.get("events") or ())
+        return rotation if worked else None
+
+    def _continue_turn(self, reason: str, handoff: str, *, mechanical: bool) -> dict[str, Any]:
+        """One continue turn on the open successor; a raise is recorded on it and returned."""
         source = "mechanical handoff" if mechanical else "handoff"
         message = f"Continue after rotation for {reason}. The {source} follows:\n\n{handoff}"
-        # The flag marks a continue turn in flight: a rotation it causes must not chain another.
-        self._continuing = True
         try:
             return self._turn(message, "continue", "")
         except Exception as exc:  # noqa: BLE001 - the successor is open; the failed continue is recorded
@@ -2393,8 +2495,6 @@ class ManagerOrchestrator:
             if successor is not None:
                 self._record(successor, successor.turn_count, "error", failed)
             return {"ok": False, "errors": [failed]}
-        finally:
-            self._continuing = False
 
     def _finish(
         self, session: ManagerSession, handoff: str, reason: str, *, mechanical: bool

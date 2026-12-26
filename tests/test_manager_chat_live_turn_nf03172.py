@@ -145,11 +145,6 @@ elif scenario == "die":
     say("working")
     read()
     sys.exit(3)
-elif scenario == "budget":
-    say("working")
-    read()
-    result(use(1, 1, 1, 1), 0.01, "error_max_budget_usd")
-    sys.exit(1)
 '''
 
 
@@ -397,17 +392,6 @@ def test_a_message_the_process_never_echoed_is_undelivered_when_the_process_dies
 
     assert injected == [True]
     assert kinds(events) == ["assistant_text", "error"]
-    assert rig.cli.undelivered() == ["u-1"]
-    rig.cli.close()
-
-
-def test_a_budget_stop_ends_the_turn_and_leaves_the_pending_message_undelivered(tmp_path: Path) -> None:
-    rig = Rig(tmp_path, "budget")
-    events, injected = _send_injecting(rig, "assistant_text")
-
-    assert injected == [True]
-    assert kinds(events) == ["assistant_text", "turn_end"]
-    assert events[-1]["payload"].get("stopped") == "budget"
     assert rig.cli.undelivered() == ["u-1"]
     rig.cli.close()
 

@@ -1172,8 +1172,8 @@ def test_a_provider_failure_whose_text_arrived_as_a_reply_leaves_its_batch_unack
 def test_an_ok_false_turn_does_not_ack_its_callback(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    # Even when the model replied, an ok=false turn (an event-cap or Context Graph
-    # write error, an empty provider turn) leaves its row for retry on the backoff.
+    # Even when the model replied, an ok=false turn (a Context Graph write error,
+    # an empty provider turn) leaves its row for retry on the backoff.
     ack_calls = _run_one_wake_turn(
         monkeypatch,
         tmp_path,
@@ -1181,7 +1181,7 @@ def test_an_ok_false_turn_does_not_ack_its_callback(
             "ok": False,
             "reply": "Seen CARD_A.",
             "errors": [
-                {"source": "loop", "error": "turn_event_limit"},
+                {"source": "loop", "error": "empty_turn"},
                 {"source": "context_graph_event_write", "error": "not_ok"},
             ],
         },
