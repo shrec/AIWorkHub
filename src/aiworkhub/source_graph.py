@@ -131,6 +131,8 @@ def atomic_replace(source: Path, destination: Path) -> None:
         platform_io.identity_bound_durable_atomic_replace(source, destination)
 
 SCHEMA_ID = "aiworkhub.source_graph.v1"
+# In the name of every private candidate, and of no other database.
+STAGING_NAME_MARK = ".building-"
 BUILD_REVISION = "aiworkhub.source_graph.semantic.v6"
 IGNORE_SCHEMA_ID = "aiworkhub.source_graph.ignore.v1"
 POLICY_SCHEMA_ID = "aiworkhub.source_graph.policy.v2"
@@ -503,7 +505,16 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
             raise SourceGraphBuildInProgressError(
                 f"source_graph_journal_migration_busy:{journal_mode}"
             )
-        conn.execute("PRAGMA synchronous=NORMAL")
+        if STAGING_NAME_MARK in Path(db_path).name:
+            # A candidate is removed on any failure and flushed whole before its
+            # rename. A journal file and a flush per commit would only load the
+            # disk: 20 changed files on 1.49 GB took 29k writes, now 5k.
+            # ponytail: rollback pages stay in memory, at most the candidate's
+            # size; go back to a file journal if a mass change runs out of it.
+            conn.execute("PRAGMA journal_mode=MEMORY")
+            conn.execute("PRAGMA synchronous=OFF")
+        else:
+            conn.execute("PRAGMA synchronous=NORMAL")
         # 700k edge inserts: default 2 MB cache 25.1 s/153,207 reads; 256 MiB 18.2 s/70 reads.
         conn.execute("PRAGMA cache_size=-262144")
         conn.executescript(SCHEMA)
@@ -4853,7 +4864,7 @@ def probe_generation(
 
 
 def _staging_prefix(canonical_path: Path) -> str:
-    return f".{canonical_path.name}.building-"
+    return f".{canonical_path.name}{STAGING_NAME_MARK}"
 
 
 def _reap_stale_build_result_tmp(canonical_path: Path, *, now: float | None = None) -> None:
