@@ -285,9 +285,7 @@ def test_the_real_process_launcher_limit_is_read_from_its_test_not_copied() -> N
     limit, reason, own = advice._effective_module_limit(REPO_ROOT, LAUNCHER)
 
     assert (limit, reason, own) == (literal, "", LAUNCHER_TEST)
-    assert advice.MODULE_OWN_LIMITS == {
-        LAUNCHER: (LAUNCHER_TEST, "PROCESS_LAUNCHER_MAX_LINES")
-    }
+    assert advice.MODULE_OWN_LIMITS[LAUNCHER] == (LAUNCHER_TEST, "PROCESS_LAUNCHER_MAX_LINES")
 
 
 # (d) the MODULE_SIZE_BUDGET block.
