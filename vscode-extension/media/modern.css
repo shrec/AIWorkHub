@@ -1647,12 +1647,6 @@
   color: var(--stale-ink);
 }
 
-.modern-view #manager-chat-sidebar .mc-budget.is-reached {
-  border-color: var(--blocked);
-  background: var(--blocked-soft);
-  color: var(--blocked-ink);
-}
-
 /* Bottom line: the last system log, Open logs, versions, read-only. */
 .modern-bottom {
   display: flex;

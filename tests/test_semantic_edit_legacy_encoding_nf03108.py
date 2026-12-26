@@ -364,8 +364,14 @@ def test_coding_cookie_file_passes_a_good_edit_and_refuses_a_broken_one(
 
 
 def test_legacy_python_without_a_cookie_compiles_as_bytes_without_crashing() -> None:
-    text = b"# \xe9\nvalue = 1\n".decode("utf-8", "surrogateescape")
+    raw = b"# \xe9\nvalue = 1\n"
+    text = raw.decode("utf-8", "surrogateescape")
     assert semantic_edit.syntax_regression(_PATH, text, text.replace("1", "2")) == ""
-    assert semantic_edit.syntax_regression(_PATH, text, text.replace("1", "(")).startswith(
-        f"semantic_edit_syntax_regression:{_PATH}:2:"
-    )
+    broken = semantic_edit.syntax_regression(_PATH, text, text.replace("1", "("))
+    try:
+        compile(raw, _PATH, "exec", dont_inherit=True)
+    except SyntaxError:
+        # Python 3.14 refuses the file itself without a cookie: no regression to guard.
+        assert broken == ""
+    else:
+        assert broken.startswith(f"semantic_edit_syntax_regression:{_PATH}:2:")

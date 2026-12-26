@@ -395,10 +395,11 @@ def test_client_json_nested_too_deep_is_refused_by_name(
 ) -> None:
     path = exchange_client.config_path(repo)
     path.parent.mkdir(parents=True)
-    path.write_text("[" * 100000, encoding="utf-8")
+    # Python 3.14 bounds the C stack in bytes, not levels: 100 000 levels parse on Linux.
+    path.write_text("[" * 1_000_000, encoding="utf-8")
     # Over the 64 KiB cap the file is refused unread; lift the cap so that json.loads meets
     # the nesting itself.
-    monkeypatch.setattr(exchange_client, "MAX_CONFIG_BYTES", 200_000)
+    monkeypatch.setattr(exchange_client, "MAX_CONFIG_BYTES", 2_000_000)
     for reply in _all_operations(repo):
         assert reply == {
             "ok": False,
@@ -1190,7 +1191,8 @@ def test_an_error_body_is_read_while_the_watchdog_is_still_armed(
 
 def test_a_reply_nested_too_deep_is_refused_by_name(fake: Fake, repo: Path) -> None:
     _configure(repo, fake.url, "t" * 32, hub_id=HUB_ID)
-    fake.body = b"[" * 100000
+    # Python 3.14 bounds the C stack in bytes, not levels: 100 000 levels parse on Linux.
+    fake.body = b"[" * 1_000_000
     for reply in _all_operations(repo):
         assert reply == {"ok": False, "error": "exchange_reply_invalid", "detail": "json_too_deep"}
     assert not exchange_client.inbox_dir(repo).exists()

@@ -13,6 +13,7 @@ the delete by wrapping the real ``_orphan_tree_plan``.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +45,14 @@ def _after_plan(monkeypatch: pytest.MonkeyPatch, action: Any) -> list[dict[str, 
     """Run ``action`` after the real plan is taken and before any delete."""
     original = storage_retention._orphan_tree_plan
     plans: list[dict[str, Any]] = []
+    caller = threading.get_ident()
 
     def plan_then_act(*args: Any, **kwargs: Any) -> dict[str, Any]:
         plan = original(*args, **kwargs)
-        plans.append(plan)
-        action()
+        # A janitor thread another test left behind sweeps its own repo through here.
+        if threading.get_ident() == caller:
+            plans.append(plan)
+            action()
         return plan
 
     monkeypatch.setattr(storage_retention, "_orphan_tree_plan", plan_then_act)

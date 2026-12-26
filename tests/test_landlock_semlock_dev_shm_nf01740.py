@@ -754,6 +754,10 @@ class TestBareScriptChild:
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, spec.name, module)
+        # The bare script loads its siblings again under their package names: put
+        # the real ones back, or a later test patches a module nobody uses.
+        for name in [n for n in sys.modules if n.split(".")[0] == "aiworkhub"]:
+            monkeypatch.setitem(sys.modules, name, sys.modules[name])
         spec.loader.exec_module(module)
         assert module.__package__ == ""
         try:

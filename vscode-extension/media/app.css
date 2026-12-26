@@ -3376,12 +3376,6 @@ tbody tr.is-selected td:first-child {
   color: var(--stale-ink);
 }
 
-#manager-chat-sidebar .mc-budget.is-reached {
-  border-color: var(--blocked);
-  background: var(--blocked-soft);
-  color: var(--blocked-ink);
-}
-
 /* One style for every header, menu and secondary composer action; only Send is primary. */
 #manager-chat-sidebar .dialog-heading button,
 #manager-chat-sidebar .manager-chat-menu > summary,
