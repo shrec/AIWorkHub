@@ -48,6 +48,11 @@ def _seed_synthetic_file(conn: sqlite3.Connection, file_path: str, count: int) -
     deterministic: these tests exercise ``_invalidate_file`` deletion
     semantics, not parsing.
     """
+    # The database is new, so connect() stamped the alignment key: a delete takes the rowid
+    # path directly and the statement counts below never include an alignment rewrite.
+    assert conn.execute(
+        "SELECT 1 FROM meta WHERE key=?", (sg._FTS_ROWID_ALIGNED_META_KEY,)
+    ).fetchone() is not None
     conn.execute(
         "INSERT INTO files(file_path, language, status, source_hash, indexed_at, build_revision) "
         "VALUES (?,?,?,?,?,?)",
@@ -65,10 +70,12 @@ def _seed_synthetic_file(conn: sqlite3.Connection, file_path: str, count: int) -
              "test", 1.0, "0" * 64, sg.BUILD_REVISION),
         )
         entity_id = int(cur.lastrowid)
+        # A real database of this version writes rowid == entity id (_write_extraction), so
+        # the fixture rows carry it too; the rowid delete would otherwise hit the wrong rows.
         conn.execute(
-            "INSERT INTO entities_fts(entity_id, name, qualname, signature, file_path) "
-            "VALUES (?,?,?,?,?)",
-            (entity_id, name, qualname, "", file_path),
+            "INSERT INTO entities_fts(rowid, entity_id, name, qualname, signature, file_path) "
+            "VALUES (?,?,?,?,?,?)",
+            (entity_id, entity_id, name, qualname, "", file_path),
         )
         ids.append(entity_id)
     return ids
@@ -103,6 +110,7 @@ def test_invalidate_file_removes_exact_ids_across_multiple_chunks(tmp_path, monk
 
         fts_deletes = _fts_delete_statements(statements)
         assert len(fts_deletes) == math.ceil(120 / 50) == 3
+        assert all("rowid IN" in s for s in fts_deletes)
 
         target_rows = conn.execute(
             "SELECT COUNT(*) FROM entities_fts WHERE entity_id IN ({})".format(
@@ -237,6 +245,9 @@ def test_chunked_delete_beats_legacy_per_entity_delete_on_statements_and_time(
             len(entity_ids) / sg._FTS_DELETE_CHUNK_SIZE
         ) == 6
         assert len(chunked_deletes) < len(legacy_deletes)
+        # The rowid delete is the only FTS delete: no alignment rewrite on a real database
+        # of this version, and nothing left that filters on the UNINDEXED entity_id column.
+        assert all("rowid IN" in s for s in chunked_deletes)
 
         elapsed_by_method = {"legacy": [], "chunked": []}
         for trial in range(8):  # One warmup pair, then seven alternating pairs.

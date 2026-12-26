@@ -503,6 +503,8 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
                 f"source_graph_journal_migration_busy:{journal_mode}"
             )
         conn.execute("PRAGMA synchronous=NORMAL")
+        # 700k edge inserts: default 2 MB cache 25.1 s/153,207 reads; 256 MiB 18.2 s/70 reads.
+        conn.execute("PRAGMA cache_size=-262144")
         conn.executescript(SCHEMA)
         file_columns = {
             str(row[1]) for row in conn.execute("PRAGMA table_info(files)")
@@ -535,6 +537,8 @@ def connect(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
                 "ALTER TABLE lsp_edge_provenance "
                 "ADD COLUMN edge_identity TEXT NOT NULL DEFAULT ''"
             )
+        # A database that holds nothing yet starts aligned: no rewrite is ever paid for it.
+        _stamp_empty_entities_fts_aligned(conn)
     conn.execute("PRAGMA busy_timeout=30000")
     conn.row_factory = sqlite3.Row
     return conn
@@ -2573,29 +2577,124 @@ def _index_quality_scorecard(
 
 _FTS_DELETE_CHUNK_SIZE = 500
 
+# ``meta`` key: every ``entities_fts`` row has rowid == entities.id. A MISSING key means
+# SQLite chose the rowids (a database written before the key existed), where a rowid
+# delete would remove WRONG rows until the table has been aligned once.
+_FTS_ROWID_ALIGNED_META_KEY = "entities_fts_rowid_is_entity_id"
 
-def _delete_entities_fts_rows(conn: sqlite3.Connection, entity_ids: list[int]) -> None:
-    """Remove entities_fts rows for entity_ids in a bounded number of scans.
 
-    ``entity_id`` is UNINDEXED in the ``entities_fts`` schema, so any DELETE
-    filtering on it costs SQLite one full virtual-table scan no matter how
-    many rows that scan matches. Issuing one statement per id -- the
-    previous ``executemany`` -- therefore paid one full scan PER DELETED
-    ENTITY: 79.5s to remove entities a single set-based statement removes in
-    0.109s (see NF-2026-00635). Chunking ids into a bounded ``IN (...)``
-    clause turns that into ``ceil(len(entity_ids) / chunk)`` scans for the
-    whole batch instead -- one scan for any file whose entity count fits in
-    a single chunk. The chunk size stays comfortably under SQLite's default
-    999 host-parameter ceiling.
+def _entities_fts_rowid_aligned(conn: sqlite3.Connection) -> bool:
+    """Whether the ``meta`` key records entities_fts.rowid == entities.id.
+
+    Read from the database on every call and never cached: a SAVEPOINT rollback
+    undoes the key together with the rows it describes, so only the database
+    itself can say which state is current.
     """
 
+    return conn.execute(
+        "SELECT 1 FROM meta WHERE key=?", (_FTS_ROWID_ALIGNED_META_KEY,)
+    ).fetchone() is not None
+
+
+def _stamp_entities_fts_rowid_aligned(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, '1') "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_FTS_ROWID_ALIGNED_META_KEY,),
+    )
+
+
+def _align_entities_fts_rowids(conn: sqlite3.Connection) -> bool:
+    """Rewrite entities_fts once so rowid == entities.id; True when it rewrote.
+
+    Runs in the caller's transaction or per-file SAVEPOINT and opens none of its
+    own, so a rollback undoes the rewritten rows and the key together and the next
+    call aligns again. The key is written LAST: a failure part-way leaves it
+    missing, and the retry in ``write_with_fts_self_repair`` redoes the whole
+    (idempotent) rewrite.
+    """
+
+    if _entities_fts_rowid_aligned(conn):
+        return False
+    conn.execute("DELETE FROM entities_fts")
+    conn.execute(
+        "INSERT INTO entities_fts(rowid, entity_id, name, qualname, signature, file_path) "
+        "SELECT id, id, name, qualname, signature, file_path FROM entities"
+    )
+    _stamp_entities_fts_rowid_aligned(conn)
+    return True
+
+
+def _stamp_empty_entities_fts_aligned(conn: sqlite3.Connection) -> None:
+    """Mark a database that holds nothing yet as aligned, so it never pays a rewrite.
+
+    Only a database with no entities and no FTS rows qualifies: a row that is
+    already there may carry a SQLite-chosen rowid and is aligned on its first
+    delete instead. Commits at once, so ``connect`` hands back a connection with no
+    open transaction (``BEGIN EXCLUSIVE`` and ``backup`` need that).
+    """
+
+    if _entities_fts_rowid_aligned(conn):
+        return
+    if conn.execute("SELECT 1 FROM entities LIMIT 1").fetchone() is not None:
+        return
+    if conn.execute("SELECT 1 FROM entities_fts LIMIT 1").fetchone() is not None:
+        return
+    _stamp_entities_fts_rowid_aligned(conn)
+    conn.commit()
+
+
+def _delete_aligned_fts_rows(conn: sqlite3.Connection, entity_ids: list[int]) -> int:
+    """Delete the rows at the ids' rowids that really belong to them; return the count.
+
+    A row passes only when its ``entity_id`` equals its rowid, so a row an older
+    writer placed at some other entity's rowid is left alone. Ids are chunked
+    below SQLite's default 999 host-parameter ceiling.
+    """
+
+    removed = 0
     for start in range(0, len(entity_ids), _FTS_DELETE_CHUNK_SIZE):
         chunk = entity_ids[start:start + _FTS_DELETE_CHUNK_SIZE]
         placeholders = ",".join("?" * len(chunk))
-        conn.execute(
-            f"DELETE FROM entities_fts WHERE entity_id IN ({placeholders})",
+        removed += conn.execute(
+            f"DELETE FROM entities_fts WHERE rowid IN ({placeholders}) AND entity_id = rowid",
             chunk,
-        )
+        ).rowcount
+    return removed
+
+
+def _delete_entities_fts_rows(conn: sqlite3.Connection, entity_ids: list[int]) -> None:
+    """Remove entities_fts rows for entity_ids by rowid, in bounded chunks.
+
+    Every row is written with rowid == entities.id (``_write_extraction``), so a
+    delete is a rowid lookup. ``entity_id`` is UNINDEXED: a DELETE filtering on it
+    costs one full virtual-table scan PER STATEMENT, so a refresh that removed K
+    files read the whole table K times -- 263 s against 2.22 s for 1,500 removed
+    files of a 219,919-entity index, and over 49 minutes of 4 KB reads on a
+    511,055-entity one (one statement per id was worse still, NF-2026-00635).
+
+    A database written before that insert has SQLite-chosen rowids, where a rowid
+    delete would remove WRONG rows. Every writer (the build merge, removed files,
+    ``index_file``, ``remove_file``) reaches this function through
+    ``_invalidate_file``, so the guard lives here: ``_align_entities_fts_rowids``
+    rewrites the table from ``entities`` once (5.1 s for 219,919 entities) inside
+    the caller's SAVEPOINT and records that in ``meta``; a rollback undoes the
+    rewrite and the key together.
+
+    An older version may write the same database: it does not know the key, so it
+    deletes by ``entity_id`` and inserts with SQLite-chosen rowids while the key
+    stays set. Each row is therefore verified (``entity_id = rowid``) before it is
+    removed; a shortfall drops the key, aligns once more and deletes again.
+    """
+
+    if not entity_ids:
+        return
+    _align_entities_fts_rowids(conn)
+    if _delete_aligned_fts_rows(conn, entity_ids) != len(entity_ids):
+        # A writer older than the key chose its own rowids: align once more, then delete.
+        conn.execute("DELETE FROM meta WHERE key=?", (_FTS_ROWID_ALIGNED_META_KEY,))
+        _align_entities_fts_rowids(conn)
+        _delete_aligned_fts_rows(conn, entity_ids)
 
 
 # A phrase no indexed identifier can contain, so the probe below costs one
@@ -2722,10 +2821,13 @@ def _write_extraction(
                 f"entities uniqueness violated: file={entity.file_path!r} "
                 f"qualname={entity.qualname!r} extractor={entity.extractor!r}"
             ) from exc
+        # rowid = the entity id, so every later delete is a rowid lookup and never a
+        # scan of the UNINDEXED entity_id column (see _delete_entities_fts_rows).
         conn.execute(
-            "INSERT INTO entities_fts(entity_id, name, qualname, signature, file_path) "
-            "VALUES (?,?,?,?,?)",
-            (cur.lastrowid, entity.name, entity.qualname, entity.signature, entity.file_path),
+            "INSERT INTO entities_fts(rowid, entity_id, name, qualname, signature, file_path) "
+            "VALUES (?,?,?,?,?,?)",
+            (cur.lastrowid, cur.lastrowid, entity.name, entity.qualname, entity.signature,
+             entity.file_path),
         )
         inserted_entities += 1
     seen_edges: set[tuple[Any, ...]] = set()
