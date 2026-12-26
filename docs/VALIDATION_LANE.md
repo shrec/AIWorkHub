@@ -168,8 +168,23 @@ would really run is not a LOCAL-pipe one:
 | `argv` | the row runs a ninja by path | run bare `ninja` |
 
 The other ways out still work: a Makefiles generator (`-G "MinGW Makefiles"`
-with `mingw32-make`, or `-G "NMake Makefiles"`) built serially, or the host
-lane.
+with `mingw32-make`, or `-G "NMake Makefiles"`), or the host lane.
+
+## Build width
+
+A Makefiles generator compiles one file at a time unless a width is named. Every
+validation row therefore gets `CMAKE_BUILD_PARALLEL_LEVEL`, in every sandbox:
+
+- A `cmake --build` row gets the cores that are idle when it starts, less a
+  headroom, within the host's memory bound. On a busy host that is one heavy
+  slot's share.
+- Any other row, such as a script that starts CMake itself, gets the fixed share.
+- `-j`/`--parallel` on the command, `jobs` in the build preset, and a value set
+  by the row or by the row's registered toolchain win over it.
+
+`CTEST_PARALLEL_LEVEL` is not set, because a project's tests may share files.
+MinGW Make's job server works inside an AppContainer: 48 C++ files took 92 s at
+the old width of one and 19 s at eight.
 
 ## LLVM compilers inside the sandbox
 

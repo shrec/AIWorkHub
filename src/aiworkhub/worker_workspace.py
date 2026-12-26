@@ -12377,7 +12377,9 @@ def run_validations(
             # permission failure; keep its disposable cache in the private
             # request-scoped scratch.  Harmless for every command.
             env["RUFF_CACHE_DIR"] = scratch_env_value
+            from .sandbox_cpu_budget import build_parallel_env
             from .validation_compiler_cache import compiler_cache_env  # NF-2026-02097
+            env |= build_parallel_env(tokens, env)
             env |= compiler_cache_env(
                 workspace.repo, selected_backend, getattr(workspace, "base_oid", None),
                 workspace.path, env)

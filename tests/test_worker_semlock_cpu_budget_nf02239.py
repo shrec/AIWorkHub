@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from aiworkhub import (
+    host_heavy_slots,
     platform_io,
     process_launcher,
     runtime_adapters,
@@ -399,6 +400,42 @@ class TestCpuBudget:
     def test_validation_env_is_composed_with_the_budget(self) -> None:
         source = inspect.getsource(worker_workspace.run_validations)
         assert "| cpu_budget_env(selected_backend)" in source
+        assert "env |= build_parallel_env(tokens, env)" in source
+
+
+class TestBuildParallelEnv:
+    """CMake compiles one file at a time unless a width is named."""
+
+    NAME = "CMAKE_BUILD_PARALLEL_LEVEL"
+
+    @pytest.fixture(autouse=True)
+    def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(host_heavy_slots, "per_run_cores", lambda *a: 4)
+        monkeypatch.setattr(host_heavy_slots, "elastic_run_cores", lambda *a: 12)
+        monkeypatch.setattr(validation_runner, "bounded_xdist_workers", lambda *a: 14)
+
+    @pytest.mark.parametrize(
+        "head", ["cmake", "CMake.exe", r"C:\Tools\bin\cmake.exe", "/usr/bin/cmake"]
+    )
+    def test_a_build_row_uses_the_idle_cores(self, head: str) -> None:
+        env = sandbox_cpu_budget.build_parallel_env([head, "--build", "--preset", "x"], {})
+        assert env == {self.NAME: "12"}
+
+    def test_the_memory_bound_caps_the_width(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(validation_runner, "bounded_xdist_workers", lambda *a: 3)
+        env = sandbox_cpu_budget.build_parallel_env(["cmake", "--build", "out"], {})
+        assert env == {self.NAME: "3"}
+
+    @pytest.mark.parametrize("tokens", [["cmake", "--preset", "x"], ["python", "build.py"], []])
+    def test_other_rows_get_the_fixed_share_without_a_cpu_sample(
+        self, tokens: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(host_heavy_slots, "elastic_run_cores", lambda *a: pytest.fail("sampled"))
+        assert sandbox_cpu_budget.build_parallel_env(tokens, {}) == {self.NAME: "4"}
+
+    def test_a_declared_width_is_kept(self) -> None:
+        tokens = ["cmake", "--build", "out"]
+        assert sandbox_cpu_budget.build_parallel_env(tokens, {self.NAME: "2"}) == {}
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="landlock is Linux-only")

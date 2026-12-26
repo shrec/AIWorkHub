@@ -21,20 +21,24 @@ ratchet ceiling) only forwards the result:
   validation environments, derived from the observed core count with the
   repository's own pool headroom (:func:`platform_io.sandbox_slot_count`).
 
+* :func:`build_parallel_env` -- ``CMAKE_BUILD_PARALLEL_LEVEL`` for a validation
+  row, on every backend.
+
 The Windows AppContainer path never reaches the landlock branch and receives no
-budget variable, so its launch arguments and environment stay unchanged.
+``AIWORKHUB_CPU_BUDGET``, so its launch arguments stay unchanged.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from . import validation_runner
+from . import host_heavy_slots, validation_runner
 from .platform_io import sandbox_slot_count
 
 CPU_BUDGET_ENV = "AIWORKHUB_CPU_BUDGET"
+BUILD_PARALLEL_ENV = "CMAKE_BUILD_PARALLEL_LEVEL"
 VALIDATION_SEMLOCK_DEV_SHM_FLAG = "--semlock-dev-shm"
 WORKER_SEMLOCK_DEV_SHM_FLAG = "--worker-semlock-dev-shm"
 # Backends whose launch contract this module must leave untouched.
@@ -131,3 +135,28 @@ def cpu_budget_env(
     if backend in _UNCHANGED_BACKENDS:
         return {}
     return {CPU_BUDGET_ENV: str(resolve_cpu_budget(environ, cpu_count))}
+
+
+def build_parallel_env(tokens: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
+    """``{CMAKE_BUILD_PARALLEL_LEVEL: <n>}`` for one validation row, on every backend.
+
+    ``cmake --build`` with a Makefiles generator compiles one file at a time
+    unless told otherwise, so a full build in a new worktree took 7-19 minutes on
+    a 16-core host.  CMake reads this variable only when neither the command
+    (``-j``/``--parallel``) nor the build preset (``jobs``) names a width; a value
+    the row already carries is kept.  Test parallelism (``CTEST_PARALLEL_LEVEL``)
+    is not set: a project's tests may share files, a compile step does not.
+
+    A ``cmake --build`` row gets the cores measured idle now
+    (``host_heavy_slots.elastic_run_cores``) within the memory bound of
+    ``validation_runner.bounded_xdist_workers``.  Any other row (a script that
+    may start CMake itself) gets one heavy slot's fixed share, so no row pays the
+    one-second CPU sample for a build it may never start.
+    """
+    if any(name.upper() == BUILD_PARALLEL_ENV for name in env):
+        return {}
+    width = host_heavy_slots.per_run_cores()
+    program = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() if tokens else ""
+    if program in ("cmake", "cmake.exe") and "--build" in tokens:
+        width = host_heavy_slots.elastic_run_cores()
+    return {BUILD_PARALLEL_ENV: str(max(1, min(width, validation_runner.bounded_xdist_workers())))}
