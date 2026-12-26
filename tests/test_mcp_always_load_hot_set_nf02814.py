@@ -114,6 +114,6 @@ def test_helper_preserves_existing_meta_and_ignores_cold_or_unknown():
 
 
 def test_hot_set_sizes_are_pinned():
-    assert len(MANAGER_HOT) == 8
+    assert len(MANAGER_HOT) == 12
     assert len(WORKER_HOT) == 4
     assert mcp_tool_metadata.MCP_ALWAYS_LOAD_BUDGET_BYTES == BUDGET

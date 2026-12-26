@@ -1033,6 +1033,11 @@ MCP_ALWAYS_LOAD_HOT_SET: Mapping[str, frozenset[str]] = MappingProxyType({
         "aiworkhub_manager_callback_ack",
         "aiworkhub_task_show",
         "aiworkhub_agent_task_status",
+        # NF-2026-03221: the most reloaded manager tools (ToolSearch reload counts).
+        "aiworkhub_needfix_convert",
+        "aiworkhub_agent_accept_review",
+        "aiworkhub_needfix_add",
+        "aiworkhub_needfix_show",
     }),
     MCP_HOT_SURFACE_WORKER: frozenset({
         "aiworkhub_worker_source_graph_query",

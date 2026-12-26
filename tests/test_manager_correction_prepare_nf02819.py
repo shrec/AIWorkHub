@@ -332,7 +332,7 @@ def test_tool_is_manager_callable_with_an_approval_class_and_a_confirm_gate() ->
     assert mcp_tool_metadata.TOOL_APPROVAL_CLASS[_TOOL] == "security_sensitive_change"
     function = getattr(server, _TOOL)
     assert list(inspect.signature(function).parameters) == [
-        "request_id", "edits", "run_validation", "confirm",
+        "request_id", "edits", "run_validation", "confirm", "workspace", "include_patch",
     ]
     reply = function(_REQUEST, [], run_validation=True)
     assert reply == {"ok": False, "request_id": _REQUEST, "error": "dry_run_requires_confirm"}

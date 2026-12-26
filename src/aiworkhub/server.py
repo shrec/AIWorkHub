@@ -3325,9 +3325,11 @@ def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
 @mcp.tool()
 def aiworkhub_manager_correction_prepare(
     request_id: str,
-    edits: list[dict[str, Any]],
+    edits: list[dict[str, Any]] | None = None,
     run_validation: bool = False,
     confirm: bool = False,
+    workspace: str = "",
+    include_patch: bool = False,
 ) -> dict[str, Any]:
     """MANAGER: build one hash-verified manager_correction patch on the sealed candidate.
 
@@ -3339,12 +3341,17 @@ def aiworkhub_manager_correction_prepare(
     Reply: patch, patch_sha256, paths, created, deleted, paths_outside_candidate
     (each needs an allowed_writes_amendment). Overlapping edits, an out-of-bounds
     range or a mismatching anchor refuse by name and nothing is written.
+    Short round (no retyping): workspace="open" makes an editable copy, edit its
+    files, workspace="patch" stores the patch file and returns a ready
+    manager_correction {patch_path, ...} for accept, workspace="discard" removes the copy.
 
     Args:
         request_id: Id of the worker request whose sealed candidate the patch corrects.
-        edits: List of {path, start, end, replacement, expected_first_line?, expected_last_line?}; 1-based inclusive lines, replacement replaces the whole range ("" deletes it); start=end=0 on an absent path creates it.
+        edits: Only for workspace="": list of {path, start, end, replacement, expected_first_line?, expected_last_line?}; 1-based inclusive lines, replacement replaces the whole range (\"\" deletes it); start=end=0 on an absent path creates it.
         run_validation: Also apply the patch to an isolated copy and run the card's declared validation rows there; returns per-row passed/failed and output tails, then deletes the copy.
         confirm: Must be true with run_validation=true, which executes the card's validation commands on the host.
+        workspace: "" (edits), "open", "patch" or "discard".
+        include_patch: With workspace="patch", also return the patch text.
     """
 
     if run_validation and confirm is not True:
@@ -3359,7 +3366,13 @@ def aiworkhub_manager_correction_prepare(
     except Exception:  # noqa: BLE001 - an unknown request refuses task_id_unknown below.
         task_id = ""
     return manager_correction_patch.prepare_manager_correction(
-        core.repo_root(), request_id, edits, run_validation=run_validation, task_id=task_id
+        core.repo_root(),
+        request_id,
+        edits,
+        run_validation=run_validation,
+        task_id=task_id,
+        workspace=workspace,
+        include_patch=include_patch,
     )
 
 
@@ -10679,6 +10692,25 @@ def aiworkhub_manager_review_finding_dispose(
     )
 
 
+def _with_patch_text(
+    manager_correction: Any, request_id: str, task_id: str
+) -> tuple[Any, dict[str, Any] | None]:
+    """NF-2026-03221: ``manager_correction`` with ``patch_path`` read as ``patch``.
+
+    Returns ``(correction, None)``, or ``(correction, refusal)`` naming why the
+    path was refused. A correction without ``patch_path`` is untouched.
+    """
+    if not (isinstance(manager_correction, dict) and manager_correction.get("patch_path") is not None):
+        return manager_correction, None
+    from . import manager_correction_patch
+
+    try:
+        return manager_correction_patch.resolve_patch_path(core.repo_root(), manager_correction), None
+    except manager_correction_patch.ManagerCorrectionError as exc:
+        refusal = {"ok": False, "error": str(exc), "request_id": request_id, "task_id": task_id}
+        return manager_correction, refusal
+
+
 @mcp.tool()
 def aiworkhub_agent_accept_preview(
     request_id: str = "",
@@ -10723,6 +10755,9 @@ def aiworkhub_agent_accept_preview(
     )
     if refusal is not None:
         return refusal
+    manager_correction, path_refusal = _with_patch_text(manager_correction, resolved, task_id)
+    if path_refusal is not None:
+        return path_refusal
     result = process_launcher.default_manager().accept_preview(
         resolved,
         task_id,
@@ -10802,7 +10837,7 @@ def aiworkhub_agent_accept_review(
         reviewer_reports: Inline reviewer report objects; normally omitted (reviewer receipts are verified by reviewer_request_ids).
         reviewer_request_ids: Reviewer request ids to verify; default (omit) is every verified reviewer bound to this request; [] excludes all.
         confirm_high_risk: true gives the explicit approval high or critical risk tiers require. Default false.
-        manager_correction: Candidate PLUS a manager patch; default none. Shape {"patch": <unified diff>, "finding_ids": ["reviewer:<lens>:<id>"], "reason": str, "allowed_writes_amendment": ["<path>"], "manager_measured": {"command": str, "failing_output": str}}; the last two are optional. finding_ids entries: reviewer:<lens>:<id> (confirms and lifts a correctable reviewer finding; a dismissed one is refused) | manager:<repo-relative path>@<sha256> (evidence from your own gate run, kept in .scratch/ or .aiworkhub/runtime/ of the canonical repo; lifts no finding) | validation:<index> (the failed declared-validation row the patch repairs). manager_measured (a failure you measured yourself, e.g. a red neighbour test; both non-empty, at most 1000 and 4000 characters) allows empty finding_ids and is recorded as manager_measured_sha256. Correctable findings by lens and severity: @@MANAGER_CORRECTION_LENS_POLICY@@; any other pair is refused with finding_lens_not_correctable. A path outside the card's allowed_writes needs allowed_writes_amendment and must be touched by the patch. It must apply to the candidate bytes; the result is validated again.
+        manager_correction: Candidate PLUS a manager patch; default none. Shape {"patch": <unified diff> or "patch_path": <file under .scratch/ or .aiworkhub/runtime/>, "finding_ids": ["reviewer:<lens>:<id>"], "reason": str, "allowed_writes_amendment": ["<path>"], "manager_measured": {"command": str, "failing_output": str}}; the last two are optional. finding_ids entries: reviewer:<lens>:<id> (confirms and lifts a correctable reviewer finding; a dismissed one is refused) | manager:<repo-relative path>@<sha256> (evidence from your own gate run, kept in .scratch/ or .aiworkhub/runtime/ of the canonical repo; lifts no finding) | validation:<index> (the failed declared-validation row the patch repairs). manager_measured (a failure you measured yourself, e.g. a red neighbour test; both non-empty, at most 1000 and 4000 characters) allows empty finding_ids and is recorded as manager_measured_sha256. Correctable findings by lens and severity: @@MANAGER_CORRECTION_LENS_POLICY@@; any other pair is refused with finding_lens_not_correctable. A path outside the card's allowed_writes needs allowed_writes_amendment and must be touched by the patch. It must apply to the candidate bytes; the result is validated again.
         hand_promotion: Finish a review-first candidate you already committed to canonical by hand so its dependents become ready: {"commit_sha": "<sha>", "reason": str}; default none; exclusive with manager_correction. The commit must be on canonical HEAD, newer than the request's base, and touch only allowed_writes paths; nothing is committed.
         include_card: none (default) | summary | full; adds that view of the finalized card.
         lesson_candidate: Lesson text to commit for this decision after the accept landed (runs aiworkhub_manager_learning_commit, reply under learning_commit); default none. A failed close-out never undoes the accept.
@@ -10830,6 +10865,10 @@ def aiworkhub_agent_accept_review(
     # correction / hand promotion; every consumer below tests only ``is None``.
     # A non-empty object is left untouched so an invalid one is still refused.
     manager_correction = manager_correction or None
+    # NF-2026-03221: ``patch_path`` becomes ``patch`` text here, before every consumer.
+    manager_correction, path_refusal = _with_patch_text(manager_correction, request_id, task_id)
+    if path_refusal is not None:
+        return path_refusal
     hand_promotion = hand_promotion or None
     # Refuse a bad render mode or a contradictory learning close-out BEFORE the
     # accept runs: checking afterwards would answer ``ok: False`` for a promotion

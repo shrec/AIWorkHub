@@ -20,20 +20,27 @@ NF-2026-01104 it may also:
   ``task_engine`` receipt verifier reads as "canonical holds no file here".
 
 Nothing here touches the filesystem except :func:`write_corrected_candidate`,
-which the accept path calls only once every cheap refusal has cleared, and
-the NF-2026-02819 dry run (:func:`dry_run_correction`), which writes only its
-own copy under ``.aiworkhub/runtime/correction_dry_runs`` and removes it.
+which the accept path calls only once every cheap refusal has cleared, the
+NF-2026-02819 dry run (:func:`dry_run_correction`), which writes only its
+own copy under ``.aiworkhub/runtime/correction_dry_runs`` and removes it, and
+the NF-2026-03221 editable copy (:func:`open_workspace`), which writes only
+under ``.aiworkhub/runtime/corrections/<request_id>``.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import difflib
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Mapping, MutableMapping, NamedTuple, Sequence
@@ -53,6 +60,7 @@ __all__ = [
     "corrected_candidate_texts",
     "in_allowed_writes",
     "receipt_with_correction",
+    "resolve_patch_path",
     "unsealed_correction_paths",
     "widen_workspace_for_created",
     "write_corrected_candidate",
@@ -586,6 +594,11 @@ def _parse_edit(index: int, edit: Any) -> tuple[str, _Edit]:
     return relative, _Edit(index, int(str(start)), int(str(end)), lines, first, last)
 
 
+def _frame_root(frame: SealedFrame, relative: str) -> Path:
+    """Where accept reads ``relative``: the sealed worktree, else canonical."""
+    return frame.sealed_root if relative in frame.changed else frame.repo_root
+
+
 def _frame_text(frame: SealedFrame, relative: str) -> str | None:
     """The LF text accept anchors ``relative`` on; ``None`` when absent in its frame.
 
@@ -593,7 +606,7 @@ def _frame_text(frame: SealedFrame, relative: str) -> str | None:
     over the target cap, undecodable bytes, mixed line endings. A uniform-CRLF
     file is matched LF-normalised, as accept matches it.
     """
-    root = frame.sealed_root if relative in frame.changed else frame.repo_root
+    root = _frame_root(frame, relative)
     source = root / relative
     if not source.parent.resolve().is_relative_to(Path(root).resolve()):
         raise ManagerCorrectionError(f"patch_path_invalid:{relative}"[:200])
@@ -810,34 +823,58 @@ def _card_strings(card: Mapping[str, Any], key: str) -> list[str]:
 def prepare_manager_correction(
     repo_root: Any,
     request_id: str,
-    edits: Any,
+    edits: Any = None,
     *,
     run_validation: bool = False,
     task_id: str = "",
     runner: Callable[[Sequence[str], Path], Mapping[str, Any]] | None = None,
+    workspace: str = "",
+    include_patch: bool = False,
 ) -> dict[str, Any]:
     """``aiworkhub_manager_correction_prepare``: the patch, and optionally its dry run.
 
-    Reply: ``{ok, patch, patch_sha256, paths, created, deleted,
-    paths_outside_candidate}``, plus ``validation`` (:func:`dry_run_correction`)
-    when ``run_validation``. A refusal is ``{ok: false, error: <reason>}``.
+    ``workspace=""`` builds the patch from line ``edits`` and replies ``{ok,
+    patch, patch_sha256, paths, created, deleted, paths_outside_candidate}``.
+    ``open`` makes an editable copy, ``patch`` turns the edits made in it into
+    ONE patch stored as a file (reply: ``patch_path`` and a ready
+    ``manager_correction``; the text only with ``include_patch``), ``discard``
+    deletes the copy. ``run_validation`` adds ``validation``
+    (:func:`dry_run_correction`). A refusal is ``{ok: false, error: <reason>}``.
     """
     from . import host_validation_stage
 
     base: dict[str, Any] = {"schema_id": CORRECTION_PREPARE_SCHEMA_ID, "request_id": request_id}
     try:
+        if workspace not in _WORKSPACE_MODES:
+            raise ManagerCorrectionError("workspace_invalid")
+        if workspace and edits:
+            raise ManagerCorrectionError("edits_with_workspace")
+        if workspace == "discard":
+            return {**base, "ok": True, **discard_workspace(repo_root, request_id)}
         if not isinstance(task_id, str) or not task_id:
             raise ManagerCorrectionError("task_id_unknown")
         frame = sealed_frame(repo_root, request_id, task_id)
         card = host_validation_stage.task_card(frame.repo_root, task_id)
         if card is None:
             raise ManagerCorrectionError("task_card_unknown")
-        prepared = build_correction_patch(
-            frame, edits, allowed_writes=_card_strings(card, "allowed_writes")
-        )
+        allowed = _card_strings(card, "allowed_writes")
+        if workspace == "open":
+            return {**base, "ok": True, **open_workspace(frame, request_id)}
+        if workspace == "patch":
+            prepared = build_correction_patch(
+                frame, workspace_edits(frame, request_id), allowed_writes=allowed
+            )
+            fields = _stored_patch_fields(frame, request_id, prepared, allowed, include_patch)
+        else:
+            prepared = build_correction_patch(frame, edits, allowed_writes=allowed)
+            fields = prepared
     except ManagerCorrectionError as exc:
         return {**base, "ok": False, "error": str(exc)[:200]}
-    reply: dict[str, Any] = {**base, "ok": True, **prepared}
+    except OSError as exc:
+        if not workspace:
+            raise
+        return {**base, "ok": False, "error": f"workspace_io_failed:{type(exc).__name__}"}
+    reply: dict[str, Any] = {**base, "ok": True, **fields}
     if run_validation:
         reply["validation"] = dry_run_correction(
             frame,
@@ -901,6 +938,13 @@ def _listed_files(root: Path) -> list[str]:
     return files
 
 
+def _io_pool(count: int) -> ThreadPoolExecutor:
+    """Threads for I/O-bound file work; the shared policy keeps a core free."""
+    from .parallelism import compute_worker_count
+
+    return ThreadPoolExecutor(max_workers=compute_worker_count(candidate_count=count)[0])
+
+
 def _copy_files(source: Path, dest: Path, files: Sequence[str]) -> int:
     """Copy regular files (content only) in parallel; returns how many were copied."""
 
@@ -914,8 +958,7 @@ def _copy_files(source: Path, dest: Path, files: Sequence[str]) -> int:
         shutil.copyfile(origin, target)
         return True
 
-    # I/O-bound: the stdlib default worker count, derived from the core count.
-    with ThreadPoolExecutor() as pool:
+    with _io_pool(len(files)) as pool:
         return sum(1 for copied in pool.map(_one, files) if copied)
 
 
@@ -952,6 +995,28 @@ def _dry_run_row(index: int, command: str, row: Mapping[str, Any]) -> dict[str, 
     }
 
 
+def _copy_candidate_tree(frame: SealedFrame, request_id: str, tree: Path) -> tuple[str, str, int]:
+    """Fill the empty ``tree`` with the candidate: ``(source, listing, copied_files)``.
+
+    The one copier of the dry run and of the editable workspace: the ready
+    host-stage candidate tree, else canonical plus the sealed overlay. Both
+    sources are only read.
+    """
+    from . import host_validation_stage
+
+    view = host_validation_stage.candidate_tree(frame.repo_root, request_id)
+    host_path = view.get("path") if view.get("ready") is True else None
+    if isinstance(host_path, str) and Path(host_path).is_dir():
+        source, origin = "host_stage_tree", Path(host_path)
+    else:
+        source, origin = "canonical_plus_sealed_overlay", Path(frame.repo_root)
+    files, listing = _tree_listing(origin)
+    copied = _copy_files(origin, tree, files)
+    if source == "canonical_plus_sealed_overlay":
+        _overlay_sealed(frame, tree)
+    return source, listing, copied
+
+
 def _dry_run_claimed(
     frame: SealedFrame,
     request_id: str,
@@ -966,16 +1031,7 @@ def _dry_run_claimed(
     tree, scratch = claim / "tree", claim / "scratch"
     tree.mkdir()
     (scratch / "home").mkdir(parents=True)
-    view = host_validation_stage.candidate_tree(frame.repo_root, request_id)
-    host_path = view.get("path") if view.get("ready") is True else None
-    if isinstance(host_path, str) and Path(host_path).is_dir():
-        source, origin = "host_stage_tree", Path(host_path)
-    else:
-        source, origin = "canonical_plus_sealed_overlay", Path(frame.repo_root)
-    files, listing = _tree_listing(origin)
-    copied = _copy_files(origin, tree, files)
-    if source == "canonical_plus_sealed_overlay":
-        _overlay_sealed(frame, tree)
+    source, listing, copied = _copy_candidate_tree(frame, request_id, tree)
     host_validation_stage.apply_correction_to_tree(tree, patch, candidate_root=frame.sealed_root)
     workspace = worker_workspace.WorkerWorkspace(
         request_id=request_id, repo=frame.repo_root, path=tree, home=scratch / "home",
@@ -1086,3 +1142,362 @@ def dry_run_correction(
     if not result["copy_removed"]:
         result.update(ok=False, cleanup_error="dry_run_copy_not_removed")
     return result
+
+
+# NF-2026-03221: a correction travels as a file, never retyped, and is made by
+# editing a copy AIWorkHub opens. Everything below writes only under
+# ``.aiworkhub/runtime/corrections/<request_id>`` and only reads the sealed
+# worktree, canonical and the host-stage tree.
+CORRECTIONS_RELATIVE = Path(".aiworkhub") / "runtime" / "corrections"
+CORRECTION_WORKSPACE_MAX_AGE_SECONDS = 3 * 24 * 3600
+_WORKSPACE_MODES = ("", "open", "patch", "discard")
+_WORKSPACE_SCHEMA_ID = "aiworkhub.manager_correction_workspace.v1"
+_BASELINE_NAME = "baseline.json"
+_PATCH_PATH_ROOTS = (".scratch/", ".aiworkhub/runtime/")
+
+
+def _patch_file_text(repo_root: Any, raw: Any) -> str:
+    """The text of the ``patch_path`` file, byte-exact, or one named refusal."""
+    normalized = raw.replace("\\", "/") if isinstance(raw, str) else ""
+    if (
+        not normalized.startswith(_PATCH_PATH_ROOTS)
+        or "\x00" in normalized
+        or ":" in normalized
+        or not {"", ".", ".."}.isdisjoint(normalized.split("/"))
+    ):
+        raise ManagerCorrectionError("patch_path_not_allowed")
+    root = Path(repo_root).resolve()
+    full = root.joinpath(*normalized.split("/"))
+    roots = [(root / ".scratch").resolve(), (root / ".aiworkhub" / "runtime").resolve()]
+    if full.is_symlink() or not any(full.resolve().is_relative_to(each) for each in roots):
+        raise ManagerCorrectionError("patch_path_not_allowed")
+    if not full.is_file():
+        raise ManagerCorrectionError("patch_path_not_found")
+    try:
+        with full.open("rb") as handle:
+            data = handle.read(MAX_MANAGER_CORRECTION_PATCH_BYTES + 1)
+    except OSError as exc:
+        raise ManagerCorrectionError("patch_path_not_found") from exc
+    if len(data) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
+        raise ManagerCorrectionError("patch_path_too_large")
+    try:
+        # No newline translation: the bytes decode as they are on every platform.
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManagerCorrectionError("patch_path_not_utf8") from exc
+
+
+def resolve_patch_path(repo_root: Any, manager_correction: Any) -> Any:
+    """``manager_correction`` with ``patch_path`` replaced by the file's text.
+
+    A correction without ``patch_path`` is returned as it is. Otherwise the
+    result is a new mapping with ``patch`` = the text and no ``patch_path`` or
+    ``patch_sha256``, so validation, digests and job identity see exactly what
+    they see for a typed ``patch``. The path is repository-relative under
+    ``.scratch/`` or ``.aiworkhub/runtime/``. Refusals (``ManagerCorrectionError``):
+    ``patch_path_not_allowed``, ``patch_path_not_found``, ``patch_path_too_large``,
+    ``patch_path_not_utf8``, ``patch_and_patch_path``, ``patch_path_changed``.
+    """
+    from .host_validation_stage import manager_correction_digest
+
+    if not isinstance(manager_correction, Mapping) or manager_correction.get("patch_path") is None:
+        return manager_correction
+    if manager_correction.get("patch") not in (None, ""):
+        raise ManagerCorrectionError("patch_and_patch_path")
+    text = _patch_file_text(repo_root, manager_correction["patch_path"])
+    digest = manager_correction.get("patch_sha256")
+    if digest is not None and digest != manager_correction_digest(text):
+        raise ManagerCorrectionError("patch_path_changed")
+    rest = {
+        key: value for key, value in manager_correction.items()
+        if key not in ("patch", "patch_path", "patch_sha256")
+    }
+    return {"patch": text, **rest}
+
+
+def _checked_request_id(request_id: Any) -> str:
+    from . import worker_workspace
+
+    if not isinstance(request_id, str) or not worker_workspace._REQUEST_ID_RE.fullmatch(request_id):
+        raise ManagerCorrectionError("request_id_invalid")
+    return request_id
+
+
+def _tree_manifest(root: Path) -> dict[str, str]:
+    """``relative path -> sha256`` of every file of a copy, caches skipped."""
+    files = _walked_files(root)
+
+    def _one(relative: str) -> str:
+        path = root / relative
+        if path.is_symlink() or not path.is_file():
+            raise ManagerCorrectionError(f"workspace_link_not_supported:{relative}"[:200])
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    with _io_pool(len(files)) as pool:
+        return dict(zip(files, pool.map(_one, files)))
+
+
+def _read_baseline(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ManagerCorrectionError("workspace_baseline_unreadable") from exc
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in files.items()
+    ):
+        raise ManagerCorrectionError("workspace_baseline_unreadable")
+    return data
+
+
+def _expire_workspaces(root: Path, keep: str) -> int:
+    """Delete sibling copies untouched for 3 days; only request-id folders."""
+    from . import worker_workspace
+    from .runtime_temp import _is_link_or_junction
+
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - CORRECTION_WORKSPACE_MAX_AGE_SECONDS
+    removed = 0
+    for entry in sorted(root.iterdir()):
+        if (
+            entry.name == keep
+            or not worker_workspace._REQUEST_ID_RE.fullmatch(entry.name)
+            or _is_link_or_junction(entry)
+            or not entry.is_dir()
+        ):
+            continue
+        try:
+            newest = max(
+                each.stat().st_mtime
+                for each in (entry, entry / "tree", entry / _BASELINE_NAME)
+                if each.exists()
+            )
+        except OSError:
+            continue
+        if newest < cutoff:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 0 if entry.exists() else 1
+    return removed
+
+
+def open_workspace(frame: SealedFrame, request_id: str) -> dict[str, Any]:
+    """An editable copy of the candidate under ``corrections/<request_id>/tree``.
+
+    The same copy the dry run makes (:func:`_copy_candidate_tree`), plus a
+    baseline manifest beside it. An existing copy is returned with
+    ``reused=true`` and never overwritten.
+    """
+    rid = _checked_request_id(request_id)
+    root = Path(frame.repo_root) / CORRECTIONS_RELATIVE
+    parent, tree, baseline = root / rid, root / rid / "tree", root / rid / _BASELINE_NAME
+    expired = _expire_workspaces(root, rid)
+    copy_path = (CORRECTIONS_RELATIVE / rid / "tree").as_posix()
+    if tree.exists():
+        if not baseline.is_file():
+            # The baseline is written before the tree appears, so this is foreign.
+            raise ManagerCorrectionError("workspace_incomplete:discard_and_open_again")
+        record = _read_baseline(baseline)
+        return {
+            "copy_path": copy_path, "source": record.get("source"),
+            "copied_files": record.get("copied_files"), "reused": True,
+            "expired_removed": expired,
+        }
+    parent.mkdir(parents=True, exist_ok=True)
+    stage = parent / f"tree.{uuid.uuid4().hex[:12]}.partial"
+    try:
+        stage.mkdir()
+        source, listing, copied = _copy_candidate_tree(frame, rid, stage)
+        record = {
+            "schema_id": _WORKSPACE_SCHEMA_ID, "request_id": rid, "source": source,
+            "listing": listing, "copied_files": copied, "files": _tree_manifest(stage),
+        }
+        scratch = parent / f".{_BASELINE_NAME}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            scratch.write_bytes(json.dumps(record, sort_keys=True).encode("utf-8"))
+            os.replace(scratch, baseline)
+        finally:
+            scratch.unlink(missing_ok=True)
+        os.replace(stage, tree)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return {
+        "copy_path": copy_path, "source": source, "copied_files": copied, "reused": False,
+        "expired_removed": expired,
+    }
+
+
+def discard_workspace(repo_root: Any, request_id: str) -> dict[str, Any]:
+    """Delete the folder of this request id, and nothing else."""
+    from .runtime_temp import _is_link_or_junction
+
+    rid = _checked_request_id(request_id)
+    parent = Path(repo_root) / CORRECTIONS_RELATIVE / rid
+    if not (parent.exists() or parent.is_symlink()):
+        return {"discarded": False}
+    if _is_link_or_junction(parent) or not parent.is_dir():
+        raise ManagerCorrectionError("workspace_not_a_directory")
+    shutil.rmtree(parent)
+    return {"discarded": True}
+
+
+def _not_ignored(frame: SealedFrame, added: list[str]) -> list[str]:
+    """``added`` minus what the canonical repository's ``.gitignore`` ignores."""
+    if not added or not (Path(frame.repo_root) / ".git").exists():
+        return added
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(frame.repo_root), "check-ignore", "-z", "--stdin", "--no-index"],
+            input="\0".join(added).encode("utf-8") + b"\0",
+            capture_output=True,
+            timeout=_DRY_RUN_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ManagerCorrectionError(f"workspace_ignore_check_failed:{type(exc).__name__}") from exc
+    if done.returncode not in (0, 1):  # 1 = nothing ignored
+        raise ManagerCorrectionError("workspace_ignore_check_failed:git_check_ignore_failed")
+    ignored = set(done.stdout.decode("utf-8", "surrogateescape").split("\0"))
+    return [name for name in added if name not in ignored]
+
+
+def _workspace_text(path: Path, relative: str) -> tuple[str, bool]:
+    """``(LF text, was CRLF)`` of an edited file, with the frame's own refusals."""
+    if path.stat().st_size > MAX_MANAGER_CORRECTION_TARGET_BYTES:
+        raise ManagerCorrectionError(f"patch_target_too_large:{relative}"[:200])
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManagerCorrectionError(f"workspace_file_not_utf8:{relative}"[:200]) from exc
+    crlf = "\r\n" in text
+    if crlf:
+        if text.count("\r\n") != text.count("\n"):
+            raise ManagerCorrectionError(f"patch_target_line_endings_mixed:{relative}"[:200])
+        text = text.replace("\r\n", "\n")
+    return text, crlf
+
+
+def _line_edits(relative: str, old: list[str], new: list[str]) -> list[dict[str, Any]]:
+    """Line-range edits turning ``old`` into ``new``; an insertion borrows a neighbour line."""
+    if not old:
+        raise ManagerCorrectionError(f"workspace_text_not_representable:{relative}"[:200])
+    spans: list[list[int]] = []  # [old_lo, old_hi, new_lo, new_hi], 0-based, half-open
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if i1 != i2:
+            span = [i1, i2, j1, j2]
+        elif i1:
+            span = [i1 - 1, i1, j1 - 1, j2]  # the line before the insertion point
+        else:
+            span = [0, 1, 0, j2 + 1]  # an insertion before line 1 takes line 1
+        if spans and span[0] < spans[-1][1]:
+            # Two edits share one neighbour line: one edit covers both.
+            spans[-1][1] = max(spans[-1][1], span[1])
+            spans[-1][3] = max(spans[-1][3], span[3])
+        else:
+            spans.append(span)
+    return [
+        {
+            "path": relative, "start": lo + 1, "end": hi,
+            "replacement": "".join(f"{line}\n" for line in new[new_lo:new_hi]),
+        }
+        for lo, hi, new_lo, new_hi in spans
+    ]
+
+
+def _modified_edits(
+    frame: SealedFrame, tree: Path, relative: str, baseline_sha256: str
+) -> list[dict[str, Any]]:
+    """The edits one changed file stands for; ``[]`` when only line endings moved."""
+    text = _frame_text(frame, relative)
+    raw = (_frame_root(frame, relative) / relative).read_bytes() if text is not None else b""
+    if text is None or hashlib.sha256(raw).hexdigest() != baseline_sha256:
+        # The frame moved since the copy was opened: its line numbers would lie.
+        raise ManagerCorrectionError(f"workspace_baseline_stale:{relative}"[:200])
+    edited, crlf = _workspace_text(tree / relative, relative)
+    if edited == text:
+        return []
+    if crlf != (b"\r\n" in raw):
+        raise ManagerCorrectionError(f"workspace_line_endings_changed:{relative}"[:200])
+    old, new = _text_lines(text), _text_lines(edited)
+    if "\n".join(new) + ("\n" if text == "" or text.endswith("\n") else "") != edited:
+        # The applier keeps the file's own final newline.
+        raise ManagerCorrectionError(f"workspace_text_not_representable:{relative}"[:200])
+    return _line_edits(relative, old, new)
+
+
+def _added_edit(frame: SealedFrame, tree: Path, relative: str) -> dict[str, Any]:
+    if _frame_text(frame, relative) is not None:
+        raise ManagerCorrectionError(f"workspace_baseline_stale:{relative}"[:200])
+    edited, crlf = _workspace_text(tree / relative, relative)
+    if crlf or not edited.endswith("\n"):
+        # A created file is LF with a final newline, as ``_created_section`` writes it.
+        raise ManagerCorrectionError(f"workspace_text_not_representable:{relative}"[:200])
+    return {"path": relative, "start": 0, "end": 0, "replacement": edited}
+
+
+def workspace_edits(frame: SealedFrame, request_id: str) -> list[dict[str, Any]]:
+    """What the edited copy changed, as the edits :func:`build_correction_patch` takes."""
+    rid = _checked_request_id(request_id)
+    parent = Path(frame.repo_root) / CORRECTIONS_RELATIVE / rid
+    tree, baseline_file = parent / "tree", parent / _BASELINE_NAME
+    if not tree.is_dir() or not baseline_file.is_file():
+        raise ManagerCorrectionError("workspace_not_open")
+    baseline = _read_baseline(baseline_file)["files"]
+    current = _tree_manifest(tree)
+    deleted = sorted(set(baseline) - set(current))
+    if deleted:
+        raise ManagerCorrectionError(f"deletion_not_supported:{deleted[0]}"[:200])
+    edits: list[dict[str, Any]] = []
+    for relative in sorted(path for path in baseline if current[path] != baseline[path]):
+        edits.extend(_modified_edits(frame, tree, relative, baseline[relative]))
+    for relative in _not_ignored(frame, sorted(set(current) - set(baseline))):
+        edits.append(_added_edit(frame, tree, relative))
+    if not edits:
+        raise ManagerCorrectionError("workspace_unchanged")
+    return edits
+
+
+def _stored_patch_fields(
+    frame: SealedFrame,
+    request_id: str,
+    prepared: Mapping[str, Any],
+    allowed_writes: Sequence[str],
+    include_patch: bool,
+) -> dict[str, Any]:
+    """Store the patch byte-exactly beside the copy; the reply names it, never retypes it."""
+    patch, digest = prepared["patch"], prepared["patch_sha256"]
+    parent = Path(frame.repo_root) / CORRECTIONS_RELATIVE / request_id
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / f"{digest}.patch"
+    scratch = parent / f".{digest}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        scratch.write_bytes(patch.encode("utf-8"))
+        os.replace(scratch, target)
+    finally:
+        scratch.unlink(missing_ok=True)
+    patch_path = (CORRECTIONS_RELATIVE / request_id / target.name).as_posix()
+    outside = [
+        path for path in prepared["paths"] if not in_allowed_writes(path, list(allowed_writes))
+    ]
+    correction: dict[str, Any] = {
+        "patch_path": patch_path, "patch_sha256": digest, "finding_ids": [], "reason": "",
+    }
+    if outside:
+        correction["allowed_writes_amendment"] = outside
+    fields: dict[str, Any] = {
+        "patch_path": patch_path,
+        "patch_sha256": digest,
+        "patch_bytes": len(patch.encode("utf-8")),
+        "hunks": sum(1 for line in patch.split("\n") if line.startswith("@@ ")),
+        "paths": prepared["paths"],
+        "created": prepared["created"],
+        "paths_outside_candidate": prepared["paths_outside_candidate"],
+        "manager_correction": correction,
+    }
+    if include_patch:
+        fields["patch"] = patch
+    return fields

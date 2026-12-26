@@ -81,9 +81,34 @@ candidate **plus a patch** instead of paying for a rework round.
 validation and the mechanical gate run on the corrected bytes, and those bytes
 are promoted. Critical findings are never correctable.
 
-Build the patch with `aiworkhub_manager_correction_prepare`. It takes line edits
-against the sealed candidate and returns a hash-verified `patch`. To try it on an
-isolated copy first, pass `run_validation=true` and `confirm=true`.
+Build the patch with `aiworkhub_manager_correction_prepare`, without retyping it.
+The short round has five steps:
+
+1. `workspace="open"` makes an editable copy of the candidate at
+   `.aiworkhub/runtime/corrections/<request_id>/tree` and returns `copy_path`.
+   A second open returns the same copy with `reused=true` and keeps your edits;
+   copies older than 3 days are removed.
+2. Edit the files in the copy with your own editor tools. New files are fine;
+   caches and `.gitignore`d files are not part of the patch. Deleting a file is
+   refused (`deletion_not_supported:<path>`).
+3. `workspace="patch"` compares the copy with its baseline, builds one patch,
+   checks it with accept's own applier and stores it at
+   `.aiworkhub/runtime/corrections/<request_id>/<patch_sha256>.patch`. To try it
+   on an isolated copy first, add `run_validation=true` and `confirm=true`. The
+   reply carries `patch_path`, `patch_sha256`, `hunks`, `paths` and a ready
+   `manager_correction` object; the text only comes back with `include_patch=true`.
+   Refusals: `workspace_not_open`, `workspace_unchanged`.
+4. Pass that `manager_correction` object to `aiworkhub_agent_accept_review` (or
+   `aiworkhub_agent_accept_preview`) as it is. `patch_path` stands in for `patch`
+   and must point under `.scratch/` or `.aiworkhub/runtime/`; accept reads the
+   file as UTF-8 without newline translation. Refusals: `patch_path_not_allowed`,
+   `patch_path_not_found`, `patch_path_too_large`, `patch_path_not_utf8`,
+   `patch_and_patch_path` (both given), `patch_path_changed` (`patch_sha256`
+   differs from the file).
+5. `workspace="discard"` removes the copy of that request id.
+
+Without `workspace`, `edits` (line ranges against the sealed candidate) still
+return the patch text as before.
 
 A repository can also keep a confirmed LOW finding as technical debt. Set
 `"low_confirmed_is_debt": true` in `.aiworkhub/quality.json` (default off), then
