@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from aiworkhub import needfix_store, process_launcher, storage_retention
 
 CLEANUP_TITLE = "janitor:worktrees:cleanup_failed"
@@ -92,3 +94,58 @@ def test_a_capped_report_of_live_holds_resolves_nothing(tmp_path: Path) -> None:
     assert "needfix_resolved" not in second
     (row,) = _cleanup_rows(tmp_path)
     assert row["status"] == "captured"
+
+
+def _tree_row(tree_id: str) -> dict:
+    return {"id": tree_id, "kind": "orphan", "reason": "orphan_aged", "reclaimable": True}
+
+
+@pytest.mark.parametrize("label", ["orphan_tree", "validation_tree"])
+def test_a_tree_held_by_a_live_candidate_is_a_named_keep_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    # NF-2026-03220: both tree steps share _reclaim_planned_trees.
+    base = tmp_path / "trees"
+    held_id, broken_id = "req-held", "req-broken"
+
+    def fake_cleanup(_root: Path, worktree: Path, _home: Path) -> str:
+        if worktree.parent.name == held_id:
+            raise storage_retention.WorkspaceError(
+                f"{storage_retention.LIVE_CANDIDATE_RETAINED_MARKER}"
+                "non_terminal_candidate:processing:T9"
+            )
+        raise storage_retention.WorkspaceError("workspace_cleanup_failed:busy")
+
+    monkeypatch.setattr(storage_retention, "cleanup_workspace", fake_cleanup)
+    monkeypatch.setattr(
+        process_launcher, "assert_gc_safe_workspace_shape", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        storage_retention.worktree_storage, "directory_size_bytes", lambda _p: 0
+    )
+    plan = {
+        "refused": "",
+        "scan_truncated": False,
+        "trees": [_tree_row(held_id)],
+    }
+
+    def reclaim(plan_: dict) -> dict:
+        return storage_retention._reclaim_planned_trees(
+            tmp_path, base, plan_, storage_retention._tree_step_result(),
+            still_idle=lambda _dir, _row: True, label=label,
+        )
+
+    only_held = reclaim(plan)
+    assert only_held["errors"] == []
+    assert only_held["ok"] is True
+    assert only_held["removed_count"] == 0
+    assert [(k["id"], k["reason"]) for k in only_held["kept"]] == [
+        (held_id, "live_candidate_retained")
+    ]
+
+    both = reclaim({**plan, "trees": [_tree_row(held_id), _tree_row(broken_id)]})
+    assert both["ok"] is False
+    assert len(both["errors"]) == 1
+    assert broken_id in both["errors"][0]
+    assert [k["id"] for k in both["kept"]] == [held_id]
+    assert both["kept"][0]["reason"] == "live_candidate_retained"

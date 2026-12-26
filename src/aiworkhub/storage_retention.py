@@ -70,6 +70,9 @@ _AUTO_HYGIENE_MAX_WAKE_SECONDS = 24 * 60 * 60
 # Set on the thread running a janitor sweep, so a retention hint raised by one
 # of its own steps cannot schedule another sweep.
 _JANITOR_ACTIVE = threading.local()
+# A card still uses the tree: cleanup refuses before touching anything. The one
+# marker text for the worktrees step and both tree steps (NF-2026-03220).
+LIVE_CANDIDATE_RETAINED_MARKER = "workspace_cleanup_live_candidate_retained:"
 # Nothing without an owning task record is deleted younger than this: a launch
 # creates its tree (or seals its delta) before the record that owns it lands.
 JANITOR_MIN_AGE_SECONDS = 24 * 60 * 60
@@ -3223,7 +3226,7 @@ def _file_worktree_failure_needfix(
         for item in failures
         if not (
             isinstance(item, Mapping)
-            and "workspace_cleanup_live_candidate_retained:" in str(item.get("reason") or "")
+            and LIVE_CANDIDATE_RETAINED_MARKER in str(item.get("reason") or "")
         )
     ]
     known = ("rework_seal_failed:", "cleanup_failed:")
@@ -4928,6 +4931,7 @@ def _reclaim_planned_trees(
             _record_kept_tree(result, row)
     sizes: dict[Path, int] = {}
     touched: set[Path] = set()
+    held: set[Path] = set()
     rows = {base / row["id"]: row for row in plan["trees"]}
 
     def reclaim(request_dir: Path) -> None:
@@ -4942,7 +4946,15 @@ def _reclaim_planned_trees(
             touched.add(request_dir)  # a benign race: a named keep, not a step failure
             return
         size = worktree_storage.directory_size_bytes(request_dir)
-        residue = cleanup_workspace(root, worktree, home)
+        try:
+            residue = cleanup_workspace(root, worktree, home)
+        except WorkspaceError as exc:
+            if str(exc).startswith(LIVE_CANDIDATE_RETAINED_MARKER):
+                # NF-2026-03220: a card took the tree after the plan; cleanup
+                # refused before touching anything. A named keep, not a failure.
+                held.add(request_dir)
+                return
+            raise
         if residue:
             raise StorageRetentionError(f"{label}_cleanup_residue:{residue}"[:200])
         with contextlib.suppress(OSError):
@@ -4951,10 +4963,12 @@ def _reclaim_planned_trees(
 
     # No reclaimable tree: nothing to dispatch, so the pool is never entered.
     failures = _janitor_parallel(targets, reclaim) if targets else []
-    failed = {path for path, _error in failures} | touched
+    failed = {path for path, _error in failures} | touched | held
     for path in targets:
         if path in touched:
             _record_kept_tree(result, {**rows[path], "reason": "touched_since_scan"})
+        elif path in held:
+            _record_kept_tree(result, {**rows[path], "reason": "live_candidate_retained"})
     removed = [path for path in targets if path not in failed]
     result["removed"] = [
         {"id": path.name, "reason": rows[path]["reason"], "bytes": sizes.get(path, 0)}
