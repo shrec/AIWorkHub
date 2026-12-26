@@ -161,7 +161,9 @@ def test_kernel32_is_loaded_once_per_loader(monkeypatch):
 
     def loader(name, use_last_error=True):
         loads.append(name)
-        return SimpleNamespace(OpenProcess=_Fn(), CloseHandle=_Fn())
+        return SimpleNamespace(
+            OpenProcess=_Fn(), CloseHandle=_Fn(), GetExitCodeProcess=_Fn()
+        )
 
     monkeypatch.setattr(process_identity, "_KERNEL32_CACHE", {})
     monkeypatch.setattr(process_identity.ctypes, "WinDLL", loader, raising=False)

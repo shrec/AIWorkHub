@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
+import subprocess
+import sys
 from dataclasses import FrozenInstanceError
 from typing import Any, Callable, TypeVar
 
 import pytest
 
-from aiworkhub import process_identity, process_launcher
+from aiworkhub import process_identity, process_launcher, runtime_temp
 
 
 _T = TypeVar("_T")
@@ -29,16 +33,20 @@ class _FakeKernel32:
         *,
         open_results: list[tuple[int, int]],
         times_results: list[tuple[bool, int, int]],
+        exit_results: list[tuple[bool, int, int]],
         set_error: Callable[[int], None],
     ) -> None:
         self._open_results = list(open_results)
         self._times_results = list(times_results)
+        self._exit_results = list(exit_results)
         self._set_error = set_error
         self.open_calls = 0
         self.times_calls = 0
+        self.exit_calls = 0
         self.closed_handles: list[int] = []
         self.OpenProcess = _FakeFunction(self._open_process)
         self.GetProcessTimes = _FakeFunction(self._get_process_times)
+        self.GetExitCodeProcess = _FakeFunction(self._get_exit_code)
         self.CloseHandle = _FakeFunction(self._close_handle)
 
     @staticmethod
@@ -72,6 +80,14 @@ class _FakeKernel32:
             creation._obj.high = ticks >> 32  # type: ignore[attr-defined]
         return int(ok)
 
+    def _get_exit_code(self, _handle: object, exit_code: object) -> int:
+        ok, winerror, code = self._next_result(self._exit_results, self.exit_calls)
+        self.exit_calls += 1
+        self._set_error(winerror)
+        if ok:
+            exit_code._obj.value = code  # type: ignore[attr-defined]
+        return int(ok)
+
     def _close_handle(self, handle: object) -> int:
         self.closed_handles.append(int(handle))
         return 1
@@ -82,6 +98,7 @@ def _install_windows_probe(
     *,
     open_results: list[tuple[int, int]],
     times_results: list[tuple[bool, int, int]] | None = None,
+    exit_results: list[tuple[bool, int, int]] | None = None,
 ) -> tuple[_FakeKernel32, list[float]]:
     last_error = {"value": 0}
     sleep_calls: list[float] = []
@@ -92,6 +109,7 @@ def _install_windows_probe(
     kernel32 = _FakeKernel32(
         open_results=open_results,
         times_results=times_results or [],
+        exit_results=exit_results or [(True, 0, process_identity._WINDOWS_STILL_ACTIVE)],
         set_error=set_last_error,
     )
     monkeypatch.setattr(process_identity.os, "name", "nt")
@@ -351,3 +369,157 @@ def test_the_launcher_re_exports_the_same_objects_identity_lives_in() -> None:
         "_process_proven_dead",
     ):
         assert getattr(process_launcher, name) is getattr(process_identity, name), name
+
+
+# --------------------------------------------------------------------------
+# NF-2026-03202: an exited process whose kernel object a handle still holds
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 0xC000013A])
+def test_exited_process_with_a_surviving_object_is_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+) -> None:
+    """OpenProcess and the creation time still succeed for a process that ended."""
+    kernel32, sleeps = _install_windows_probe(
+        monkeypatch,
+        open_results=[(105, 0)],
+        times_results=[(True, 0, 111)],
+        exit_results=[(True, 0, exit_code)],
+    )
+
+    evidence = process_launcher._pid_identity_evidence(44, 111)
+
+    assert evidence.verdict is process_identity.PidIdentityVerdict.MISMATCH
+    assert evidence.operation == "GetExitCodeProcess"
+    assert evidence.exception == "ProcessExited"
+    assert evidence.observed_start_ticks is None
+    assert evidence.attempts == 1
+    assert kernel32.exit_calls == 1
+    assert kernel32.times_calls == 0
+    assert kernel32.closed_handles == [105]
+    assert sleeps == []
+    assert process_launcher._process_proven_dead(44, 111) is True
+
+
+def test_still_active_exit_code_keeps_the_creation_time_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """259 is STILL_ACTIVE; a process that really exited with 259 stays as before."""
+    assert process_identity._WINDOWS_STILL_ACTIVE == 259
+    kernel32, _sleeps = _install_windows_probe(
+        monkeypatch,
+        open_results=[(106, 0)],
+        times_results=[(True, 0, 111)],
+        exit_results=[(True, 0, 259)],
+    )
+
+    evidence = process_launcher._pid_identity_evidence(44, 111)
+
+    assert evidence.verdict is process_identity.PidIdentityVerdict.MATCH
+    assert evidence.operation == "_pid_start_ticks"
+    assert kernel32.exit_calls == 1
+    assert kernel32.closed_handles == [106, 106]
+
+
+def test_failed_exit_code_query_keeps_the_creation_time_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed call leaves the output at 0, which must never be read as an exit."""
+    kernel32, _sleeps = _install_windows_probe(
+        monkeypatch,
+        open_results=[(107, 0)],
+        times_results=[(True, 0, 111)],
+        exit_results=[(False, 6, 0)],
+    )
+
+    evidence = process_launcher._pid_identity_evidence(44, 111)
+
+    assert evidence.verdict is process_identity.PidIdentityVerdict.MATCH
+    assert evidence.operation == "_pid_start_ticks"
+    assert kernel32.exit_calls == 1
+    assert kernel32.closed_handles == [107, 107]
+
+
+def test_raising_exit_code_query_keeps_the_verdict_and_closes_the_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel32, _sleeps = _install_windows_probe(
+        monkeypatch,
+        open_results=[(108, 0)],
+        times_results=[(True, 0, 111)],
+    )
+
+    def _raise(*_args: object) -> int:
+        raise OSError("GetExitCodeProcess failed")
+
+    kernel32.GetExitCodeProcess = _FakeFunction(_raise)
+
+    evidence = process_launcher._pid_identity_evidence(44, 111)
+
+    assert evidence.verdict is process_identity.PidIdentityVerdict.MATCH
+    assert kernel32.closed_handles == [108, 108]
+
+
+def test_handle_is_closed_even_when_the_exit_code_query_fails_unexpectedly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel32, _sleeps = _install_windows_probe(
+        monkeypatch,
+        open_results=[(109, 0)],
+        times_results=[(True, 0, 111)],
+    )
+
+    def _explode(*_args: object) -> int:
+        raise RuntimeError("unexpected")
+
+    kernel32.GetExitCodeProcess = _FakeFunction(_explode)
+
+    with pytest.raises(RuntimeError):
+        process_launcher._pid_identity_evidence(44, 111)
+
+    assert kernel32.closed_handles == [109]
+
+
+def test_kernel32_declares_the_exit_code_prototype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel32, _sleeps = _install_windows_probe(monkeypatch, open_results=[(110, 0)])
+    monkeypatch.setattr(process_identity, "_KERNEL32_CACHE", {})
+
+    assert process_identity._kernel32() is kernel32
+    assert kernel32.GetExitCodeProcess.restype is ctypes.c_int
+    assert kernel32.GetExitCodeProcess.argtypes == [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows keeps a process object alive while a handle is held")
+def test_real_exited_child_with_a_held_handle_is_mismatch() -> None:
+    """A real child and the Popen handle this test still holds; fails without the fix."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ticks = runtime_temp.process_start_ticks(child.pid)
+        assert ticks is not None
+        running = process_launcher._pid_identity_evidence(child.pid, ticks)
+        assert running.verdict is process_identity.PidIdentityVerdict.MATCH
+
+        child.kill()
+        child.wait(timeout=30)
+
+        exited = process_launcher._pid_identity_evidence(child.pid, ticks)
+        assert exited.verdict is process_identity.PidIdentityVerdict.MISMATCH
+        assert exited.operation == "GetExitCodeProcess"
+        assert exited.exception == "ProcessExited"
+        assert exited.observed_start_ticks is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)

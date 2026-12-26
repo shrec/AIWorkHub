@@ -490,3 +490,86 @@ def test_cancel_still_terminates_an_adopted_detached_supervisor(
         _wait_for(lambda: request_id not in manager._live, 15.0, "the adopted entry to be dropped")
     finally:
         _kill_by_pid(pid, ticks)
+
+
+# NF-2026-03202: a supervisor that exited while a handle to it is still open.
+# Windows keeps the process object alive for as long as any handle exists, and
+# a POSIX child nobody reaped is a zombie; both used to read as running forever.
+
+
+def _held_child() -> tuple[subprocess.Popen[bytes], int]:
+    """A real child; the returned ``Popen`` is the held handle (never reaped early)."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    ticks = process_launcher._pid_start_ticks(child.pid)
+    assert type(ticks) is int
+    return child, ticks
+
+
+def _release_child(child: subprocess.Popen[bytes]) -> None:
+    child.kill()
+    child.wait(timeout=30)
+
+
+def test_poll_returns_the_recorded_exit_code_while_a_handle_to_the_exited_supervisor_is_open(
+    tmp_path: Path,
+) -> None:
+    child, ticks = _held_child()
+    try:
+        status_path = tmp_path / "held.supervisor.json"
+        status_path.write_text(json.dumps({"state": "exited", "exit_code": 7}), encoding="utf-8")
+        supervisor = detach.DetachedSupervisor(child.pid, ticks, status_path, ["sup"])
+        assert supervisor.poll() is None
+        assert supervisor.returncode is None
+
+        child.kill()  # exited; `child` still holds the handle / has not been reaped
+        _wait_for(lambda: supervisor.poll() is not None, 30.0, "the exited supervisor to be seen")
+
+        assert supervisor.poll() == 7
+        assert supervisor.returncode == 7
+    finally:
+        _release_child(child)
+
+
+def test_process_manager_counts_an_exited_supervisor_with_a_held_handle_as_gone(
+    tmp_path: Path,
+) -> None:
+    child, ticks = _held_child()
+    try:
+        manager = _manager(tmp_path)
+        status_path = tmp_path / "held.supervisor.json"
+        status_path.write_text(json.dumps({"state": "exited", "exit_code": 0}), encoding="utf-8")
+        request_id = "b" * 32
+        manager._live[request_id] = process_launcher._LiveProcess(
+            request_id=request_id,
+            task_id="TASK_B1",
+            runner="claude_worker_b1",
+            topic="task_mcp",
+            adapter_id="claude_cli",
+            model=None,
+            process=detach.DetachedSupervisor(child.pid, ticks, status_path, ["sup"]),
+            stdout_path=tmp_path / "held.stdout.log",
+            stderr_path=tmp_path / "held.stderr.log",
+            started_at="2026-12-26T00:00:00+00:00",
+            timeout_seconds=3600,
+            isolated=True,
+            supervisor_status_path=status_path,
+            pid_start_ticks=ticks,
+        )
+        assert request_id in manager._active_request_ids(latest={})
+        assert request_id in manager._live
+
+        child.kill()
+        _wait_for(
+            lambda: request_id not in manager._active_request_ids(latest={}),
+            30.0,
+            "the exited supervisor to stop counting as active",
+        )
+
+        assert request_id not in manager._live
+    finally:
+        _release_child(child)

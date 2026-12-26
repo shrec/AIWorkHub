@@ -9,7 +9,9 @@ stranger dead.
 
 Every verdict is fail-closed: UNKNOWN when identity cannot be decided, never a
 guess. Callers defer on UNKNOWN, so a wrong MATCH strands work and a wrong
-MISMATCH kills a live worker -- both worse than waiting.
+MISMATCH kills a live worker -- both worse than waiting. An exited process
+whose kernel object a handle still holds (a Windows exit code other than
+STILL_ACTIVE, a Linux zombie) is MISMATCH only when that is positively read.
 
 ``process_launcher`` re-exports these names, so existing callers and tests that
 reach for ``process_launcher._pid_identity_evidence`` keep resolving here.
@@ -80,6 +82,10 @@ _PID_IDENTITY_MAX_ATTEMPTS = 3
 _PID_IDENTITY_RETRY_DELAY_SECONDS = 0.01
 _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WINDOWS_ERROR_INVALID_PARAMETER = 87
+# GetExitCodeProcess reports this code for a process that has not exited.
+_WINDOWS_STILL_ACTIVE = 259
+# /proc/<pid>/stat states of a process that is over: zombie and dead.
+_PROC_EXITED_STATES = frozenset({"Z", "X"})
 # NF-2026-02455: one configured kernel32 per ``ctypes.WinDLL`` loader. Every
 # identity probe used to reload the library and re-declare its prototypes, and
 # the persisted-request watcher probes each live worker repeatedly. Keyed on
@@ -105,12 +111,33 @@ def _kernel32() -> Any:
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
     with _KERNEL32_CACHE_LOCK:
         while len(_KERNEL32_CACHE) >= _KERNEL32_CACHE_MAX_ENTRIES:
             _KERNEL32_CACHE.popitem()
         _KERNEL32_CACHE["kernel32"] = (loader, kernel32)
         KERNEL32_CACHE_STATS["loads"] += 1
     return kernel32
+
+
+def _proc_stat_text(pid: int) -> str | None:
+    """``/proc/<pid>/stat`` as text; ``None`` when it cannot be read (no procfs, gone)."""
+    try:
+        # The command name is arbitrary bytes, cut at 15; the fields after it are ASCII.
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            return handle.read()
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_stat_state_exited(stat_text: str) -> bool:
+    """True only when the state field after the last ``)`` positively reads Z or X."""
+    _head, separator, tail = stat_text.rpartition(")")
+    if not separator:
+        return False
+    fields = tail.split()
+    return bool(fields) and fields[0] in _PROC_EXITED_STATES
 
 
 def _windows_pid_identity_once(
@@ -162,20 +189,44 @@ def _windows_pid_identity_once(
             exception="ProcessAbsent" if absent else "OpenProcessFailed",
         )
 
-    # The handle proves the process exists right now; that is all this
-    # OpenProcess call is for. Release it immediately and read the creation
-    # time through the shared, mockable ``runtime_temp.process_start_ticks``
-    # -- the same primitive every other platform's identity check goes
-    # through -- instead of a second, independent GetProcessTimes wired
-    # directly into this function. A caller (or a test) that disables the
-    # shared primitive to simulate "identity cannot be read anywhere" must
-    # reach the Windows path too; duplicating the syscall here made that
-    # signal invisible on this one platform. The absence check above (this
-    # exact OpenProcess call and its winerror) keeps its own, more specific
-    # "genuinely absent" signal, since process_start_ticks' pid-only contract
-    # collapses every failure -- absent process included -- to a bare
-    # ``None`` and cannot express that distinction on its own.
-    kernel32.CloseHandle(handle)
+    # A process object outlives its exit while ANY program holds a handle to
+    # it, so an open handle alone does not prove the process is running:
+    # OpenProcess and the creation time still succeed for a worker that ended
+    # days ago. Ask GetExitCodeProcess on this handle before releasing it; a
+    # successful call whose code is not STILL_ACTIVE is an exited process.
+    # A failed (or raising) call and code 259 continue on the path below
+    # unchanged: a process that really exited with 259 stays as it was.
+    # The handle is released on every path, then the creation time is read
+    # through the shared, mockable ``runtime_temp.process_start_ticks`` -- the
+    # same primitive every other platform's identity check goes through --
+    # instead of a second, independent GetProcessTimes wired directly into
+    # this function. A caller (or a test) that disables the shared primitive
+    # to simulate "identity cannot be read anywhere" must reach the Windows
+    # path too; duplicating the syscall here made that signal invisible on
+    # this one platform. The absence check above (this exact OpenProcess call
+    # and its winerror) keeps its own, more specific "genuinely absent"
+    # signal, since process_start_ticks' pid-only contract collapses every
+    # failure -- absent process included -- to a bare ``None`` and cannot
+    # express that distinction on its own.
+    exit_code = ctypes.c_uint32()
+    try:
+        try:
+            called = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        except (OSError, ctypes.ArgumentError):
+            called = 0
+        exited = bool(called) and exit_code.value != _WINDOWS_STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+    if exited:
+        return PidIdentityEvidence(
+            verdict=PidIdentityVerdict.MISMATCH,
+            pid=pid,
+            expected_start_ticks=expected_start_ticks,
+            observed_start_ticks=None,
+            attempts=attempt,
+            operation="GetExitCodeProcess",
+            exception="ProcessExited",
+        )
     observed = runtime_temp.process_start_ticks(pid)
     if observed is None:
         return PidIdentityEvidence(
@@ -285,6 +336,20 @@ def _pid_identity_evidence(pid: Any, expected_start_ticks: Any) -> PidIdentityEv
             attempts=1,
             operation="kill_zero",
             exception=type(exc).__name__,
+        )
+    # A zombie passes ``kill(pid, 0)`` and keeps its start ticks until reaped,
+    # so only a positively read state Z or X proves the process is over. An
+    # unreadable or absent /proc (macOS included) continues unchanged.
+    stat_text = _proc_stat_text(numeric_pid)
+    if stat_text is not None and _proc_stat_state_exited(stat_text):
+        return PidIdentityEvidence(
+            verdict=PidIdentityVerdict.MISMATCH,
+            pid=numeric_pid,
+            expected_start_ticks=expected,
+            observed_start_ticks=None,
+            attempts=1,
+            operation="proc_stat",
+            exception="ProcessExited",
         )
     observed = _pid_start_ticks(numeric_pid)
     if observed is None:

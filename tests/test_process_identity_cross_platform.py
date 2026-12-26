@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,7 +28,12 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import process_launcher, runtime_temp, worker_supervisor  # noqa: E402
+from aiworkhub import (  # noqa: E402
+    process_identity,
+    process_launcher,
+    runtime_temp,
+    worker_supervisor,
+)
 
 
 def _spawn_sleeper() -> subprocess.Popen:
@@ -215,3 +221,135 @@ def test_owner_alive_reused_pid_is_not_the_recorded_owner(monkeypatch):
     # Same PID, matching start ticks -> the recorded owner is truly dead.
     monkeypatch.setattr(runtime_temp, "process_start_ticks", lambda pid: 111)
     assert runtime_temp.owner_alive(manifest) is False
+
+
+# --------------------------------------------------------------------------
+# NF-2026-03202: an exited process that has not been reaped yet (a zombie)
+# --------------------------------------------------------------------------
+
+
+def _stat(state: str, comm: str = "python") -> str:
+    # pid (comm) state ppid pgrp session ... starttime is field 22.
+    fields = [state, "1", "1", "1", "0", "-1", "0", "0", "0", "0", "0", "0", "0", "0"]
+    fields += ["20", "0", "1", "0", "777", "0", "0"]
+    return f"4242 ({comm}) " + " ".join(fields) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (_stat("Z"), True),
+        (_stat("X"), True),
+        (_stat("S"), False),
+        (_stat("R"), False),
+        (_stat("Z", comm="a) Z (b"), True),  # fields start after the LAST ')'
+        (_stat("S", comm="evil) Z (x"), False),
+        ("", False),
+        ("4242 (python", False),
+        ("4242 (python)", False),
+    ],
+)
+def test_proc_stat_state_is_exited_only_when_positively_read(text: str, expected: bool) -> None:
+    assert process_identity._proc_stat_state_exited(text) is expected
+
+
+def _posix_probe(
+    monkeypatch: pytest.MonkeyPatch, stat_text: str | None, *, ticks: int | None = 777
+) -> None:
+    """Drive the POSIX branch on any host through an injected stat text."""
+    monkeypatch.setattr(
+        process_identity, "os", SimpleNamespace(name="posix", kill=lambda _pid, _sig: None)
+    )
+    monkeypatch.setattr(process_identity, "_proc_stat_text", lambda _pid: stat_text)
+    monkeypatch.setattr(process_identity, "_pid_start_ticks", lambda _pid: ticks)
+
+
+@pytest.mark.parametrize("state", ["Z", "X"])
+def test_zombie_stat_text_is_mismatch_process_exited(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    _posix_probe(monkeypatch, _stat(state))
+
+    evidence = process_identity._pid_identity_evidence(4242, 777)
+
+    assert evidence.verdict is process_identity.PidIdentityVerdict.MISMATCH
+    assert evidence.exception == "ProcessExited"
+    assert evidence.observed_start_ticks is None
+    assert process_identity._process_proven_dead(4242, 777) is True
+    assert process_identity._identity_verified_pid(4242, 777) == 0
+
+
+def test_running_stat_text_keeps_the_start_ticks_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _posix_probe(monkeypatch, _stat("S"))
+
+    assert (
+        process_identity._pid_identity_evidence(4242, 777).verdict
+        is process_identity.PidIdentityVerdict.MATCH
+    )
+    assert (
+        process_identity._pid_identity_evidence(4242, 778).verdict
+        is process_identity.PidIdentityVerdict.MISMATCH
+    )
+
+
+@pytest.mark.parametrize("stat_text", [None, "", "garbage without a paren"])
+def test_unreadable_stat_keeps_todays_verdict(
+    monkeypatch: pytest.MonkeyPatch, stat_text: str | None
+) -> None:
+    _posix_probe(monkeypatch, stat_text)
+    assert (
+        process_identity._pid_identity_evidence(4242, 777).verdict
+        is process_identity.PidIdentityVerdict.MATCH
+    )
+
+    _posix_probe(monkeypatch, stat_text, ticks=None)
+    unknown = process_identity._pid_identity_evidence(4242, 777)
+    assert unknown.verdict is process_identity.PidIdentityVerdict.UNKNOWN
+    assert unknown.exception == "StartTicksUnavailable"
+
+
+def test_proc_stat_text_of_an_absent_pid_is_none() -> None:
+    assert process_identity._proc_stat_text(2**30) is None
+
+
+def test_proc_stat_text_reads_the_state_after_a_non_ascii_command_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stat = tmp_path / "stat"
+    # The kernel cuts the name at 15 bytes, here in the middle of a character.
+    stat.write_bytes(b"4242 (\xe1\x83\xa1\xe1\x83) Z 1 1 1 0\n")
+    monkeypatch.setattr(
+        process_identity, "open", lambda _path, **kwargs: open(stat, **kwargs), raising=False
+    )
+    text = process_identity._proc_stat_text(4242)
+    assert text is not None
+    assert process_identity._proc_stat_state_exited(text)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a zombie child needs /proc and wait semantics")
+def test_real_zombie_child_is_mismatch_and_a_running_child_is_match() -> None:
+    child = _spawn_sleeper()
+    try:
+        ticks = runtime_temp.process_start_ticks(child.pid)
+        assert ticks is not None
+        running = process_launcher._pid_identity_evidence(child.pid, ticks)
+        assert running.verdict is process_launcher.PidIdentityVerdict.MATCH
+
+        child.kill()  # exited, deliberately not reaped
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            text = process_identity._proc_stat_text(child.pid)
+            if text is not None and process_identity._proc_stat_state_exited(text):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the killed child never became a zombie")
+
+        zombie = process_launcher._pid_identity_evidence(child.pid, ticks)
+        assert zombie.verdict is process_launcher.PidIdentityVerdict.MISMATCH
+        assert zombie.exception == "ProcessExited"
+    finally:
+        child.kill()
+        child.wait(timeout=30)
