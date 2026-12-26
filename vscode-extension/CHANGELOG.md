@@ -1,5 +1,56 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.56 — 2026-12-26
+
+0.13.55 has a tag but no published release; its highlights are in its own section below.
+
+### Highlights
+
+- **Manager Chat can carry the whole manager role.** It shows what a turn, a session and a day cost, and stops at the money limits you set in the dashboard. Your messages and worker callbacks reach a turn that is already running. You can search in the chat, add a file or a selection with `@`, and click a file reference to open it at its line.
+- **Manager sessions cost less.** A Claude session in Manager Chat starts with only the tools it may use, replies of the manager tools are shorter, and an automatic hook keeps the summary of a long session short.
+- **Fewer stops during acceptance.** An automatic reviewer waits for a free worker slot instead of failing for good. Running accepts finish when the editor closes. Two additions at the end of the same file merge, also without a final newline. A check that was already red before a worker's change is not returned to that worker.
+- **Less waiting.** Worker and accept trees copy only what differs, a check stage reserves only the cores it uses, cards that share only an ignored build folder run in parallel, and dependent cards no longer get stuck behind a finished or replaced card.
+- **Read folders outside the repository.** Folders that a project's configuration names, such as a shared SDK, are readable inside the Windows sandbox without a change to the access rights on your disk.
+
+### Added
+
+- Manager Chat: what a turn, a session and a day cost, session and day money limits, and their settings in the dashboard (NF-2026-03154, NF-2026-03155, NF-2026-03156)
+- Manager Chat: find in the chat, an `@` reference to a file or selection, and file references that open at their line (NF-2026-03162, NF-2026-03174)
+- PreCompact hook: a short bounded compaction summary for a Claude manager seat (NF-2026-03175)
+
+### Changed
+
+- A Manager Chat session on Claude starts with only the tools it may use (NF-2026-03157)
+- Owner messages and callbacks are delivered inside the running Manager Chat turn (NF-2026-03172)
+- Worker and accept trees are prepared faster: only what differs is copied (NF-2026-03163)
+- A worker tree is the same full tree the validation runs in (NF-2026-03159)
+- A check stage reserves only the cores it really uses (NF-2026-03167)
+- Cards that share only a git-ignored build directory launch in parallel (NF-2026-03161)
+- Shorter replies of the manager tools (NF-2026-03176)
+- Source text search can search a named excluded folder and says why a cursor is refused (NF-2026-03170)
+- The release cut finds key-shaped strings in its first minute and reports why GitHub refused a push (NF-2026-03158)
+- CI reports up to 50 failed tests of a run instead of stopping at the first
+
+### Fixed
+
+- Running accepts and reviewer preparation finish when the MCP server exits, instead of failing on a closed thread pool (NF-2026-03183)
+- An automatic reviewer launch waits for a free worker slot instead of failing for good (NF-2026-03184)
+- Two appends at the end of a file merge also without a final newline or beside a `=======` heading underline (NF-2026-03185)
+- A gate test already red on the base commit is not returned to the worker as its fault (NF-2026-03160)
+- Read roots outside the repository are readable in the Windows sandbox, without a change to the host's access rights (NF-2026-03164, NF-2026-03178)
+- The first compile in a worker finds the project's own toolchain settings (NF-2026-03165)
+- NeedFix convert keeps every task plan field (NF-2026-03166)
+- Dependent cards no longer get stuck behind a finished or replaced card (NF-2026-03168)
+- Four small manager refusals name the fix instead of blocking (NF-2026-03169)
+- A background accept waits for its own host stage to finish (NF-2026-03171)
+- An untouched but older check list in a card no longer raises the card's risk at the end of the review (NF-2026-03173)
+- Accept no longer depends on a cleaned reviewer file (NF-2026-03179)
+- A refused suite comparison records the result of the base run (NF-2026-03180)
+- Rework recovery accepts what the real evidence writer records (NF-2026-03181)
+- The first-contact report no longer hides a shared account name such as `runner` (NF-2026-03182)
+- A scanner that holds a file for a moment no longer breaks the runtime cleanup on Windows
+- An index refresh no longer fails, or runs twice, while another editor window reads its state file on Windows
+
 ## 0.13.55 — 2026-12-25
 
 The first published release since 0.13.38; the versions in between were local builds.
