@@ -245,3 +245,26 @@ No file grant can fix that, so the lane plans no SDK grant, no `PUB_CACHE` and
 no `FLUTTER_ALREADY_LOCKED`. Before this refusal, such a row hung on the SDK
 lockfile until the row backstop. Put `flutter analyze`, `flutter test`,
 `dart analyze` and similar rows in the card's `host_commands` instead.
+
+## The changed-file list
+
+A row cannot ask git which files the candidate changed: inside the sandbox the
+worktree's `.git` file names a host admin directory that is not exposed. So the
+host asks once per validation call and tells every row through one variable,
+`AWH_CHANGED_PATHS_FILE`: the path of a text file in the request's private
+scratch (UTF-8, LF, one repo-relative POSIX path per line). Each row gets its
+own file. A project whose test runner can select the affected tests reads it.
+
+The list is **everything that differs from the base commit** the worktree is
+pinned to: modified, added, deleted and untracked (not ignored) paths. It is a
+superset on purpose: a predecessor's retained files on a rework and a dirty
+seeded file are in it, because a list that is too short makes a project skip
+tests.
+
+An **absent variable means: run everything.** It is absent when nothing differs
+from the base, when the base commit is unknown, when git fails or times out,
+when a path contains a line break, or when the file cannot be created
+exclusively (an existing file or link at that path is never written through).
+A value the row declares itself (`AWH_CHANGED_PATHS_FILE=x cmd`) is kept, and
+an inherited value from the worker's own process environment never reaches a
+row. `lane:` rows are unchanged.

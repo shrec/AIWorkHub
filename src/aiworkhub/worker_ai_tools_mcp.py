@@ -11089,6 +11089,7 @@ def _packet_workspace(ctx: WorkerToolContext, packet: Mapping[str, Any]) -> Any:
         inherited_rework_paths=tuple(
             str(v) for v in (packet.get("inherited_rework_paths") or ())
         ),
+        base_oid=str(packet.get("base_oid") or "") or None,
         toolchain_registry_bundle=packet.get(REGISTRY_BUNDLE_PACKET_KEY),
     )
 
@@ -11275,6 +11276,21 @@ def _validation_child_env(
         env["PYTHONPATH"] = worker_workspace.resolve_validation_pythonpath(
             workspace, "landlock", components
         )
+    # NF-2026-03208: the files that differ from the base commit.  An inherited
+    # value from this server's own environment never reaches the row; a value the
+    # row declares itself wins (and its overlay is applied below).
+    from . import validation_changed_paths as _changed_paths
+
+    env.pop(_changed_paths.CHANGED_PATHS_FILE_ENV, None)
+    row_overlay = resolution.get("row_env_overlay")
+    declared_row_env = row_overlay.get("assignments") if isinstance(row_overlay, Mapping) else None
+    env |= _changed_paths.changed_paths_env(
+        _changed_paths.delta_from_base(workspace),
+        host_dir=run_dir,
+        visible_dir=run_dir,
+        name=f"changed-paths-{os.urandom(6).hex()}.txt",
+        declared=declared_row_env if isinstance(declared_row_env, Mapping) else (),
+    )
     # NF-2026-02767: the row's ``PATH+=`` overlay, then the registered toolchain's
     # launch env -- the coordinator lane's own helpers in its own order, read from
     # the launch-bound canonical repo, so a package-manager compiler earlier on

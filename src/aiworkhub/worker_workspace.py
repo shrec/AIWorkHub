@@ -2427,6 +2427,7 @@ def seal_worker_contract_packet(
             "parent_baseline": dict(workspace.parent_baseline),
             "workspace_baseline": dict(workspace.workspace_baseline),
             "inherited_rework_paths": list(workspace.inherited_rework_paths),
+            "base_oid": workspace.base_oid,
             "residual_contract_manifest": [],
             # NF-2026-02847: the sandbox cannot read the canonical toolchains.json.
             REGISTRY_BUNDLE_PACKET_KEY: seal_registry_bundle(workspace.repo),
@@ -5058,23 +5059,11 @@ def changed_paths(
     # records both sides.  With Git's default rename detection, ``--name-only``
     # would report only the destination and hide the deleted source from the
     # scope check.
+    from .validation_changed_paths import git_delta_stdout  # NF-2026-03208: the one home of both git calls
     try:
-        tracked = _run(
-            ["git", "diff", "--name-only", "--no-renames", "-z", diff_ref],
-            cwd=workspace.path,
-            timeout=git_timeout,
-            phase=git_phase,
+        delta_stdout = git_delta_stdout(
+            _run, WorkspaceError, workspace, diff_ref, git_phase=git_phase, git_timeout=git_timeout
         )
-        if tracked.returncode != 0:
-            raise WorkspaceError(f"git_diff_failed:{tracked.stderr[:300]}")
-        untracked = _run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-            cwd=workspace.path,
-            timeout=git_timeout,
-            phase=git_phase,
-        )
-        if untracked.returncode != 0:
-            raise WorkspaceError(f"git_untracked_failed:{untracked.stderr[:300]}")
     except GitCommandTimeout as primary_error:
         # The Windows extension-host process context can block a Git child even
         # when the same command is fast in an interactive shell.  _run already
@@ -5088,9 +5077,7 @@ def changed_paths(
                 f"primary={primary_error}:fallback={fallback_error}"
             ) from fallback_error
     rows: set[str] = {
-        _relative_repo_path(item)
-        for item in (tracked.stdout + untracked.stdout).split("\x00")
-        if item
+        _relative_repo_path(item) for item in delta_stdout.split("\x00") if item
     }
     # Shell residue the base commit does not track is environment noise, not
     # candidate delta, even if the worker committed it; a base-tracked path
@@ -12180,6 +12167,7 @@ def run_validations(
         from . import validation_runner
         from .validation_failure_markers import row_failure_excerpt  # NF-2026-03209
         version_probes = _ta.ExecutableProbeCache()  # one --version probe per path per run
+        changed_delta: list[tuple[str, ...] | None] = []  # NF-2026-03208: one git ask per run
         for index, command in enumerate(rows):
             if results and results[-1].get("timed_out") is True:  # NF-2026-02096: never
                 last = results[-1]  # run a later step on the half-built tree it left
@@ -12393,6 +12381,20 @@ def run_validations(
             env |= compiler_cache_env(
                 workspace.repo, selected_backend, getattr(workspace, "base_oid", None),
                 workspace.path, env)
+            # NF-2026-03208: tell the row which files differ from the base commit
+            # (git cannot read this worktree from inside the sandbox).  One git
+            # question per run_validations call, asked on the first row that gets
+            # here; an inherited value never survives, a row-declared one wins.
+            from . import validation_changed_paths as _vcp
+            declared_row_env = dict(row_env.assignments)
+            if _vcp.CHANGED_PATHS_FILE_ENV not in declared_row_env:
+                env.pop(_vcp.CHANGED_PATHS_FILE_ENV, None)
+            if not changed_delta:
+                changed_delta.append(_vcp.delta_from_base(workspace))
+            env |= _vcp.changed_paths_env(
+                changed_delta[0], host_dir=scratch_dir, visible_dir=scratch_env_value,
+                name=f"changed-paths-{index}-{os.urandom(6).hex()}.txt",
+                declared=declared_row_env)
             # NF180: mypy writes its incremental cache into ``.mypy_cache``
             # relative to the current directory by default. Validation
             # worktrees are intentionally read-only, so that default either
