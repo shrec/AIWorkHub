@@ -123,6 +123,10 @@ function managerChatEventNode(event, chat = null) {
   if (type === "handoff_request") {
     return managerConsoleBlock(type, createElement("div", "manager-chat-marker", `Handoff requested${payload.reason ? `: ${limitText(payload.reason, 120)}` : ""}`));
   }
+  if (type === "rotation_request") {
+    // One quiet system line; the payload (basis, tokens) is never shown.
+    return managerConsoleBlock(type, createElement("div", "manager-chat-marker", MANAGER_CONSOLE_ROTATION_REQUEST_TEXT));
+  }
   if (type === "session_close") {
     return managerConsoleBlock(type, createElement("div", "manager-chat-marker", `Session closed${payload.reason ? `: ${limitText(payload.reason, 120)}` : ""}`));
   }
@@ -401,9 +405,10 @@ const MANAGER_CONSOLE_GLYPHS = Object.freeze({
 // timeline_row is the worker chat's compact row for a provider line no translator recognises.
 const MANAGER_CONSOLE_ROW_TYPES = new Set([
   "command", "file_change", "assistant_text", "user_message", "tool_call", "tool_result", "callback", "error",
-  "session_start", "handoff_request", "session_close", "turn_stopped", "queue_dropped", "reasoning", "turn_end",
+  "session_start", "handoff_request", "rotation_request", "session_close", "turn_stopped", "queue_dropped", "reasoning", "turn_end",
   "timeline_row", "provider_compacted",
 ]);
+const MANAGER_CONSOLE_ROTATION_REQUEST_TEXT = "The session is close to its context limit; it finishes this step and a new session continues.";
 const MANAGER_CONSOLE_ACTIVITY_TYPES = new Set(["tool_call", "tool_result", "command", "file_change", "reasoning"]);
 // Every event type after which nothing earlier in the log can still be running.
 const MANAGER_CONSOLE_TERMINAL_TYPES = new Set(["turn_end", "turn_stopped", "error", "session_close"]);
@@ -698,7 +703,6 @@ function managerConsoleFooterText(event, chat = null) {
   const start = info ? managerChatEventTime(info.first) : 0;
   const end = managerChatEventTime(event);
   if (start > 0 && end > 0 && end >= start) parts.push(managerChatFormatDuration(end - start));
-  if (event && event.payload && event.payload.stopped === "budget") parts.push(MANAGER_CONSOLE_BUDGET_STOP_TEXT);
   if (managerConsoleFooterIsEmpty(event, chat)) parts.push(MANAGER_CONSOLE_EMPTY_TURN_TEXT);
   return parts.join(" · ");
 }
@@ -769,7 +773,6 @@ function managerConsoleApplyHairline() {
 }
 
 // NF-2026-03156: what Manager Chat costs. One money formatter for the header and the footer.
-const MANAGER_CONSOLE_BUDGET_STOP_TEXT = "stopped by the budget limit";
 
 function managerConsoleMoney(value) {
   return "$" + value.toFixed(2);
@@ -818,6 +821,9 @@ function managerConsoleBudgetText(budget) {
 
 function managerConsoleBudgetTitle(budget) {
   const lines = [];
+  if (budget.state === "reached" && budget.day_limit_usd !== null) {
+    lines.push(`Day limit reached: ${managerConsoleMoney(budget.day_usd || 0)} of ${managerConsoleLimitMoney(budget.day_limit_usd)} spent today`);
+  }
   if (budget.month_usd !== null) {
     const month = /^\d{4}-\d{2}/.test(budget.day) ? ` (${budget.day.slice(0, 7)})` : "";
     lines.push(`This month${month}: ${managerConsoleMoney(budget.month_usd)}`);
@@ -836,8 +842,8 @@ function managerConsoleApplyBudget() {
   button.textContent = budget ? managerConsoleBudgetText(budget) : "";
   button.setAttribute("title", budget ? managerConsoleBudgetTitle(budget) : "");
   if (button.classList) {
-    button.classList.toggle("is-warn", Boolean(budget) && budget.state === "warn");
-    button.classList.toggle("is-reached", Boolean(budget) && budget.state === "reached");
+    // A reached limit is only this warning: the chat keeps working and the session rotates.
+    button.classList.toggle("is-warn", Boolean(budget) && (budget.state === "warn" || budget.state === "reached"));
   }
 }
 

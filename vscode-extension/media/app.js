@@ -6726,7 +6726,7 @@ function renderSettings(payload, options = {}) {
     const controls = createElement("span", "settings-controls");
     for (const [key, label, placeholder, help] of [
       ["session_limit_usd", "Session limit ($)", "no limit", "When it is reached the chat hands over to a new session. Empty: no limit."],
-      ["day_limit_usd", "Day limit ($)", "no limit", "When it is reached the chat stops until you raise it or the day ends. Empty: no limit."],
+      ["day_limit_usd", "Day limit ($)", "no limit", "When it is reached the budget chip shows a warning and work continues in a rotated session. Empty: no limit."],
       ["rotate_at_tokens", "Rotation threshold (tokens)", "default", "A session hands over at this size. Empty: built-in default, 0: off."],
     ]) {
       const input = document.createElement("input");
@@ -8985,13 +8985,8 @@ function renderManagerChatSessionPicker(payload) {
   state.managerChatSessionPickerSync = false;
 }
 
-// NF-2026-03156: the one sentence for a reached day limit, whether the send was refused
-// (manager_day_budget_reached) or the wake parked on it (parked_reason "budget").
-const MANAGER_CHAT_BUDGET_SENTENCE = "Today's Manager Chat limit is reached. Raise the day limit in Settings or continue tomorrow.";
-
 function managerChatProviderBannerText(reason, retrySeconds) {
   if (reason === "provider_auth") return "Provider login expired. Run /login, then send again.";
-  if (reason === "budget") return MANAGER_CHAT_BUDGET_SENTENCE;
   if (reason !== "provider_limit") return "";
   const seconds = numberValue(retrySeconds);
   if (seconds <= 0) return "Usage limit reached.";
@@ -9000,15 +8995,14 @@ function managerChatProviderBannerText(reason, retrySeconds) {
 }
 
 // The server classifies; the banner only words its answer. A wake parked for
-// another cause (backoff) falls through to the failed turn's classification, then
-// to a send the day limit refused.
+// another cause (backoff) falls through to the failed turn's classification. A reached
+// Manager Chat day limit is no banner: the header budget chip shows it.
 function renderManagerChatProviderBanner(payload) {
   const banner = elements.managerChatProviderBanner;
   if (!banner) return;
   const wake = payload.wake && typeof payload.wake === "object" ? payload.wake : {};
   const text = managerChatProviderBannerText(wake.parked_reason, wake.retry_in_seconds)
-    || managerChatProviderBannerText(payload.provider_failure, wake.retry_in_seconds)
-    || (state.managerChatBudgetRefused ? MANAGER_CHAT_BUDGET_SENTENCE : "");
+    || managerChatProviderBannerText(payload.provider_failure, wake.retry_in_seconds);
   if (banner.textContent !== text) banner.textContent = text;
   banner.hidden = !text;
 }
@@ -9024,7 +9018,6 @@ function renderManagerChatStatus(payload) {
   // hairline keeps its own calculation.
   state.managerChatBudget = managerConsoleBudgetOf(payload.budget);
   state.managerChatLastStatus = payload;
-  if (!state.managerChatBudget || state.managerChatBudget.state !== "reached") state.managerChatBudgetRefused = false;
   managerConsoleApplyBudget();
   managerConsoleApplyHairline();
   const session = payload.session && typeof payload.session === "object" ? payload.session : null;
@@ -9555,10 +9548,7 @@ function managerChatApplyActionReply(action, payload) {
         state.managerChatThinkingSince = 0;
       }
       if (pendingEntry) {
-        managerChatFailLocalEcho(
-          pendingEntry.clientId,
-          payload.error === "manager_day_budget_reached" ? MANAGER_CHAT_BUDGET_SENTENCE : String(payload.error || "unknown"),
-        );
+        managerChatFailLocalEcho(pendingEntry.clientId, String(payload.error || "unknown"));
       }
       if (pendingText) {
         const existing = elements.managerChatInput && elements.managerChatInput.value;
@@ -9573,15 +9563,8 @@ function managerChatApplyActionReply(action, payload) {
       applyManagerChatSessionUi();
       managerConsoleScheduleRender();
     }
-    // NF-2026-03156: the day limit refuses the send with one plain sentence in the provider
-    // banner; the typed text is back in the composer above. A later status that no longer
-    // reports the limit reached withdraws it.
-    if (action === "send" && payload.error === "manager_day_budget_reached") {
-      state.managerChatBudgetRefused = true;
-      renderManagerChatProviderBanner(state.managerChatLastStatus || {});
-      showManagerChatNotice(null);
-      return;
-    }
+    // A reached day limit never refuses a send (the session rotates instead), so there is no
+    // limit-specific refusal here: every other error keeps its plain notice below.
     showManagerChatNotice(
       payload.error === "manager_turn_in_progress"
         ? "A manager turn is already running."

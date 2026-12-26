@@ -26,7 +26,6 @@ function slice(source, start, end) {
   return source.slice(from, to + end.length);
 }
 
-const SENTENCE = "Today's Manager Chat limit is reached. Raise the day limit in Settings or continue tomorrow.";
 
 // ── manager_console.js: header, footer, hairline ────────────────────────────────
 
@@ -65,7 +64,7 @@ function loadConsole(events = []) {
     slice(appSource, "function limitText(value, maxLength = 120) {", "return `${text.slice(0, Math.max(0, maxLength - 1)).trimEnd()}...`;\n}"),
   ].join("\n");
   vm.runInContext(
-    `${utilities}\n${consoleSource}\nthis.api = { managerConsoleFooterText, managerConsoleApplyHairline, managerConsoleApplyBudget, managerConsoleBudgetOf };`,
+    `${utilities}\n${consoleSource}\nthis.api = { managerConsoleFooterText, managerConsoleApplyHairline, managerConsoleApplyBudget, managerConsoleBudgetOf, managerChatEventNode };`,
     context,
   );
   return { api: context.api, elements, state: context.state };
@@ -97,7 +96,7 @@ test("the header shows the session and day spend with their limits, only the amo
   assert.equal(button.hidden, true);
 });
 
-test("state warn and reached set their class and remove the other; the title names the month, the last turn and unpriced turns", () => {
+test("state warn and reached both show the warning class and never a reached class; the title names the month, the last turn and unpriced turns", () => {
   const { api, elements, state } = loadConsole();
   const button = elements.managerChatBudget;
   const has = (name) => button.classList.values.has(name);
@@ -106,7 +105,8 @@ test("state warn and reached set their class and remove the other; the title nam
   assert.ok(has("is-warn") && !has("is-reached"));
   state.managerChatBudget = { ...BUDGET, state: "reached" };
   api.managerConsoleApplyBudget();
-  assert.ok(has("is-reached") && !has("is-warn"));
+  assert.ok(has("is-warn") && !has("is-reached"), "a reached limit is the warning style");
+  assert.equal(button.attrs.title, "Day limit reached: $8.10 of $20 spent today\nThis month (2026-12): $12.30\nLast turn: $0.12");
   state.managerChatBudget = { ...BUDGET, state: "ok" };
   api.managerConsoleApplyBudget();
   assert.ok(!has("is-reached") && !has("is-warn"));
@@ -118,10 +118,10 @@ test("state warn and reached set their class and remove the other; the title nam
   api.managerConsoleApplyBudget();
   state.managerChatBudget = null;
   api.managerConsoleApplyBudget();
-  assert.ok(!has("is-reached"), "a vanished budget drops its class");
+  assert.ok(!has("is-warn"), "a vanished budget drops its class");
 });
 
-test("the footer adds the turn cost after the token parts, <$0.01 under a cent, nothing for null, and the budget stop", () => {
+test("the footer adds the turn cost after the token parts, <$0.01 under a cent, nothing for null; an old stopped=budget is a normal turn end", () => {
   const { api } = loadConsole();
   const end = (payload) => ({ seq: 99, turn: 7, type: "turn_end", payload });
   const tokens = { input: 3100, cache_read: 80000, cache_write: 8000, output: 1200 };
@@ -132,9 +132,27 @@ test("the footer adds the turn cost after the token parts, <$0.01 under a cent, 
   assert.equal(api.managerConsoleFooterText(end({ usage: { ...tokens, cost_usd: 0.12 } })), `${base} · $0.12`);
   assert.equal(api.managerConsoleFooterText(end({ usage: { ...tokens, cost_usd: 0.004 } })), `${base} · <$0.01`);
   assert.equal(api.managerConsoleFooterText(end({ usage: { ...tokens, cost_usd: 3 } })), `${base} · $3.00`);
-  assert.equal(api.managerConsoleFooterText(end({ usage: { ...tokens, cost_usd: 0.12 }, stopped: "budget" })), `${base} · $0.12 · stopped by the budget limit`);
-  assert.equal(api.managerConsoleFooterText(end({ stopped: "budget" })), "turn 7 · 0 tools · stopped by the budget limit");
+  assert.equal(api.managerConsoleFooterText(end({ usage: { ...tokens, cost_usd: 0.12 }, stopped: "budget" })), `${base} · $0.12`);
+  assert.equal(api.managerConsoleFooterText(end({ stopped: "budget" })), "turn 7 · 0 tools");
   assert.equal(api.managerConsoleFooterText(end({ stopped: "user" })), "turn 7 · 0 tools");
+});
+
+test("a rotation_request is one quiet system line, never an owner message or raw JSON; old stopped=budget events render without error", () => {
+  const { api, elements } = loadConsole();
+  const text = "The session is close to its context limit; it finishes this step and a new session continues.";
+  const request = { seq: 5, turn: 3, type: "rotation_request", payload: { basis: "tokens", tokens: 151000 } };
+  const node = api.managerChatEventNode(request, null);
+  assert.ok(node, "the event renders a row");
+  const flat = [];
+  const walk = (item) => { flat.push(item); (item.children || []).forEach(walk); };
+  walk(node);
+  const texts = flat.map((item) => item.textContent).filter(Boolean).join("\n");
+  assert.ok(texts.includes(text));
+  assert.ok(!/basis|151000|\{/.test(texts), "no raw JSON");
+  assert.ok(!flat.some((item) => /user/.test(String(item.className))), "not an owner message");
+  const stale = { seq: 6, turn: 3, type: "turn_end", payload: { stopped: "budget", usage: { input: 10, output: 5 } } };
+  assert.doesNotThrow(() => api.managerChatEventNode(stale, null));
+  assert.ok(elements.managerChatTranscript, "fixture intact");
 });
 
 test("the hairline measures against the rotation threshold when it can, else keeps today's calculation", () => {
@@ -217,7 +235,8 @@ test("the settings row shows the three stored values, empty for an unset key, wi
   const help = nodes.filter((node) => node.tag === "small").map((node) => node.textContent);
   assert.equal(help.length, 3);
   assert.match(help[0], /new session/);
-  assert.match(help[1], /stops until you raise it or the day ends/);
+  assert.match(help[1], /warning and work continues in a rotated session/);
+  assert.doesNotMatch(help[1], /stops/);
   for (const node of nodes) assert.ok(!("innerHTML" in node) && !("outerHTML" in node), "the row never sets markup");
   assert.deepEqual(renderRow(undefined), [], "no manager_chat block: no row");
   assert.deepEqual(renderRow({ repository_bound: false }), [], "an uninitialized repository has no row to edit");
@@ -328,33 +347,39 @@ function loadWebview() {
 const SESSION = "mls-" + "1".repeat(32);
 const statusOf = (extra) => ({ ok: true, running: false, session: { session_id: SESSION, backend_id: "codex_cli", model: "gpt-x" }, send_queue: [], ...extra });
 
-test("a send refused for the day limit shows the sentence in the banner and keeps the typed text in the composer", () => {
-  const { api, state, elements } = loadWebview();
+test("a reached day limit leaves the composer enabled, shows no banner and no sentence, and only warns in the header chip", () => {
+  const { api, elements } = loadWebview();
+  const chipClasses = new Set();
+  elements.managerChatBudget.classList = { toggle(name, on) { on ? chipClasses.add(name) : chipClasses.delete(name); } };
   api.renderManagerChatStatus(statusOf({ budget: { ...BUDGET, state: "reached" } }));
   assert.equal(elements.managerChatBudget.textContent, "$1.24 / $5 · today $8.10 / $20", "the status payload feeds the header");
-  assert.equal(elements.managerChatProviderBanner.hidden, true);
-  const clientId = "local-1";
-  api.managerChatLocalEcho("ship the release", 0, clientId);
-  state.managerChatPendingSends.push({ text: "ship the release", images: [], clientId, wasRunning: false });
-  elements.managerChatInput.value = "";
-  api.renderManagerChatAction("send", { ok: false, error: "manager_day_budget_reached" });
-  assert.equal(elements.managerChatProviderBanner.textContent, SENTENCE);
-  assert.equal(elements.managerChatProviderBanner.hidden, false);
-  assert.equal(elements.managerChatInput.value, "ship the release", "the refused text stays in the composer");
-  assert.equal(elements.managerChatNotice.hidden, true, "no second message next to the banner");
-  // The next poll while the limit is still reached keeps the sentence; a status that is no longer reached withdraws it.
-  api.renderManagerChatStatus(statusOf({ budget: { ...BUDGET, state: "reached" } }));
-  assert.equal(elements.managerChatProviderBanner.textContent, SENTENCE);
-  api.renderManagerChatStatus(statusOf({ budget: { ...BUDGET, state: "ok" } }));
+  assert.ok(chipClasses.has("is-warn"), "the chip shows the warning state");
+  assert.match(elements.managerChatBudget.attrs.title, /\$8\.10 of \$20 spent today/, "the tooltip names spent and limit");
+  assert.equal(elements.managerChatProviderBanner.hidden, true, "no banner");
+  assert.equal(elements.managerChatProviderBanner.textContent, "");
+  assert.equal(elements.managerChatInput.disabled, false, "the composer stays usable");
+  assert.equal(elements.managerChatSend.disabled, false);
+  // A wake that an older runtime still parks on the budget is no banner either.
+  api.renderManagerChatStatus(statusOf({ wake: { parked_reason: "budget" }, budget: { ...BUDGET, state: "reached" } }));
   assert.equal(elements.managerChatProviderBanner.hidden, true);
   assert.equal(elements.managerChatProviderBanner.textContent, "");
+  api.renderManagerChatStatus(statusOf({ budget: { ...BUDGET, state: "ok" } }));
+  assert.ok(!chipClasses.has("is-warn"), "the warning leaves with the limit");
 });
 
-test("a wake parked on the budget shows the same sentence; other refusals keep their notice", () => {
+test("no panel text says that the chat or a turn stopped or will stop because of a budget or limit", () => {
+  for (const [name, source] of [["app.js", appSource], ["manager_console.js", consoleSource]]) {
+    assert.ok(!source.includes("Today's Manager Chat limit is reached"), `${name}: no refusal sentence`);
+    assert.ok(!source.includes("manager_day_budget_reached"), `${name}: no refusal code`);
+    assert.ok(!source.includes("managerChatBudgetRefused"), `${name}: no refused state`);
+    assert.ok(!/stopped by the budget limit/.test(source), `${name}: no budget stop text`);
+    assert.ok(!/chat stops until/.test(source), `${name}: no stop promise`);
+  }
+  assert.match(appSource, /work continues in a rotated session/);
+});
+
+test("a wake parked for another cause and other refusals keep their notice", () => {
   const { api, state, elements } = loadWebview();
-  api.renderManagerChatStatus(statusOf({ wake: { parked_reason: "budget" }, budget: { ...BUDGET, state: "reached" } }));
-  assert.equal(elements.managerChatProviderBanner.textContent, SENTENCE);
-  assert.equal(elements.managerChatProviderBanner.hidden, false);
   api.renderManagerChatStatus(statusOf({ wake: { parked_reason: "backoff" } }));
   assert.equal(elements.managerChatProviderBanner.hidden, true);
   state.managerChatPendingSends.push({ text: "hello", images: [], clientId: "local-2", wasRunning: false });
