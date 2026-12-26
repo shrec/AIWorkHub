@@ -395,6 +395,10 @@ def resolve_revs(task: dict[str, Any]) -> tuple[str, str]:
         raise Refused("fix_commit_is_root", fix)
     if len(parents) > 1:
         raise Refused("fix_commit_is_merge", fix)
+    hub = canary.repository_state.HUB_DIRNAME
+    if _git_try(["cat-file", "-e", f"{parents[0]}:{hub}"], source) is not None:
+        # The AIWorkHub arm sets AIWorkHub up in a clean project; the bare arm must not see its files.
+        raise Refused("base_carries_aiworkhub", parents[0])
     return fix, parents[0]
 
 
@@ -734,8 +738,14 @@ def run_a3(ctx: Any) -> dict[str, Any]:
     if run["start_error"]:
         raise NotStarted("canary_not_started", run["start_error"])
     if not artifact_path.is_file():
+        lines = [line.strip() for line in (ctx.unit_dir / "canary.log").read_text("utf-8", "replace").splitlines()]
+        refusal = next((line for line in reversed(lines) if line.startswith("refused: ")), "")
+        if refusal:  # every canary refusal comes before its first step that spends anything
+            raise NotStarted("canary_refused", refusal.removeprefix("refused: ")[:200])
         status = "timeout" if run["timed_out"] else "failed"
-        return {"status": status, "reason": f"canary_artifact_missing:exit_{run['returncode']}", "seconds": wall, "tree": None}
+        last = next((line for line in reversed(lines) if line), "")[:200]
+        reason = f"canary_artifact_missing:exit_{run['returncode']}:{last}".rstrip(":")
+        return {"status": status, "reason": reason, "seconds": wall, "tree": None}
     artifact = _read_json(artifact_path, ARTIFACT_MAX_BYTES)
     outcome = artifact.get("outcome") if isinstance(artifact, dict) else None
     if not isinstance(outcome, dict):

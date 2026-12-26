@@ -88,6 +88,8 @@ def world(tmp_path_factory):
     commit("other", {"other.txt": "o\n"})
     _git(src, "merge", "-q", "--no-ff", "-m", "merge side", "side")
     shas["merge"] = _git(src, "rev-parse", "HEAD")
+    commit("hub", {".aiworkhub/project.json": "{}\n"})
+    commit("after_hub", {"pkg/calc.py": FIXED + "\n"})
     return type("World", (), {"source": src, "shas": shas})()
 
 
@@ -146,6 +148,7 @@ REFUSALS = {
     "source_not_found": lambda w, t: {"source": str(t / "absent")},
     "source_not_git": lambda w, t: {"source": str(t)},
     "test_command_not_started": lambda w, t: {"test_argv": ["definitely-not-a-command-nf03215"]},
+    "base_carries_aiworkhub": lambda w, t: {"fix_commit": w.shas["after_hub"]},
 }
 
 
@@ -669,6 +672,9 @@ def test_a3_without_an_artifact_is_a_failed_unit(mu, world, tmp_path, monkeypatc
     task = mu.validate_task(make_task(world))
     record = mu.execute_unit(task, _unit_of(mu, task, "A3"), SETTINGS, mu.run_a3, "d")
     assert record["status"] == "failed" and record["reason"] == "canary_artifact_missing:exit_2"
+    script.write_text("import sys\nprint('refused: source_x:why', file=sys.stderr)\nsys.exit(2)\n", encoding="utf-8")
+    record = mu.execute_unit(task, _unit_of(mu, task, "A3"), SETTINGS, mu.run_a3, "d")
+    assert record["reason"] == "canary_refused:source_x:why" and record["cost_usd"] == 0
 
 
 # --------------------------------------------------------------------------

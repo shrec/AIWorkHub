@@ -138,7 +138,9 @@ python scripts/model_uplift.py report DIR
 ```
 
 - `qualify` runs the hidden tests on the base and on the fix. They must fail on the
-  base and pass on the fix, otherwise the task is refused by name. Run it before `run`.
+  base and pass on the fix, otherwise the task is refused by name. A base that
+  already carries `.aiworkhub` is refused too: the AIWorkHub arm sets it up itself.
+  Run it before `run`.
 - `run` plans every task x model x repeat x arm unit, orders them from `--seed`, and
   writes one digest-keyed file per unit under `DIR/units`. A rerun skips finished
   units and stops starting new ones once `--max-cost` is reached. `--dry-run` lists
