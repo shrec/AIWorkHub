@@ -594,9 +594,12 @@ def test_the_apply_tool_advertises_the_one_shot_inputs(tmp_path: Path) -> None:
 
     listed = {tool["name"]: tool for tool in client.rpc("tools/list", {})["tools"]}
     schema = listed[_APPLY]["inputSchema"]
-    assert schema["required"] == ["new", "idempotency_key"]
+    # NF-2026-03272: `new` is optional on the schema (the edits form has none
+    # at the top level); a one-shot or two-call apply without it is refused.
+    assert schema["required"] == ["idempotency_key"]
     assert set(schema["properties"]) == {
         "target_id", "new", "idempotency_key", "allow_escape_level_change", *_ONE_SHOT,
+        "create", "edits",
     }
     assert {name: schema["properties"][name]["type"] for name in _ONE_SHOT} == {
         "file_path": "string", "start_line": "integer", "end_line": "integer",

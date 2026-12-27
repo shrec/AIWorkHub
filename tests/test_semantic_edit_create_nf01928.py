@@ -414,7 +414,7 @@ def test_worker_create_names_each_bad_input(tmp_path, arguments, invalid_fields)
 
 
 def test_create_is_an_option_on_the_existing_prepare_tool(tmp_path):
-    """No new tool name, so no tool allowlist changes; apply's inputs are unchanged."""
+    """No new tool name, so no tool allowlist changes."""
     worker = _Worker(_repo(tmp_path), tmp_path)
 
     listed = {tool["name"]: tool for tool in worker.rpc("tools/list", {})["tools"]}
@@ -423,7 +423,10 @@ def test_create_is_an_option_on_the_existing_prepare_tool(tmp_path):
     prepare = listed[_PREPARE]["inputSchema"]
     assert prepare["properties"]["create"]["type"] == "boolean"
     assert "create" not in prepare.get("required", [])
-    assert "create" not in listed[_APPLY]["inputSchema"]["properties"]
+    # NF-2026-03272: apply also takes create=true, but it is never required.
+    apply_schema = listed[_APPLY]["inputSchema"]
+    assert apply_schema["properties"]["create"]["type"] == "boolean"
+    assert "create" not in apply_schema.get("required", [])
 
 
 # -- NF-2026-01085: a zero-byte placeholder is filled, nothing else ------------

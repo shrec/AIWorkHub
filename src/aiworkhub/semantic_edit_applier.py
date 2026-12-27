@@ -108,47 +108,118 @@ def replace_prepared_range(
             raise semantic_edit.SemanticEditError(regression)
         # A legacy (non-UTF-8) file's lone surrogates encode back to its bytes.
         payload = next_text.encode("utf-8", "surrogateescape")
-        # NF-2026-02365: the temp is created with the original mode, so no
-        # chmod syscall is needed on the normal path; a chmod a sandbox denies
-        # can no longer leave a 0600 file behind under a successful apply.
-        temp_path, fd = _create_temp_with_mode(file_path, original_mode)
-        try:
-            try:
-                with os.fdopen(fd, "wb", closefd=False) as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                if not _fd_mode_matches(fd, original_mode):
-                    # The umask narrowed the creation mode; one descriptor
-                    # chmod may still fix it where the host allows it.
-                    try:
-                        chmod_fd(fd, original_mode)
-                    except OSError:
-                        pass
-                replace_keeps_mode = _fd_mode_matches(fd, original_mode)
-            finally:
-                os.close(fd)
-            metrics["original_mode"] = original_mode
-            if replace_keeps_mode:
-                os.replace(temp_path, file_path)
-                metrics["mode_write_path"] = "replace"
-            else:
-                # Installing the temp would change the mode: rewrite the
-                # original inode instead, which keeps its mode and owner.
-                try:
-                    _write_in_place(file_path, payload, data, original_mode)
-                except OSError as exc:
-                    raise semantic_edit.SemanticEditError(
-                        f"semantic_edit_mode_not_preserved:{relative}"
-                    ) from exc
-                metrics["mode_write_path"] = "in_place"
-            metrics["mode_restored"] = True
-        finally:
-            try:
-                os.unlink(temp_path)
-            except FileNotFoundError:
-                pass
+        _install_payload(file_path, payload, data, original_mode, relative, metrics)
     return next_text, metrics
+
+
+def replace_prepared_ranges(
+    root: Path,
+    targets: list[semantic_edit.PreparedLineTarget],
+    news: list[str],
+    *,
+    allowed_writes: Iterable[str],
+) -> tuple[str, dict[str, Any]]:
+    """Replace several prepared ranges of ONE file in a single atomic write.
+
+    ``targets`` were bound to the same file bytes (one ``current_sha256``) and
+    their line numbers all mean the file as it is before this call.  The file
+    is re-read under the same holds as :func:`replace_prepared_range`; bytes
+    that moved since the bind are refused rather than relocated, because one
+    range's relocation could not be told from another's.  Every range is
+    verified and guarded by :func:`semantic_edit.apply_line_ranges` in caller
+    order (its ``:<index>`` refusals are the entry index), the final text is
+    syntax-guarded once, and the file is written once, so any refusal leaves it
+    byte for byte as it was.  Byte metrics are the sum over the ranges.
+    """
+
+    if not targets or len(targets) != len(news):
+        raise semantic_edit.SemanticEditError("semantic_edit_ranges_invalid")
+    first = targets[0]
+    relative = semantic_edit.normalize_relative_path(first.path)
+    if not semantic_edit.path_is_allowed(relative, allowed_writes):
+        raise semantic_edit.SemanticEditError(f"semantic_edit_path_not_allowed:{relative}")
+    for index, target in enumerate(targets):
+        if target.path != first.path or target.current_sha256 != first.current_sha256:
+            raise semantic_edit.SemanticEditError(f"semantic_edit_ranges_file_state_differs:{index}")
+    with semantic_edit.held_path(root, relative, include_file=False):
+        with semantic_edit.held_path(root, relative):
+            file_path = semantic_edit.resolve_existing_file(root, first.path)
+            original_mode = os.stat(file_path).st_mode & 0o7777
+            data, current_text = semantic_edit.read_utf8_file(file_path, first.path)
+            if hashlib.sha256(data).hexdigest() != first.current_sha256:
+                raise semantic_edit.SemanticEditError(f"semantic_edit_stale_file:{first.path}")
+        next_text, metrics = semantic_edit.apply_line_ranges(
+            current_text,
+            [
+                {
+                    "start_line": target.start_line,
+                    "end_line": target.end_line,
+                    "new": new,
+                    "fragment_sha256": target.fragment_sha256,
+                }
+                for target, new in zip(targets, news)
+            ],
+        )
+        regression = semantic_edit.syntax_regression(relative, current_text, next_text)
+        if regression:
+            raise semantic_edit.SemanticEditError(regression)
+        _install_payload(
+            file_path, next_text.encode("utf-8", "surrogateescape"), data,
+            original_mode, relative, metrics,
+        )
+    return next_text, metrics
+
+
+def _install_payload(
+    file_path: Path, payload: bytes, original: bytes, original_mode: int,
+    relative: str, metrics: dict[str, Any],
+) -> None:
+    """Install ``payload`` over ``file_path`` keeping its mode (NF-2026-01970).
+
+    The one write path of :func:`replace_prepared_range` and
+    :func:`replace_prepared_ranges`; ``original`` is the bytes it replaces.
+    """
+
+    # NF-2026-02365: the temp is created with the original mode, so no
+    # chmod syscall is needed on the normal path; a chmod a sandbox denies
+    # can no longer leave a 0600 file behind under a successful apply.
+    temp_path, fd = _create_temp_with_mode(file_path, original_mode)
+    try:
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not _fd_mode_matches(fd, original_mode):
+                # The umask narrowed the creation mode; one descriptor
+                # chmod may still fix it where the host allows it.
+                try:
+                    chmod_fd(fd, original_mode)
+                except OSError:
+                    pass
+            replace_keeps_mode = _fd_mode_matches(fd, original_mode)
+        finally:
+            os.close(fd)
+        metrics["original_mode"] = original_mode
+        if replace_keeps_mode:
+            os.replace(temp_path, file_path)
+            metrics["mode_write_path"] = "replace"
+        else:
+            # Installing the temp would change the mode: rewrite the
+            # original inode instead, which keeps its mode and owner.
+            try:
+                _write_in_place(file_path, payload, original, original_mode)
+            except OSError as exc:
+                raise semantic_edit.SemanticEditError(
+                    f"semantic_edit_mode_not_preserved:{relative}"
+                ) from exc
+            metrics["mode_write_path"] = "in_place"
+        metrics["mode_restored"] = True
+    finally:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
 
 
 _TEMP_NAME_ATTEMPTS = 16

@@ -10375,13 +10375,14 @@ class WorkerSemanticEditSession:
         expected_first_line: str | None = None,
         expected_last_line: str | None = None,
         create: bool = False,
+        audit: bool = True,
     ) -> dict[str, Any]:
         tool = "semantic_edit_prepare"
         if create is not False:
             return self._prepare_create(
                 file_path=file_path, start_line=start_line, end_line=end_line,
                 create=create, expected_first_line=expected_first_line,
-                expected_last_line=expected_last_line,
+                expected_last_line=expected_last_line, audit=audit,
             )
         try:
             target = semantic_edit.prepare_line_target(
@@ -10429,29 +10430,41 @@ class WorkerSemanticEditSession:
             receipt["delivered_by"] = delivered_by
             receipt["fragment_bytes_avoided"] = target.fragment_bytes
             bytes_returned = 0
-        _append_audit(
-            self.ctx,
-            tool=tool,
-            ok=True,
-            cache_hit=delivered_by is not None,
-            hit_count=1,
-            bytes_returned=bytes_returned,
-            authority_source="worker_workspace",
-            authority_state="hash_bound_fragment",
-            payload={key: value for key, value in receipt.items() if key != "fragment"},
-        )
+        if audit:
+            _append_audit(
+                self.ctx,
+                tool=tool,
+                ok=True,
+                cache_hit=delivered_by is not None,
+                hit_count=1,
+                bytes_returned=bytes_returned,
+                authority_source="worker_workspace",
+                authority_state="hash_bound_fragment",
+                payload={key: value for key, value in receipt.items() if key != "fragment"},
+            )
         return {"ok": True, "tool": tool, **receipt}
 
     _CREATE_NEXT_CALL = (
-        "To create a NEW file call aiworkhub_worker_semantic_edit_prepare with "
-        "{file_path, start_line: 0, end_line: 0, create: true} and no anchors, "
-        "then aiworkhub_worker_semantic_edit_apply with {target_id, new: <the "
-        "whole file content>, idempotency_key}."
+        "To create a NEW file in ONE call use aiworkhub_worker_semantic_edit_apply "
+        "with {file_path, create: true, new: <the whole file content>, "
+        "idempotency_key} and no start_line, end_line, anchors or target_id "
+        "(aiworkhub_worker_semantic_edit_prepare with {file_path, start_line: 0, "
+        "end_line: 0, create: true} then apply with {target_id, new, "
+        "idempotency_key} also works)."
+    )
+    _EDITS_NEXT_CALL = (
+        "To change 2 to 8 places of ONE file in one call use "
+        "aiworkhub_worker_semantic_edit_apply with {file_path, edits: [{start_line, "
+        "end_line, expected_first_line, expected_last_line, new}, ...], "
+        "idempotency_key}: every line number means the file as it is before the "
+        "call, ranges must not overlap, and target_id, new and the top-level range "
+        "fields are not used."
     )
 
     def _prepare_create(
         self, *, file_path: str, start_line: int, end_line: int, create: Any,
         expected_first_line: str | None, expected_last_line: str | None,
+        audit: bool = True,
     ) -> dict[str, Any]:
         """Bind a path that must not exist yet (NF-2026-01928).
 
@@ -10493,17 +10506,18 @@ class WorkerSemanticEditSession:
             "current_sha256": "",
             "file_bytes": 0,
         }
-        _append_audit(
-            self.ctx,
-            tool=tool,
-            ok=True,
-            cache_hit=False,
-            hit_count=1,
-            bytes_returned=0,
-            authority_source="worker_workspace",
-            authority_state="hash_bound_fragment",
-            payload=receipt,
-        )
+        if audit:
+            _append_audit(
+                self.ctx,
+                tool=tool,
+                ok=True,
+                cache_hit=False,
+                hit_count=1,
+                bytes_returned=0,
+                authority_source="worker_workspace",
+                authority_state="hash_bound_fragment",
+                payload=receipt,
+            )
         return {"ok": True, "tool": tool, **receipt}
 
     def _preimage_of(self, relative: str) -> tuple[str, int]:
@@ -10626,52 +10640,16 @@ class WorkerSemanticEditSession:
         if target is not None and preimage_sha256 != target.current_sha256:
             receipt["prepared_sha256"] = target.current_sha256
             receipt["rebased"] = True
-        # The authenticated audit record is part of the apply contract, not a
-        # fire-and-forget side effect: process_launcher counts semantic-edit
-        # runtime evidence from these ledger receipts, so an apply whose record
-        # could not be written must fail closed rather than report ok: True for
-        # a change acceptance can never observe.  This mirrors
-        # quality_review_submit's own fail-closed durability contract.  A ctx
-        # with no ledger bound leaves audit intentionally disabled (the append
-        # is a no-op returning False) and is not a durability failure.
-        audit_configured = (
-            self.ctx.audit_ledger_path is not None
-            and self.ctx.audit_hmac_key_path is not None
+        # The authenticated audit record is part of the apply contract (see
+        # _commit_receipt): a non-durable apply fails closed and is not cached.
+        return self._commit_receipt(
+            receipt, {"target_id": target_id, "new_sha256": new_sha256}
         )
-        appended = _append_audit(
-            self.ctx,
-            tool=tool,
-            ok=True,
-            cache_hit=False,
-            hit_count=1,
-            bytes_returned=len(json.dumps(receipt, sort_keys=True).encode("utf-8")),
-            authority_source="worker_workspace",
-            authority_state="deterministic_apply",
-            payload=receipt,
-        )
-        if audit_configured and not appended:
-            return {
-                "ok": False,
-                "tool": tool,
-                "reason": "semantic_edit_apply_not_durable",
-                "target_id": target_id,
-                "path": receipt["path"],
-            }
-        # Only cache a receipt the ledger actually recorded (or that needed no
-        # ledger); caching a non-durable apply would let a same-key retry
-        # replay a success the ledger never authenticated.
-        with self._lock:
-            self._receipts[idempotency_key] = {
-                "receipt": receipt,
-                "target_id": target_id,
-                "new_sha256": new_sha256,
-            }
-        return receipt
 
     def apply_or_one_shot(
         self,
         *,
-        new: str,
+        new: str | None = None,
         idempotency_key: str,
         target_id: str = "",
         allow_escape_level_change: bool = False,
@@ -10680,6 +10658,8 @@ class WorkerSemanticEditSession:
         end_line: int | None = None,
         expected_first_line: str | None = None,
         expected_last_line: str | None = None,
+        create: bool = False,
+        edits: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """``apply`` a prepared ``target_id``, or prepare and apply in one call.
 
@@ -10689,6 +10669,9 @@ class WorkerSemanticEditSession:
         gate is restated here.  A repeat of a one-shot call that already
         succeeded replays through the target it bound, because preparing again
         would hold it to anchors its own edit has since changed.
+
+        ``create=true`` (a NEW file) and ``edits`` (2 to 8 ranges of one file)
+        are the two other one-call forms; see :meth:`_one_call`.
         """
         tool = "semantic_edit_apply"
         one_shot = {
@@ -10701,6 +10684,14 @@ class WorkerSemanticEditSession:
         supplied = [
             name for name, value in one_shot.items() if not _input_left_out(value)
         ]
+        if create is not False or edits is not None:
+            others = {key: value for key, value in one_shot.items() if key != "file_path"}
+            return self._one_call(
+                create=create, edits=edits, file_path=file_path, new=new,
+                idempotency_key=idempotency_key,
+                allow_escape_level_change=allow_escape_level_change,
+                others={"target_id": target_id, **others},
+            )
         if target_id not in (None, ""):
             if supplied:
                 return _violation(
@@ -10711,6 +10702,13 @@ class WorkerSemanticEditSession:
             return self.apply(
                 target_id=target_id, new=new, idempotency_key=idempotency_key,
                 allow_escape_level_change=allow_escape_level_change,
+            )
+        if all(type(value) is int and value == 0 for value in (start_line, end_line)):
+            # Line 0 is the create form's, never a range: name the one call.
+            return _violation(
+                self.ctx, tool, "semantic_edit_apply_input_invalid",
+                invalid_fields=["start_line", "end_line"],
+                next_call=self._CREATE_NEXT_CALL,
             )
         invalid_fields = [
             *(name for name in one_shot if name not in supplied),
@@ -10745,6 +10743,232 @@ class WorkerSemanticEditSession:
                     "request": request, "target_id": bound_target_id,
                 }
         return {**applied, "mode": "one_shot"}
+
+    _EDIT_KEYS = (
+        "start_line", "end_line", "expected_first_line", "expected_last_line", "new",
+    )
+
+    @classmethod
+    def _edit_entry_problems(cls, edits: Any) -> list[str]:
+        """Names of the ``edits`` inputs that are not 2 to 8 complete entries."""
+        if not isinstance(edits, list) or not 2 <= len(edits) <= 8:
+            return ["edits"]
+        problems: list[str] = []
+        for index, entry in enumerate(edits):
+            if not isinstance(entry, dict) or set(entry) != set(cls._EDIT_KEYS):
+                problems.append(f"edits[{index}]")
+                continue
+            for name in cls._EDIT_KEYS:
+                value = entry[name]
+                if name in ("start_line", "end_line"):
+                    bad = isinstance(value, bool) or not isinstance(value, int)
+                elif name == "new":
+                    bad = not isinstance(value, str)
+                else:
+                    bad = not isinstance(value, str) or _input_left_out(value)
+                if bad:
+                    problems.append(f"edits[{index}].{name}")
+        return problems
+
+    def _one_call(
+        self, *, create: Any, edits: Any, file_path: Any, new: Any,
+        idempotency_key: Any, allow_escape_level_change: Any, others: dict[str, Any],
+    ) -> dict[str, Any]:
+        """The two one-call forms: create a NEW file, or edit ranges of one file.
+
+        ``others`` are the inputs that belong to neither form; one that is
+        supplied (a line number 0 included) is refused by name.  The replay
+        record is checked before anything is prepared, because a created file
+        already exists on the repeat.  Neither form writes a prepare row: the
+        one apply row is the call's evidence.
+        """
+        tool = "semantic_edit_apply"
+        creating = create is not False
+        bad = [name for name, value in others.items() if not _input_left_out(value)]
+        if creating:
+            if create is not True:
+                bad.insert(0, "create")
+            if edits is not None:
+                bad.append("edits")
+            bad += _invalid_apply_text_fields(new, idempotency_key)
+            next_call, mode = self._CREATE_NEXT_CALL, "one_call_create"
+        else:
+            if new is not None:
+                bad.append("new")
+            bad += _invalid_apply_text_fields("", idempotency_key)
+            bad += self._edit_entry_problems(edits)
+            next_call, mode = self._EDITS_NEXT_CALL, "one_call_edits"
+        if not isinstance(file_path, str) or _input_left_out(file_path):
+            bad.append("file_path")
+        if not isinstance(allow_escape_level_change, bool):
+            bad.append("allow_escape_level_change")
+        if bad:
+            return _violation(
+                self.ctx, tool, "semantic_edit_apply_input_invalid",
+                invalid_fields=bad, next_call=next_call,
+            )
+
+        def digest(text: str) -> str:
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        request = (mode, file_path, allow_escape_level_change) + (
+            (digest(new),) if creating else tuple(
+                (*(entry[name] for name in self._EDIT_KEYS[:4]), digest(entry["new"]))
+                for entry in edits
+            )
+        )
+        with self._lock:
+            existing = self._receipts.get(idempotency_key)
+        if existing is not None:
+            if existing.get("request") != request:
+                return _violation(self.ctx, tool, "semantic_edit_idempotency_key_conflict")
+            return {**existing["receipt"], "idempotent_replay": True, "mode": mode}
+        if creating:
+            prepared = self._prepare_create(
+                file_path=file_path, start_line=0, end_line=0, create=True,
+                expected_first_line=None, expected_last_line=None, audit=False,
+            )
+            if prepared.get("ok") is not True:
+                return prepared
+            applied = self.apply(
+                target_id=prepared["target_id"], new=new,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            applied = self._apply_edits(
+                file_path=file_path, edits=edits, idempotency_key=idempotency_key,
+                allow_escape_level_change=allow_escape_level_change,
+            )
+        if applied.get("ok") is True:
+            with self._lock:
+                record = self._receipts.get(idempotency_key)
+                if record is not None:
+                    record["request"] = request
+        return {**applied, "mode": mode}
+
+    def _apply_edits(
+        self, *, file_path: str, edits: list[dict[str, Any]], idempotency_key: str,
+        allow_escape_level_change: bool,
+    ) -> dict[str, Any]:
+        """Bind every range, check them together, then write the file once.
+
+        Each range goes through :meth:`prepare` (same anchors, relocation and
+        hash rules); the bound ranges must share one file hash and not
+        overlap.  Any refusal names ``edit_index`` and leaves the file as it was.
+        """
+        tool = "semantic_edit_apply"
+        targets: list[semantic_edit.PreparedLineTarget] = []
+        target_ids: list[str] = []
+        try:
+            for index, entry in enumerate(edits):
+                prepared = self.prepare(
+                    file_path=file_path, audit=False,
+                    **{name: entry[name] for name in self._EDIT_KEYS[:4]},
+                )
+                if prepared.get("ok") is not True:
+                    return {**prepared, "edit_index": index}
+                target_ids.append(prepared["target_id"])
+                with self._lock:
+                    targets.append(self._targets[prepared["target_id"]])
+        finally:
+            with self._lock:
+                for bound_id in target_ids:
+                    self._targets.pop(bound_id, None)
+        first = targets[0]
+        for index, target in enumerate(targets):
+            if target.path != first.path or target.current_sha256 != first.current_sha256:
+                return _violation(
+                    self.ctx, tool, "semantic_edit_ranges_file_state_differs",
+                    edit_index=index,
+                )
+        order = sorted(
+            range(len(targets)),
+            key=lambda i: (targets[i].start_line, targets[i].end_line),
+        )
+        for earlier, later in zip(order, order[1:]):
+            if targets[later].start_line <= targets[earlier].end_line:
+                return _violation(
+                    self.ctx, tool, "semantic_edit_ranges_overlap",
+                    edit_index=max(earlier, later),
+                    overlaps_edit_index=min(earlier, later),
+                )
+        before_sha256, before_bytes = self._preimage_of(first.path)
+        try:
+            with semantic_edit.escape_level_change_allowed(allow_escape_level_change):
+                next_text, metrics = semantic_edit_applier.replace_prepared_ranges(
+                    self.ctx.repo, targets, [entry["new"] for entry in edits],
+                    allowed_writes=self.ctx.allowed_writes,
+                )
+        except (OSError, semantic_edit.SemanticEditError) as exc:
+            detail = dict(getattr(exc, "detail", {}))
+            tail = str(exc).rsplit(":", 1)[-1]
+            index = detail.get("range_index", int(tail) if tail.isdigit() else None)
+            if index is not None:
+                detail["edit_index"] = index
+            return _violation(self.ctx, tool, str(exc), **detail)
+        receipt = {
+            "ok": True,
+            "tool": tool,
+            "schema_id": "aiworkhub.semantic_edit_apply_receipt.v1",
+            "path": first.path,
+            # The bound ranges, in caller order, as the file was before the call.
+            "edits": [
+                {"start_line": target.start_line, "end_line": target.end_line}
+                for target in targets
+            ],
+            "before_sha256": before_sha256,
+            "after_sha256": hashlib.sha256(
+                next_text.encode("utf-8", "surrogateescape")
+            ).hexdigest(),
+            "idempotency_key": idempotency_key,
+            "idempotent_replay": False,
+            "file_bytes": before_bytes,
+            **metrics,
+        }
+        return self._commit_receipt(receipt, {"target_id": "", "new_sha256": ""})
+
+    def _commit_receipt(
+        self, receipt: dict[str, Any], record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Write the authenticated audit row for ``receipt``, then cache it.
+
+        The audit record is part of the apply contract, not a fire-and-forget
+        side effect: process_launcher counts semantic-edit runtime evidence
+        from these ledger receipts, so an apply whose record could not be
+        written fails closed rather than report ok: True for a change
+        acceptance can never observe.  A ctx with no ledger bound leaves audit
+        intentionally disabled (the append is a no-op returning False) and is
+        not a durability failure.  Only a receipt the ledger recorded (or that
+        needed no ledger) is cached, so a same-key retry never replays a
+        success the ledger never authenticated.
+        """
+        tool = "semantic_edit_apply"
+        audit_configured = (
+            self.ctx.audit_ledger_path is not None
+            and self.ctx.audit_hmac_key_path is not None
+        )
+        appended = _append_audit(
+            self.ctx,
+            tool=tool,
+            ok=True,
+            cache_hit=False,
+            hit_count=1,
+            bytes_returned=len(json.dumps(receipt, sort_keys=True).encode("utf-8")),
+            authority_source="worker_workspace",
+            authority_state="deterministic_apply",
+            payload=receipt,
+        )
+        if audit_configured and not appended:
+            return {
+                "ok": False,
+                "tool": tool,
+                "reason": "semantic_edit_apply_not_durable",
+                "target_id": receipt.get("target_id", ""),
+                "path": receipt["path"],
+            }
+        with self._lock:
+            self._receipts[receipt["idempotency_key"]] = {"receipt": receipt, **record}
+        return receipt
 
 
 SEMANTIC_EDIT_EXCEPTION_SCHEMA_ID = "aiworkhub.semantic_edit_exception_declaration.v1"
@@ -13207,11 +13431,12 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
 
     @mcp.tool(name="aiworkhub_worker_semantic_edit_apply")
     def _semantic_edit_apply(
-        *, target_id: str = "", new: str, idempotency_key: str,
+        *, target_id: str = "", new: str | None = None, idempotency_key: str,
         allow_escape_level_change: bool = False,
         file_path: str | None = None, start_line: int | None = None,
         end_line: int | None = None, expected_first_line: str | None = None,
-        expected_last_line: str | None = None,
+        expected_last_line: str | None = None, create: bool = False,
+        edits: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Apply replacement-only code to an immutable prepared target.
 
@@ -13223,14 +13448,20 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         to insert, prepare the line you insert after and emit it first.
         allow_escape_level_change: true only for an intentional regex/escape
         fix; otherwise a re-emitted line whose backslash level changed is refused.
+        One call can also create a NEW file (create=true with file_path, new,
+        idempotency_key, no range fields) or change 2 to 8 places of one
+        file_path (edits: [{start_line, end_line, expected_first_line,
+        expected_last_line, new}], line numbers as the file is before the call).
         """
-        return semantic_edits.apply_or_one_shot(
+        reply = semantic_edits.apply_or_one_shot(
             target_id=target_id, new=new, idempotency_key=idempotency_key,
             allow_escape_level_change=allow_escape_level_change,
             file_path=file_path, start_line=start_line, end_line=end_line,
             expected_first_line=expected_first_line,
             expected_last_line=expected_last_line,
+            create=create, edits=edits,
         )
+        return reply
 
     @mcp.tool(name="aiworkhub_worker_semantic_edit_exception_declare")
     def _semantic_edit_exception_declare(
