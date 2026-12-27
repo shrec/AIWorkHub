@@ -48,6 +48,7 @@
 
 ### Fixed
 
+- A project gets the current Claude hooks and settings when its manager session starts after an update. Until now they were refreshed only by the "Initialize" button, so projects kept running old copies and never got the hook that runs before a compaction. A project where nobody chose a compaction size also gets one that starts the summary earlier than the default (NF-2026-03225)
 - A card whose automatic return was already planned is really returned when the process that should have done it dies: it stayed in review with nobody working on it (NF-2026-03233)
 - A card no longer stops for good because a card it depends on is still in review: with red checks or a dead worker that card can still be repaired and accepted, so the dependent one waits and starts by itself. Only a finally failed or cancelled dependency blocks it; one hosted project had 25 such stops on 13 cards (NF-2026-03239)
 - The short process list says why runs failed or are blocked: it counts the recorded reasons and names the newest five requests with theirs, where it said "8 blocked" and nothing more. A run keeps its failure reason after its worktree is removed (NF-2026-03238)

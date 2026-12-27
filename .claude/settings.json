@@ -1,8 +1,5 @@
 {
-  "env": {
-    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000"
-  },
+  "autoCompactWindow": 280000,
   "hooks": {
     "PreCompact": [
       {
