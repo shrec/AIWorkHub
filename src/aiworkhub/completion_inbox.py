@@ -2127,6 +2127,19 @@ def _review_packet_sections(
         drift_outside_scope
         + _packet_rows(gate.get("review_ready_citation_drift_outside_scope"))
     )[:_PACKET_MAX_ROWS]
+    # NF-2026-03255: display only; a finished card never shows review_ready as current.
+    from aiworkhub import mcp_summary_folds
+
+    shown_substatus = _packet_text(terminal.get("substatus") or card_substatus, 60)
+    status_block: dict[str, Any] = {
+        "canonical_status": _packet_text(card.get("status"), 40),
+        "terminal_substatus": shown_substatus,
+        "error": _packet_text(evidence.get("error")),
+    }
+    finished_view = mcp_summary_folds.finished_card_display(card)
+    if finished_view is not card and shown_substatus == "review_ready":
+        status_block["terminal_substatus"] = "finished"
+        status_block[mcp_summary_folds.FINISHED_SUBSTATUS_BEFORE_KEY] = shown_substatus
     packet.update(
         {
             "task_id": str(task_id or identity.get("task_id") or card.get("task_id") or ""),
@@ -2139,13 +2152,7 @@ def _review_packet_sections(
                 "adapter_id": _packet_text(evidence.get("adapter_id"), 120),
                 "model": _packet_text(evidence.get("model"), 120),
             },
-            "status": {
-                "canonical_status": _packet_text(card.get("status"), 40),
-                "terminal_substatus": _packet_text(
-                    terminal.get("substatus") or card_substatus, 60
-                ),
-                "error": _packet_text(evidence.get("error")),
-            },
+            "status": status_block,
             "risk": {
                 "effective_tier": _packet_text(profile.get("effective_tier"), 20),
                 "requested_tier": _packet_text(profile.get("requested_tier"), 20),

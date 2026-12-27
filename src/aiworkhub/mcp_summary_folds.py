@@ -420,6 +420,42 @@ _BRIEF_EVENT_KEYS = (
 )
 
 
+_REVIEW_READY = "review_ready"
+FINISHED_SUBSTATUS_BEFORE_KEY = "substatus_before_finish"
+
+
+def finished_card_display(card: Any) -> Any:
+    """The card as a reply shows it: a finished card never presents ``review_ready`` as current.
+
+    Display only (NF-2026-03255): the stored card is not touched; every nested dict that
+    changes is copied first. Where a finished card still names ``review_ready`` as its
+    ``terminal_substatus``/``substatus``/``terminal_review.substatus``, that is shown as
+    ``finished`` and the old value is kept once under ``substatus_before_finish``. Any other
+    card is returned as is, so replies of unfinished cards stay byte-identical.
+    """
+
+    if not isinstance(card, dict):
+        return card
+    from . import task_store
+
+    if task_store.canonical_status(card) != "finished":
+        return card
+    result = dict(card)
+    changed = False
+    for key in ("terminal_substatus", "substatus"):
+        if result.get(key) == _REVIEW_READY:
+            result[key] = "finished"
+            changed = True
+    review = result.get("terminal_review")
+    if isinstance(review, dict) and review.get("substatus") == _REVIEW_READY:
+        result["terminal_review"] = {**review, "substatus": "finished"}
+        changed = True
+    if not changed:
+        return card
+    result[FINISHED_SUBSTATUS_BEFORE_KEY] = _REVIEW_READY
+    return result
+
+
 def _brief_member(value: Any) -> Any:
     """Keep a scalar as is; fold any nested block to identity."""
 
@@ -918,7 +954,31 @@ def _blocker_reason_text(card: Any) -> str:
     return _bounded_tail(value) if isinstance(value, str) and value.strip() else ""
 
 
-def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
+def _plain_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _terminal_is_earlier_attempt(terminal: Any, card: Any, request_id: str) -> bool:
+    """True only on positive evidence that ``terminal`` was recorded by another attempt.
+
+    The record's own ``request_id`` decides when it has one; otherwise its ``claim_epoch``
+    against the card's current epoch. A record carrying neither (a forced terminalization)
+    or a caller that names no request keeps today's answer: shown. NF-2026-03255.
+    """
+
+    if not request_id or not isinstance(terminal, dict):
+        return False
+    recorded = str(terminal.get("request_id") or "")
+    if recorded:
+        return recorded != request_id
+    epoch = _plain_int(terminal.get("claim_epoch"))
+    current = _plain_int(card.get("claim_epoch")) if isinstance(card, dict) else None
+    return epoch is not None and current is not None and epoch < current
+
+
+def first_failure_from_status(
+    event: Any, card: Any, *, request_id: str = ""
+) -> dict[str, Any] | None:
     """First failed validation command (declaration order) from the UNFOLDED event.
 
     Falls back to the failed row a finalize/validation failure stored in the
@@ -928,6 +988,9 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
     stored ``provider_error`` (terminal evidence, the terminal record, then the
     request's terminal event) supplies the typed class and, when no stream tail
     was stored, a one-line tail naming the provider status/code/class.
+    NF-2026-03255: with ``request_id`` (the request being described) a terminal
+    failure of an earlier attempt, and the card ``blocker_reason`` it left, are
+    not this request's failure and are ignored.
     """
 
     failure = _first_failed_row(_validation_rows(event))
@@ -935,6 +998,8 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
         return failure
     terminal = card.get("terminal_failure") if isinstance(card, dict) else None
     blocker = _blocker_reason_text(card)
+    if _terminal_is_earlier_attempt(terminal, card, str(request_id or "")):
+        terminal, blocker = None, ""
     if not isinstance(terminal, dict) or not terminal:
         if _stored_provider_error(event) is None:
             if not blocker:

@@ -1779,23 +1779,12 @@ def _review_findings_count(card: Any) -> int | None:
     The findings live inside the ``quality_gate`` evidence blob that
     ``core.summarize_evidence`` folds to identity, so a compact render would
     otherwise lose the one number a manager reads them for. A card with no
-    reviewer reports answers None and the key is omitted rather than reported
-    as 0: an unmeasured review is not a clean one.
+    recorded reviewer report answers None and the key is omitted rather than
+    reported as 0: an unmeasured review is not a clean one. The single
+    implementation is ``sdlc_outcome_metrics.review_findings_count``.
     """
 
-    node: Any = card
-    for key in ("terminal_review", "evidence", "quality_gate", "quality_verdict"):
-        if not isinstance(node, Mapping):
-            return None
-        node = node.get(key)
-    reports = node.get("reviewer_reports") if isinstance(node, Mapping) else None
-    if not isinstance(reports, list):
-        return None
-    return sum(
-        len(report.get("findings") or [])
-        for report in reports
-        if isinstance(report, Mapping)
-    )
+    return sdlc_outcome_metrics.review_findings_count(card)
 
 
 # NF-2026-01447: a convert preview echoed the whole signed plan at ~6 KB, and
@@ -6828,6 +6817,8 @@ def aiworkhub_task_show(
     packet = None
     if detail in ("summary", "brief"):
         packet = validation_failed_packet.build_packet(card, repo_root=core.repo_root())
+        # NF-2026-03255: display only; the finished card never shows review_ready as current.
+        card = mcp_summary_folds.finished_card_display(card)
         card = core.summarize_evidence(card)
         card = mcp_summary_folds.fold_task_card_facts(card)
         card = _fold_card_manager_bodies(card)
@@ -10288,7 +10279,7 @@ def aiworkhub_agent_task_status(
     summarized = detail in ("summary", "brief")
     if summarized:
         first_failure = mcp_summary_folds.first_failure_from_status(
-            result.get("latest_event"), result.get("task_card")
+            result.get("latest_event"), result.get("task_card"), request_id=request_id
         )
         if first_failure is not None:
             folded["first_failure"] = first_failure
@@ -10300,6 +10291,8 @@ def aiworkhub_agent_task_status(
         findings = _review_findings_count(card)
         card = core.summarize_card_baselines(card)
         if summarized:
+            # NF-2026-03255: display only; the finished card never shows review_ready as current.
+            card = mcp_summary_folds.finished_card_display(card)
             card = core.summarize_evidence(card)
             card = mcp_summary_folds.fold_task_card_for_process_status(card)
             card = _fold_card_manager_bodies(card)

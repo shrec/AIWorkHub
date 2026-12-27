@@ -1086,8 +1086,9 @@ def _advisor_index(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
 def review_findings_count(card: Any) -> int | None:
     """Reviewer findings a card records under ``_REVIEWER_REPORTS_PATH``; None when it has none.
 
-    Same contract as ``server._review_findings_count`` (which should delegate here): a card
-    with no reviewer reports is unmeasured, never a clean review of 0 findings.
+    The one implementation: ``server._review_findings_count`` delegates here. A count is
+    reported only when at least one reviewer report (a mapping) was recorded; no reports,
+    including an empty list, is unmeasured, never a clean review of 0 findings.
     """
 
     node: Any = card
@@ -1098,10 +1099,13 @@ def review_findings_count(card: Any) -> int | None:
     reports = node.get("reviewer_reports") if isinstance(node, Mapping) else None
     if not isinstance(reports, list):
         return None
+    recorded = [report for report in reports if isinstance(report, Mapping)]
+    if not recorded:
+        return None
     return sum(
         len(findings)
-        for report in reports
-        if isinstance(report, Mapping) and isinstance(findings := report.get("findings"), list)
+        for report in recorded
+        if isinstance(findings := report.get("findings"), list)
     )
 
 
