@@ -1568,6 +1568,46 @@ def _sqlite_error_detail(exc: BaseException) -> str:
     return detail[:_DB_UNAVAILABLE_DETAIL_MAX]
 
 
+_LOCK_RETRY_PAUSES = (0.05, 0.15, 0.3)  # three retries, 0.5 s of sleep in total
+_LOCK_ERROR_CODES = frozenset({5, 6, 15})  # SQLITE_BUSY, SQLITE_LOCKED, SQLITE_PROTOCOL
+_LOCK_ERROR_NAME_PREFIXES = ("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_PROTOCOL")
+
+
+def _is_lock_error(exc: BaseException) -> bool:
+    """True only for the lock class (busy/locked/protocol and their extended codes)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in _LOCK_ERROR_CODES
+    name = getattr(exc, "sqlite_errorname", None)
+    if isinstance(name, str) and name:
+        return name.startswith(_LOCK_ERROR_NAME_PREFIXES)
+    return str(exc).strip().lower() in ("database is locked", "database table is locked")
+
+
+def _schema_probe_once(path: Path) -> tuple[str, bool]:
+    """One read of the schema: ``(verdict, lock_class_failure)``."""
+    try:
+        conn = _connect(path, readonly=True)
+    except sqlite3.DatabaseError as exc:
+        return _DB_UNAVAILABLE_PREFIX + _sqlite_error_detail(exc), _is_lock_error(exc)
+    try:
+        names = {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if not all(table in names for table in REQUIRED_TABLES):
+            return _SCHEMA_INCOMPLETE, False
+        for table, required in REQUIRED_COLUMNS.items():
+            columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not set(required).issubset(columns):
+                return _SCHEMA_INCOMPLETE, False
+    except sqlite3.DatabaseError as exc:
+        return _DB_UNAVAILABLE_PREFIX + _sqlite_error_detail(exc), _is_lock_error(exc)
+    finally:
+        conn.close()
+    return _SCHEMA_OK, False
+
+
 def _schema_probe(path: Path) -> str:
     """Return ``ok``, ``incomplete`` or ``canonical_db_unavailable:<detail>``.
 
@@ -1576,27 +1616,18 @@ def _schema_probe(path: Path) -> str:
     schema verdict (``incomplete``); an I/O, lock or open failure is a storage
     error and must never be reported as an incomplete schema, because
     ``canonical_schema_incomplete`` offers an Initialize/upgrade action.
+
+    NF-2026-03253: a lock-class error (busy/locked/protocol) is usually over in
+    milliseconds, so only that class is retried, at most three more times with
+    increasing pauses; every other error, and ``incomplete``, is reported at once.
     """
-    try:
-        conn = _connect(path, readonly=True)
-    except sqlite3.DatabaseError as exc:
-        return _DB_UNAVAILABLE_PREFIX + _sqlite_error_detail(exc)
-    try:
-        names = {
-            str(row[0])
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if not all(table in names for table in REQUIRED_TABLES):
-            return _SCHEMA_INCOMPLETE
-        for table, required in REQUIRED_COLUMNS.items():
-            columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            if not set(required).issubset(columns):
-                return _SCHEMA_INCOMPLETE
-    except sqlite3.DatabaseError as exc:
-        return _DB_UNAVAILABLE_PREFIX + _sqlite_error_detail(exc)
-    finally:
-        conn.close()
-    return _SCHEMA_OK
+    verdict, locked = _schema_probe_once(path)
+    for pause in _LOCK_RETRY_PAUSES:
+        if not locked:
+            break
+        time.sleep(pause)
+        verdict, locked = _schema_probe_once(path)
+    return verdict
 
 
 def _schema_ok(path: Path) -> bool:

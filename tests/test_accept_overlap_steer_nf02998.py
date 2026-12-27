@@ -145,4 +145,4 @@ def test_unreadable_process_listing_is_reported_not_raised(tmp_path: Path) -> No
     )
 
     assert reply["state"] == "failed"
-    assert reply["error"] == "overlap_steer_failed:OSError"
+    assert reply["error"] == "overlap_steer_failed:OSError:ledger unreadable"

@@ -14,6 +14,7 @@ the returned receipt, never turned into a failed or rolled-back accept.
 from __future__ import annotations
 
 import posixpath
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ MAX_PROCESS_ROWS = 1000
 MAX_LISTED_PATHS = 12
 MAX_PATH_CHARS = 200
 MAX_RECEIPT_ENTRIES = 50
+MAX_CAUSE_CHARS = 200
+RUNNING_READ_RETRY_PAUSE_SECONDS = 0.05
 
 
 def _norm(path: Any) -> str:
@@ -128,7 +131,7 @@ def steer_overlapping_workers(
         root = Path(repo)
         if not isinstance(promoted_paths, (list, tuple)) or not promoted_paths:
             return receipt
-        rows = running_rows() if running_rows is not None else _running_rows()
+        rows = _read_running_rows(running_rows if running_rows is not None else _running_rows)
         read_card = load_card if load_card is not None else _default_card_loader(root)
 
         do_steer = steer if steer is not None else _default_steer(root, manager or {})
@@ -180,7 +183,7 @@ def steer_overlapping_workers(
                 entry["error"] = str(reply.get("error") or "steer_refused")[:120]
                 _bounded_append(receipt["failed"], entry)
     except Exception as exc:  # noqa: BLE001 -- best effort; the accept landed
-        receipt["error"] = f"overlap_steer_failed:{type(exc).__name__}"
+        receipt["error"] = f"overlap_steer_failed:{_failure_text(exc)}"
     if receipt["failed"] or receipt.get("error"):
         receipt["state"] = "partial" if receipt["notified"] else "failed"
     elif receipt["notified"]:
@@ -191,6 +194,23 @@ def steer_overlapping_workers(
 def _bounded_append(items: list[Any], entry: Any) -> None:
     if len(items) < MAX_RECEIPT_ENTRIES:
         items.append(entry)
+
+
+def _failure_text(exc: BaseException) -> str:
+    """Exception type name, then its message (whitespace collapsed, bounded)."""
+
+    cause = " ".join(str(exc).split())[:MAX_CAUSE_CHARS]
+    return f"{type(exc).__name__}:{cause}" if cause else type(exc).__name__
+
+
+def _read_running_rows(read: Callable[[], Sequence[Mapping[str, Any]]]) -> Sequence[Mapping[str, Any]]:
+    """One retry: the process-list read can hit a lock that is over in milliseconds."""
+
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 -- retried once; a second failure propagates
+        time.sleep(RUNNING_READ_RETRY_PAUSE_SECONDS)
+        return read()
 
 
 def steer_after_accept(
@@ -238,7 +258,7 @@ def steer_after_accept(
         return {
             "schema_id": SCHEMA_ID,
             "state": "failed",
-            "error": f"overlap_steer_failed:{type(exc).__name__}",
+            "error": f"overlap_steer_failed:{_failure_text(exc)}",
             "notified": [],
             "failed": [],
         }
