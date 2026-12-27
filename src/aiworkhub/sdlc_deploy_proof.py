@@ -91,6 +91,11 @@ _GIT_FACTS_LOCK = threading.Lock()
 _PASS_BAND_REPORTS: ContextVar[dict[tuple[str, str], Any] | None] = ContextVar(
     "sdlc_pass_band_reports", default=None
 )
+# The whole-table accepted-receipt rows, per (canonical database, repository),
+# read once inside one ``band_report_per_pass`` scope; no scope, no memo.
+_PASS_LATER_ROWS: ContextVar[dict[tuple[str, str], Any] | None] = ContextVar(
+    "sdlc_pass_later_rows", default=None
+)
 
 
 class ReleaseLedgerError(ValueError):
@@ -316,13 +321,56 @@ def _blob_sha256(root: Path, commit: str, path: str) -> Any:
     return fact
 
 
+def _later_receipt_rows(
+    canonical_db: Path | str, repo_id: str
+) -> tuple[tuple[Any, ...], ...] | str:
+    """The newest accepted-receipt rows of every task, or the refusal string.
+
+    One whole-table statement, not per task: it also selects ``task_id`` and
+    reads ``MAX_LATER_RECEIPTS + 1`` rows so a caller can drop its own row and
+    still hold ``MAX_LATER_RECEIPTS`` others. Inside a ``band_report_per_pass``
+    scope a successful read is kept per (database, repository); a refusal never
+    is, so the next call checks again.
+    """
+
+    from .sqlite_readonly import connect_readonly
+
+    memo = _PASS_LATER_ROWS.get()
+    key = (str(canonical_db), repo_id)
+    if memo is not None and key in memo:
+        return memo[key]
+    try:
+        conn = connect_readonly(canonical_db)
+    except (sqlite3.Error, OSError, ValueError):
+        return "task_store_unreadable"
+    try:
+        rows = conn.execute(
+            "SELECT task_id, status, worker_status, archived_at, "
+            "json_extract(card_json, '$.accepted_at'), "
+            "json_extract(card_json, '$.accept_evidence.accepted_outcome_receipt') FROM tasks "
+            "WHERE json_valid(card_json) "
+            "AND json_extract(card_json, '$.accepted_at') IS NOT NULL "
+            "AND length(json_extract(card_json, "
+            "'$.accept_evidence.accepted_outcome_receipt')) <= ? "
+            "ORDER BY json_extract(card_json, '$.accepted_at') DESC LIMIT ?",
+            (MAX_LATER_RECEIPT_CHARS, MAX_LATER_RECEIPTS + 1),
+        ).fetchall()
+    except sqlite3.Error:
+        return "task_store_unreadable"
+    finally:
+        conn.close()
+    result = tuple(tuple(row) for row in rows)
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
 def _later_promoted_hashes(
     root: Path, repo_id: str, task_id: str, accepted_at: str
 ) -> dict[str, set[str]] | str:
     """Per path, the hashes other ACCEPTED tasks promoted strictly after ``accepted_at``."""
 
     from . import task_store
-    from .sqlite_readonly import connect_readonly
 
     since = instant(accepted_at)
     if since is None:
@@ -335,28 +383,13 @@ def _later_promoted_hashes(
         return "task_store_not_ready"
     if readiness.repo_id != repo_id:
         return "cross_repository_evidence"
-    try:
-        conn = connect_readonly(readiness.canonical_db)
-    except (sqlite3.Error, OSError, ValueError):
-        return "task_store_unreadable"
-    try:
-        rows = conn.execute(
-            "SELECT status, worker_status, archived_at, "
-            "json_extract(card_json, '$.accepted_at'), "
-            "json_extract(card_json, '$.accept_evidence.accepted_outcome_receipt') FROM tasks "
-            "WHERE task_id != ? AND json_valid(card_json) "
-            "AND json_extract(card_json, '$.accepted_at') IS NOT NULL "
-            "AND length(json_extract(card_json, "
-            "'$.accept_evidence.accepted_outcome_receipt')) <= ? "
-            "ORDER BY json_extract(card_json, '$.accepted_at') DESC LIMIT ?",
-            (task_id, MAX_LATER_RECEIPT_CHARS, MAX_LATER_RECEIPTS),
-        ).fetchall()
-    except sqlite3.Error:
-        return "task_store_unreadable"
-    finally:
-        conn.close()
+    all_rows = _later_receipt_rows(readiness.canonical_db, repo_id)
+    if isinstance(all_rows, str):
+        return all_rows
+    # This task's own row is skipped here, then at most MAX_LATER_RECEIPTS remain.
+    rows = [row for row in all_rows if row[0] != task_id][:MAX_LATER_RECEIPTS]
     later: dict[str, set[str]] = {}
-    for status, worker_status, archived_at, raw_at, raw_receipt in rows:
+    for _row_task, status, worker_status, archived_at, raw_at, raw_receipt in rows:
         canonical = task_store.canonical_status(
             {"status": status, "worker_status": worker_status, "archived_at": archived_at}
         )
@@ -553,13 +586,20 @@ def _deployed_release(deployed: Any) -> dict[str, str] | None:
 
 @contextmanager
 def band_report_per_pass() -> Iterator[None]:
-    """One pass: one band evaluation per repository."""
+    """One pass: one band evaluation and one whole-table accepted-receipt read per repository.
 
-    token = _PASS_BAND_REPORTS.set({})
+    The later-receipt rows ``_later_promoted_hashes`` scans are read once per
+    (canonical database, repository) inside the scope and shared by every task;
+    outside a scope, and in a new scope, the store is read again.
+    """
+
+    band_token = _PASS_BAND_REPORTS.set({})
+    rows_token = _PASS_LATER_ROWS.set({})
     try:
         yield
     finally:
-        _PASS_BAND_REPORTS.reset(token)
+        _PASS_LATER_ROWS.reset(rows_token)
+        _PASS_BAND_REPORTS.reset(band_token)
 
 
 def band_report(root: Path | str, repo_id: str) -> Any:
