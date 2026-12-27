@@ -74,6 +74,7 @@ from . import (
     core,
     launch_replay_guard,
     load_flake_rerun,
+    process_identity,
     sqlite_readonly,
     task_store,
     validation_base_triage,
@@ -1263,6 +1264,8 @@ def plan(
     keys: dict[str, Any] = {"validation_auto_rework": record}
     if record["decision"] in _EXECUTED_DECISIONS:
         keys["manager_callback_deferred"] = {"reason": REASON_CODE}
+        # NF-2026-03233: the finalizer may die before after_finalize; best effort.
+        _note_planned_return(repo, metadata, evidence, record)
     return keys
 
 
@@ -1866,10 +1869,15 @@ def _launch_gates_open() -> bool:
     return process_launcher.launch_gates_open() is True
 
 
+def _marker_path(repo: Path | str, root: Path, task_id: str) -> Path:
+    """The single marker of ``task_id`` under ``root`` (a hashed, path-safe name)."""
+    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:32]
+    return Path(repo) / root / f"{digest}.json"
+
+
 def owed_relaunch_path(repo: Path | str, task_id: str) -> Path:
     """The single owed-relaunch marker of ``task_id`` (a hashed, path-safe name)."""
-    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:32]
-    return Path(repo) / OWED_RELAUNCH_ROOT / f"{digest}.json"
+    return _marker_path(repo, OWED_RELAUNCH_ROOT, task_id)
 
 
 def _relaunch_kwargs(
@@ -1910,12 +1918,11 @@ def _relaunch_summary(launch: Any, kwargs: Mapping[str, str]) -> dict[str, Any]:
     }
 
 
-def _write_owed_marker(repo: Path, owed: Mapping[str, Any]) -> Path:
-    """Atomically (re)write the task's marker; identical content on a repeat."""
-    path = owed_relaunch_path(repo, str(owed["task_id"]))
+def _write_marker_atomic(path: Path, payload: Mapping[str, Any], prefix: str) -> Path:
+    """Atomically (re)write one marker file; identical content on a repeat."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(dict(owed), sort_keys=True, separators=(",", ":")).encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix=".owed-", suffix=".tmp", dir=str(path.parent))
+    data = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -1927,6 +1934,11 @@ def _write_owed_marker(repo: Path, owed: Mapping[str, Any]) -> Path:
             os.unlink(tmp)
         raise
     return path
+
+
+def _write_owed_marker(repo: Path, owed: Mapping[str, Any]) -> Path:
+    """Atomically (re)write the task's marker; identical content on a repeat."""
+    return _write_marker_atomic(owed_relaunch_path(repo, str(owed["task_id"])), owed, ".owed-")
 
 
 def _owe_relaunch(
@@ -1960,17 +1972,22 @@ def _owe_relaunch(
     return receipt
 
 
-def owed_relaunch_candidates(repo: Path | str, *, limit: int) -> dict[str, Any]:
-    """A bounded, sorted read of owed marker names; never creates the directory."""
-    root = Path(repo) / OWED_RELAUNCH_ROOT
-    if not root.is_dir():
+def _list_marker_names(repo: Path | str, root: Path, limit: int) -> dict[str, Any]:
+    """A bounded, sorted read of marker names under ``repo/root``; never creates the directory."""
+    directory = Path(repo) / root
+    if not directory.is_dir():
         return {"markers": [], "truncated": False}
-    with os.scandir(root) as entries:
+    with os.scandir(directory) as entries:
         names = sorted(
             entry.name for entry in entries
             if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
         )
     return {"markers": names[:limit], "truncated": len(names) > limit}
+
+
+def owed_relaunch_candidates(repo: Path | str, *, limit: int) -> dict[str, Any]:
+    """A bounded, sorted read of owed marker names; never creates the directory."""
+    return _list_marker_names(repo, OWED_RELAUNCH_ROOT, limit)
 
 
 def _owed_card_moved(repo: Path, card: Any, task_id: str, request_id: str, *also: str) -> str:
@@ -2265,36 +2282,224 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     return receipt
 
 
+def _record_failed_return(
+    repo: Path, task_id: str, request_id: str, error_class: str, error_text: str
+) -> tuple[dict[str, Any], bool]:
+    """The ``failed`` receipt of a planned return; ``(receipt, recorded)``.
+
+    The one path a crashed return and an exhausted planned-return recovery
+    share: wake the manager, then record the durable receipt the review packet
+    reads. ``recorded`` is False when the receipt could not be stored.
+    """
+    receipt: dict[str, Any] = {
+        "schema_id": SCHEMA_ID,
+        "reason_code": REASON_CODE,
+        "actor": ACTOR,
+        "request_id": request_id,
+        "state": "failed",
+        "error": error_text[:300],
+    }
+    try:
+        receipt["manager_woken"] = _wake_manager(repo, task_id, request_id)
+    except Exception:  # noqa: BLE001 -- the deferred-review grace wake remains
+        receipt["manager_woken"] = False
+    # NF-2026-02869: the durable receipt is what the review packet reads, so
+    # a crashed auto-return is no longer reported as still scheduled. Only
+    # the exception class is stored: a message may carry provider text.
+    try:
+        _record_event(repo, task_id, {**receipt, "error": error_class})
+    except Exception:  # noqa: BLE001 -- never raises into the monitor thread
+        return receipt, False
+    return receipt, True
+
+
 def after_finalize(manager: Manager, event: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Carry out a planned auto-return once the finalizer released its lock.
 
     ``None`` when the terminal event planned none. Never raises: the monitor
     thread that calls this must stay durable, and a failure wakes the manager.
+    NF-2026-03233: once it returned or recorded its failure, the request's
+    planned-return marker is removed; only process death leaves one behind.
     """
     if not isinstance(event, Mapping) or event.get("state") != "validation_failed":
         return None
+    task_id = str(event.get("task_id") or "")
+    request_id = str(event.get("request_id") or "")
+    settled = True
     try:
         return _execute(manager, event)
     except Exception as exc:  # noqa: BLE001
-        task_id = str(event.get("task_id") or "")
-        request_id = str(event.get("request_id") or "")
-        receipt = {
-            "schema_id": SCHEMA_ID,
-            "reason_code": REASON_CODE,
-            "actor": ACTOR,
-            "request_id": request_id,
-            "state": "failed",
-            "error": f"{type(exc).__name__}:{exc}"[:300],
-        }
-        try:
-            receipt["manager_woken"] = _wake_manager(Path(manager.repo), task_id, request_id)
-        except Exception:  # noqa: BLE001 -- the deferred-review grace wake remains
-            receipt["manager_woken"] = False
-        # NF-2026-02869: the durable receipt is what the review packet reads, so
-        # a crashed auto-return is no longer reported as still scheduled. Only
-        # the exception class is stored: a message may carry provider text.
-        try:
-            _record_event(Path(manager.repo), task_id, {**receipt, "error": type(exc).__name__})
-        except Exception:  # noqa: BLE001 -- never raises into the monitor thread
-            pass
+        receipt, settled = _record_failed_return(
+            Path(manager.repo), task_id, request_id, type(exc).__name__,
+            f"{type(exc).__name__}:{exc}",
+        )
         return receipt
+    finally:
+        if settled:
+            _settle_planned_return(Path(manager.repo), task_id, request_id)
+
+
+# NF-2026-03233: ``plan`` runs in the finalizer and ``after_finalize`` in that
+# same process, with base triage (minutes) before its first event. A process
+# that ends in between left no trace and the card sat in review. The marker
+# names the owner process; the reconciler carries the return out once that
+# owner is provably dead. One marker per task, in a sibling of the owed dir.
+PLANNED_RETURN_ROOT = Path(".aiworkhub") / "runtime" / "planned_returns"
+PLANNED_RETURN_SCHEMA_ID = "aiworkhub.validation_auto_rework.planned_return.v1"
+PLANNED_RETURN_MAX_ATTEMPTS = 3
+_PLANNED_STRING_FIELDS = ("task_id", "request_id", "runner", "topic")
+
+
+def planned_return_path(repo: Path | str, task_id: str) -> Path:
+    """The single planned-return marker of ``task_id`` (a hashed, path-safe name)."""
+    return _marker_path(repo, PLANNED_RETURN_ROOT, task_id)
+
+
+def planned_return_candidates(repo: Path | str, *, limit: int) -> dict[str, Any]:
+    """A bounded, sorted read of planned-return marker names; never creates the directory."""
+    return _list_marker_names(repo, PLANNED_RETURN_ROOT, limit)
+
+
+def _read_planned_marker(path: Path) -> dict[str, Any] | None:
+    """The marker's mapping, or ``None`` when it is absent, unreadable or not an object."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _note_planned_return(
+    repo: Path | str, metadata: Mapping[str, Any], evidence: Mapping[str, Any], record: Mapping[str, Any]
+) -> None:
+    """Write this finalizer's planned-return marker; best effort, never raises.
+
+    An unwritable marker leaves the plan exactly as it was: the return still
+    runs in this process, only the recovery after its death is lost.
+    """
+    try:
+        if record.get("decision") not in _EXECUTED_DECISIONS:
+            return
+        task_id = str(metadata.get("task_id") or "")
+        request_id = str(evidence.get("request_id") or metadata.get("request_id") or "")
+        if not task_id or not request_id:
+            return
+        pid = os.getpid()
+        _write_marker_atomic(planned_return_path(repo, task_id), {
+            "schema_id": PLANNED_RETURN_SCHEMA_ID,
+            "task_id": task_id,
+            "request_id": request_id,
+            "runner": str(metadata.get("runner") or ""),
+            "topic": str(metadata.get("topic") or ""),
+            "owner_pid": pid,
+            "owner_pid_start_ticks": process_identity._pid_start_ticks(pid),
+            "attempts": 0,
+        }, ".planned-")
+    except Exception:  # noqa: BLE001 -- the plan never depends on its recovery marker
+        return
+
+
+def _settle_planned_return(repo: Path, task_id: str, request_id: str) -> None:
+    """Remove ``request_id``'s own marker; never another request's, never raises."""
+    try:
+        path = planned_return_path(repo, task_id)
+        marker = _read_planned_marker(path)
+        if marker is not None and str(marker.get("request_id") or "") == request_id:
+            path.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 -- a stale marker is dropped by the next drain
+        return
+
+
+def _planned_return_moved(repo: Path, card: Any, task_id: str, request_id: str) -> str:
+    """Why the planned return no longer belongs to the card, or ``""`` when it does."""
+    if not isinstance(card, Mapping):
+        return "card_absent"
+    if (
+        str(card.get("worker_status") or "") != "review"
+        or str(card.get("terminal_substatus") or "") != "validation_failed"
+    ):
+        return "card_moved"
+    # Also covers a newer request: its terminal review carries another request id.
+    if _current_plan(card, request_id) is None:
+        return "no_current_plan"
+    if executed_auto_return_state(repo, task_id, request_id):
+        return "receipt_recorded"
+    return ""
+
+
+def drain_planned_return(
+    manager: Manager, marker: str, *, start: Callable[[Callable[[], None]], bool] | None = None
+) -> dict[str, str]:
+    """Settle one planned-return marker whose finalizer may have died.
+
+    An owner that is alive or whose identity cannot be decided is never run a
+    second time. A moved card, a request that lost its plan and a recorded
+    receipt drop the marker. A dead owner's marker is taken over (this
+    process, attempts + 1) and the unchanged ``after_finalize`` runs once;
+    after ``PLANNED_RETURN_MAX_ATTEMPTS`` takeovers a ``failed`` receipt and a
+    manager wake replace another run. ``start`` hands the slow run to the
+    caller's one owned thread (it returns False when that thread is busy);
+    ``None`` runs it inline.
+    """
+    repo = Path(manager.repo)
+    path = repo / PLANNED_RETURN_ROOT / marker
+    if Path(marker).name != marker or not marker.endswith(".json"):
+        return {"state": "kept", "reason": "marker_name_invalid"}
+    try:
+        owed = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"state": "gone", "reason": "marker_absent"}
+    except (OSError, ValueError) as exc:
+        return {"state": "kept", "reason": f"marker_unreadable:{type(exc).__name__}"}
+    if (
+        not isinstance(owed, dict)
+        or owed.get("schema_id") != PLANNED_RETURN_SCHEMA_ID
+        or any(not isinstance(owed.get(name), str) for name in _PLANNED_STRING_FIELDS)
+        or not owed["task_id"] or not owed["request_id"]
+        or not isinstance(owed.get("attempts"), int) or isinstance(owed.get("attempts"), bool)
+        or planned_return_path(repo, owed["task_id"]).name != marker
+    ):
+        return {"state": "kept", "reason": "marker_invalid"}
+    task_id, request_id = owed["task_id"], owed["request_id"]
+    verdict = process_identity._pid_identity_evidence(
+        owed.get("owner_pid"), owed.get("owner_pid_start_ticks")
+    ).verdict
+    if verdict is process_identity.PidIdentityVerdict.MATCH:
+        return {"state": "kept", "reason": "owner_alive"}
+    if verdict is not process_identity.PidIdentityVerdict.MISMATCH:
+        return {"state": "kept", "reason": "owner_unknown"}
+    moved = _planned_return_moved(repo, task_store.get_task(repo, task_id), task_id, request_id)
+    if moved:
+        path.unlink(missing_ok=True)
+        return {"state": "dropped", "reason": moved}
+    if owed["attempts"] >= PLANNED_RETURN_MAX_ATTEMPTS:
+        _, recorded = _record_failed_return(
+            repo, task_id, request_id, "PlannedReturnAttemptsExhausted",
+            f"planned_return_attempts_exhausted:{owed['attempts']}",
+        )
+        if not recorded:
+            return {"state": "kept", "reason": "failed_receipt_unrecorded"}
+        path.unlink(missing_ok=True)
+        return {"state": "failed", "reason": "attempts_exhausted"}
+    event = {
+        "state": "validation_failed", "task_id": task_id, "request_id": request_id,
+        "runner": owed["runner"], "topic": owed["topic"],
+    }
+
+    def run() -> None:
+        pid = os.getpid()
+        try:
+            _write_marker_atomic(path, {
+                **owed, "owner_pid": pid, "owner_pid_start_ticks": process_identity._pid_start_ticks(pid),
+                "attempts": owed["attempts"] + 1,
+            }, ".planned-")
+        except Exception:  # noqa: BLE001 -- not taken over: never run a second time
+            return
+        after_finalize(manager, event)
+
+    if start is None:
+        run()
+        return {"state": "ran", "reason": ""}
+    if not start(run):
+        return {"state": "kept", "reason": "drain_in_flight"}
+    return {"state": "started", "reason": ""}

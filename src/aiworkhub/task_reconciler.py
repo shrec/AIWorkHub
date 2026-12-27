@@ -635,6 +635,10 @@ def run_scan(
     # no-op unless this reconciler's own launch gates are open.
     with _phase("owed_relaunch_drain"):
         owed_relaunch_drain = _scan_owed_relaunches(mgr)
+    # NF-2026-03233: a planned return whose finalizer died; one directory check
+    # when idle, and the run itself happens on its own thread.
+    with _phase("planned_return_drain"):
+        planned_return_drain = _scan_planned_returns(mgr)
     # NF-2026-01926, the second named exception: a blocked work card whose
     # failure is purely operational, inside its own finite durable budget.
     with _phase("operational_retry_relaunch"):
@@ -688,6 +692,7 @@ def run_scan(
         "wave_completion": wave_completion,
         "transient_retry_relaunch": transient_retry_relaunch,
         "owed_relaunch_drain": owed_relaunch_drain,
+        "planned_return_drain": planned_return_drain,
         "operational_retry_relaunch": operational_retry_relaunch,
         "orphan_claim_release": orphan_claim_release,
         "sdlc_sync": sdlc,
@@ -1189,6 +1194,60 @@ def _scan_owed_relaunches(mgr: process_launcher.ProcessManager) -> dict[str, Any
         failure_state="kept",
         gate=process_launcher.launch_gates_open,
         gate_reason="launch_gates_closed",
+    )
+
+
+# NF-2026-03233: a planned automatic return whose finalizer process died. Its
+# base triage takes minutes, so the run goes to one owned daemon thread, at most
+# one planned return at a time per process; the scan thread never waits on it.
+PLANNED_RETURN_DRAIN_CAPACITY = TRANSIENT_RETRY_RELAUNCH_CAPACITY
+_PLANNED_RETURN_LOCK = threading.Lock()
+_PLANNED_RETURN_THREAD: threading.Thread | None = None
+
+
+def _start_planned_return(run: Callable[[], None]) -> bool:
+    """Run ``run`` on the one planned-return thread; False while that thread is busy."""
+    global _PLANNED_RETURN_THREAD
+
+    def guarded() -> None:
+        try:
+            run()
+        except Exception:  # noqa: BLE001 -- the marker stays; a later pass retries or fails it
+            pass
+
+    with _PLANNED_RETURN_LOCK:
+        busy = _PLANNED_RETURN_THREAD
+        if busy is not None and busy.is_alive():
+            return False
+        _PLANNED_RETURN_THREAD = threading.Thread(
+            target=guarded, name="planned-return-drain", daemon=True
+        )
+        _PLANNED_RETURN_THREAD.start()
+        return True
+
+
+def _scan_planned_returns(mgr: process_launcher.ProcessManager) -> dict[str, Any]:
+    """Carry out planned returns whose finalizer process is provably dead.
+
+    With no ``planned_returns`` directory this reads no store and creates no
+    directory. The default write gate applies: a gate-closed process already
+    owes the relaunch itself. Not ``finalize_retry_dispatch``: its
+    ``_replay_load_flake`` retries the same request and would be answered
+    ``already_in_flight``. The reconciler is one process per repository, so
+    the markers need no cross-process lock.
+    """
+    from . import validation_auto_rework
+
+    return _write_gated_repair(
+        lambda: validation_auto_rework.planned_return_candidates(
+            Path(mgr.repo).resolve(), limit=PLANNED_RETURN_DRAIN_CAPACITY
+        ),
+        lambda marker: validation_auto_rework.drain_planned_return(
+            mgr, marker, start=_start_planned_return
+        ),
+        id_key="marker",
+        count_key="planned",
+        failure_state="kept",
     )
 
 
