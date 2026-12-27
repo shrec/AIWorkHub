@@ -1164,18 +1164,19 @@ def _path_is_relative_to(path: Path, root: Path) -> bool:
 
 
 def _hash_path(path: Path) -> str | None:
-    if not path.exists() and not path.is_symlink():
-        return None
-    if path.is_symlink():
+    try:
+        info = os.lstat(path)  # one stat, not six: a full tree is hashed at every baseline
+    except OSError:
+        if not path.exists():
+            return None
+        raise
+    if stat.S_ISLNK(info.st_mode):
         return "symlink:" + os.readlink(path)
-    if not path.is_file():
+    if not stat.S_ISREG(info.st_mode):
         raise WorkspaceError(f"non_file_promotion_target:{path}")
-    digest = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    mode = stat.S_IMODE(path.stat().st_mode)
-    return f"file:{mode:o}:{digest.hexdigest()}"
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    return f"file:{stat.S_IMODE(info.st_mode):o}:{digest}"
 
 
 def _same_regular_file_content(left: Path, right: Path) -> bool:
@@ -5009,8 +5010,10 @@ def assert_gc_safe_workspace_shape(
 def _reconcile_workspace_baseline(workspace: WorkerWorkspace, rows: set[str]) -> None:
     # Shared by git path and manifest fallback: judge workspace_baseline paths by hash; inherited rework
     # paths and ABSENT paths with a parent_baseline entry against it (a deleted hub placeholder is no change).
+    from .worker_workspace_seed_copy import hash_paths
+    current = hash_paths(workspace.path, workspace.workspace_baseline)
     for relative, initial_hash in workspace.workspace_baseline.items():
-        current_hash = _hash_path(workspace.path / relative)
+        current_hash = current[relative]
         if relative in workspace.inherited_rework_paths or (current_hash is None and relative in workspace.parent_baseline):
             changed = current_hash != workspace.parent_baseline.get(relative)
         else:

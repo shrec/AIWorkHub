@@ -296,12 +296,15 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
     # NF-2026-02079: a tracked path under a symlinked parent directory
     # resolves outside the repository, so only files inside source_root count.
     root_path = source_root.resolve()
+    inside: dict[Path, bool] = {}  # one resolve per directory: the file itself is no symlink
     for row in sorted(tracked):
         relative = _relative_repo_path(row)
         candidate = source_root / relative
         if candidate.is_symlink() or not candidate.is_file():
             continue
-        if not candidate.resolve().is_relative_to(root_path):
-            continue
-        seeded.add(relative)
+        parent = candidate.parent
+        if parent not in inside:
+            inside[parent] = parent.resolve().is_relative_to(root_path)
+        if inside[parent]:
+            seeded.add(relative)
     return tuple(sorted(seeded))

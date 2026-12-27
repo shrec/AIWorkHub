@@ -1,7 +1,8 @@
 """Fast tree preparation for worker and accept workspaces (NF-2026-03163).
 
 ``git worktree add`` already placed the tracked bytes, so only files that differ
-from the live parent are copied; independent file hashing runs on a pool sized
+from the live parent are copied, and for a large seed Git itself says which
+tracked files can differ; independent file hashing runs on a pool sized
 from the observed core count; git-ignored build output matched only by an
 allowed glob is neither walked nor hashed.  Results stay identical to the
 sequential path, only the time changes.  ``worker_workspace`` is imported inside
@@ -23,6 +24,8 @@ _IGNORED_LISTING = (
     "git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
 )
 _GLOB_CHARS = "*?["
+# Below this, comparing the bytes is cheaper than the three git processes that replace it.
+GIT_PROOF_MIN_FILES = 200
 
 
 def pool_size(count: int) -> int:
@@ -39,18 +42,24 @@ def map_pooled(function: Callable[[Any], Any], items: Iterable[Any]) -> list[Any
         return list(pool.map(function, rows))
 
 
-def _already_placed(source: Path, destination: Path) -> bool:
-    """True when ``destination`` is a regular non-symlink file equal to ``source`` in size, bytes and mode."""
+def _same_shape(source: Path, destination: Path) -> bool:
+    """True when both are regular non-symlink files of one size and mode."""
     try:
         source_stat = os.lstat(source)
         destination_stat = os.lstat(destination)
     except OSError:
         return False
-    if not (stat.S_ISREG(source_stat.st_mode) and stat.S_ISREG(destination_stat.st_mode)):
-        return False
-    if source_stat.st_size != destination_stat.st_size:
-        return False
-    if stat.S_IMODE(source_stat.st_mode) != stat.S_IMODE(destination_stat.st_mode):
+    return (
+        stat.S_ISREG(source_stat.st_mode)
+        and stat.S_ISREG(destination_stat.st_mode)
+        and source_stat.st_size == destination_stat.st_size
+        and stat.S_IMODE(source_stat.st_mode) == stat.S_IMODE(destination_stat.st_mode)
+    )
+
+
+def _already_placed(source: Path, destination: Path) -> bool:
+    """True when ``destination`` is a regular non-symlink file equal to ``source`` in size, bytes and mode."""
+    if not _same_shape(source, destination):
         return False
     try:
         with open(source, "rb") as left, open(destination, "rb") as right:
@@ -62,6 +71,30 @@ def _already_placed(source: Path, destination: Path) -> bool:
                     return True
     except OSError:
         return False
+
+
+def _clean_in_canonical(repo: Path, path: Path, run: Callable[..., Any]) -> frozenset[str]:
+    """Tracked paths of ``repo`` Git proves unchanged against the commit ``path`` was checked out from.
+
+    Git answers from its index stat data and reads no file, so a full checkout of
+    thousands of files costs one directory pass instead of two reads of every
+    byte.  An index entry Git was told not to look at (assume-unchanged,
+    skip-worktree) proves nothing and is left out.  Any git failure returns the
+    empty set: every file is then compared byte for byte.
+    """
+    def ask(cwd: Path, *argv: str) -> list[str]:
+        done = run(["git", "--no-optional-locks", *argv], cwd=cwd, phase="workspace_provision", text=False)
+        if done.returncode != 0:
+            raise OSError(argv[0])
+        return os.fsdecode(done.stdout).split("\0")
+
+    try:
+        base = ask(path, "rev-parse", "--verify", "HEAD^{commit}")[0].strip()
+        listed = ask(repo, "ls-files", "-v", "-z")
+        changed = ask(repo, "diff", "--name-only", "--no-renames", "--relative", "-z", base, "--")
+    except Exception:  # noqa: BLE001 - no proof: compare the bytes
+        return frozenset()
+    return frozenset(row[2:] for row in listed if row.startswith("H ")) - frozenset(changed)
 
 
 def copy_seeds(
@@ -78,18 +111,32 @@ def copy_seeds(
         return True
 
     live = list(dict.fromkeys(live_seeded))
+    support = list(dict.fromkeys(support_seeded))
+    clean = (
+        _clean_in_canonical(repo, path, ww._run)
+        if len(live) + len(support) >= GIT_PROOF_MIN_FILES else frozenset()
+    )
+    if clean:
+        # The size still has to match: Git calls an LF file clean although its own
+        # checkout wrote CRLF, and that file is copied.  Git reports a path under a
+        # symlinked parent as changed, so a clean one needs no containment check.
+        def unsettled(relative: str) -> bool:
+            return relative not in clean or not _same_shape(repo / relative, path / relative)
+
+        live = [relative for relative in live if unsettled(relative)]
+        support = [relative for relative in support if unsettled(relative)]
+    repo_root, tree_root = repo.resolve(), path.resolve()
     live_jobs: list[tuple[Path, Path]] = []
     for relative in live:
-        ww._require_beneath(path, path / relative)
-        ww._require_beneath(repo, repo / relative)
+        ww._require_beneath(tree_root, path / relative, root_resolved=True)
+        ww._require_beneath(repo_root, repo / relative, root_resolved=True)
         live_jobs.append((repo / relative, path / relative))
     copied = [rel for rel, did in zip(live, map_pooled(place, live_jobs)) if did]
-    support = list(dict.fromkeys(support_seeded))
     support_jobs: list[tuple[Path, Path]] = []
     for relative in support:
         source, support_path = repo / relative, path / relative
-        ww._require_beneath(repo, source)
-        ww._require_beneath(path, support_path)
+        ww._require_beneath(repo_root, source, root_resolved=True)
+        ww._require_beneath(tree_root, support_path, root_resolved=True)
         if source.is_symlink() or not source.is_file():
             raise ww.WorkspaceError(f"validation_worker_support_missing:{relative}")
         support_jobs.append((source, support_path))

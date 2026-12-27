@@ -187,6 +187,73 @@ def test_only_files_that_differ_reach_copy_one(
     assert copied[-1] == "gone"
 
 
+@pytest.fixture
+def clean_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_git_cwd_or_skip: None) -> tuple[Path, Path]:
+    """A repository, a fresh checkout of its HEAD, and the bytes that then changed only in the repository."""
+    repo, path = tmp_path / "parent", tmp_path / "wt"
+    _init(repo, monkeypatch, tmp_path)
+    for name in ("plain", "dirty", "staged", "hidden", "crlf", "deep/plain"):
+        _write(repo, name, b"abcd\n")
+    _commit(repo)
+    assert _git(repo, "worktree", "add", "-q", "--detach", str(path)).returncode == 0
+    assert _git(repo, "update-index", "--assume-unchanged", "hidden").returncode == 0
+    for name in ("dirty", "staged", "hidden"):
+        _write(repo, name, b"abce\n")  # same size, different bytes
+    assert _git(repo, "add", "staged").returncode == 0
+    _write(repo, "crlf", b"abcd\r\n")
+    _write(repo, "untracked", b"abcd\n")
+    monkeypatch.setattr(seed_copy, "GIT_PROOF_MIN_FILES", 1)
+    return repo, path
+
+
+_SEEDS = ["plain", "dirty", "staged", "hidden", "crlf", "untracked", "deep/plain"]
+_CHANGED = ["dirty", "staged", "hidden", "crlf", "untracked"]
+
+
+def test_git_proves_the_unchanged_files_of_a_large_seed(
+    clean_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, path = clean_tree
+    compared: list[str] = []
+    real = seed_copy._already_placed
+    monkeypatch.setattr(
+        seed_copy, "_already_placed",
+        lambda source, destination: compared.append(source.name) or real(source, destination),
+    )
+    assert seed_copy.copy_seeds(repo, path, _SEEDS, ["plain", "deep/plain"]) == _CHANGED
+    assert sorted(compared) == sorted(_CHANGED)  # the clean ones were never opened
+    for name in _SEEDS:
+        assert (path / name).read_bytes() == (repo / name).read_bytes(), name
+
+
+def test_a_clean_path_whose_checkout_wrote_other_line_endings_is_copied(
+    clean_tree: tuple[Path, Path]
+) -> None:
+    repo, path = clean_tree
+    assert _git(repo, "config", "core.autocrlf", "true").returncode == 0
+    assert _git(repo, "add", "--renormalize", "crlf").returncode == 0
+    assert "crlf" in seed_copy._clean_in_canonical(repo, path, worker_workspace._run)
+    assert "crlf" in seed_copy.copy_seeds(repo, path, _SEEDS, [])
+    assert (path / "crlf").read_bytes() == b"abcd\r\n"
+
+
+@pytest.mark.parametrize("failing", ["rev-parse", "ls-files", "diff"])
+def test_without_a_git_proof_every_file_is_compared(
+    clean_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    repo, path = clean_tree
+    real = worker_workspace._run
+
+    def run(argv: list[str], **kwargs: Any) -> Any:
+        if failing in argv:
+            return SimpleNamespace(returncode=128, stdout=b"", stderr=b"")
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(worker_workspace, "_run", run)
+    assert seed_copy._clean_in_canonical(repo, path, worker_workspace._run) == frozenset()
+    assert seed_copy.copy_seeds(repo, path, _SEEDS, []) == _CHANGED
+
+
 def test_a_symlink_destination_is_never_taken_as_placed(tmp_path: Path) -> None:
     repo, path = tmp_path / "repo", tmp_path / "wt"
     _write(repo, "link", b"abcd")
