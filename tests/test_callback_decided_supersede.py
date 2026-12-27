@@ -131,3 +131,26 @@ def test_batch_with_a_live_member_stays_pending(tmp_path):
     batch = conn.execute("SELECT state FROM callback_batches WHERE batch_id='B3'").fetchone()
     assert batch["state"] == "pending"
     conn.close()
+
+
+def test_a_fresh_accept_outcome_wake_survives_and_an_old_one_is_retired(tmp_path):
+    """The outcome wake of a landed accept always belongs to a decided task."""
+    conn = _make_db(tmp_path)
+    _task(conn, "T_DONE", "finished")
+    outcome = callback_store.decision_outcome_episode
+    fresh = _outbox(conn, "T_DONE", "pending", episode=outcome("aj-1", "tok"))
+    dead = _outbox(conn, "T_DONE", "dead_letter", episode=outcome("aj-2", "tok"))
+    old = _outbox(conn, "T_DONE", "pending", episode=outcome("aj-3", "tok"))
+    conn.execute(
+        "UPDATE callback_outbox SET created_at='2020-01-01T00:00:00+00:00' WHERE outbox_id=?",
+        (old,),
+    )
+    conn.commit()
+
+    result = callback_store.supersede_decided_task_callbacks(conn)
+
+    assert result == {"scanned": 2, "superseded": 2, "batches_superseded": 0}
+    assert _state(conn, fresh)["state"] == "pending"
+    assert _state(conn, dead)["state"] == "superseded"
+    assert _state(conn, old)["state"] == "superseded"
+    conn.close()

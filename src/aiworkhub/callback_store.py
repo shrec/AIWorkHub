@@ -3298,12 +3298,17 @@ def supersede_decided_task_callbacks(conn: sqlite3.Connection) -> dict[str, int]
     :func:`prune_stale_pending_callbacks` this also retires ``dead_letter``
     rows, and it keys on the task's decided status alone.  Inflight rows and
     rows of undecided (review, blocked, running ...) tasks are never touched.
+    A pending accept-outcome wake announces the decision itself, so its task
+    is always decided: it stays for ``CALLBACK_BACKLOG_MAX_AGE_SECONDS``.
     ``callback_superseded`` is recorded per row; a batch left with no live
     member is superseded as well.
     """
     _ensure_callback_outbox_table(conn)
     _ensure_callback_batches_table(conn)
     status_marks = ",".join("?" for _ in _DECIDED_TASK_STATUSES)
+    outcome_cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=CALLBACK_BACKLOG_MAX_AGE_SECONDS)
+    ).isoformat()
     conn.execute("BEGIN IMMEDIATE")
     try:
         candidates = conn.execute(
@@ -3311,8 +3316,15 @@ def supersede_decided_task_callbacks(conn: sqlite3.Connection) -> dict[str, int]
             "FROM callback_outbox o LEFT JOIN tasks t ON t.task_id = o.task_id "
             "WHERE o.state IN ('pending','dead_letter') "
             f"AND (t.task_id IS NULL OR t.status IN ({status_marks})) "
+            "AND NOT (o.state='pending' AND substr(o.episode_id, 1, ?)=? "
+            "AND o.created_at >= ?) "
             "ORDER BY o.created_at ASC, o.outbox_id ASC",
-            _DECIDED_TASK_STATUSES,
+            (
+                *_DECIDED_TASK_STATUSES,
+                len(DECISION_OUTCOME_EPISODE_PREFIX),
+                DECISION_OUTCOME_EPISODE_PREFIX,
+                outcome_cutoff,
+            ),
         ).fetchall()
         superseded = 0
         touched_batches: set[str] = set()
