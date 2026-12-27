@@ -677,6 +677,69 @@ def _candidate_unsupported_fallback(reply: Any) -> Any:
     return {**reply, "fallback": fallback, "content": {**content, "fallback": fallback}}
 
 
+# NF-2026-03271: the modes whose manager reply drops the fields that only repeat their expected value.
+_CONSTANT_FIELD_MODES = frozenset({"bodygrep", "body", "lines", "function"})
+_CONSTANT_FIELD_FLAGS = ("truncated", "internal_truncated", "outer_truncated")
+
+
+def _same_path(left: Any, right: Any) -> bool:
+    return (
+        isinstance(left, str) and isinstance(right, str) and bool(left) and bool(right)
+        and os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+    )
+
+
+def _trim_constant_fields(reply: Any, mode: str) -> Any:
+    """The manager's view of a Source Graph reply: a field that only repeats its expected
+    value is dropped, any other value (candidate overlay, truncated, cache hit, other
+    repository, declared stage, a page of a paged reply) stays.
+
+    This is the one reply boundary.  Every internal reader sees the full record first:
+    the cache store/replay, the continuation store and the HMAC audit row live inside
+    ``worker_tools.source_graph_query``, ``_candidate_unsupported_fallback`` runs inside
+    ``call``, and the retrieval eval asks with ``compact_replay=False``.  Nothing is
+    mutated in place: the cached result shares its nested ``content`` with this reply.
+    """
+
+    if mode not in _CONSTANT_FIELD_MODES or not isinstance(reply, dict) or reply.get("ok") is not True:
+        return reply
+    from . import source_graph
+    from . import source_graph_lean_bodygrep as lean_bodygrep
+
+    trimmed = dict(reply)
+    paged = "page_index" in trimmed
+    # A cache hit, a truncated result or a page of a paged reply keeps its size and hash fields.
+    plain = (
+        trimmed.get("cache_hit") is not True and not paged and trimmed.get("truncated") is not True
+    )
+    for key, expected in (
+        ("tool", "source_graph"), ("result_state", "complete"), ("authority_source", "canonical"),
+        ("index_revision", source_graph.BUILD_REVISION), ("surface", "manager_mcp"),
+    ):
+        if trimmed.get(key) == expected:
+            del trimmed[key]
+    for key in ("cache_hit", *_CONSTANT_FIELD_FLAGS):
+        if trimmed.get(key) is False and (key == "cache_hit" or not paged):
+            del trimmed[key]
+    if plain:
+        trimmed.pop("bytes", None)
+        trimmed.pop("content_sha256", None)
+    if trimmed.get("workflow_stage_source") == "inferred":
+        del trimmed["workflow_stage_source"]
+        trimmed.pop("workflow_stage", None)
+    manager = trimmed.get("manager")
+    if isinstance(manager, dict):
+        # The route identity goes with the authority repo, unless the answer came from another repository.
+        if "authority_repo" not in trimmed or _same_path(trimmed["authority_repo"], manager.get("repo")):
+            trimmed.pop("authority_repo", None)
+            del trimmed["manager"]
+    content = trimmed.get("content")
+    if mode == "bodygrep" and isinstance(content, dict) and content.get("files_only") is True:
+        query, target = lean_bodygrep.envelope_pair(trimmed)
+        trimmed["content"] = lean_bodygrep.without_constant_fields(content, query, target)
+    return trimmed
+
+
 def source_graph_query(
     *,
     mode: worker_tools.SourceGraphMode,
@@ -760,7 +823,9 @@ def source_graph_query(
             for lease in leases:
                 lease.unlink(missing_ok=True)
 
-    return _invoke(call, target=target)
+    reply = _invoke(call, target=target)
+    # compact_replay=False is the internal-reader switch (retrieval eval): it keeps the full record.
+    return _trim_constant_fields(reply, mode) if compact_replay else reply
 
 
 def _own_decision_source_ids(route: dict[str, Any]) -> tuple[str, ...]:

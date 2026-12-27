@@ -2631,7 +2631,8 @@ def test_manager_source_graph_continuation_passthrough(tmp_path, monkeypatch):
         mode="body", query="big_manager_target", budget=8,
     )
     assert first["ok"] is True
-    assert first["surface"] == "manager_mcp"
+    # NF-2026-03271: the constant surface/manager are dropped; a page keeps its hash and flags.
+    assert "surface" not in first and "manager" not in first
     assert first["outer_truncated"] is True
     assert first["internal_truncated"] is False
     cursor = first["continuation_cursor"]
@@ -2644,7 +2645,7 @@ def test_manager_source_graph_continuation_passthrough(tmp_path, monkeypatch):
             mode="body", query="big_manager_target", budget=8, continuation_cursor=cursor,
         )
         assert page["ok"] is True
-        assert page["surface"] == "manager_mcp"
+        assert "surface" not in page and page["page_index"] >= 1
         assert page["content_encoding"] == "utf-8"
         chunks.append(page["content"].encode("utf-8"))
         cursor = page["continuation_cursor"]

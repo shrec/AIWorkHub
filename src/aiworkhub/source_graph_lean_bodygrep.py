@@ -188,3 +188,23 @@ def fits(
         "bytes": 10 ** 9, "content": view, "content_sha256": "0" * 64,
     }
     return measure(probe) <= cap_bytes
+
+
+def without_constant_fields(
+    content: Mapping[str, Any], envelope_query: Any = None, envelope_target: Any = None,
+) -> dict[str, Any]:
+    """A NEW dict of a ``files_only`` page without its constants (NF-2026-03271).
+
+    Same predicate as ``lean``: ``candidate_files`` goes only while it is a copy of the
+    ``matches`` files, ``query_tokens`` and the constant scan counters always, a flag only
+    at its expected value.  ``content`` itself is never mutated (the wrapper caches it).
+    """
+    rows = content.get("matches")
+    files = {
+        row["file"] for row in rows if isinstance(row, dict) and isinstance(row.get("file"), str)
+    } if isinstance(rows, list) else set()
+    return {
+        key: value for key, value in content.items()
+        if not _is_dropped(key, value, files, envelope_query, envelope_target)
+        and not (key == "result_state" and value == "complete")
+    }

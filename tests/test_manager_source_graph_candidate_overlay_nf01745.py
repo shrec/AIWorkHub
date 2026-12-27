@@ -152,7 +152,12 @@ def test_candidate_overlay_returns_added_file_in_each_mode(fixture, mode, query)
     assert result["ok"] is True, result
     assert result["authority_source"] == "candidate_overlay"
     assert result["target_request_id"] == REQUEST_ID
-    assert result["surface"] == "manager_mcp"
+    # body/bodygrep replies drop the constant surface; file mode is not
+    # trimmed and still names it.
+    if mode == "file":
+        assert result["surface"] == "manager_mcp"
+    else:
+        assert "surface" not in result
     assert ADDED_MARKER in json.dumps(result)
 
 
@@ -173,14 +178,14 @@ def test_without_request_id_the_result_stays_canonical(fixture):
     )
 
     assert result["ok"] is True
-    assert result["authority_source"] == "canonical"
+    assert "authority_source" not in result
     assert "target_request_id" not in result
     assert result["content"]["matches"] == []
 
     canonical = manager_ai_tools.source_graph_query(
         mode="body", query=CANONICAL_MARKER, budget=16
     )
-    assert canonical["authority_source"] == "canonical"
+    assert "authority_source" not in canonical
     assert CANONICAL_MARKER in json.dumps(canonical)
 
 
