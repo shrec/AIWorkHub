@@ -1145,6 +1145,25 @@ def _reaches(graph: Mapping[str, list[str]], start: str, target: str) -> bool:
     return False
 
 
+def _parked_before(card: Mapping[str, Any]) -> bool:
+    """Whether launch serialization already parked this card once (NF-2026-03286)."""
+    return bool(_serialized_behind(card) or _serialization_released(card))
+
+
+def _created_strictly_later(blocker_created: str, card_created: str) -> bool:
+    """Whether the blocker's ``created_at`` is readable and later than the card's.
+
+    Fail closed: a missing, unreadable or mixed naive/aware value, or an equal
+    one, is not "later", so the blocker keeps parking the card.
+    """
+    try:
+        later = datetime.fromisoformat(str(blocker_created or "").strip().replace("Z", "+00:00"))
+        own = datetime.fromisoformat(str(card_created or "").strip().replace("Z", "+00:00"))
+        return later > own
+    except (TypeError, ValueError):
+        return False
+
+
 def add_launch_serialization(
     repo_root: Path | str, task_id: str, blockers: Iterable[str]
 ) -> dict[str, Any]:
@@ -1156,8 +1175,14 @@ def add_launch_serialization(
     with a compare-and-set on ``pending``/unclaimed, and records one
     ``launch_serialized`` event.  ``reconcile`` then starts the card once every
     added dependency is accepted.  Returns ``{"ok", "added", "cyclic",
-    "depends_on"}``; ``ok`` is False with a named ``reason`` when the task DB is
-    missing or the card is no longer pending/unclaimed.
+    "depends_on", "younger_skipped"}``; ``ok`` is False with a named ``reason``
+    when the task DB is missing or the card is no longer pending/unclaimed.
+    NF-2026-03286: a card parked before (non-empty ``serialized_behind`` or
+    ``serialization_released``) is not parked again behind a blocker whose
+    ``created_at`` is strictly later than its own; those ids are returned as
+    ``younger_skipped`` and, when nothing else is added, one
+    ``launch_serialized`` event names them.  An equal, missing or unreadable
+    ``created_at`` still parks.
     """
     root = Path(repo_root)
     db = _repo_db(root)
@@ -1178,13 +1203,49 @@ def add_launch_serialization(
         graph = {row_id: _depends_on(row.card) for row_id, row in rows.items()}
         # A blocker accepted since the collision verdict no longer writes.
         wanted = [b for b in wanted if not (b in rows and _state(rows[b]) == "success")]
+        # NF-2026-03286: a card that already waited once does not park again
+        # behind a card created after it; only strictly younger, readable
+        # created_at values are skipped (equal/missing/unreadable still park).
+        younger_skipped: list[str] = []
+        if _parked_before(child.card):
+            younger_skipped = [
+                b for b in wanted
+                if b in rows and _created_strictly_later(rows[b].created_at, child.created_at)
+            ]
+            wanted = [b for b in wanted if b not in younger_skipped]
         cyclic = [blocker for blocker in wanted if _reaches(graph, blocker, task_id)]
         added = [blocker for blocker in wanted if blocker not in cyclic]
         existing = graph.get(task_id, [])
         depends_on = list(dict.fromkeys([*existing, *added]))
         if not added:
-            conn.rollback()
-            return {"ok": True, "added": [], "cyclic": cyclic, "depends_on": depends_on}
+            if not younger_skipped:
+                conn.rollback()
+            else:
+                conn.execute(
+                    "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        task_id,
+                        LAUNCH_SERIALIZED_EVENT,
+                        "codex",
+                        json.dumps(
+                            {
+                                "schema_id": SCHEMA_ID,
+                                "serialized_behind": [],
+                                "younger_skipped": younger_skipped,
+                                "cyclic_skipped": cyclic,
+                                "depends_on": depends_on,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        _now(),
+                    ),
+                )
+                conn.commit()
+            return {
+                "ok": True, "added": [], "cyclic": cyclic,
+                "depends_on": depends_on, "younger_skipped": younger_skipped,
+            }
         now = _now()
         card = dict(child.card)
         card["depends_on"] = depends_on
@@ -1226,7 +1287,10 @@ def add_launch_serialization(
             ),
         )
         conn.commit()
-    return {"ok": True, "added": added, "cyclic": cyclic, "depends_on": depends_on}
+    return {
+        "ok": True, "added": added, "cyclic": cyclic,
+        "depends_on": depends_on, "younger_skipped": younger_skipped,
+    }
 
 
 def _release_serialization(

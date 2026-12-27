@@ -710,6 +710,9 @@ def serialize_behind_overlap(
     ``serialized_behind:<ids>`` when edges were added,
     ``serialization_cycle:<ids>`` when every edge would have closed a cycle.
     The authored ``depends_on`` still faces the dependency gate either way.
+    NF-2026-03286: a card parked before is not parked again behind blockers
+    created after it; when only those remain ``add_launch_serialization``
+    answers with nothing added and the launch goes on beside them.
     """
     from . import dependency_autolaunch, finalize_retry_dispatch
     from .process_launcher import LaunchRejected
