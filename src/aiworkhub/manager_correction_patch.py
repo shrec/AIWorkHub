@@ -67,9 +67,10 @@ __all__ = [
 ]
 
 # Bounded inputs: a correction is a small repair of an already-reviewed
-# candidate, never a second candidate. Each cap refuses by name instead of
-# reading further.
-MAX_MANAGER_CORRECTION_PATCH_BYTES = 256 * 1024
+# candidate, never a second candidate. Each cap refuses by name, with the cap,
+# instead of reading further. A patch_path file never enters a model context,
+# so its byte cap only bounds the parse (a hosted 266 KB repair was refused).
+MAX_MANAGER_CORRECTION_PATCH_BYTES = 1024 * 1024
 MAX_MANAGER_CORRECTION_FILES = 16
 MAX_MANAGER_CORRECTION_HUNKS = 256
 MAX_MANAGER_CORRECTION_TARGET_BYTES = 4 * 1024 * 1024
@@ -161,7 +162,7 @@ def _apply(
     if not isinstance(patch, str) or not patch.strip():
         raise ManagerCorrectionError("patch_empty")
     if len(patch.encode("utf-8")) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
-        raise ManagerCorrectionError("patch_too_large")
+        raise ManagerCorrectionError(f"patch_too_large:max_bytes={MAX_MANAGER_CORRECTION_PATCH_BYTES}")
     allow_create_delete = read_created is not None
     preamble = (
         _CREATE_DELETE_PREAMBLE if allow_create_delete else _MANAGER_CORRECTION_PREAMBLE
@@ -195,7 +196,7 @@ def _apply(
         if path in corrected or path in deleted:
             raise ManagerCorrectionError("patch_duplicate_file")
         if len(corrected) + len(deleted) >= MAX_MANAGER_CORRECTION_FILES:
-            raise ManagerCorrectionError("patch_too_many_files")
+            raise ManagerCorrectionError(f"patch_too_many_files:max={MAX_MANAGER_CORRECTION_FILES}")
         index += 2
         if creating and read_created is not None:
             preimage = read_created(path)
@@ -218,7 +219,7 @@ def _apply(
             saw_hunk = True
             hunks += 1
             if hunks > MAX_MANAGER_CORRECTION_HUNKS:
-                raise ManagerCorrectionError("patch_too_many_hunks")
+                raise ManagerCorrectionError(f"patch_too_many_hunks:max={MAX_MANAGER_CORRECTION_HUNKS}")
             old_start = int(match.group(1))
             old_count = 1 if match.group(2) is None else int(match.group(2))
             new_count = 1 if match.group(4) is None else int(match.group(4))
@@ -749,13 +750,13 @@ def build_correction_patch(
     if not isinstance(edits, (list, tuple)) or not edits:
         raise ManagerCorrectionError("edits_empty")
     if len(edits) > MAX_MANAGER_CORRECTION_HUNKS:
-        raise ManagerCorrectionError("patch_too_many_hunks")
+        raise ManagerCorrectionError(f"patch_too_many_hunks:max={MAX_MANAGER_CORRECTION_HUNKS}")
     grouped: dict[str, list[_Edit]] = {}
     for index, raw in enumerate(edits):
         relative, edit = _parse_edit(index, raw)
         grouped.setdefault(relative, []).append(edit)
     if len(grouped) > MAX_MANAGER_CORRECTION_FILES:
-        raise ManagerCorrectionError("patch_too_many_files")
+        raise ManagerCorrectionError(f"patch_too_many_files:max={MAX_MANAGER_CORRECTION_FILES}")
     out: list[str] = []
     preimages: dict[str, str] = {}
     expected: dict[str, str] = {}
@@ -774,7 +775,7 @@ def build_correction_patch(
         expected[relative] = corrected
     patch = "\n".join(out) + "\n"
     if len(patch.encode("utf-8")) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
-        raise ManagerCorrectionError("patch_too_large")
+        raise ManagerCorrectionError(f"patch_too_large:max_bytes={MAX_MANAGER_CORRECTION_PATCH_BYTES}")
     changes = _self_checked(patch, preimages, expected, created)
     paths = sorted(expected)
     return {
@@ -1179,7 +1180,7 @@ def _patch_file_text(repo_root: Any, raw: Any) -> str:
     except OSError as exc:
         raise ManagerCorrectionError("patch_path_not_found") from exc
     if len(data) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
-        raise ManagerCorrectionError("patch_path_too_large")
+        raise ManagerCorrectionError(f"patch_path_too_large:max_bytes={MAX_MANAGER_CORRECTION_PATCH_BYTES}")
     try:
         # No newline translation: the bytes decode as they are on every platform.
         return data.decode("utf-8")

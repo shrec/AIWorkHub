@@ -748,9 +748,9 @@ _VALIDATION_TOOL_SCHEMA_SELECT = (
 # NF-2026-02655: what the blocker report is for and what follows it; a write seat
 # rule, so the read-only render drops it and its schema preload.
 _WORKER_BLOCKER_RULE = (
-    "If the card cannot be finished as written (scope, missing input, contradictory\n"
-    f"rules, absent tool), call {_WORKER_TOOL['blocker_report']} once and stop: the\n"
-    "run ends blocked and the manager reads your report."
+    f"If the card cannot be finished as written, call {_WORKER_TOOL['blocker_report']}\n"
+    "once and stop (kind scope, missing_input, contradictory_contract or environment):\n"
+    "the run ends blocked and the manager reads your report."
 )
 _BLOCKER_TOOL_SCHEMA_SELECT = (
     f"mcp__{WORKER_MCP_SERVER_NAME}__{_WORKER_TOOL['blocker_report']},"

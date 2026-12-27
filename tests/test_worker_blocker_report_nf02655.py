@@ -135,13 +135,17 @@ def test_a_bad_report_is_refused_by_name_and_writes_no_row(
     assert not ledger.exists()
 
 
-def test_the_reason_is_capped_like_the_exception_declaration(tmp_path: Path) -> None:
+def test_a_long_reason_is_kept_and_a_cut_is_named(tmp_path: Path) -> None:
     ctx, ledger, key_path = _ctx(tmp_path)
 
-    result = w.worker_blocker_report(ctx, kind="environment", reason="r" * 900)
+    whole = w.worker_blocker_report(ctx, kind="environment", reason="r" * 900)
+    cut = w.worker_blocker_report(ctx, kind="environment", reason="ა" * 1200)
 
-    assert len(result["reason"]) == 200
-    assert len(_verify(ledger, key_path)["blocker_reports"][0]["reason"]) == 200
+    assert len(whole["reason"]) == 900 and "reason_cut_at" not in whole
+    assert len(cut["reason"]) == cut["reason_cut_at"] == 1000
+    rows = _verify(ledger, key_path)["blocker_reports"]
+    assert [len(row["reason"]) for row in rows] == [900, 1000]
+    assert "ა" * 1000 in tfc.worker_blocker_report_text({**rows[1], "paths": ["a.py"]})
 
 
 # --- only an authenticated row for THIS request counts -------------------------

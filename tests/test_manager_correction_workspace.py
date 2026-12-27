@@ -108,7 +108,7 @@ def test_a_file_over_the_patch_limit_is_too_large(tmp_path: Path) -> None:
     _write(tmp_path / ".scratch" / "ok.patch", b"x" * limit)
     _write(tmp_path / ".scratch" / "big.patch", b"x" * (limit + 1))
     assert _resolve(tmp_path, patch_path=".scratch/ok.patch")["patch"] == "x" * limit
-    assert _refusal(tmp_path, patch_path=".scratch/big.patch") == "patch_path_too_large"
+    assert _refusal(tmp_path, patch_path=".scratch/big.patch") == "patch_path_too_large:max_bytes=1048576"
 
 
 def test_a_file_that_is_not_utf8_is_refused(tmp_path: Path) -> None:

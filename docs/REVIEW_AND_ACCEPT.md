@@ -101,10 +101,11 @@ The short round has five steps:
 4. Pass that `manager_correction` object to `aiworkhub_agent_accept_review` (or
    `aiworkhub_agent_accept_preview`) as it is. `patch_path` stands in for `patch`
    and must point under `.scratch/` or `.aiworkhub/runtime/`; accept reads the
-   file as UTF-8 without newline translation. Refusals: `patch_path_not_allowed`,
-   `patch_path_not_found`, `patch_path_too_large`, `patch_path_not_utf8`,
-   `patch_and_patch_path` (both given), `patch_path_changed` (`patch_sha256`
-   differs from the file).
+   file as UTF-8 without newline translation. Limits: 1 MiB, 16 files, 256 hunks;
+   hunks without context lines are accepted. Refusals: `patch_path_not_allowed`,
+   `patch_path_not_found`, `patch_path_too_large:max_bytes=<limit>`,
+   `patch_path_not_utf8`, `patch_and_patch_path` (both given),
+   `patch_path_changed` (`patch_sha256` differs from the file).
 5. `workspace="discard"` removes the copy of that request id.
 
 Without `workspace`, `edits` (line ranges against the sealed candidate) still

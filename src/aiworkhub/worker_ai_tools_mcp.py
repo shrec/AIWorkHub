@@ -11120,7 +11120,9 @@ BLOCKER_REPORT_SCHEMA_ID = "aiworkhub.worker_blocker_report.v1"
 BLOCKER_REPORT_KINDS: frozenset[str] = frozenset(
     {"scope", "missing_input", "contradictory_contract", "environment"}
 )
-BLOCKER_REPORT_REASON_MAX_CHARS = 200  # the exception declaration's cap
+# 200 cut a cause mid-sentence and sent the manager to the raw stdout log. 1000
+# letters stay inside WORKER_FINAL_TEXT_MAX_BYTES (4096) at 3 bytes a letter.
+BLOCKER_REPORT_REASON_MAX_CHARS = 1000
 BLOCKER_REPORT_MAX_PATHS = 16
 BLOCKER_REPORT_PATH_MAX_CHARS = 240
 
@@ -11160,7 +11162,9 @@ def worker_blocker_report(
     kind_text = str(kind or "").strip()
     if kind_text not in BLOCKER_REPORT_KINDS:
         return _refused("blocker_report_unknown_kind", kind_text[:64])
-    reason_text = str(reason or "").strip()[:BLOCKER_REPORT_REASON_MAX_CHARS]
+    full_reason = str(reason or "").strip()
+    reason_text = full_reason[:BLOCKER_REPORT_REASON_MAX_CHARS]
+    reason_cut = len(full_reason) > len(reason_text)
     if not reason_text:
         return _refused("blocker_report_empty_reason")
     raw_paths = [paths] if isinstance(paths, str) else list(paths or ())
@@ -11200,6 +11204,8 @@ def worker_blocker_report(
         "recorded": bool(recorded),
         "kind": kind_text,
         "reason": reason_text,
+        # Never a silent cut: the worker learns its text did not fit.
+        **({"reason_cut_at": BLOCKER_REPORT_REASON_MAX_CHARS} if reason_cut else {}),
         "paths": relative_paths,
         "next": (
             "stop and end the run: it finishes blocked and the manager reads this"
@@ -13501,7 +13507,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         """Report that this card cannot be completed as written, and why.
 
         kind: scope, missing_input, contradictory_contract or environment.
-        reason: one short sentence (max 200 characters).
+        reason: the full cause in a few sentences (max 1000 characters).
         paths: optional repo-relative paths involved; outside allowed_writes is fine.
         After a recorded report the run ends blocked and the manager reads it.
         """
