@@ -948,6 +948,29 @@ def test_a_copied_helper_is_caught(tmp_path: Path):
     }
 
 
+def test_a_new_duplicate_is_named_before_the_baselined_ones(tmp_path: Path):
+    """An old group of five must not hide the pair that made the count grow."""
+    old = [f"src/aiworkhub/old_{letter}.py" for letter in "abcde"]
+    repo = _repo_with_manifest(tmp_path, baseline=[
+        {"pattern": "copied_helper", "path": path, "count": 1} for path in old
+    ])
+    for path in old:
+        (repo / path).write_text(_HELPER, encoding="utf-8")
+    fresh = _HELPER.replace("def normalise", "def fresh").replace("sorted(parts)", "parts, limit")
+    with (repo / old[0]).open("a", encoding="utf-8") as handle:
+        handle.write("\n\n" + fresh)
+    (repo / "src/aiworkhub/zz.py").write_text(fresh, encoding="utf-8")
+
+    report = di.check(repo / "src" / "aiworkhub", repo_root=repo)
+
+    found = _duplication_violations(report, "copied_helpers_have_one_definition")
+    assert {v["path"] for v in found} == {old[0], "src/aiworkhub/zz.py"}
+    for violation in found:
+        assert list(violation["members"])[:2] == [
+            f"{old[0]}:fresh", "src/aiworkhub/zz.py:fresh",
+        ]
+
+
 def test_a_parallel_implementation_is_caught(tmp_path: Path):
     """Same structure, every name different: a re-implementation, not a copy."""
     repo = _repo_with_manifest(tmp_path)

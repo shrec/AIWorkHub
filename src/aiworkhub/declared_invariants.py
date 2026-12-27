@@ -523,13 +523,13 @@ def collect_definitions(src_root: Path) -> list[_Definition]:
 def _duplicate_counts_from_definitions(
     definitions: list[_Definition],
     thresholds: dict[str, int],
-    members: dict[str, dict[str, list[str]]] | None = None,
+    members: dict[str, dict[str, list[list[str]]]] | None = None,
 ) -> dict[str, dict[str, int]]:
     """Count, per pattern and module, the definitions in a duplicate group.
 
     ``members`` is an optional out-param (NF-2026-00598): when supplied it is
-    filled, per pattern and module, with the sorted ``path:qualname`` of every
-    definition sharing a counted group with that module -- from the same
+    filled, per pattern and module, with each counted group that module is in,
+    as the sorted ``path:qualname`` of the group's definitions -- from the same
     grouping pass, so naming the members never re-derives the groups.
     """
 
@@ -546,9 +546,8 @@ def _duplicate_counts_from_definitions(
             return
         named = sorted(f"{d.path}:{d.qualname}" for d in group)
         per_path = members.setdefault(pattern, {})
-        for definition in group:
-            known = per_path.setdefault(definition.path, [])
-            known.extend(name for name in named if name not in known)
+        for path in {definition.path for definition in group}:
+            per_path.setdefault(path, []).append(named)
 
     copied_minimum = thresholds["copied_helper"]
     for group in by_exact.values():
@@ -572,6 +571,20 @@ def _duplicate_counts_from_definitions(
     return counts
 
 
+def _named_members(groups: list[list[str]], violating: set[str]) -> tuple[str, ...]:
+    """Up to four definitions to name for one violating module, the new group first.
+
+    A new duplicate raises the count of every module it touches, so the group
+    holding the most violating modules is the new one; the module's older,
+    already baselined groups must not push it out of the bound.
+    """
+
+    ranked = sorted(groups, key=lambda group: (
+        -len(violating & {name.rsplit(":", 1)[0] for name in group}), len(group)
+    ))
+    return tuple(dict.fromkeys(name for group in ranked for name in group))[:4]
+
+
 def duplicate_definition_counts(
     src_root: Path, thresholds: dict[str, int]
 ) -> dict[str, dict[str, int]]:
@@ -583,7 +596,7 @@ def duplicate_definition_counts(
 def _duplicate_counts_from_scans(
     scans: list[_ModuleScan],
     thresholds: dict[str, int],
-    members: dict[str, dict[str, list[str]]] | None = None,
+    members: dict[str, dict[str, list[list[str]]]] | None = None,
 ) -> dict[str, dict[str, int]]:
     return _duplicate_counts_from_definitions(
         _definitions_from_scans(scans), thresholds, members
@@ -1601,7 +1614,7 @@ def check(
             baseline: dict[str, dict[str, int]] = {}
             for entry in boundary.baseline:
                 baseline.setdefault(entry.pattern, {})[entry.path] = entry.count
-            members: dict[str, dict[str, list[str]]] = {}
+            members: dict[str, dict[str, list[list[str]]]] = {}
             try:
                 counts = _duplicate_counts_from_scans(get_scans(), thresholds, members)
             except Exception as exc:  # noqa: BLE001 - an unreadable tree is not a clean tree
@@ -1619,8 +1632,11 @@ def check(
                     # NF-2026-00598: name the grouped definitions, bounded to 4,
                     # so a refusal says which helper was copied, not just where.
                     grouped = members.get(pattern, {})
+                    violating = {violation.path for violation in found}
                     found = [
-                        replace(violation, members=tuple(grouped.get(violation.path, ())[:4]))
+                        replace(violation, members=_named_members(
+                            grouped.get(violation.path, []), violating
+                        ))
                         for violation in found
                     ]
                     evaluated(name, found, measurement={
