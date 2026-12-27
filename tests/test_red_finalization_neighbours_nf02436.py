@@ -83,7 +83,7 @@ class _Snapshot:
         return [{"command": commands[0], **self.neighbour}]
 
     def call(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        def cleanup(*_args: Any) -> None:
+        def cleanup(*_args: Any, **_kwargs: Any) -> None:
             self.cleaned += 1
 
         return validation.run_full_snapshot_validations(

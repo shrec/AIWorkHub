@@ -3020,6 +3020,57 @@ def _purge_retention_batches(
     return result
 
 
+DELETING_MIN_AGE_SECONDS = 600  # NF-2026-03290: a live deletion thread keeps its dir younger
+
+
+def _remove_stale_deleting(worktree_base: Path, now: float) -> dict[str, Any]:
+    """Delete ``<worktree_base>/.deleting`` entries older than 10 minutes.
+
+    Leftovers of a process that ended before its background thread finished.
+    Symlinks and junctions are skipped (never followed); younger entries are
+    kept because the thread of a running process may still be deleting them.
+    """
+    from . import worker_workspace  # local import: cycle-safe
+    from .workspace_cleanup_retry import DELETING_DIR_NAME
+
+    result: dict[str, Any] = {"scanned": 0, "removed": [], "kept": 0, "errors": []}
+    holding = worktree_base / DELETING_DIR_NAME
+    try:
+        info = holding.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return result
+        resolved = holding.resolve()
+        entries = sorted(holding.iterdir())
+    except OSError:
+        return result
+    targets: list[Path] = []
+    for entry in entries:
+        try:
+            entry_info = entry.lstat()
+            if stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+                continue
+            if entry.resolve().parent != resolved:  # junction or reparse point
+                continue
+            result["scanned"] += 1
+            young = now - _janitor_mtime(entry) < DELETING_MIN_AGE_SECONDS
+        except OSError:
+            continue
+        if young:
+            result["kept"] += 1
+            continue
+        targets.append(entry)
+    failures = _janitor_parallel(targets, worker_workspace._rmtree_workspace_owned)
+    failed = {path for path, _error in failures}
+    result["removed"] = [entry.name for entry in targets if entry not in failed]
+    result["errors"] = [error for _path, error in failures]
+    if not failures:
+        try:
+            holding.rmdir()  # only succeeds once it is empty
+        except OSError:
+            pass
+    return result
+
+
 def _janitor_unattributed(
     root: Path, worktree_base: Path, now: float
 ) -> dict[str, Any]:
@@ -3031,12 +3082,14 @@ def _janitor_unattributed(
     if root not in worktree_base.parents:
         return {"skipped": "shared_worktree_root"}
     worktrees = _remove_unattributed_worktrees(root, worktree_base, now)
+    deleting = _remove_stale_deleting(worktree_base, now)
     batches = _purge_retention_batches(root, worktree_base, now)
     batches_ok = batches.get("ok") is not False
-    worktree_errors = list(worktrees.get("errors") or [])
+    worktree_errors = list(worktrees.get("errors") or []) + list(deleting["errors"])
     return {
         "ok": not worktree_errors and batches_ok,
         "worktrees": worktrees,
+        "deleting": deleting,
         "batches": batches,
         "errors": worktree_errors,
     }

@@ -7449,11 +7449,13 @@ def accept_review(
                     combined_tree["quality_gate"] = union_quality
                     combined_tree["neighbour_tests"] = neighbour_tests
                 finally:
-                    cleanup_workspace(
-                        union_workspace.repo,
-                        union_workspace.path,
-                        union_workspace.home,
-                    )
+                    with accept_phase("combined_tree_cleanup"):
+                        cleanup_workspace(
+                            union_workspace.repo,
+                            union_workspace.path,
+                            union_workspace.home,
+                            background=True,
+                        )
                 return union_workspace.base_oid
 
             # NF-2026-02026: the pin every later "did canonical move?" compares
@@ -8455,11 +8457,13 @@ def accept_review(
                     reviewer_finalization.append(row)
                     continue
                 try:
-                    cleanup_workspace(
-                        reviewer_workspace.repo,
-                        reviewer_workspace.path,
-                        reviewer_workspace.home,
-                    )
+                    with accept_phase("workspace_cleanup"):
+                        cleanup_workspace(
+                            reviewer_workspace.repo,
+                            reviewer_workspace.path,
+                            reviewer_workspace.home,
+                            background=True,
+                        )
                 except WorkspaceError as exc:
                     row["cleanup_error"] = str(exc)[:300]
                 reviewer_finalization.append(row)
@@ -8590,7 +8594,9 @@ def accept_review(
         accept_candidate_entries(self.repo, request_id)  # NF-2026-02097: warm builds, best effort
         try:
             with accept_phase("workspace_cleanup"):
-                cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+                cleanup_workspace(
+                    workspace.repo, workspace.path, workspace.home, background=True
+                )
         except WorkspaceError as exc:
             with accept_phase("retention_event"):
                 self._retention_event({

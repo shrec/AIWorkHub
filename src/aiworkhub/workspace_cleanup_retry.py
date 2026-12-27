@@ -28,9 +28,11 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -41,6 +43,13 @@ CLEANUP_RESIDUE_EVENT = "cleanup_residue"
 PERMISSION_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
 # Bounded in-process record of residues left behind (newest last).
 RESIDUE_HISTORY_LIMIT = 64
+# NF-2026-03290: finished trees are renamed here (inside their own parent) and
+# deleted by one daemon thread; a leftover of an ended process is the janitor's.
+DELETING_DIR_NAME = ".deleting"
+_BG_COND = threading.Condition()
+_BG_QUEUE: deque[tuple[Path, Callable[[Path], None]]] = deque()
+_BG_PENDING = 0  # queued + in flight; guarded by _BG_COND
+_BG_THREAD: threading.Thread | None = None
 # Windows ERROR_ACCESS_DENIED (5) is retried -- a scanner may hold the file for
 # a moment -- but never downgraded: once the retries are spent it propagates.
 _RETRY_WINERRORS = frozenset({5, 32, 33})
@@ -193,9 +202,12 @@ def live_candidate_hold(repo: Path, request_id: str) -> str:
         conn = task_store.connect_readonly(Path(readiness.canonical_db), timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
+            # An archived row is terminal (``canonical_status`` answers ``archived``
+            # for exactly these rows first), so its JSON is never read.
             rows = conn.execute(
                 "SELECT task_id, status, worker_status, archived_at, card_json "
-                "FROM tasks WHERE instr(card_json, ?) > 0",
+                "FROM tasks WHERE instr(card_json, ?) > 0 "
+                "AND trim(coalesce(archived_at, '')) = ''",
                 (request_id,),
             ).fetchall()
         finally:
@@ -234,6 +246,90 @@ def _names_live_candidate(card_json: Any, request_id: str, status: str) -> bool:
     return request_id in json.dumps(rest, sort_keys=True, default=str)
 
 
+def _move_aside(tree: Path, prepare: Callable[[Path], None]) -> Path | None:
+    """Run ``prepare`` (a refusal propagates), then rename ``tree`` into ``.deleting``.
+
+    The target is a sibling directory of ``tree`` on the same volume, so this is
+    one rename.  ``None`` means "could not move it" (a held file, a link, an
+    unusable ``.deleting``): the caller then removes the tree synchronously.
+    """
+    if tree.is_symlink() or not tree.is_dir():
+        return None  # a link is refused, a missing tree ignored, by the synchronous path
+    prepare(tree)
+    holding = tree.parent / DELETING_DIR_NAME
+    try:
+        if holding.is_symlink():
+            return None
+        holding.mkdir(exist_ok=True)
+        target = holding / f"{tree.name}-{uuid.uuid4().hex[:8]}"
+        os.replace(tree, target)
+    except OSError:
+        return None
+    return target
+
+
+def _delete_aside(aside: Path, remove: Callable[[Path], None]) -> None:
+    """Delete one moved-aside tree; a failure becomes a recorded residue, never a raise."""
+    try:
+        if aside.is_symlink():  # never follow a link; the janitor reports the leftover
+            raise OSError(f"workspace_cleanup_aside_is_link:{aside.name}")
+        residue = remove_with_permission_retry(
+            lambda: remove(aside), root=aside, stage="workspace_tree_background"
+        )
+        if residue is None and aside.exists():
+            raise OSError(f"workspace_cleanup_directory_retained:{aside.name}")
+    except Exception as exc:  # noqa: BLE001 - the deletion thread must never die
+        _record(cleanup_residue(exc, root=aside, stage="workspace_tree_background", attempts=1))
+        return
+    if residue is None:
+        try:
+            aside.parent.rmdir()  # only succeeds once ``.deleting`` is empty
+        except OSError:
+            pass
+
+
+def _background_loop() -> None:
+    global _BG_THREAD, _BG_PENDING
+    while True:
+        with _BG_COND:
+            if not _BG_QUEUE:
+                _BG_THREAD = None
+                _BG_COND.notify_all()
+                return
+            aside, remove = _BG_QUEUE.popleft()
+        try:
+            _delete_aside(aside, remove)
+        finally:
+            with _BG_COND:
+                _BG_PENDING -= 1
+                _BG_COND.notify_all()
+
+
+def _submit_background(aside: Path, remove: Callable[[Path], None]) -> None:
+    """Queue ``aside`` for the one deletion thread of this process (started on demand)."""
+    global _BG_THREAD, _BG_PENDING
+    with _BG_COND:
+        _BG_QUEUE.append((aside, remove))
+        _BG_PENDING += 1
+        if _BG_THREAD is None:
+            _BG_THREAD = threading.Thread(
+                target=_background_loop, name="workspace-background-delete", daemon=True
+            )
+            _BG_THREAD.start()
+
+
+def wait_for_background_deletions(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for queued deletions; True once none is pending."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _BG_COND:
+        while _BG_PENDING > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            _BG_COND.wait(left)
+    return True
+
+
 def remove_request_workspace(
     repo: Path,
     path: Path,
@@ -242,6 +338,8 @@ def remove_request_workspace(
     admin_dir: Callable[[], Path | None],
     remove: Callable[[Path], None],
     error: Callable[[str], Exception],
+    background: bool = False,
+    prepare_removal: Callable[[Path], None] | None = None,
 ) -> dict[str, Any] | None:
     """Hold-check, then remove one validated request workspace and its registration.
 
@@ -251,17 +349,26 @@ def remove_request_workspace(
     Returns ``None`` for a clean removal and the residue record when a held
     file outlived the bounded retries; after a tree residue the Git
     registration is kept so a later sweep can still resolve the tree.
+
+    ``background=True`` (with ``prepare_removal``, the never-deferred steps:
+    dependency unlink and validation objects, whose refusal still refuses)
+    renames the tree into ``<parent>/.deleting`` and lets one daemon thread
+    delete it; a tree that cannot be renamed is removed synchronously as before.
     """
     hold = live_candidate_hold(repo, path.parent.name)
     if hold:
         raise error(f"workspace_cleanup_live_candidate_retained:{hold}"[:500])
     registration = admin_dir()
     tree = path.parent
-    residue = remove_with_permission_retry(
-        lambda: remove(tree), root=tree, stage="workspace_tree"
-    )
-    if residue is not None:
-        return residue
+    aside = _move_aside(tree, prepare_removal) if background and prepare_removal else None
+    if aside is None:
+        residue = remove_with_permission_retry(
+            lambda: remove(tree), root=tree, stage="workspace_tree"
+        )
+        if residue is not None:
+            return residue
+    else:
+        _submit_background(aside, remove)
     if path.exists() or home.exists() or tree.exists():
         raise error("workspace_cleanup_directory_retained")
     if registration is None:

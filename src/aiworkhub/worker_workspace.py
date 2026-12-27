@@ -4009,6 +4009,15 @@ def _repair_removal_permissions(target: str) -> None:
         repair(target, stat.S_IRUSR | stat.S_IWUSR)
 
 
+def _detach_workspace_links(root: Path) -> None:
+    """Unlink recorded dependency links, then recorded objects; a failure refuses (the tree is kept)."""
+    from .dependency_trees import unlink as unlink_dependency_trees
+    from .workspace_prepare import remove_validation_objects
+
+    unlink_dependency_trees(root, error=WorkspaceError)
+    remove_validation_objects(root, error=WorkspaceError)
+
+
 def _rmtree_workspace_owned(root: Path) -> None:
     """Remove one already-authorized workspace/admin tree, repairing mode only.
 
@@ -4019,12 +4028,7 @@ def _rmtree_workspace_owned(root: Path) -> None:
         return
     if root.is_symlink() or not root.is_dir():
         raise WorkspaceError("workspace_cleanup_root_invalid")
-    from .dependency_trees import unlink as unlink_dependency_trees
-    from .workspace_prepare import remove_validation_objects  # NF-2026-03280
-    # NF-2026-03088: recorded dependency links go first, one by one; one that
-    # cannot be removed refuses the deletion, so the canonical tree is never reached.
-    unlink_dependency_trees(root, error=WorkspaceError)
-    remove_validation_objects(root, error=WorkspaceError)  # recorded objects, then the rmtree
+    _detach_workspace_links(root)  # recorded links and objects first, then the rmtree
 
     def repair_and_retry(function: Any, target: str, _exc: BaseException) -> None:
         _repair_removal_permissions(target)
@@ -4083,6 +4087,7 @@ def cleanup_workspace(
     home: Path,
     *,
     git_timeout: float = 120,
+    background: bool = False,
 ) -> dict[str, Any] | None:
     repo = repo.resolve()
     path = path.resolve()
@@ -4097,28 +4102,22 @@ def cleanup_workspace(
         path == repo or repo in path.parents
     ) and workspace_root != canonical_repo_root:
         raise WorkspaceError("refusing_to_cleanup_parent_worktree")
-    # Cleanup must remain serviceable even when Git subprocesses are the thing
-    # that is wedged (the Windows NF356 failure). Resolve the one registration
-    # by its reciprocal gitdir pointers, remove the request-owned tree, then
-    # remove only that exact administrative directory. No global prune and no
-    # subprocess are needed.
-    _ = git_timeout  # retained API compatibility; cleanup is process-free.
+    # Cleanup stays process-free (the Windows NF356 wedge): the one registration is
+    # resolved by its reciprocal gitdir pointers, the request-owned tree removed,
+    # then only that administrative directory.  ``git_timeout`` is API compatibility.
+    _ = git_timeout
     # NF-2026-02250: live-candidate hold + bounded lock retry; a residue is returned.
-    # ``from . import`` keeps the sparse seed import closure unchanged (no hard edge).
+    # NF-2026-03290: ``background`` renames the tree aside and deletes it on a thread.
     from . import workspace_cleanup_retry
     residue = workspace_cleanup_retry.remove_request_workspace(
         repo, path, home, admin_dir=lambda: _registered_worktree_admin_dir(repo, path),
-        remove=_rmtree_workspace_owned, error=WorkspaceError,
+        remove=_rmtree_workspace_owned, error=WorkspaceError, background=background,
+        prepare_removal=_detach_workspace_links,
     )
-    # NF430: the request-owned worker temp authority shares this workspace's
-    # lifecycle.  Whenever the isolated worktree is torn down (accepted,
-    # cancelled, provider-crashed, or reclaimed) its
-    # ``.aiworkhub/temp/worker/<request_id>`` root is disposed too.  The
-    # request id is exactly ``path.parent.name`` by the workspace-shape
-    # contract asserted above.  Best-effort and fail-closed: review/rework/
-    # validation-failed candidates retain the workspace so this never runs for
-    # them (their temp stays pinned), and a dead-owner root is still swept by
-    # the sole runtime_temp GC authority.
+    # NF430: the request-owned worker temp root (``.aiworkhub/temp/worker/<request_id>``)
+    # shares this workspace's lifecycle; request id == ``path.parent.name`` (shape
+    # contract above).  Best-effort: retained candidates never reach here, and a
+    # dead-owner root is still swept by the runtime_temp GC authority.
     try:
         dispose_worker_temp(repo, path.parent.name)
     except Exception:  # noqa: BLE001 - cleanup must never fail on temp disposal

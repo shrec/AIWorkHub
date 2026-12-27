@@ -260,7 +260,9 @@ def run_base(
             # _row_outcome still reads them as unrunnable.
             rows = exc.results
     finally:
-        _pl.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+        _pl.cleanup_workspace(
+            workspace.repo, workspace.path, workspace.home, background=True
+        )
     return [dict(row) if isinstance(row, Mapping) else {} for row in (rows or [])]
 
 
@@ -602,7 +604,7 @@ def isolated_file_row(
             except ValidationRunError as exc:
                 rows = exc.results
         finally:
-            _pl.cleanup_workspace(tree.repo, tree.path, tree.home)
+            _pl.cleanup_workspace(tree.repo, tree.path, tree.home, background=True)
     except FinalizationCancelled:
         raise
     except Exception:  # noqa: BLE001 -- no verdict is never a pass

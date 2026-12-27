@@ -118,7 +118,7 @@ class _Snapshot:
     def create(self, _workspace: Any, _authority: Any, _candidate: Any) -> Any:
         return self.snapshot, {"merged_paths": {}}
 
-    def cleanup(self, *_args: Any) -> None:
+    def cleanup(self, *_args: Any, **_kwargs: Any) -> None:
         self.cleaned += 1
 
     def run_validations(self, workspace: Any, commands: list[str], **_route: Any) -> Any:

@@ -690,6 +690,7 @@ def compare_schema_mypy_baseline(
                 baseline_workspace.repo,
                 baseline_workspace.path,
                 baseline_workspace.home,
+                background=True,
             )
 
 
@@ -1625,7 +1626,7 @@ def run_full_snapshot_validations(
                     raise refusal
         return validations, record
     finally:
-        cleanup_workspace(snapshot.repo, snapshot.path, snapshot.home)
+        cleanup_workspace(snapshot.repo, snapshot.path, snapshot.home, background=True)
 
 
 # --- NF-2026-01043: digest-keyed reuse of passing accept-time rows ----------
