@@ -450,8 +450,12 @@ def finished_acceptance_result(
 # NF-2026-02524: a review-first card whose candidate the manager landed by hand
 # is finished through ``aiworkhub_agent_accept_review(hand_promotion=...)``.
 # Every refusal below is named and leaves card, request and canonical untouched.
-HAND_PROMOTION_KEYS = frozenset({"commit_sha", "reason"})
+HAND_PROMOTION_KEYS = frozenset({"commit_sha", "reason", "finding_ids"})
 HAND_PROMOTION_REASON_MAX_CHARS = 2000
+# NF-2026-03275: the optional ``finding_ids`` list is bounded like every payload.
+HAND_PROMOTION_FINDING_IDS_MAX = 50
+HAND_PROMOTION_FINDING_ID_MAX_CHARS = 300
+HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED = "hand_promotion_finding_path_not_touched"
 HAND_PROMOTION_INVALID = "hand_promotion_invalid"
 HAND_PROMOTION_REASON_REQUIRED = "hand_promotion_reason_required"
 HAND_PROMOTION_WITH_MANAGER_CORRECTION = "hand_promotion_with_manager_correction"
@@ -484,6 +488,22 @@ def hand_promotion_payload_refusal(
         return HAND_PROMOTION_REASON_REQUIRED
     if len(reason) > HAND_PROMOTION_REASON_MAX_CHARS:
         return f"{HAND_PROMOTION_INVALID}:reason_over_{HAND_PROMOTION_REASON_MAX_CHARS}_chars"
+    # NF-2026-03275: optional; absent behaves exactly as before. The ids are
+    # judged against the sealed reviewer findings later, here only their shape.
+    if "finding_ids" in hand_promotion:
+        ids = hand_promotion["finding_ids"]
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or len(ids) > HAND_PROMOTION_FINDING_IDS_MAX
+            or any(
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > HAND_PROMOTION_FINDING_ID_MAX_CHARS
+                for value in ids
+            )
+        ):
+            return f"{HAND_PROMOTION_INVALID}:finding_ids"
     return ""
 
 
@@ -638,6 +658,15 @@ def accept_hand_promotion(
         "reason": str(hand_promotion.get("reason") or "").strip(),
         "actor": actor,
         "commit_paths": verified["commit_paths"],
+        # NF-2026-03275: the findings the review gate confirmed this commit
+        # fixed. The receipt's own ``hand_promotion`` identity stays the four
+        # fields ``task_engine.HAND_PROMOTION_FIELDS`` pins; the ids are recorded
+        # here, in the accept evidence and the reply, and only when named.
+        **(
+            {"finding_ids": sorted({str(value) for value in hand_promotion["finding_ids"]})}
+            if hand_promotion.get("finding_ids")
+            else {}
+        ),
     }
     manifest = evidence.get("attempt_artifact_manifest")
     try:
@@ -650,7 +679,7 @@ def accept_hand_promotion(
             promoted_paths=verified["commit_paths"],
             changed_path_hashes=verified["changed_path_hashes"],
             attempt_artifact_manifest=manifest,
-            hand_promotion=record,
+            hand_promotion={key: value for key, value in record.items() if key != "finding_ids"},
         )
     except (OSError, TypeError, ValueError, WorkspaceError) as exc:
         return {**refuse(f"accepted_outcome_receipt_failed:{exc}"), "promoted_paths": []}

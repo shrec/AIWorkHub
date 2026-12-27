@@ -2106,6 +2106,75 @@ def _correctable_findings(
     return findings, counts
 
 
+def _stored_dispositions_by_finding(
+    finding_dispositions: Any,
+) -> dict[tuple[str, str], str]:
+    """Bound disposition rows keyed ``(reviewer_request_id, finding_id)``."""
+    return {
+        (
+            str(row.get("reviewer_request_id") or ""),
+            str(row.get("finding_id") or ""),
+        ): str(row.get("disposition") or "")
+        for row in finding_dispositions or ()
+        if isinstance(row, Mapping)
+    }
+
+
+def _correctable_finding_refusal(
+    finding_id: str,
+    findings: Mapping[str, dict[str, Any]],
+    counts: Mapping[str, int],
+    stored_dispositions: Mapping[tuple[str, str], str],
+    *,
+    confirm_high_risk: bool,
+) -> tuple[str, bool]:
+    """Why one named reviewer finding may not be corrected, or ``("", implicit)``.
+
+    THE correctability policy of ``manager_correction.finding_ids`` and of the
+    hand promotion's ``finding_ids`` (NF-2026-03275): the finding must exist and
+    be unique, not CRITICAL (NF-2026-01105), correctable under
+    ``MANAGER_CORRECTABLE_LENS_SEVERITIES`` (NF-2026-02530) and not dismissed.
+    ``implicit`` is True for an UNDISPOSED finding the naming confirms
+    (NF-2026-02821); a carried reviewer's receipt is sealed to the predecessor
+    request, so no confirmation of it can bind to this one and it is refused.
+    """
+    finding = findings.get(finding_id)
+    if finding is None:
+        return f"finding_not_found:{finding_id}"[:200], False
+    if counts.get(finding_id, 0) != 1:
+        return f"finding_id_ambiguous:{finding_id}"[:200], False
+    if finding["severity"] in quality_evidence.NON_DISMISSABLE_SEVERITIES:
+        return f"finding_blocking_severity:{finding_id}"[:200], False
+    # A lens or severity the table lacks, an unknown requirement or a missing
+    # confirm_high_risk all refuse by name.
+    requirement = quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES.get(
+        finding["lens"], {}
+    ).get(finding["severity"])
+    if not (
+        requirement == quality_evidence.CORRECTION_REQUIRES_NOTHING
+        or (
+            requirement == quality_evidence.CORRECTION_REQUIRES_CONFIRM_HIGH_RISK
+            and confirm_high_risk is True
+        )
+    ):
+        return (
+            _lens_not_correctable_reason(
+                finding_id, finding["lens"], finding["severity"], requirement
+            ),
+            False,
+        )
+    stored = stored_dispositions.get((finding["reviewer_request_id"], finding_id))
+    if stored is None:
+        if finding["carried"]:
+            return f"finding_requires_explicit_confirmation:{finding_id}"[:200], False
+        return "", True
+    if stored == "dismissed":
+        return f"finding_dismissed:{finding_id}"[:200], False
+    if stored != "confirmed":
+        return f"finding_not_confirmed:{finding_id}"[:200], False
+    return "", False
+
+
 def record_implicit_confirmations(
     self: Any,
     correction_record: Mapping[str, Any],
@@ -2260,14 +2329,7 @@ def validate_manager_correction(
         return None, {}, amendment_reason
 
     findings, counts = _correctable_findings(reviewers, reviewer_request_ids)
-    stored_dispositions = {
-        (
-            str(row.get("reviewer_request_id") or ""),
-            str(row.get("finding_id") or ""),
-        ): str(row.get("disposition") or "")
-        for row in finding_dispositions
-        if isinstance(row, Mapping)
-    }
+    stored_dispositions = _stored_dispositions_by_finding(finding_dispositions)
     implicitly_confirmed: list[str] = []
     finding_ids = sorted({str(value) for value in raw_ids})
     # NF-2026-01845: on a validation_failed origin ``validation:<index>`` names
@@ -2312,52 +2374,19 @@ def validate_manager_correction(
                 )
             named_rows += 1
             continue
-        finding = findings.get(finding_id)
-        if finding is None:
-            return None, {}, f"finding_not_found:{finding_id}"[:200]
-        if counts.get(finding_id, 0) != 1:
-            return None, {}, f"finding_id_ambiguous:{finding_id}"[:200]
-        # NF-2026-01105: a confirmed HIGH finding is correctable; CRITICAL never.
-        if finding["severity"] in quality_evidence.NON_DISMISSABLE_SEVERITIES:
-            return None, {}, f"finding_blocking_severity:{finding_id}"[:200]
-        # NF-2026-02530: THE lens/severity policy, read here and only here. A
-        # lens or severity the table lacks, an unknown requirement or a missing
-        # confirm_high_risk all refuse by name.
-        requirement = quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES.get(
-            finding["lens"], {}
-        ).get(finding["severity"])
-        if not (
-            requirement == quality_evidence.CORRECTION_REQUIRES_NOTHING
-            or (
-                requirement == quality_evidence.CORRECTION_REQUIRES_CONFIRM_HIGH_RISK
-                and confirm_high_risk is True
-            )
-        ):
-            return (
-                None,
-                {},
-                _lens_not_correctable_reason(
-                    finding_id, finding["lens"], finding["severity"], requirement
-                ),
-            )
-        # NF-2026-02821: naming an UNDISPOSED finding confirms it; a dismissal
-        # contradicts the correction, and any other stored value is not a
-        # confirmation. A carried reviewer's receipt is sealed to the predecessor
-        # request, so no confirmation of it can bind to this one: refused here,
-        # where preview and accept both decide.
-        stored = stored_dispositions.get((finding["reviewer_request_id"], finding_id))
-        if stored is None:
-            if finding["carried"]:
-                return (
-                    None,
-                    {},
-                    f"finding_requires_explicit_confirmation:{finding_id}"[:200],
-                )
+        # NF-2026-03275: the one correctability policy, shared with the hand
+        # promotion gate (:func:`_correctable_finding_refusal`).
+        refusal, is_implicit = _correctable_finding_refusal(
+            finding_id,
+            findings,
+            counts,
+            stored_dispositions,
+            confirm_high_risk=confirm_high_risk,
+        )
+        if refusal:
+            return None, {}, refusal
+        if is_implicit:
             implicitly_confirmed.append(finding_id)
-        elif stored == "dismissed":
-            return None, {}, f"finding_dismissed:{finding_id}"[:200]
-        elif stored != "confirmed":
-            return None, {}, f"finding_not_confirmed:{finding_id}"[:200]
 
     own_allowed = [
         value for value in (card.get("allowed_writes") or []) if isinstance(value, str)
@@ -5066,6 +5095,67 @@ def promotion_section_enter() -> dict[str, Any] | None:
     return dict(refusal) if isinstance(refusal, Mapping) else None
 
 
+def _reviewer_finding_path(finding: Mapping[str, Any], finding_id: str) -> str:
+    """The repo-relative path a sealed reviewer finding cites, or ``""``.
+
+    Read from the sealed receipt behind one ``_correctable_findings`` entry; a
+    finding that cites no path yields ``""``, which never matches a commit path.
+    """
+    receipt = finding.get("reviewer_receipt")
+    report = receipt.get("report") if isinstance(receipt, Mapping) else None
+    rows = report.get("findings") if isinstance(report, Mapping) else None
+    raw_id = finding_id.split(":", 2)[-1]
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, Mapping) and str(row.get("id") or "") == raw_id:
+            cited = row.get("path")
+            if isinstance(cited, str):
+                return cited.replace("\\", "/").removeprefix("./")
+    return ""
+
+
+def _hand_promotion_finding_correction(
+    finding_ids: Sequence[str],
+    *,
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    dispositions: list[Mapping[str, Any]],
+    commit_paths: Sequence[str],
+    confirm_high_risk: bool,
+) -> tuple[dict[str, Any], str]:
+    """NF-2026-03275: the reviewer findings a verified hand commit fixed.
+
+    Returns ``({finding_ids, implicitly_confirmed_finding_ids}, "")`` -- the
+    record shape ``_refinement_blockers`` already lifts from, so no second
+    lifting rule exists -- or ``({}, reason)``. Each id passes the ONE
+    correctability policy ``manager_correction.finding_ids`` passes
+    (:func:`_correctable_finding_refusal`: unknown, ambiguous, critical,
+    dismissed, lens/severity) and must cite a path the commit touched; a
+    finding citing no path is refused, never assumed fixed.
+    """
+    from .process_launcher_acceptance import HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED
+
+    findings, counts = _correctable_findings(reviewers, reviewer_request_ids)
+    stored = _stored_dispositions_by_finding(dispositions)
+    touched = set(commit_paths)
+    named = sorted({str(value) for value in finding_ids})
+    implicit: list[str] = []
+    for finding_id in named:
+        refusal, is_implicit = _correctable_finding_refusal(
+            finding_id,
+            findings,
+            counts,
+            stored,
+            confirm_high_risk=confirm_high_risk,
+        )
+        if refusal:
+            return {}, refusal
+        if _reviewer_finding_path(findings[finding_id], finding_id) not in touched:
+            return {}, f"{HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED}:{finding_id}"[:200]
+        if is_implicit:
+            implicit.append(finding_id)
+    return {"finding_ids": named, "implicitly_confirmed_finding_ids": implicit}, ""
+
+
 def _hand_promotion_review_gate(
     self: Any,
     *,
@@ -5081,6 +5171,7 @@ def _hand_promotion_review_gate(
     reviewer_request_ids: list[str] | None,
     confirm_high_risk: bool,
     confirm_destructive_change: bool,
+    hand_finding_ids: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     """NF-2026-02524: the reviewer/risk decision ``accept_review`` makes, for a hand commit.
 
@@ -5185,6 +5276,19 @@ def _hand_promotion_review_gate(
         candidate_sha256=_disposition_candidate_sha256(card, task_id, request_id),
         receipt_sha256_by_reviewer=_sealed_receipt_sha256(reviewers),
     )
+    # NF-2026-03275: findings the manager names as fixed by this very commit.
+    hand_correction: dict[str, Any] = {}
+    if hand_finding_ids:
+        hand_correction, finding_refusal = _hand_promotion_finding_correction(
+            hand_finding_ids,
+            reviewers=reviewers,
+            reviewer_request_ids=reviewer_request_ids,
+            dispositions=dispositions,
+            commit_paths=commit_paths,
+            confirm_high_risk=bool(confirm_high_risk),
+        )
+        if finding_refusal:
+            return refuse(finding_refusal)
     fold = accept_reviewer_verdict(
         self,
         task_id=task_id,
@@ -5205,6 +5309,8 @@ def _hand_promotion_review_gate(
         # The binding the reviewers saw: the SEALED candidate.
         candidate_changed_path_hashes=sealed_reviewer_binding_hashes(stored_hashes),
         **({"finding_dispositions": dispositions} if dispositions else {}),
+        # NF-2026-03275: the named findings enter the fold's own lift, not a second rule.
+        **({"manager_correction": hand_correction} if hand_correction else {}),
     )
     blockers = [
         *fold["blockers"],
@@ -5900,6 +6006,7 @@ def accept_review(
                         reviewer_request_ids=reviewer_request_ids,
                         confirm_high_risk=confirm_high_risk,
                         confirm_destructive_change=confirm_destructive_change,
+                        hand_finding_ids=tuple(hand_promotion.get("finding_ids") or ()),
                     ),
                 ),
             )
