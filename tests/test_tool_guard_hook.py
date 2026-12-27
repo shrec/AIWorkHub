@@ -341,7 +341,7 @@ def test_the_reminder_names_the_replacements_within_its_budget(
     for name in (
         "aiworkhub_worker_source_graph_query",
         "aiworkhub_worker_semantic_edit_prepare",
-        "scripts/manager_semantic_edit.py",
+        "aiworkhub_manager_semantic_edit_apply",
         "unindexed",
     ):
         assert name in out

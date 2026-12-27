@@ -95,24 +95,14 @@ REMINDER_MAX_BYTES = 1200
 READ_LIMIT_CEILING = 2000
 # Exact registered manager tool names the host defers; manager_bootstrap hands
 # them back as one ToolSearch select line, which this hook prints with --reminder.
-# Everyday tools only: the reload is paid after every compaction, and in 334 of
-# them accept_review was used in 44% of its reloads, reject_review in 15%.
-# close_card accepts a green card; load the rare, long schemas when they are called.
+# Short on purpose: only everyday tools that are not always loaded (the always-loaded
+# set in mcp_tool_metadata needs no select), so one line costs little to print.
 MANAGER_TOOLSEARCH_SELECT_NAMES: tuple[str, ...] = (
-    "aiworkhub_task_show",
-    "aiworkhub_agent_task_status",
-    "aiworkhub_review_packet",
-    "aiworkhub_manager_close_card",
-    "aiworkhub_needfix_show",
-    "aiworkhub_needfix_convert",
-    "aiworkhub_agent_launch_task",
-    "aiworkhub_claude_callback_wait",
-    "aiworkhub_claude_callback_ack",
-    "aiworkhub_manager_source_graph_query",
-    # NF-2026-02458 / NF-2026-02903: the recipe surface the operator contract and
-    # the recipe gate hint name, so it is loaded before the first hand command.
+    "aiworkhub_task_list",
     "aiworkhub_manager_recipe_run",
     "aiworkhub_manager_recipe_list",
+    "aiworkhub_quality_reviewer_launch",
+    "aiworkhub_task_reject_review",
 )
 # Source Graph's non-bypassable directory excludes; ``source_graph`` imports
 # them as ``DEFAULT_EXCLUDE_DIR_NAMES``. This module owns them because it can
@@ -344,7 +334,7 @@ _REASONS = {
         " of scratch file {target}"
         " is denied; Write may only create one. Read: " + _SOURCE_GRAPH
         + ' mode="body"/"file"/"bodygrep". Edit: aiworkhub_worker_semantic_edit_prepare/_apply'
-        " or aiworkhub_manager_semantic_edit_prepare/_apply{script}."
+        " or aiworkhub_manager_semantic_edit_apply (1 call){script}."
     ),
     "R9": (
         "AIWorkHub tool guard R9: kill by name pattern ({target}) is denied; it can stop"
@@ -360,10 +350,12 @@ REMINDER = (
     '- Reading: mode="body" for a symbol or mode="file" query="START-END" for a line'
     " window; Read is denied; not cat/head/sed/Get-Content or"
     " python/node file reads.\n"
-    # NF-2026-02903: trimmed so the select line's two recipe tools fit the budget.
+    # NF-2026-03227: the manager edits by MCP tool (a hosted repository has no script).
     "- Editing: aiworkhub_worker_semantic_edit_prepare then"
-    " aiworkhub_worker_semantic_edit_apply (worker) or scripts/manager_semantic_edit.py"
-    " (manager); Write only creates new files.\n"
+    " aiworkhub_worker_semantic_edit_apply (worker); manager: one call of"
+    " aiworkhub_manager_semantic_edit_apply with file_path/start_line/end_line and both"
+    " anchor lines; Write only creates new files.\n"
+    "- Send independent lookups together in one turn.\n"
     "- A bounded Read is allowed when Source Graph reports the target unindexed."
 )
 
@@ -3250,9 +3242,15 @@ _REHYDRATE_HEAD = "## handoff\n"
 
 
 def reminder_text() -> str:
-    """The plain post-compaction reminder: ``REMINDER`` plus the ToolSearch select line."""
+    """The plain post-compaction reminder: ``REMINDER``, the deferral advice, the select line."""
 
-    return REMINDER + "\nToolSearch " + "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES) + "\n"
+    # Advice, not a step: these everyday tools are deferred; the line stays copyable.
+    return (
+        REMINDER
+        + "\nThese everyday manager tools are deferred: load one only when about to call it,"
+        " several in one ToolSearch.\n"
+        + "ToolSearch select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES) + "\n"
+    )
 
 
 def rehydrate_budget() -> int:

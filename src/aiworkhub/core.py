@@ -3266,7 +3266,7 @@ def _manager_contract() -> dict[str, Any]:
                 "supported_capabilities": [
                     "Create, claim, launch, inspect, and finalize canonical cards.",
                     "Plan dependency waves only from repository evidence.",
-                    "Make small hash-bound range edits with aiworkhub_manager_semantic_edit_prepare then aiworkhub_manager_semantic_edit_apply.",
+                    "Make small hash-bound range edits with one call of aiworkhub_manager_semantic_edit_apply.",
                 ],
                 "fail_closed_limitations": [
                     "Does not act on mismatched repository or unverified route evidence.",
@@ -3561,6 +3561,7 @@ def manager_bootstrap(
                 "mandatory_for_existing_files": True,
                 "prepare_tool": "aiworkhub_manager_semantic_edit_prepare",
                 "apply_tool": "aiworkhub_manager_semantic_edit_apply",
+                "one_call": True,
                 "write_gate_required_for_apply": True,
                 "write_gate_open": writes_allowed(),
                 "unavailable_reason": "" if identity else "manager_route_unverified",
@@ -3646,8 +3647,8 @@ def manager_bootstrap(
         reply["callback_adoption"] = _adopt_callbacks_on_bootstrap(reply["manager_route"])
         # NF-2026-01921: the host re-defers MCP tool schemas after every compaction.
         reply["toolsearch_select"] = "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES)
-        reply["toolsearch_hint"] = ("After a context compaction, this ToolSearch select reloads the everyday manager "
-                                    "tools; load any other tool only when you are about to call it.")
+        reply["toolsearch_hint"] = ("These everyday manager tools are deferred after a context compaction: load one "
+                                    "with ToolSearch only when you are about to call it, several in one select.")
         reply["mailbox"] = manager_mailbox.mailbox_block(reply["manager_route"], root)  # NF-2026-00240
         reply["host_local_git_exclude"] = repo_git_exclude.bootstrap_receipt(root)  # NF-2026-01013
         # NF-2026-02873: full recipe seed, digest-gated, on its own worker thread

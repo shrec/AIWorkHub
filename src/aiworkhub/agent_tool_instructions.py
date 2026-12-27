@@ -266,9 +266,9 @@ _MANAGER_EDIT_SCRIPT_LINE = (
     " rewrites a file."
 )
 _MANAGER_EDIT_MCP_LINE = (
-    "- Small corrections: aiworkhub_manager_semantic_edit_prepare then"
-    " aiworkhub_manager_semantic_edit_apply replace one hash-verified line range"
-    " and never rewrite a file."
+    "- Small corrections: one call of aiworkhub_manager_semantic_edit_apply"
+    " (range, both anchors) replaces one hash-verified line range and never"
+    " rewrites a file."
 )
 
 # NF-2026-01928: the one scratch rule, defined once and rendered by the POLICY

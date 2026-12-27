@@ -1178,6 +1178,7 @@ def test_manager_bootstrap_advertises_create_and_callback_contract(writable_repo
         "mandatory_for_existing_files": True,
         "prepare_tool": "aiworkhub_manager_semantic_edit_prepare",
         "apply_tool": "aiworkhub_manager_semantic_edit_apply",
+        "one_call": True,
         "write_gate_required_for_apply": True,
         "write_gate_open": True,
         "unavailable_reason": "",
@@ -1191,7 +1192,7 @@ def test_manager_bootstrap_advertises_create_and_callback_contract(writable_repo
     assert "completion inbox" in system["recovery_surfaces"][2]
     manager = matrix["manager"]
     assert "Source Graph-first" in manager["owned_duties"][1]
-    assert "aiworkhub_manager_semantic_edit_prepare" in manager["supported_capabilities"][2]
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in manager["supported_capabilities"][2]
     assert "aiworkhub_manager_semantic_edit_apply" in manager["supported_capabilities"][2]
     assert "callbacks" in manager["fail_closed_limitations"][1]
     assert "aiworkhub_agent_accept_review" in manager["recovery_surfaces"][2]

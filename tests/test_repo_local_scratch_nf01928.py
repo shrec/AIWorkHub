@@ -129,7 +129,7 @@ def test_builtin_read_edit_and_overwrite_in_scratch_are_denied_with_replacements
         '"file"',
         '"bodygrep"',
         "aiworkhub_worker_semantic_edit_prepare",
-        "aiworkhub_manager_semantic_edit_prepare/_apply",
+        "aiworkhub_manager_semantic_edit_apply (1 call)",
     ):
         assert replacement in reason, (replacement, reason)
     # NF-2026-02088: a managed repository carries no scripts/manager_semantic_edit.py.

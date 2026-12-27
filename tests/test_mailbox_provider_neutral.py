@@ -680,12 +680,13 @@ def test_metadata_and_guard_classify_the_neutral_tools_like_the_claude_ones():
     assert derive("aiworkhub_manager_callback_wait", "BLOCKING READ/CLAIM: wait.") == derive(
         "aiworkhub_claude_callback_wait", "BLOCKING READ/CLAIM: wait."
     )
-    # The guard's ToolSearch line keeps the Claude names (a Claude host defers schemas);
-    # the hook is byte-pinned to .claude/hooks and its reminder budget, so the neutral
-    # names are listed through tools/list instead and never added here.
+    # The Claude callback tools are always loaded (NF-2026-03227), so the guard's
+    # ToolSearch line, which lists only deferred everyday tools, never names them.
     names = tool_guard_hook.MANAGER_TOOLSEARCH_SELECT_NAMES
+    always_loaded = mcp_tool_metadata.MCP_ALWAYS_LOAD_HOT_SET[mcp_tool_metadata.MCP_HOT_SURFACE_MANAGER]
     for name in manager_callback_wait.CLAUDE_CALLBACK_TOOLS:
-        assert name in names
+        assert name not in names
+    assert not set(names) & always_loaded
     assert core.MANAGER_TOOLSEARCH_SELECT_NAMES is names
 
 

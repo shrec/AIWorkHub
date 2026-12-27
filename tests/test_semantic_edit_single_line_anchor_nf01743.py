@@ -152,7 +152,7 @@ def test_one_wrong_anchor_on_a_multi_line_range_is_a_mismatch_not_a_shift(
 
 def test_a_repo_without_the_script_is_told_the_mcp_edit_pair() -> None:
     rendered = instr.render_projection("CLAUDE.md", manager_edit_script=False)
-    assert "aiworkhub_manager_semantic_edit_prepare" in rendered
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in rendered
     assert "aiworkhub_manager_semantic_edit_apply" in rendered
     assert instr.MANAGER_EDIT_SCRIPT not in rendered
     assert "manager_semantic_edit.py" not in rendered
@@ -161,7 +161,7 @@ def test_a_repo_without_the_script_is_told_the_mcp_edit_pair() -> None:
     plan = instr.build_apply_plan("CLAUDE.md", "# Owner\n", manager_edit_script=False)
     assert plan["ok"] is True
     assert "manager_semantic_edit.py" not in plan["planned_text"]
-    assert "aiworkhub_manager_semantic_edit_prepare" in plan["planned_text"]
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in plan["planned_text"]
     diff = instr.diff_projection("CLAUDE.md", "# Owner\n", manager_edit_script=False)
     assert "manager_semantic_edit.py" not in diff
 
@@ -196,7 +196,7 @@ def test_either_variant_parked_outside_the_block_is_a_managed_rule_line() -> Non
     rules = instr.managed_policy_rule_lines()
     mcp_line = next(
         line for line in instr.claude_manager_preamble(manager_edit_script=False).splitlines()
-        if "aiworkhub_manager_semantic_edit_prepare" in line
+        if "one call of aiworkhub_manager_semantic_edit_apply" in line
     )
     assert _SCRIPT_LINE in rules
     assert mcp_line in rules
@@ -235,16 +235,16 @@ def test_instruction_mcp_apply_names_the_mcp_pair_in_a_repo_without_the_script(
 ) -> None:
     root = _client_repo(tmp_path, script=False)
     dry = instruction_mcp.apply(repo_root=str(root), provider="CLAUDE.md")
-    assert "aiworkhub_manager_semantic_edit_prepare" in dry["diff"]
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in dry["diff"]
     assert instr.MANAGER_EDIT_SCRIPT not in dry["diff"]
     planned = instruction_mcp._write_plan(root, "CLAUDE.md")["planned_text"]
-    assert "aiworkhub_manager_semantic_edit_prepare" in planned
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in planned
     assert instr.MANAGER_EDIT_SCRIPT not in planned
     previewed = instruction_mcp.preview(repo_root=str(root), provider="CLAUDE.md")
     assert instr.MANAGER_EDIT_SCRIPT not in previewed["providers"]["CLAUDE.md"]["diff"]
 
     text = _apply_all(root, monkeypatch)["CLAUDE.md"]
-    assert "aiworkhub_manager_semantic_edit_prepare" in text
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in text
     assert "aiworkhub_manager_semantic_edit_apply" in text
     assert instr.MANAGER_EDIT_SCRIPT not in text
 
@@ -253,7 +253,7 @@ def test_provider_guards_name_the_mcp_pair_in_a_repo_without_the_script(tmp_path
     root = _client_repo(tmp_path, script=False)
     provider_tool_guards.apply_repository_guards(root)
     text = (root / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "aiworkhub_manager_semantic_edit_prepare" in text
+    assert "one call of aiworkhub_manager_semantic_edit_apply" in text
     assert instr.MANAGER_EDIT_SCRIPT not in text
 
 

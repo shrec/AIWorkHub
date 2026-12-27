@@ -252,7 +252,7 @@ def test_the_r8_reason_names_the_manager_script_only_where_it_exists(
     reason = verdict[1]
     assert len(reason) <= tool_guard_hook.REASON_MAX_CHARS
     assert _SCRATCH in reason
-    assert "aiworkhub_manager_semantic_edit_prepare/_apply" in reason
+    assert "aiworkhub_manager_semantic_edit_apply (1 call)" in reason
     assert "aiworkhub_worker_semantic_edit_prepare/_apply" in reason
     assert ("scripts/manager_semantic_edit.py" in reason) is script
     assert "{script}" not in reason

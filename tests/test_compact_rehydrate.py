@@ -45,7 +45,9 @@ def _plain_reminder() -> str:
 
     return (
         tool_guard_hook.REMINDER
-        + "\nToolSearch select:"
+        + "\nThese everyday manager tools are deferred: load one only when about to call it,"
+        " several in one ToolSearch.\n"
+        + "ToolSearch select:"
         + ",".join(tool_guard_hook.MANAGER_TOOLSEARCH_SELECT_NAMES)
         + "\n"
     )
