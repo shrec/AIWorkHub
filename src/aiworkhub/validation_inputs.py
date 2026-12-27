@@ -342,6 +342,8 @@ def remember_inputs(
     path is refused by name.
     """
     from . import worker_workspace as _ww
+    if not paths:  # nothing learned: writing an empty file would dirty the repository
+        return
 
     fresh: list[str] = []
     for entry in paths:

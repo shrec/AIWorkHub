@@ -79,7 +79,7 @@ class _Counting:
         self.created += 1
         return create_combined_validation_workspace(ws, authority, candidate)
 
-    def cleanup(self, *args):
+    def cleanup(self, *args, **_kwargs):
         self.cleaned += 1
         cleanup_workspace(*args)
 

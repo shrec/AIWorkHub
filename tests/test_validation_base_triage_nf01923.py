@@ -108,7 +108,7 @@ class _FakeLauncher:
             raise ValidationRunError("validation_failed", rows)
         return rows
 
-    def cleanup_workspace(self, repo, path, home):
+    def cleanup_workspace(self, repo, path, home, **_kwargs):
         self.cleanups.append((repo, path, home))
 
 

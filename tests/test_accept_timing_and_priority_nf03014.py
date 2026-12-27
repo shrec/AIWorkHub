@@ -129,7 +129,7 @@ def test_an_executed_snapshot_run_carries_a_non_empty_refusal_reason(
         _rows, record = pv.run_full_snapshot_validations(
             workspace, {}, {}, ["src/a.py"],
             create_snapshot=lambda *a: (snapshot, {"tree": "t"}),
-            cleanup_workspace=lambda *a: None,
+            cleanup_workspace=lambda *a, **k: None,
             run_validations=lambda *a, **k: [],
             route_resolver=lambda *a, **k: {},
             baseline_comparer=lambda *a, **k: [],

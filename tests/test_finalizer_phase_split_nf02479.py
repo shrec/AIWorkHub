@@ -202,7 +202,7 @@ def _run_full_snapshot(tmp_path: Path, monkeypatch, *, create_snapshot, run_vali
         {},
         ["src/changed.py"],
         create_snapshot=create_snapshot,
-        cleanup_workspace=lambda *_a: None,
+        cleanup_workspace=lambda *_a, **_k: None,
         run_validations=run_validations,
         route_resolver=lambda _meta: {},
         baseline_comparer=lambda *_a, **_k: pytest.fail("no failing row to compare"),

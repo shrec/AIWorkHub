@@ -140,7 +140,7 @@ def _finalize(env, metadata=None):
     result = validation.run_full_snapshot_validations(
         env.ws, metadata, metadata, _CANDIDATE,
         create_snapshot=counters.create_snapshot,
-        cleanup_workspace=lambda *a: None,
+        cleanup_workspace=lambda *a, **_k: None,
         run_validations=counters.run_validations,
         route_resolver=_route,
         baseline_comparer=lambda *a, **k: [],
@@ -156,7 +156,7 @@ def _assert_falls_back(env, metadata=None) -> None:
         validation.run_full_snapshot_validations(
             env.ws, metadata, metadata, _CANDIDATE,
             create_snapshot=counters.create_snapshot,
-            cleanup_workspace=lambda *a: None,
+            cleanup_workspace=lambda *a, **_k: None,
             run_validations=counters.run_validations,
             route_resolver=_route,
             baseline_comparer=lambda *a, **k: [],

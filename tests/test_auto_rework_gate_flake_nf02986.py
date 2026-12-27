@@ -506,7 +506,7 @@ class _Launcher:
             raise self.result
         return self.result
 
-    def cleanup_workspace(self, repo: Path, path: Path, home: Path) -> None:
+    def cleanup_workspace(self, repo: Path, path: Path, home: Path, **_kwargs: object) -> None:
         self.cleanups.append(path)
 
 

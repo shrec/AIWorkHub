@@ -122,7 +122,7 @@ def _finalize(env, runner, *, base_oid=_SNAPSHOT_BASE, route_resolver=_route, me
     return validation.run_full_snapshot_validations(
         env.ws, _CARD, env.meta if meta is None else meta, _CANDIDATE,
         create_snapshot=lambda *_a: (snapshot, {"merged_paths": {}}),
-        cleanup_workspace=lambda *_a: None,
+        cleanup_workspace=lambda *_a, **_k: None,
         run_validations=runner.run_validations,
         route_resolver=route_resolver,
         baseline_comparer=comparer,

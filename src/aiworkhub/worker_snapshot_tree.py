@@ -213,14 +213,17 @@ def _owned_snapshot_dir(snapshot_dir: Path) -> bool:
         return False
 
 
-def cleanup_worker_snapshot(repo: Path, path: Path, home: Path) -> dict[str, Any] | None:
+def cleanup_worker_snapshot(
+    repo: Path, path: Path, home: Path, *, background: bool = False
+) -> dict[str, Any] | None:
     """Remove one snapshot this module created; a removal failure is returned, not raised.
 
-    Same ``(repo, path, home)`` signature as ``cleanup_workspace``; ``repo`` is
-    never touched.  A tree without this module's owner marker is refused.
+    Same signature as ``cleanup_workspace``; ``repo`` is never touched and
+    ``background`` is ignored (a worker process may end before a thread would).
+    A tree without this module's owner marker is refused.
     """
 
-    _ = repo
+    _ = repo, background
     path, home = Path(path), Path(home)
     snapshot_dir = path.parent
     if (

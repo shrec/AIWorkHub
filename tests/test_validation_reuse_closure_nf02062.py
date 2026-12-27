@@ -114,7 +114,7 @@ def _run_full(ws, reuse, *, authority=None, route_metadata=None):
             {} if route_metadata is None else route_metadata,
             _CANDIDATE,
             create_snapshot=create_snapshot,
-            cleanup_workspace=lambda *args: None,
+            cleanup_workspace=lambda *args, **_k: None,
             run_validations=lambda *_a, **_k: [],
             route_resolver=_route,
             baseline_comparer=lambda *a, **k: [],
@@ -267,7 +267,7 @@ def test_finalization_records_whether_the_closure_covers_the_neighbours(
     _rows, record = validation.run_full_snapshot_validations(
         ws, _CARD, {}, _CANDIDATE,
         create_snapshot=lambda *_a: (snap, {"merged_paths": {}}),
-        cleanup_workspace=lambda *_a: None,
+        cleanup_workspace=lambda *_a, **_k: None,
         run_validations=lambda _ws, commands, **_r: [
             {"command": c, "returncode": 0, "timed_out": False} for c in commands
         ],

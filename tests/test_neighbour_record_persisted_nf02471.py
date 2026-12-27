@@ -93,7 +93,7 @@ def _refusal(tmp_path: Path, neighbour_row: dict[str, Any], *, relay_missing: bo
         validation.run_full_snapshot_validations(
             workspace, _AUTHORITY, {}, _CANDIDATE,
             create_snapshot=lambda *_a: (snapshot, {"merged_paths": {}}),
-            cleanup_workspace=lambda *_a: None,
+            cleanup_workspace=lambda *_a, **_k: None,
             run_validations=run_validations,
             route_resolver=lambda _metadata: {},
             baseline_comparer=lambda *_a, **_k: [],
