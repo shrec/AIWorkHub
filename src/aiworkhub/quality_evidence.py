@@ -6880,7 +6880,11 @@ def _failure_violation_lines(summary: str) -> list[str]:
 
 
 def _gate_check_row(check: EvidenceCheck, failure_artifact_dir: Path | None) -> dict[str, Any]:
-    """One gate ``checks`` row: ``to_dict()``, plus the failure artifact when asked.
+    """One gate ``checks`` row: ``to_dict()``, plus what a failed check found.
+
+    A failed row always names its violations: ``to_dict()`` cuts the summary, and
+    an invariants report lists the passing ones first (NF-2026-03259). With a
+    ``failure_artifact_dir`` the complete output is written there too.
 
     Fail closed: an artifact that cannot be written is recorded as
     ``{'error': 'artifact_write_failed:<Exc>'}`` and never raises, so it can
@@ -6888,7 +6892,13 @@ def _gate_check_row(check: EvidenceCheck, failure_artifact_dir: Path | None) -> 
     """
 
     row = check.to_dict()
-    if failure_artifact_dir is None or check.status not in _FAILURE_ARTIFACT_STATUSES:
+    if check.status not in _FAILURE_ARTIFACT_STATUSES:
+        return row
+    try:
+        row["violation_lines"] = _failure_violation_lines(check.summary)
+    except Exception:  # noqa: BLE001 - the digest is advisory; the artifact holds the truth
+        row["violation_lines"] = []
+    if failure_artifact_dir is None:
         return row
     try:
         # Lazy: worker_workspace is a heavy module the gate otherwise never needs.
@@ -6910,10 +6920,6 @@ def _gate_check_row(check: EvidenceCheck, failure_artifact_dir: Path | None) -> 
         }
     except Exception as exc:  # noqa: BLE001 - a missing artifact never changes the verdict
         row["failure_artifact"] = {"error": f"artifact_write_failed:{type(exc).__name__}"}
-    try:
-        row["violation_lines"] = _failure_violation_lines(check.summary)
-    except Exception:  # noqa: BLE001 - the digest is advisory; the artifact holds the truth
-        row["violation_lines"] = []
     return row
 
 

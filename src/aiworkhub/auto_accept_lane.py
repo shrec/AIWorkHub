@@ -1238,6 +1238,18 @@ def _foreign_owner_may_run(attempt: Attempt, now: str) -> bool:
     return age is not None and age <= ATTEMPT_STALE_SECONDS
 
 
+def attempt_may_run(conn: sqlite3.Connection, chain_id: int, now: str) -> bool:
+    """Is this chain's accept attempt still running under a live owner? Read-only."""
+    if int(chain_id) not in attempted_chain_ids(conn):
+        return False
+    attempt = read_attempt(conn, chain_id)
+    return (
+        attempt is not None
+        and attempt.state == STATE_RUNNING
+        and _foreign_owner_may_run(attempt, now)
+    )
+
+
 def settle(
     conn: sqlite3.Connection,
     runner: AutoAcceptRunner,

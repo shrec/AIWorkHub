@@ -55,6 +55,10 @@ noted by package/extension version and release tag.
 
 ### Fixed
 
+- The manager is no longer woken for a card while its automatic accept is still running: the message comes with the outcome. In one week 197 messages came too early, each one a turn in which nothing could be decided (NF-2026-03266)
+- A card returned because it broke a declared rule says which rule, file and line. The message was the first 400 bytes of a report that lists the rules that passed first, so the worker saw none of the broken ones, and two different violations looked like the same failure twice and stopped the automatic return (NF-2026-03259)
+- A NeedFix search that asks for archived records finds them: it searched only the active ones and said nothing about it (NF-2026-03262)
+- A git file listing that fails while a worker folder is prepared is tried again, and if it still fails the card is reported as an environment fault instead of a fault of the candidate (NF-2026-03251)
 - A project gets the current Claude hooks and settings when its manager session starts after an update. Until now they were refreshed only by the "Initialize" button, so projects kept running old copies and never got the hook that runs before a compaction. A project where nobody chose a compaction size also gets one that starts the summary earlier than the default (NF-2026-03225)
 - A card whose automatic return was already planned is really returned when the process that should have done it dies: it stayed in review with nobody working on it (NF-2026-03233)
 - A card no longer stops for good because a card it depends on is still in review: with red checks or a dead worker that card can still be repaired and accepted, so the dependent one waits and starts by itself. Only a finally failed or cancelled dependency blocks it; one hosted project had 25 such stops on 13 cards (NF-2026-03239)

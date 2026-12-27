@@ -376,6 +376,19 @@ def test_core_needfix_list_query_filters_before_paging_and_empty_is_identical(re
     assert raw.derived is False
 
 
+def test_core_needfix_list_query_with_include_archived_searches_every_stored_row(repo: Path):
+    """NF-2026-03262: the derived active set dropped the archived match without a word."""
+    task_store.initialize_repository(repo)
+    old = needfix_store.capture_proposal(repo, title="Widget alpha", description="a")["id"]
+    live = needfix_store.capture_proposal(repo, title="Widget beta", description="b")["id"]
+    needfix_store.archive_needfix(repo, old, reason="done")
+
+    assert [row["id"] for row in core.needfix_list(query="widget")] == [live]
+    found = core.needfix_list(query="widget", include_archived=True, order_dir="ASC")
+    assert [row["id"] for row in found] == [old, live]
+    assert found.derived is False and found.underived_reason == needfix_store.RAW_FILTER_UNDERIVED_REASON
+
+
 def test_core_roadmap_list_query_filters_and_empty_is_identical(repo: Path):
     first = core.roadmap_add("Ship the widget dashboard", "operators see widgets")["id"]
     core.roadmap_add("Harden storage", "no data loss")

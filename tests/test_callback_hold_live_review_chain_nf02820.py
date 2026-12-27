@@ -297,6 +297,37 @@ def test_a_held_card_that_moved_on_is_superseded_as_before(repo):
     assert _outbox("T-HELD")[0][0] == "superseded"
 
 
+def test_a_card_whose_automatic_accept_is_running_waits_for_its_outcome(repo):
+    """NF-2026-03266: every reviewer action is terminal while the lane accepts."""
+    from aiworkhub import auto_accept_lane
+
+    _insert_card("T-HELD")
+    _insert_chain("T-HELD", ["completed", "completed"])
+    _queue("T-HELD")
+    now = callback_store.utc_now()
+    with _db() as conn:
+        assert auto_accept_lane.claim_attempt(
+            conn, chain_id=1, task_id="T-HELD", request_id="req-T-HELD", owner="lane", now=now,
+        )
+        conn.commit()
+    assert _peek() is None
+    assert _claim() is None
+
+    # An owner that cannot be proven alive holds only while its claim is young.
+    with _db() as conn:
+        conn.execute(
+            "UPDATE auto_accept_lane_attempts SET started_at='2020-01-01T00:00:00+00:00'"
+        )
+        conn.commit()
+    assert [m["task_id"] for m in _peek()["members"]] == ["T-HELD"]
+
+    with _db() as conn:
+        conn.execute("UPDATE auto_accept_lane_attempts SET started_at=?", (now,))
+        auto_accept_lane.finish_attempt(conn, chain_id=1, outcome={"state": "refused"}, now=now)
+        conn.commit()
+    assert _ids(_claim()) == ["T-HELD"]
+
+
 # --- how long a hold may last -------------------------------------------------
 
 def test_a_missing_chain_is_held_only_for_the_grace(repo):

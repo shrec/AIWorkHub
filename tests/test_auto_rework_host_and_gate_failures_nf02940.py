@@ -23,6 +23,7 @@ from aiworkhub import (  # noqa: E402
     host_validation_stage,
     launch_replay_guard,
     load_flake_rerun,
+    quality_evidence,
     task_store,
     validation_auto_rework as auto,
     validation_base_triage,
@@ -234,6 +235,38 @@ def test_a_different_gate_failure_after_one_auto_return_is_not_a_repeat(history:
     history.append({"reason": second["reason"]})
     again = _plan({"request_id": _REQ, "validation": _green_rows(), "quality_gate": _gate(("mypy", "error: x"))})
     assert (again["decision"], again["cause"]) == (auto.DECISION_MANAGER, auto.REPEAT_SIGNATURE_HOLD)
+
+
+def _invariants_evidence(path: str) -> dict[str, Any]:
+    """A declared-invariants failure whose report opens with many passing invariants."""
+    report = {
+        "invariants": [{"id": f"passing_invariant_{n}", "status": "passed"} for n in range(80)],
+        "violations": [{"invariant": "no_dead_code", "path": path, "line": 7, "detail": "unused helper"}],
+    }
+    check = quality_evidence.EvidenceCheck(
+        check_id="declared-invariants", kind="test", status=quality_evidence.STATUS_FAILED,
+        command=("python", "x.py"), summary="stdout:\n" + json.dumps(report, indent=1) + "\nstderr:\n",
+    )
+    return {
+        "request_id": _REQ,
+        "validation": _green_rows(),
+        "quality_gate": {
+            "passed": False,
+            "blocking_checks": ["declared-invariants"],
+            "checks": [quality_evidence._gate_check_row(check, None)],
+        },
+    }
+
+
+def test_an_invariant_return_names_the_broken_invariant_not_the_passing_ones(history: list) -> None:
+    """NF-2026-03259: the head of the report holds only passing invariants."""
+    first = _plan(_invariants_evidence("src/a.py"))
+    assert first["decision"] == auto.DECISION_AUTO_RETURN
+    assert "no_dead_code src/a.py:7: unused helper" in first["reason"]
+    assert "passing_invariant_" not in first["reason"]
+    history.append({"reason": first["reason"]})
+    other = _plan(_invariants_evidence("src/b.py"))
+    assert other["decision"] == auto.DECISION_AUTO_RETURN and other["signature"] != first["signature"]
 
 
 def test_a_ratchet_gate_blocker_still_holds_for_scope(history: list) -> None:

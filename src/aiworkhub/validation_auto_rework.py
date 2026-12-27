@@ -334,13 +334,22 @@ _SCOPE_CHANGE_MARKERS: tuple[re.Pattern[str], ...] = (
 GATE_BLOCKER_COMMAND_PREFIX = validation_base_triage.GATE_COMMAND_PREFIX
 _GATE_BLOCKERS_MAX = 20
 _GATE_MESSAGE_MAX_BYTES = 400
+_GATE_VIOLATIONS_MAX_BYTES = 1200
 
 
 def _gate_check_message(row: Mapping[str, Any]) -> str:
+    """What the check found: its violation lines first (NF-2026-03259).
+
+    The summary is the head of the output; an invariants report opens with the
+    passing invariants, so its head told a returned worker nothing and gave two
+    different violations one signature.
+    """
+    lines = row.get("violation_lines")
+    if isinstance(lines, list) and lines:
+        return validation_failed_packet._first_bytes(
+            "\n".join(str(line) for line in lines), _GATE_VIOLATIONS_MAX_BYTES
+        )
     text = str(row.get("summary") or row.get("error") or "").strip()
-    if not text:
-        lines = row.get("violation_lines")
-        text = "\n".join(str(line) for line in lines) if isinstance(lines, list) else ""
     return validation_failed_packet._first_bytes(text, _GATE_MESSAGE_MAX_BYTES)
 
 
@@ -395,8 +404,8 @@ def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
 
     ``[]`` -- never an auto-return -- when the gate is absent, says it passed, or
     its ``blocking_checks`` is missing, malformed or empty. The message is the
-    matching ``checks`` row's summary (else error, else violation lines), or
-    empty when no row names the id. NF-2026-03011: an id whose row is
+    matching ``checks`` row's violation lines (else its summary, else its error),
+    or empty when no row names the id. NF-2026-03011: an id whose row is
     ``not_available`` is left out (see :func:`quality_gate_not_available_checks`);
     an id with no row at all is still a blocker (unknown is never a pass).
     """

@@ -47,13 +47,15 @@ def _fixed_checks() -> tuple[list[qe.EvidenceCheck], str]:
     return checks, full
 
 
-def test_without_artifact_dir_rows_are_exactly_to_dict(
+def test_without_artifact_dir_failed_rows_still_name_their_violations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checks, _ = _fixed_checks()
     _patch_checks(monkeypatch, checks)
-    gate = qe.run_completion_quality_gate(tmp_path)
-    assert gate["checks"] == [check.to_dict() for check in checks]
+    rows = qe.run_completion_quality_gate(tmp_path)["checks"]
+    assert rows[0].pop("violation_lines") == ["FAILED tests/test_a.py::test_b - boom"]
+    assert rows[1].pop("violation_lines") == []
+    assert rows == [check.to_dict() for check in checks]
 
 
 def test_failed_rows_carry_a_complete_output_artifact(

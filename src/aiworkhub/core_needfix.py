@@ -134,7 +134,9 @@ def needfix_list(
     (a terminal status is never in the derived active set), so it returns the
     raw filtered rows marked ``derived=False`` -- not silently, the reason says
     so -- rather than an empty derived page. A non-blank ``query`` (id/title
-    substring, before paging) routes through ``needfix_store.operator_list_active``.
+    substring, before paging) routes through ``needfix_store.operator_list_active``;
+    with ``include_archived`` it is a raw browse too, since the active set never
+    holds an archived row (NF-2026-03262).
     """
     from . import core as _core
     NeedfixListing = _core.NeedfixListing
@@ -142,7 +144,7 @@ def needfix_list(
     _needfix_store_module = _core._needfix_store_module
     repo_root = _core.repo_root
     window = dict(include_archived=include_archived, limit=limit, offset=offset, order_by=order_by, order_dir=order_dir)
-    if status is not None or kind is not None or severity is not None:
+    if status is not None or kind is not None or severity is not None or (include_archived and query.strip()):
         ns = _needfix_store_module()
         rows = ns.list_needfix(repo_root(), status=status, kind=kind, severity=severity, query=query, **window)
         return NeedfixListing(rows, derived=False, underived_reason=ns.RAW_FILTER_UNDERIVED_REASON)

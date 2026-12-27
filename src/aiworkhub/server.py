@@ -12380,7 +12380,7 @@ def needfix_list(
         status: Only rows with exactly this status, e.g. captured, accepted or archived. Any status, kind or severity filter returns raw rows; omit all three for the derived active listing.
         kind: Only rows of exactly this kind, e.g. bug or improvement; omit for all kinds. Any filter returns raw rows.
         severity: Only rows of exactly this severity: critical, high, medium, low or info; omit for all. Any filter returns raw rows.
-        include_archived: Also list archived rows; default false. Refused with count_only (use status=archived).
+        include_archived: Also list archived rows; default false. With query it searches every stored row, closed and archived included. Refused with count_only (use status=archived).
         limit: Maximum rows to return; default 100, clamped to 1-500.
         offset: Rows to skip before the first one returned, for paging; default 0.
         order_by: Sort column, created_at (default) or updated_at; any other value falls back to created_at.

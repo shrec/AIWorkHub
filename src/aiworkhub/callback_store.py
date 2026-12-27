@@ -3478,7 +3478,13 @@ def _review_chain_state(conn: sqlite3.Connection, task_id: str, request_ids: lis
     }
     if not states:
         return "missing"
-    return "dead" if states <= _REVIEW_CHAIN_TERMINAL_ACTION_STATES else "live"
+    if not states <= _REVIEW_CHAIN_TERMINAL_ACTION_STATES:
+        return "live"
+    # The auto-accept lane claims its attempt once every reviewer action is
+    # terminal and publishes the outcome only when that attempt ends.
+    from .auto_accept_lane import attempt_may_run  # lazy: only for a finished chain
+
+    return "live" if attempt_may_run(conn, chain[0], utc_now()) else "dead"
 
 
 def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: dict) -> str:
