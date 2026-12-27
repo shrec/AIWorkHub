@@ -7699,6 +7699,16 @@ def source_graph_query(
         _source_graph_phase("inline_refresh")
         refreshed_files = _inline_refresh_stale_rows(_source_graph_mod, query_repo, payload)
 
+    # NF-2026-03243: one common exit for EVERY mode. A file indexed before its
+    # glob entered deny_read stays in the index until the next refresh, and the
+    # analytic/graph engine functions never consult the policy; drop each row,
+    # path string and symbol qualname naming it before the read gate, paging
+    # and byte fitting. No globs -> the helper returns the same object.
+    if isinstance(payload, dict) and payload:
+        payload = _source_graph_mod._deny_scrub_payload(
+            payload, _source_graph_mod._deny_read_globs(query_repo),
+        )
+
     # One READ-gate pass over the final payload, every mode alike: unscoped
     # body/bodygrep/focus/file rows, fallback rows and slice neighborhoods from
     # an excluded path (deny_read, private state, outside the repo) never leave.
