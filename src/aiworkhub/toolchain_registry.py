@@ -629,8 +629,12 @@ REGISTRY_ABSENT_HINT = (
 )
 
 
-def _toolchain_reachability(toolchain: Toolchain) -> dict[str, Any]:
-    """Stat/exec-bit probe only: never spawns a process."""
+def _toolchain_reachability(toolchain: Toolchain, root: Path) -> dict[str, Any]:
+    """Stat/exec-bit probe only: never spawns a process.
+
+    ``skipped_for_other_commands`` names a folder that only a command starting
+    with one of the entry's own executables can use.
+    """
     missing_roots = [root for root in toolchain.roots if not Path(root).is_dir()]
     if missing_roots:
         return {"reachable": False, "reason": f"root_missing:{missing_roots[0]}"}
@@ -644,6 +648,11 @@ def _toolchain_reachability(toolchain: Toolchain) -> dict[str, Any]:
     ]
     if missing:
         return {"reachable": False, "reason": f"executable_not_found:{','.join(missing)}"}
+    # The validation rows' own predicate: what it skips must not read as "ok" here.
+    _usable, skipped = usable_directories([toolchain], repo=root)
+    if skipped:
+        detail = f"{skipped[0]['reason']}:{skipped[0]['path']}"
+        return {"reachable": True, "reason": f"skipped_for_other_commands:{detail}"}
     return {"reachable": True, "reason": "ok"}
 
 
@@ -689,7 +698,7 @@ def registry_status(repo_root: Path) -> dict[str, Any]:
             {
                 "name": toolchain.id,
                 "source": "repository" if toolchain.id in repository_ids else "machine",
-                **_toolchain_reachability(toolchain),
+                **_toolchain_reachability(toolchain, root),
             }
             for toolchain in registry.toolchains
         ]

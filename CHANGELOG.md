@@ -70,6 +70,7 @@ noted by package/extension version and release tag.
 - A commit made while an accept prepares its combined tree no longer discards a tree that is still consistent
 - A card that may write to `out/**` is no longer refused because the project's own build folder there holds more than 20 000 files
 - A refused card that brings its own check command says what that card lacks
+- The toolchain report names a registered folder that validation would skip; before, it said `ok`
 - README: the proof list and the site carry dated lower bounds, and the `uvx` example runs the release wheel
 
 ## [0.13.57] - 2026-12-26

@@ -165,7 +165,9 @@ A minimal valid document:
 `aiworkhub_environment_preflight` (`toolchain_registry`) report whether the
 file is absent, valid (with per-toolchain reachability from a stat-only
 probe) or invalid (with the refusal reason, e.g.
-`toolchain_registry_invalid:schema_id_mismatch`).
+`toolchain_registry_invalid:schema_id_mismatch`). A row whose reason starts with
+`skipped_for_other_commands:` names a folder that only the toolchain's own
+commands can use, for example one inside a `.git` or `.aiworkhub` folder.
 
 This file is not the root `aiworkhub.toolchain.json`: that one is a
 toolchain *requirements* declaration, and it is the file recipe seeding's

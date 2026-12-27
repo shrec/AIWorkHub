@@ -17,12 +17,18 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub import core, mcp_summary_folds, toolchain_registry
+from aiworkhub import card_read_roots, core, mcp_summary_folds, toolchain_registry
 
 server = importlib.import_module("aiworkhub.server")
 
 _DOC = Path(__file__).resolve().parents[1] / "docs" / "GETTING_STARTED.md"
 _REL = ".aiworkhub/config/toolchains.json"
+
+
+@pytest.fixture(autouse=True)
+def _tmp_path_may_lie_under_aiworkhub(monkeypatch):
+    """A worker's temp directory is below ``.aiworkhub``; only ``.git`` stays forbidden here."""
+    monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset({".git"}))
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -117,6 +123,20 @@ def test_valid_registry_with_missing_root_or_executable_is_unreachable(tmp_path)
     assert rows["gone"]["reason"].startswith("root_missing:")
     assert rows["noexe"]["reachable"] is False
     assert rows["noexe"]["reason"] == "executable_not_found:noexecc"
+
+def test_a_folder_validation_would_skip_is_named_not_reported_ok(tmp_path):
+    root = _repo(tmp_path)
+    tools = tmp_path / ".git" / "tools"
+    _make_executable(tools, "ccache")
+    _write_registry(
+        root,
+        {"schema_id": "aiworkhub.toolchains.v1", "toolchains": {"ccache": _entry(tools, "ccache")}},
+    )
+
+    (row,) = toolchain_registry.registry_status(root)["toolchains"]
+
+    assert row["reachable"] is True
+    assert row["reason"] == f"skipped_for_other_commands:forbidden_component:{tools}"
 
 
 def test_reachability_ignores_an_executable_in_the_current_directory(tmp_path, monkeypatch):
