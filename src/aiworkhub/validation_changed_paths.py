@@ -23,6 +23,7 @@ CHANGED_PATHS_FILE_ENV = "AWH_CHANGED_PATHS_FILE"
 
 # One bounded git ask per validation call; a timeout means "unknown", not "none".
 _GIT_TIMEOUT_SECONDS = 60.0
+_IGNORE_TIMEOUT_SECONDS = 30.0
 
 
 def git_delta_stdout(
@@ -55,6 +56,28 @@ def git_delta_stdout(
     if untracked.returncode != 0:
         raise error_cls(f"git_untracked_failed:{untracked.stderr[:300]}")
     return tracked.stdout + untracked.stdout
+
+
+def ignored_paths(run: Any, workspace: Any, paths: list[str], *, git_phase: str) -> set[str]:
+    """The subset of ``paths`` Git ignores, tracked paths excluded; empty when Git cannot say.
+
+    For the manifest fallback of a timed-out ``git_delta_stdout``: that delta never
+    lists an untracked ignored file, so a build or test output the fallback sealed
+    would be missing at accept.  ``check-ignore`` reads the index and the ignore
+    files, not the tree.  An unanswered ask keeps every path (fail closed).
+    """
+    if not paths:
+        return set()
+    try:
+        result = run(
+            ["git", "check-ignore", "-z", "--stdin"], cwd=workspace.path, phase=git_phase,
+            timeout=_IGNORE_TIMEOUT_SECONDS, input_text="".join(f"{path}\0" for path in paths),
+        )
+    except (OSError, RuntimeError, ValueError):
+        return set()
+    if result.returncode != 0:  # 1: none is ignored; 128: Git failed
+        return set()
+    return {path for path in str(result.stdout).split("\0") if path}
 
 
 def delta_from_base(workspace: Any) -> tuple[str, ...] | None:

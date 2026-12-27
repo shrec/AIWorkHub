@@ -1031,13 +1031,13 @@ def show(*, recipe_id: str, version: str | None = None) -> dict[str, Any]:
 #
 # ``resource_bounds`` carries the timeout the calling code actually applies:
 # ``worker_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS`` (600s) for provisioning
-# and ``worker_workspace.DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS`` (5s) for the
+# and ``worker_workspace.DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS`` (60s) for the
 # finalization probes.  The validation commands are run under a caller-supplied
 # budget, so those entries declare no runtime bound rather than inventing one.
 # ---------------------------------------------------------------------------
 
 _WORKTREE_TIMEOUT_SECONDS = 600  # worker_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS
-_FINALIZATION_GIT_TIMEOUT_SECONDS = 5.0  # DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS
+_FINALIZATION_GIT_TIMEOUT_SECONDS = 60.0  # DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS
 
 _STDOUT_REPORT = tr.OutputSpec(
     name="report",

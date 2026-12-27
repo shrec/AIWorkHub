@@ -1,6 +1,6 @@
 """NF-2026-02631: the Git-timeout manifest fallback drops new tool-cache files.
 
-``_manifest_changed_paths`` ignores ``.gitignore``; a path absent from the
+``_manifest_changed_paths`` walks the tree without Git; a path absent from the
 creation baseline inside a directory carrying a valid ``CACHEDIR.TAG`` is not
 candidate delta, while baseline paths and verbatim ``allowed_writes`` paths
 keep their delta and untagged or mis-signed caches still fail scope.
@@ -20,6 +20,7 @@ from aiworkhub.worker_workspace import GitCommandTimeout, WorkerWorkspace
 SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 VALID_TAG = SIGNATURE + b"\n# This file is a cache directory tag created by ruff.\n"
 CACHE_FILES = (".ruff_cache/0.8.0/1234567890", ".ruff_cache/.gitignore")
+REAL_RUN = worker_workspace._run
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -223,3 +224,29 @@ def test_fifo_swapped_in_after_lstat_does_not_block(
     monkeypatch.setattr(cachedir_tag.os, "lstat", lambda path: vetted)
 
     assert cachedir_tag._holds_cachedir_tag(tmp_path) is False
+
+
+def test_new_ignored_file_is_not_candidate_delta_but_a_tracked_one_is(
+    make_workspace: Any, git_timeout: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback answers what the timed-out Git delta answers for build output."""
+    log = "out/build/Testing/LastTest.log"
+    workspace = make_workspace(["a.txt", "out/**"], {".gitignore": b"out/\n"})
+    _write(workspace.path, log, b"ctest ran")
+    _write(workspace.path, "out/forced.txt", b"kept")
+    _git(workspace.path, "add", "-f", "--", "out/forced.txt")
+    (workspace.path / "a.txt").write_text("candidate-a", encoding="utf-8")
+
+    fallback = worker_workspace.enforce_scope(workspace, git_phase="worker_finalization")
+    assert git_timeout
+    timing_out = worker_workspace._run
+
+    def ignore_probe_times_out(argv: list[str], **kwargs: Any) -> Any:
+        if argv[:2] == ["git", "check-ignore"]:
+            return timing_out(["git", "diff", "--name-only"], **kwargs)
+        return timing_out(argv, **kwargs)
+
+    monkeypatch.setattr(worker_workspace, "_run", ignore_probe_times_out)
+    assert log in worker_workspace.changed_paths(workspace)  # unanswered: every path stays
+    monkeypatch.setattr(worker_workspace, "_run", REAL_RUN)
+    assert fallback == worker_workspace.changed_paths(workspace) == ["a.txt", "out/forced.txt"]

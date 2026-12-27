@@ -446,7 +446,9 @@ _ISOLATED_QUEUE_PLACEHOLDER_TASK_ID = "AIWORKHUB_ISOLATED_QUEUE_PLACEHOLDER_B328
 # timeout is intentionally shorter; provisioning gets its own bounded budget.
 WORKTREE_CREATE_TIMEOUT_SECONDS = 600
 FINALIZATION_GIT_TIMEOUT_ENV = "AIWORKHUB_FINALIZATION_GIT_TIMEOUT_SECONDS"
-DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS = 5.0
+# A large tree on a busy disk needs more than a few seconds, and the fallback behind this bound hashes
+# all of it: at 5 s, 285 of 761 finalizations of one 1 GB project fell back, for minutes each.
+DEFAULT_FINALIZATION_GIT_TIMEOUT_SECONDS = 60.0
 MIN_FINALIZATION_GIT_TIMEOUT_SECONDS = 0.25
 MAX_FINALIZATION_GIT_TIMEOUT_SECONDS = 120.0
 _FINALIZATION_PROBE_CACHE_SECONDS = 300.0
@@ -1240,14 +1242,14 @@ def _worktree_manifest_paths(root: Path) -> list[tuple[str, Path]]:
     return rows
 
 
-def _worktree_manifest(root: Path) -> dict[str, str | None]:
-    """Hash the complete worktree using bounded CPU-derived IO parallelism."""
+def _worktree_manifest(root: Path, *, hashed: Mapping[str, Any] | None = None) -> dict[str, str | None]:
+    """Hash the worktree with bounded IO parallelism; a path outside ``hashed`` is only listed as ``new``."""
     rows = _worktree_manifest_paths(root)
     if not rows:
         return {}
     # Hashing independent files releases the GIL; one pool, one core kept free.
     from .worker_workspace_seed_copy import map_pooled
-    hashes = map_pooled(lambda item: _hash_path(item[1]), rows)
+    hashes = map_pooled(lambda item: _hash_path(item[1]) if hashed is None or item[0] in hashed else "new", rows)
     return {relative: digest for (relative, _path), digest in zip(rows, hashes)}
 
 
@@ -1294,7 +1296,7 @@ def _manifest_changed_paths(workspace: WorkerWorkspace, *, git_phase: str) -> li
     baseline = workspace.tree_baseline
     if baseline is None:
         raise WorkspaceError(f"{git_phase}_git_fallback_unavailable:baseline_missing")
-    current = _worktree_manifest(workspace.path)
+    current = _worktree_manifest(workspace.path, hashed=baseline)
     tag_memo: dict[str, bool] = {}  # per-call CACHEDIR.TAG answer per directory
     rows = {
         relative
@@ -1305,6 +1307,8 @@ def _manifest_changed_paths(workspace: WorkerWorkspace, *, git_phase: str) -> li
     }
     from .dependency_trees import drop_links  # NF-2026-03088: never walk a link into delta
     rows = drop_links(workspace.path, rows)
+    from .validation_changed_paths import ignored_paths  # the timed-out Git delta never lists a new ignored file
+    rows -= ignored_paths(_run, workspace, sorted(rows - set(baseline)), git_phase=git_phase)
     _reconcile_workspace_baseline(workspace, rows)
     return sorted(rows)
 

@@ -2,7 +2,7 @@
 
 Tool caches (``.ruff_cache``, ``.mypy_cache``, ``.pytest_cache`` ...) mark their
 root directory with a ``CACHEDIR.TAG`` file (https://bford.info/cachedir/).
-``worker_workspace._manifest_changed_paths`` ignores ``.gitignore``, so it asks
+``worker_workspace._manifest_changed_paths`` walks the tree without Git, so it asks
 this module whether a path new since workspace creation lies in such a tagged
 directory.  Only stdlib imports: ``worker_workspace`` imports this module.
 """
