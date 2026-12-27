@@ -120,6 +120,87 @@
         "src/aiworkhub/process_launcher.py"
       ],
       "k": 10
+    },
+    {
+      "id": "ordinary-verify-audit-ledger",
+      "mode": "focus",
+      "query": "verify the audit ledger of the worker",
+      "expected_paths": [
+        "src/aiworkhub/worker_ai_tools_mcp.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-accept-review",
+      "mode": "focus",
+      "query": "accept the review",
+      "expected_paths": [
+        "src/aiworkhub/process_launcher.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-render-projection",
+      "mode": "focus",
+      "query": "render the projection",
+      "expected_paths": [
+        "src/aiworkhub/agent_tool_instructions.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-retrieval-eval",
+      "mode": "focus",
+      "query": "the source graph retrieval eval",
+      "expected_paths": [
+        "src/aiworkhub/evidence_instruments.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-dashboard-snapshot",
+      "mode": "focus",
+      "query": "build a snapshot for the dashboard",
+      "expected_paths": [
+        "src/aiworkhub/dashboard.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-cost-per-accepted-outcome",
+      "mode": "focus",
+      "query": "the cost per accepted outcome view",
+      "expected_paths": [
+        "src/aiworkhub/cost_ledger.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-session-document-append",
+      "mode": "focus",
+      "query": "append a session document in a transaction",
+      "expected_paths": [
+        "src/aiworkhub/context_graph.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-worker-prompt",
+      "mode": "focus",
+      "query": "build the worker prompt",
+      "expected_paths": [
+        "src/aiworkhub/process_launcher.py"
+      ],
+      "k": 10
+    },
+    {
+      "id": "ordinary-composed-find",
+      "mode": "focus",
+      "query": "the composed find",
+      "expected_paths": [
+        "src/aiworkhub/source_graph_partition.py"
+      ],
+      "k": 10
     }
   ]
 }

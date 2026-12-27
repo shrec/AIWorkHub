@@ -1259,6 +1259,10 @@ def composed_find(
     vendor_order = _sgv.order_sql("e.file_path") if vendored else ""
     expressions = [sg._fts_phrase(term)]
     tokens = sg._query_tokens(term)
+    # Same test/scratch demotion as the canonical ``find`` (a sort key here, as
+    # this finder has no bm25 ranking): never a filter, off when the query names tests.
+    from . import source_graph_ext as _sgx
+    test_order = _sgx.order_test_last_sql("e.file_path", tokens)
     if len(tokens) > 1:
         expressions.append(sg._fts_terms(term, operator="AND"))
         # Same OR gate as the canonical ``find``: a long identifier-like query
@@ -1299,7 +1303,7 @@ def composed_find(
                     "ORDER BY CASE WHEN lower(e.qualname)=lower(?) THEN 0 "
                     "WHEN lower(e.name)=lower(?) THEN 1 "
                     "WHEN lower(e.name) LIKE lower(?) THEN 2 ELSE 3 END, "
-                    f"{vendor_order}e.file_path, e.line_start LIMIT ?",
+                    f"{vendor_order}{test_order}e.file_path, e.line_start LIMIT ?",
                     (expression, term, term, f"{term}%", limit),
                 ).fetchall()
             except sqlite3.OperationalError:

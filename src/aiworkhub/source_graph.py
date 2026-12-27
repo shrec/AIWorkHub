@@ -5309,9 +5309,8 @@ def _fts_terms(term: str, *, operator: str) -> str:
     single indexed field.
     """
 
-    tokens = _query_tokens(term)
-    escaped = [f'"{token.replace(chr(34), chr(34) * 2)}"*' for token in tokens]
-    return f" {operator} ".join(escaped)
+    from . import source_graph_ext as _sgx
+    return _sgx.fts_terms_expression(term, _query_tokens, operator=operator)
 
 
 def _looks_like_identifier_query(term: str) -> bool:
@@ -5364,13 +5363,14 @@ def find(
     # id-join below cannot run against its ``entities`` view. When a base index
     # is attached, delegate to the composed finder, which runs the same FTS
     # expressions per schema with partition-wins precedence.
-    from . import source_graph_partition as _sgp
+    from . import source_graph_ext as _sgx, source_graph_partition as _sgp
     if _sgp.is_composed(conn):
         return _sgp.composed_find(
             conn, term, limit=limit, vendored=vendored is not None,
         )
     rows = []
     tokens = _query_tokens(term)
+    test_penalty = _sgx.bm25_test_penalty_sql("e.file_path", tokens)
     if retrieval == "or_terms":
         expressions = [_fts_terms(term, operator="OR") if len(tokens) > 1 else _fts_phrase(term)]
     else:
@@ -5397,7 +5397,7 @@ def find(
             # A vendored path adds a small bm25 penalty (a tie-break, never a
             # filter): it trails a first-party hit of comparable score but a
             # clearly stronger vendored hit still wins.
-            f"bm25(entities_fts, 10.0, 6.0, 2.0, 0.5){vendor_penalty}, "
+            f"bm25(entities_fts, 10.0, 6.0, 2.0, 0.5){vendor_penalty}{test_penalty}, "
             "e.file_path, e.line_start LIMIT ?",
                 (expression, term, term, f"{term}%", limit),
             ).fetchall()

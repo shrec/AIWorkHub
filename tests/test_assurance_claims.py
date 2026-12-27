@@ -49,7 +49,7 @@ def test_canonical_release_assurance_manifest_passes() -> None:
         "public_surfaces": 6,
         "required_tools": 6,
         "test_selectors": 12,
-        "retrieval_cases": 10,
+            "retrieval_cases": 19,
         "quality_checks": 5,
     }
 
