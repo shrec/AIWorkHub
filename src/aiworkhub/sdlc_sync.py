@@ -879,6 +879,7 @@ def sync_once(
         attributed: dict[str, str] = {}
         failed: dict[str, str] = {}
         commit_wait: dict[str, str] = {}
+        budget_exhausted: dict[str, str] = {}
         # One catalog per pass: every NeedFix shares its card index and its
         # (commit, path) hash memo instead of re-reading the whole store.
         catalog = (
@@ -896,16 +897,18 @@ def sync_once(
             for position, needfix_id in enumerate(due):
                 if _expired():
                     # Unprocessed ids never reach pending_done, so they stay pending.
-                    remaining = len(due) - position
+                    remaining += len(due) - position
                     break
                 try:
                     outcome = sdlc_attribution.attribute_needfix(
                         root, repository_id, needfix_id, catalog=catalog, deadline=deadline,
                     )
                 except sdlc_attribution.BudgetExceeded:
-                    # Never reaches pending_done: stays pending for the next pass.
-                    remaining = len(due) - position
-                    break
+                    # NF-2026-03264: never reaches pending_done, but waits out a backoff
+                    # so the next scan tries the ids behind it instead of this one again.
+                    budget_exhausted[needfix_id] = PASS_BUDGET_EXHAUSTED
+                    remaining += 1
+                    continue
                 except Exception as exc:  # noqa: BLE001 -- retried after its backoff
                     failed[needfix_id] = _attribution_failure_reason(exc)
                     continue
@@ -921,9 +924,11 @@ def sync_once(
                     continue
                 attributed[needfix_id] = "attributed" if outcome.attributed else outcome.reason[:80]
         retries: dict[str, tuple[int, str, float]] = {}
-        if failed or commit_wait:
+        if failed or commit_wait or budget_exhausted:
             interval, recorded_at = _attribution_base_interval(), _now()
-            for needfix_id, reason in (*failed.items(), *commit_wait.items()):
+            for needfix_id, reason in (
+                *failed.items(), *commit_wait.items(), *budget_exhausted.items(),
+            ):
                 attempts = (backoff.get(needfix_id) or (0, "", 0.0))[0] + 1
                 retries[needfix_id] = (
                     attempts, reason, recorded_at + _attribution_retry_delay(attempts, interval),

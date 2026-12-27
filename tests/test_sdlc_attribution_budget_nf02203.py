@@ -170,7 +170,7 @@ def git_spies(monkeypatch):
 
     def first_holding_commit(
         _repo, _base, _paths, hashes, *, path_sha256,
-        deadline=None, resume_after=None, on_walked=None,
+        deadline=None, resume_after=None, on_walked=None, stop_at=None, batch_digests=None,
     ):
         spent.holding.append(tuple(hashes.values()))
         return (FIX_COMMIT if "h-fix" in hashes.values() else CAUSE_COMMIT), ""
@@ -305,6 +305,8 @@ def test_one_slow_attribute_defers_its_id_and_the_union_of_passes_equals_a_full_
     clock = Clock()
     monkeypatch.setattr(sdlc_sync, "time", clock.namespace())
     slow_id = NEEDFIX_IDS[1]
+    wall = [2_000_000.0]  # the retry-backoff clock (NF-2026-03264)
+    monkeypatch.setattr(sdlc_sync, "_now", lambda: wall[0])
     slow_once = {"armed": True}
     deadlines: list[float | None] = []
     attributed_calls: list[str] = []
@@ -337,12 +339,16 @@ def test_one_slow_attribute_defers_its_id_and_the_union_of_passes_equals_a_full_
     assert _pending(repo.root) == set(NEEDFIX_IDS[1:])  # the slow id is pending, not failed
     assert clock.now - start <= BUDGET + 3.0
 
+    # NF-2026-03264: the slow id waits out its backoff; the next scan runs the id behind it.
+    waiting_scan = sdlc_sync.sync_once(repo.root, repo.repo_id, deadline=clock.now + 1000.0)
+    assert waiting_scan["parts"]["attribution"]["attributed"] == {NEEDFIX_IDS[2]: "attributed"}
+    assert _pending(repo.root) == {slow_id}
+    wall[0] += sdlc_sync.ATTRIBUTION_BACKOFF_MAX_SECONDS + 1
+
     second = sdlc_sync.sync_once(repo.root, repo.repo_id, deadline=clock.now + 1000.0)
 
     assert second["parts"]["attribution"]["state"] == "ok"
-    assert second["parts"]["attribution"]["attributed"] == {
-        needfix_id: "attributed" for needfix_id in NEEDFIX_IDS[1:]
-    }
+    assert second["parts"]["attribution"]["attributed"] == {slow_id: "attributed"}
     # The attributed set across passes is exactly what an unbudgeted pass yields.
     assert sorted(attributed_calls) == NEEDFIX_IDS
     assert _pending(repo.root) == set()

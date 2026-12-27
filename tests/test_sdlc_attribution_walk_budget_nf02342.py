@@ -177,9 +177,9 @@ def test_attribute_needfix_passes_its_deadline_to_every_walk(monkeypatch, clock)
     holding = sdlc_attribution.AcceptedCatalog.holding_commit
     explaining = sdlc_attribution.AcceptedCatalog.explaining_card
 
-    def spy_holding(self, card, *, deadline=None):
+    def spy_holding(self, card, *, deadline=None, stop_at=None):
         seen.append(("holding_commit", card.task_id, deadline))
-        return holding(self, card, deadline=deadline)
+        return holding(self, card, deadline=deadline, stop_at=stop_at)
 
     def spy_explaining(self, path, commit, *, exclude, deadline=None):
         seen.append(("explaining_card", path, deadline))
@@ -395,14 +395,20 @@ def test_a_real_walk_resumes_from_the_state_db_store(tmp_path, monkeypatch, cloc
         identity={"task_id": "T-REAL"},
     )
     lookups: list[tuple[str, str]] = []
-    real_lookup = sdlc_attribution.commit_path_sha256
+    real_batch = sdlc_attribution.batch_path_digests
 
-    def counting(repo_path, commit, path):
-        lookups.append((commit, path))
-        clock.now += 1.0
-        return real_lookup(repo_path, commit, path)
+    def counting(repo_path, commits, paths, blob_memo):
+        # NF-2026-03264: the walk reads (commit, path) pairs through one batch
+        # process per chunk; a one-line chunk keeps this test's per-commit
+        # budget granularity, each commit examined costing one second.
+        for commit in commits:
+            for path in paths:
+                lookups.append((commit, path))
+            clock.now += 1.0
+        return real_batch(repo_path, commits, paths, blob_memo)
 
-    monkeypatch.setattr(sdlc_attribution, "commit_path_sha256", counting)
+    monkeypatch.setattr(sdlc_attribution, "BATCH_CHECK_MAX_LINES", 1)
+    monkeypatch.setattr(sdlc_attribution, "batch_path_digests", counting)
     store = sdlc_sync.HoldingWalkStore(tmp_path / "state" / "sdlc_sync.sqlite")
 
     with pytest.raises(sdlc_attribution.BudgetExceeded):
@@ -468,6 +474,8 @@ def test_sync_passes_with_a_tiny_budget_make_strict_progress_and_converge(repo, 
     clock = Clock()
     monkeypatch.setattr(sdlc_sync, "time", clock.namespace())
     monkeypatch.setattr(sdlc_attribution, "time", clock.namespace())
+    wall = [2_000_000.0]  # the retry-backoff clock; a pass that ended in BudgetExceeded waits
+    monkeypatch.setattr(sdlc_sync, "_now", lambda: wall[0])
     landings = {"h-cause": 2, "h-fix-0": 40, "h-fix-1": 45, "h-fix-2": 50}
     history = History(clock, 60, landings)
     _install(monkeypatch, history)
@@ -500,6 +508,7 @@ def test_sync_passes_with_a_tiny_budget_make_strict_progress_and_converge(repo, 
     snapshots: list[tuple[list[tuple[str, str, str]], set[str]]] = []
     states: list[str] = []
     for _pass in range(40):
+        wall[0] += sdlc_sync.ATTRIBUTION_BACKOFF_MAX_SECONDS + 1  # NF-2026-03264: every backoff elapsed
         result = sdlc_sync.sync_once(repo.root, repo.repo_id, deadline=clock.now + 10.5)
         assert result["failures"] == []
         part = result["parts"]["attribution"]

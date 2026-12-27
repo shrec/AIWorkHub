@@ -142,12 +142,13 @@ def git_env() -> dict[str, str]:
     return env
 
 
-def git_run(repo: Path, *args: str) -> tuple[int, bytes]:
+def git_run(repo: Path, *args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
     """Run one argument-list git command in ``repo``; never a shell.
 
     Returns ``(returncode, stdout)``; a launch failure or timeout is reported as
     a non-zero return code with empty output rather than raising, so a caller
-    reads one failure shape.
+    reads one failure shape. ``stdin`` is the bytes piped to a ``--batch``
+    command (NF-2026-03264); ``None`` leaves the input untouched as before.
     """
     try:
         result = subprocess.run(
@@ -155,6 +156,7 @@ def git_run(repo: Path, *args: str) -> tuple[int, bytes]:
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
             env=git_env(),
+            input=stdin,
         )
     except (OSError, subprocess.SubprocessError):
         return 1, b""
@@ -248,6 +250,133 @@ def commit_is_ancestor_of_head(repo: Path, commit: str) -> bool:
     return rc == 0
 
 
+#: Most ``<commit>:<path>`` lines one ``git cat-file --batch-check`` process is
+#: asked about (NF-2026-03264); the deadline is checked between chunks.
+BATCH_CHECK_MAX_LINES = 300
+
+_OBJECT_TYPES = (b"blob", b"tree", b"commit", b"tag")
+_HEX_DIGITS = frozenset(b"0123456789abcdef")
+
+#: ``(commits, paths) -> {commit: {path: sha256}}`` for the commits whose tree
+#: carries every path as a blob entry; ``None`` when the batch was unusable.
+BatchPathDigests = Callable[[Sequence[str], Sequence[str]], "Mapping[str, Mapping[str, str]] | None"]
+
+
+def _batch_object_types(repo: Path, specs: Sequence[str]) -> list[tuple[str, bytes] | None] | None:
+    """``(blob id, type)`` -- or ``None`` for a missing entry -- per ``<commit>:<path>`` spec.
+
+    One ``git cat-file --batch-check`` process. A non-zero exit, a different
+    number of answers than specs, or any line that is neither ``<oid> <type>
+    <size>`` nor ``<spec> missing`` makes the whole answer ``None`` so the
+    caller falls back to the per-lookup form.
+    """
+    stdin = ("\n".join(specs) + "\n").encode("utf-8")
+    rc, out = git_run(repo, "cat-file", "--batch-check", stdin=stdin)
+    if rc != 0:
+        return None
+    lines = out.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    if len(lines) != len(specs):
+        return None
+    answers: list[tuple[str, bytes] | None] = []
+    for line in lines:
+        parts = line.split(b" ")
+        if (
+            len(parts) == 3
+            and parts[1] in _OBJECT_TYPES
+            and 40 <= len(parts[0]) <= 64
+            and all(char in _HEX_DIGITS for char in parts[0])
+            and parts[2].isdigit()
+        ):
+            answers.append((parts[0].decode("ascii"), parts[1]))
+        elif line.endswith(b" missing"):
+            answers.append(None)
+        else:
+            return None
+    return answers
+
+
+def _batch_blob_sha256(
+    repo: Path, blob_ids: Sequence[str], memo: dict[str, str],
+) -> dict[str, str] | None:
+    """sha256 per distinct blob id: memoized ids are reused, the rest read by ONE process.
+
+    ``None`` when ``git cat-file --batch`` fails or answers anything but the
+    exact ``<oid> blob <size>`` framing for every id asked.
+    """
+    digests = {blob_id: memo[blob_id] for blob_id in blob_ids if blob_id in memo}
+    todo = [blob_id for blob_id in dict.fromkeys(blob_ids) if blob_id not in digests]
+    if not todo:
+        return digests
+    rc, out = git_run(
+        repo, "cat-file", "--batch", stdin=("\n".join(todo) + "\n").encode("ascii"),
+    )
+    if rc != 0:
+        return None
+    position = 0
+    for blob_id in todo:
+        newline = out.find(b"\n", position)
+        if newline < 0:
+            return None
+        header = out[position:newline].split(b" ")
+        if len(header) != 3 or header[0] != blob_id.encode("ascii") or header[1] != b"blob":
+            return None
+        if not header[2].isdigit():
+            return None
+        begin = newline + 1
+        end = begin + int(header[2])
+        if end >= len(out) or out[end:end + 1] != b"\n":
+            return None
+        digests[blob_id] = hashlib.sha256(out[begin:end]).hexdigest()
+        position = end + 1
+    if position != len(out):
+        return None
+    for blob_id in todo:
+        if len(memo) < MAX_PATH_SHA_MEMO:
+            memo[blob_id] = digests[blob_id]
+    return digests
+
+
+def batch_path_digests(
+    repo: Path,
+    commits: Sequence[str],
+    paths: Sequence[str],
+    blob_memo: dict[str, str],
+) -> dict[str, dict[str, str]] | None:
+    """Blob digests of ``paths`` for many ``commits`` with one batch-check process.
+
+    Only a commit whose tree carries EVERY path as a blob entry appears in the
+    answer, with each path's sha256 (hashed once per distinct blob id, via
+    ``blob_memo``). The file mode is not read here: a caller confirms a match
+    with :func:`commit_path_sha256`. ``None`` -- for any path that is not a safe
+    single-line repository path, any unsafe commit name, or an unusable batch
+    answer -- means "use the per-lookup form"; it is never "no match".
+    """
+    if not paths or not all(safe_repo_relative_path(path) for path in paths):
+        return None
+    if not all(safe_git_oid(commit) for commit in commits):
+        return None
+    specs = [f"{commit}:{path}" for commit in commits for path in paths]
+    answers = _batch_object_types(repo, specs)
+    if answers is None:
+        return None
+    width = len(paths)
+    complete: dict[str, list[str]] = {}
+    for index, commit in enumerate(commits):
+        row = answers[index * width:(index + 1) * width]
+        if all(entry is not None and entry[1] == b"blob" for entry in row):
+            complete[commit] = [entry[0] for entry in row if entry is not None]
+    blob_ids = [blob_id for ids in complete.values() for blob_id in ids]
+    digests = _batch_blob_sha256(repo, blob_ids, blob_memo)
+    if digests is None:
+        return None
+    return {
+        commit: {path: digests[blob_id] for path, blob_id in zip(paths, ids, strict=True)}
+        for commit, ids in complete.items()
+    }
+
+
 def first_holding_commit(
     repo: Path,
     base_oid: str,
@@ -258,6 +387,8 @@ def first_holding_commit(
     deadline: float | None = None,
     resume_after: str | None = None,
     on_walked: Callable[[str], None] | None = None,
+    stop_at: str | None = None,
+    batch_digests: BatchPathDigests | None = None,
 ) -> tuple[str | None, str]:
     """First canonical descendant of ``base_oid`` holding every promoted-path hash.
 
@@ -281,34 +412,73 @@ def first_holding_commit(
     fully examined without a match when it ends in ``HASH_MISMATCH`` or
     :class:`BudgetExceeded` having examined at least one commit; a failing
     ``on_walked`` never replaces that outcome.
+
+    NF-2026-03264: ``stop_at`` (default ``None``: today's whole walk) is a
+    commit that ends the walk after it has been examined. Reaching it without a
+    match answers ``(None, HASH_MISMATCH)`` -- "``stop_at`` is not the first
+    holder", not "no descendant holds" -- and ``on_walked`` is told ``stop_at``
+    at most, never a later commit. A ``stop_at`` outside the descendant list is
+    ignored. Without a ``path_sha256`` seam, or with ``batch_digests``, the
+    (commit, path) pairs are read one ``git cat-file --batch-check`` process per
+    chunk of at most :data:`BATCH_CHECK_MAX_LINES` lines (the deadline is
+    checked between chunks); a commit the batch says matches is confirmed by
+    ``path_sha256`` / :func:`commit_path_sha256`, which also checks the file
+    mode, and the walk continues when that disagrees. An unusable batch answer
+    falls back to the per-lookup form for the rest of the walk.
     """
     lookup = path_sha256 or (lambda commit, relative: commit_path_sha256(repo, commit, relative))
+    many = batch_digests
+    if many is None and path_sha256 is None:
+        many = functools.partial(batch_path_digests, repo, blob_memo={})
+
     commits = descendant_commits(repo, base_oid)
     if commits is None:
         return None, GIT_UNAVAILABLE
     start = 0
     if resume_after and resume_after in commits:
         start = commits.index(resume_after) + 1
-    for position in range(start, len(commits)):
-        commit = commits[position]
+    end = commits.index(stop_at) + 1 if stop_at is not None and stop_at in commits else len(commits)
+    wanted = dict(path_hashes)
+
+    def check_deadline(position: int) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            if on_walked is not None and position > start:
+                _record_walked(on_walked, commits[position - 1])
+            raise BudgetExceeded(base_oid)
+
+    def per_lookup(commit: str, position: int) -> dict[str, str] | None:
         observed: dict[str, str] = {}
-        missing = False
         for relative in paths:
-            if deadline is not None and time.monotonic() >= deadline:
-                if on_walked is not None and position > start:
-                    _record_walked(on_walked, commits[position - 1])
-                raise BudgetExceeded(base_oid)
+            check_deadline(position)
             digest = lookup(commit, relative)
             if digest is None:
-                missing = True
-                break
+                return None
             observed[relative] = digest
-        if missing:
-            continue
-        if observed == path_hashes:
-            return commit, ""
-    if on_walked is not None and len(commits) > start:
-        _record_walked(on_walked, commits[-1])
+        return observed
+
+    # One commit per round without a batch (per-lookup deadline checks as before).
+    size = max(1, BATCH_CHECK_MAX_LINES // max(1, len(paths))) if many is not None else 1
+    for chunk_start in range(start, end, size):
+        chunk = commits[chunk_start:min(end, chunk_start + size)]
+        preloaded: Mapping[str, Mapping[str, str]] | None = None
+        if many is not None:
+            check_deadline(chunk_start)
+            preloaded = many(chunk, paths)
+            if preloaded is None:
+                many = None  # the batch is unusable here: per-lookup for the rest
+        for offset, commit in enumerate(chunk):
+            position = chunk_start + offset
+            if preloaded is None:
+                observed = per_lookup(commit, position)
+            elif commit in preloaded and dict(preloaded[commit]) == wanted:
+                # The batch has no file mode: the existing lookup confirms it.
+                observed = per_lookup(commit, position)
+            else:
+                continue
+            if observed is not None and observed == wanted:
+                return commit, ""
+    if on_walked is not None and end > start:
+        _record_walked(on_walked, commits[end - 1])
     return None, HASH_MISMATCH
 
 
@@ -577,6 +747,11 @@ class AcceptedCatalog:
         self._path_sha: dict[tuple[str, str], str | None] = {}
         self.path_sha_hits = 0
         self.path_sha_misses = 0
+        # NF-2026-03264: blob id -> sha256 (bounded by MAX_PATH_SHA_MEMO) so a blob
+        # shared by many commits is hashed once per pass, and the last commit a
+        # ``stop_at`` walk examined per card (bounded by the card count).
+        self._blob_sha: dict[str, str] = {}
+        self._stopped_through: dict[tuple[str, str], str] = {}
 
     @property
     def cards(self) -> tuple[AcceptedCard, ...]:
@@ -605,7 +780,11 @@ class AcceptedCatalog:
         self._walk_store = walk_store
 
     def holding_commit(
-        self, card: AcceptedCard, *, deadline: float | None = None,
+        self,
+        card: AcceptedCard,
+        *,
+        deadline: float | None = None,
+        stop_at: str | None = None,
     ) -> tuple[str | None, str]:
         """``first_holding_commit`` for ``card``, computed at most once per catalog.
 
@@ -616,14 +795,21 @@ class AcceptedCatalog:
         is where the walk resumes, and the store learns the found commit or the
         last commit walked without a match. ``GIT_UNAVAILABLE`` is never
         recorded: an unreadable history is not progress.
+
+        NF-2026-03264: ``stop_at`` ends the walk at that commit. A holder found
+        on the way is the card's true first holder and is memoized and recorded
+        like any other; ``(None, HASH_MISMATCH)`` then only means ``stop_at`` is
+        not the first holder, so it is neither memoized nor recorded past what
+        the walk examined. Progress of such a walk is kept for this pass so the
+        next ``stop_at`` for the same card resumes after it.
         """
         memo = self._holding.get(card.key)
         if memo is not None:
             return memo
         store = self._walk_store
         walk_key = (card.task_id, card.request_id, card.base_oid)
-        resume_after: str | None = None
-        on_walked: Callable[[str], None] | None = None
+        resume_after: str | None = self._stopped_through.get(card.key)
+        record_through: Callable[[str], None] | None = None
         if store is not None:
             recorded = store.read_walk(walk_key)
             if recorded is not None:
@@ -634,18 +820,35 @@ class AcceptedCatalog:
                     return memo
                 if kind == WALK_THROUGH:
                     resume_after = recorded_commit
-            on_walked = functools.partial(store.record_walk, walk_key, WALK_THROUGH)
+            record_through = functools.partial(store.record_walk, walk_key, WALK_THROUGH)
+        on_walked: Callable[[str], None] | None = record_through
+        if stop_at is not None:
+            def note_walked(commit: str) -> None:
+                self._stopped_through[card.key] = commit
+                if record_through is not None:
+                    record_through(commit)
+
+            on_walked = note_walked
         memo = first_holding_commit(
             self._repo, card.base_oid, card.promoted_paths, card.changed_path_hashes,
             path_sha256=self.path_sha256,
             deadline=deadline,
             resume_after=resume_after,
             on_walked=on_walked,
+            stop_at=stop_at,
+            batch_digests=self._batch_digests,
         )
         if store is not None and memo[0] is not None:
             _record_walked(functools.partial(store.record_walk, walk_key, WALK_FOUND), memo[0])
-        self._holding[card.key] = memo
+        if stop_at is None or memo[0] is not None or memo[1] == GIT_UNAVAILABLE:
+            self._holding[card.key] = memo
         return memo
+
+    def _batch_digests(
+        self, commits: Sequence[str], paths: Sequence[str],
+    ) -> dict[str, dict[str, str]] | None:
+        """``batch_path_digests`` for this catalog's repository, hashing each blob id once."""
+        return batch_path_digests(self._repo, commits, paths, self._blob_sha)
 
     def explaining_card(
         self,
@@ -662,11 +865,12 @@ class AcceptedCatalog:
         matches but never promoted this path did not write it either.
 
         Inverted for cost, same answer: ``holding_commit(card) == commit`` means
-        ``commit``'s tree carries every promoted-path hash of ``card``, so in
-        particular ``path``'s bytes at ``commit`` hash to
-        ``card.changed_path_hashes[path]``. Cards failing that necessary
-        condition are skipped without walking their history; the survivors are
-        verified exactly as before, in the same card order.
+        ``commit``'s tree carries every promoted-path hash of ``card``. A card
+        whose tree at ``commit`` differs at any promoted path (the first
+        differing one ends the check) is skipped without walking its history,
+        and for a survivor the question is only whether ``commit`` is the FIRST
+        holder after ``card.base_oid``, so its walk stops at ``commit``.
+        Survivors are verified in the same card order as before.
         """
         observed: str | None = None
         looked_up = False
@@ -681,9 +885,20 @@ class AcceptedCatalog:
                     return None
             if card.changed_path_hashes.get(path) != observed:
                 continue
-            if self.holding_commit(card, deadline=deadline)[0] == commit:
+            if not self._tree_carries_every_hash(card, commit):
+                continue
+            if self.holding_commit(card, deadline=deadline, stop_at=commit)[0] == commit:
                 return card
         return None
+
+    def _tree_carries_every_hash(self, card: AcceptedCard, commit: str) -> bool:
+        """Whether ``commit``'s tree holds every promoted-path hash of ``card``."""
+        expected = card.changed_path_hashes
+        for promoted in card.promoted_paths:
+            digest = self.path_sha256(commit, promoted)
+            if digest is None or digest != expected.get(promoted):
+                return False
+        return {*card.promoted_paths} == {*expected}
 
     def verify_accepted_outcome(
         self, identity: Mapping[str, Any]
