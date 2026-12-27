@@ -398,6 +398,17 @@ def _canonical_terminal_reason(event: dict[str, Any], state: str) -> dict[str, A
     }
 
 
+def carried_reason(latest: Mapping[str, Any]) -> dict[str, Any]:
+    """The recorded terminal reason, for a reclaim row that restates ``latest``.
+
+    The launcher's view replaces the row per request, so a reclaim row without
+    it left a failed request with no reason at all (NF-2026-03238).
+    """
+
+    reason = latest.get("terminal_reason")
+    return {"terminal_reason": reason} if isinstance(reason, dict) else {}
+
+
 def append_event(
     path: Path,
     event: dict[str, Any],
@@ -457,9 +468,16 @@ def append_event(
                 and not had_supplied_reason
                 and canonical_reason["missing_cause"] is True
             )
-            if not causeless_gc_row:
+            # NF-2026-03238: a reclaim row that carries the reason this ledger
+            # already recorded (``carried_reason``) keeps it as it stands.
+            carried_gc_row = (
+                "workspace_gc" in persisted_event
+                and isinstance(supplied_reason, dict)
+                and isinstance(supplied_reason.get("missing_cause"), bool)
+            )
+            if not (causeless_gc_row or carried_gc_row):
                 persisted_event["terminal_reason"] = canonical_reason
-            if had_supplied_reason:
+            if had_supplied_reason and not carried_gc_row:
                 # Never discard what the caller sent: the canonical fixed-key
                 # schema above is authoritative, but the raw caller value is
                 # preserved bounded in a side field so conflicting or non-dict

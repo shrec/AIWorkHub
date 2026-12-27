@@ -152,6 +152,7 @@ def gc_finalized_workspace(
     # asserted against the body by
     # ``test_process_launcher_extraction_seams_nf01729.py``.
     from . import process_launcher as _pl
+    from .process_event_ledger import carried_reason
 
     GC_CANDIDATE_PROCESS_STATES = _pl.GC_CANDIDATE_PROCESS_STATES
     Path = _pl.Path
@@ -449,6 +450,7 @@ def gc_finalized_workspace(
                 "adapter_id": latest.get("adapter_id"), "state": latest.get("state"),
                 "error": f"cleanup_failed:{exc}"[:500], "workspace_gc": False,
                 "workspace_gc_at": _utcnow(), "workspace_gc_reason": disposition,
+                **carried_reason(latest),
             }, disposition="retained_in_place")
             return {
                 "request_id": request_id,
@@ -479,5 +481,6 @@ def gc_finalized_workspace(
             "workspace_gc": True,
             "workspace_gc_at": _utcnow(),
             "workspace_gc_reason": disposition,
+            **carried_reason(latest),
         }, disposition="removed")
         return {"request_id": request_id, "gc": True, "reason": disposition}

@@ -43,9 +43,15 @@
 - When a caller cannot be attributed to one definition, `calls` and `impact` name the files to look in
 - The wake of a background accept carries its outcome, and an empty wait says that the session is woken by itself, so a manager no longer polls (NF-2026-03228)
 - The review packet shows the callers of every changed symbol with their lines, so a reviewer reads what the change touches instead of searching for it (NF-2026-03224)
+- A manager edits a file in one call instead of a prepare and an apply call, and the tools a manager uses on every card are always loaded, so a session no longer spends a turn to load them again after each compaction (NF-2026-03226)
+- The cheapest worker is chosen by comparing the same kind of work, reviews with reviews and implementation with implementation, and a route without recent runs is priced from the published prices instead of being put last. In two hosted projects reviews stayed on the model that costs three times more per review (NF-2026-03236)
 
 ### Fixed
 
+- A card whose automatic return was already planned is really returned when the process that should have done it dies: it stayed in review with nobody working on it (NF-2026-03233)
+- A card no longer stops for good because a card it depends on is still in review: with red checks or a dead worker that card can still be repaired and accepted, so the dependent one waits and starts by itself. Only a finally failed or cancelled dependency blocks it; one hosted project had 25 such stops on 13 cards (NF-2026-03239)
+- The short process list says why runs failed or are blocked: it counts the recorded reasons and names the newest five requests with theirs, where it said "8 blocked" and nothing more. A run keeps its failure reason after its worktree is removed (NF-2026-03238)
+- The tool guard no longer refuses a search in a git-ignored folder on a busy computer: it gave git 2 seconds to answer, now 10
 - A candidate's diff shows only what the candidate changed. Files that were already edited in the project when the worker started are no longer listed as its work: on a measured card 6 files instead of 14 and half the hunks. A file or folder named in the query limits the diff to it, and the next pages of a diff no longer parse every file again (0.6 s instead of 7 s) (NF-2026-03237)
 - Finished cards older than the kept process history are archived again: they were refused forever because their process record was already deleted (NF-2026-03234)
 - The bootstrap reply no longer says that the callback watcher command cannot be imported when it can (NF-2026-03235)

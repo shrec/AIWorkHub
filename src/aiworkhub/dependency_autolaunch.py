@@ -1698,7 +1698,17 @@ def reconcile(
             continue
         if resolved:
             outcome["superseded_resolved"].append({"task_id": child.task_id, "dependencies": resolved})
-        failed = sorted({dep.task_id for dep in dep_rows if _state(dep) == "failed"})
+        # Only a dependency its manager finally failed or cancelled blocks the
+        # chain.  One still in review -- red validation, a dead worker, its own
+        # blocked dependency -- can yet be returned, repaired or accepted, so
+        # the child waits; blocking it was a stop nothing lifted by itself.
+        failed = sorted(
+            {
+                dep.task_id
+                for dep in dep_rows
+                if (dep.status or str(dep.card.get("status") or "")).strip().lower() in FAILED_STATUSES
+            }
+        )
         if failed:
             with _write_connection(db) as conn:
                 conn.execute("BEGIN IMMEDIATE")

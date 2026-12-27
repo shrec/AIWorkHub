@@ -1228,6 +1228,34 @@ def test_nf01174_gc_row_with_a_cause_is_canonicalised(tmp_path: Path) -> None:
     assert reason["missing_cause"] is False
 
 
+@pytest.mark.parametrize("extra", [{}, {"workspace_gc": False, "error": "cleanup_failed:held"}])
+def test_nf03238_a_reclaim_row_carries_the_recorded_reason(
+    tmp_path: Path, extra: dict[str, object]
+) -> None:
+    path = tmp_path / "process_events.jsonl"
+    failed = process_event_ledger.append_event(
+        path,
+        {
+            "request_id": "R",
+            "state": "worker_failed",
+            "error": "boom",
+            "terminal_failure": {"category": "credential"},
+        },
+    )
+    process_event_ledger.append_event(
+        path, _nf01174_gc_row("R", **extra, **process_event_ledger.carried_reason(failed))
+    )
+
+    # Both folds: the launcher's replacing view and the default merging one.
+    for replace in (True, False):
+        row = process_event_ledger.latest_events(path, replace=replace)["R"]
+        assert "workspace_gc" in row
+        assert row["terminal_reason"] == failed["terminal_reason"]
+        assert row["terminal_reason"]["code"] == "credential_expired"
+        assert "terminal_reason_raw" not in row
+    assert process_event_ledger.carried_reason({"state": "accepted"}) == {}
+
+
 def test_nf01174_typed_credential_wins_classification_over_scalar(
     tmp_path: Path,
 ) -> None:

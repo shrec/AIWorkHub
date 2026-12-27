@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import process_event_ledger
 from . import worker_workspace as _worker_workspace
 
 
@@ -71,6 +72,7 @@ def gc_husk_without_metadata(
         "topic": latest.get("topic"),
         "adapter_id": latest.get("adapter_id"),
         "state": latest.get("state"),
+        **process_event_ledger.carried_reason(latest),
     }
     try:
         pl.cleanup_workspace(manager.repo, path, home)

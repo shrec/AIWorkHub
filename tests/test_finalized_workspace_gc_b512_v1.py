@@ -357,6 +357,33 @@ def test_every_retained_terminal_state_is_gc_eligible_once_finished(tmp_path, mo
     assert not path.exists() and not home.exists()
 
 
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_reclaimed_request_still_names_why_it_failed(tmp_path, monkeypatch, refused):
+    # NF-2026-03238: the launcher's view replaces the row per request.
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "wtroot"))
+    card = _card()
+    card.update({"status": "finished", "worker_status": "done", "claimed_by": ""})
+    manager = _build_manager(tmp_path, card)
+    _seed_gc_candidate(
+        manager, tmp_path, card,
+        request_id="req-why",
+        pid=2_147_483_060, pid_start_ticks=999_999_910,
+        state="worker_failed",
+        error="boom",
+    )
+    if refused:
+        def refuse(*_args, **_kwargs):
+            raise worker_workspace.WorkspaceError("held")
+
+        monkeypatch.setattr(process_launcher, "cleanup_workspace", refuse)
+
+    manager._gc_finalized_workspaces()
+
+    row = manager._latest_by_request()["req-why"]
+    assert row["workspace_gc"] is not refused
+    assert row["terminal_reason"]["message"] == "boom"
+
+
 # --- review / blocked / active preservation ---------------------------------
 
 

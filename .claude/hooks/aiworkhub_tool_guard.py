@@ -857,7 +857,7 @@ def _git_ignored(path: Path, root: Path) -> bool:
         result = subprocess.run(
             ["git", "-C", str(path.parent), "check-ignore", "-q", "--", path.name],
             capture_output=True,
-            timeout=2,
+            timeout=10,  # 2 s denied an ignored folder on a loaded host
             env={**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)},
         )
         return result.returncode == 0

@@ -903,6 +903,7 @@ from . import manager_recipe_tools
 from . import manager_reply_compact
 from . import manager_skill_tools
 from . import platform_io
+from . import process_event_ledger
 from . import process_launcher
 from . import process_launcher_accept_review
 from . import process_launcher_evidence
@@ -3152,7 +3153,7 @@ def aiworkhub_manager_source_graph_query(
         mode: Lookup to run: focus, slice, context, file, lines (lean numbered read of one exact file target: query START-END, reply {ok, file_path, line_start, line_end, total_lines, source_hash, text}; no range reads the first 400 lines and sets capped), function, class, body, bodygrep, impact, trace, deps, bundle, diff (a registered worker worktree's changed files, symbols and paged hunks), or an analytic report (hotspots, churn, testmap, calls, ...).
         query: What to look up, non-blank, at most 512 bytes; its meaning depends on mode. In file or lines mode with an exact file target, a 1-based start-end line range returns exactly those lines. In bodygrep mode a query starting with re: (unquoted) is a per-line Python regular expression (match_kind regex); a quoted "re:..." stays literal.
         budget: Size budget for the reply; default 64, clamped to 8-160.
-        target: Optional scope, at most 256 bytes: an exact symbol (bare name or file.symbol) for slice, body and function modes, the worker request id for diff, otherwise a path prefix; omit for unscoped.
+        target: Optional scope, at most 256 bytes: an exact symbol (bare name or file.symbol) for slice, body and function modes, the worker request id for diff (whose query may name one changed file or folder to read only that), otherwise a path prefix; omit for unscoped.
         cursor: Page token for analytic modes, bodygrep and diff only (at most 64 bytes, 4096 for bodygrep, 256 for diff): pass the previous next_cursor back unchanged; other modes refuse it.
         continuation_cursor: Signed token, at most 1024 bytes, from a previous page of the same query whose response exceeded the output cap; not a bodygrep cursor.
         bundle_type: Used only by bundle mode: bugfix, feature, refactor, audit, optimize or explore (default).
@@ -10804,7 +10805,7 @@ def aiworkhub_agent_accept_review(
         commit_message: Commit message to use instead of the generated one; default generated.
         restart_accept_job_id: accept_job_id of a refused detached accept to restart; pass only request_id and task_id with it. Default "" (normal accept).
         hold_dependents: true starts no dependent after the accept; the receipt then has dependents_held and release_dependents_call. Default false.
-        detach: true starts a background accept job and replies at once with {accept_job_id, state}; the outcome arrives as a callback and an identical re-call returns the job state. Default false.
+        detach: true starts a background accept job and replies at once with {accept_job_id, state}; the outcome arrives as a callback, so wait for it instead of calling again. Default false.
         detail: summary (default, folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt to ids) | full (whole receipt).
     """
 
@@ -11268,7 +11269,7 @@ def aiworkhub_agent_list_processes(
 
     Args:
         limit: Number of latest processes to read, integer 1-1000; default 100, any other value is refused with invalid_limit.
-        detail: summary (default) returns counts by state and terminal substatus, newest/oldest timestamps, slots_in_use and slot_holders; full returns the complete legacy process records.
+        detail: summary (default) returns counts by state and by terminal cause, the newest failed or blocked requests with their reason (problems), newest/oldest timestamps, slots_in_use and slot_holders; full returns the complete legacy process records.
     """
 
     if detail not in {"summary", "full"}:
@@ -11284,6 +11285,7 @@ def aiworkhub_agent_list_processes(
     rows = processes if isinstance(processes, list) else []
     state_counts: dict[str, int] = {}
     terminal_substatus_counts: dict[str, int] = {}
+    problems: list[dict[str, str]] = []
     timestamps: list[str] = []
     for row in rows:
         if not isinstance(row, Mapping):
@@ -11291,6 +11293,28 @@ def aiworkhub_agent_list_processes(
         state = str(row.get("state") or "unknown")
         state_counts[state] = state_counts.get(state, 0) + 1
         terminal_substatus = str(row.get("terminal_substatus") or "")
+        if state in process_event_ledger._FAILURE_TERMINAL_STATES:
+            # NF-2026-03238: a ledger row names its cause in terminal_reason, never
+            # in terminal_substatus, so the counts stayed empty beside "8 blocked".
+            recorded = row.get("terminal_reason")
+            recorded = recorded if isinstance(recorded, Mapping) else {}
+            reason = terminal_substatus or str(
+                row.get("blocked_reason")
+                or recorded.get("message")
+                or recorded.get("code")
+                or "reason_not_recorded"
+            )
+            terminal_substatus = (
+                terminal_substatus
+                or reason.removeprefix(f"{state}:").split(":", 1)[0].strip()[:64]
+            )
+            if len(problems) < 5:
+                problems.append({
+                    "request_id": str(row.get("request_id") or "")[:64],
+                    "task_id": str(row.get("task_id") or "")[:64],
+                    "state": state,
+                    "reason": reason[:160],
+                })
         if terminal_substatus:
             terminal_substatus_counts[terminal_substatus] = (
                 terminal_substatus_counts.get(terminal_substatus, 0) + 1
@@ -11381,6 +11405,7 @@ def aiworkhub_agent_list_processes(
         "workforce_cap": payload.get("workforce_cap"),
         "state_counts": bounded_counts(state_counts),
         "terminal_substatus_counts": bounded_counts(terminal_substatus_counts),
+        "problems": problems,
         "timing": {
             "newest_timestamp": (
                 bounded_text(newest_timestamp) if newest_timestamp is not None else None
@@ -11392,6 +11417,8 @@ def aiworkhub_agent_list_processes(
     }
     if len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) > 4096:
         summary["slot_holders"] = []  # slots_in_use still states the count
+    if len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) > 4096:
+        summary["problems"] = []  # the reasons stay counted above
     if len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) > 4096:
         summary["state_counts"] = bounded_counts(state_counts, include_values=False)
         summary["terminal_substatus_counts"] = bounded_counts(
@@ -13037,7 +13064,7 @@ def needfix_convert(
 
     Args:
         needfix_id: NeedFix id, e.g. NF-2026-01447.
-        task_plan: Task card fields as in aiworkhub_needfix_preview_convert. Given without plan_digest, the plan is previewed and committed in one call.
+        task_plan: Task card fields as in aiworkhub_needfix_preview_convert. Given without plan_digest, the plan is previewed and committed in one call. An objective is at most 4000 characters, a list item 1000.
         plan_digest: plan_digest from the matching aiworkhub_needfix_preview_convert; optional when task_plan is given. A digest this server no longer holds is refused.
         include_plan: Return the plan body verbatim instead of a summary of its identity and counts; default false.
         launch: Also launch a worker for the card this call committed, through aiworkhub_agent_launch_task; default false. Only a NEW commit launches; a refused or already-converted NeedFix never does, and the reply then carries launch with skipped set.

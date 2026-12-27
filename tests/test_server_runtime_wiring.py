@@ -337,6 +337,15 @@ def test_list_processes_summary_is_bounded_deterministic_and_truthful(monkeypatc
         "workforce_cap": {"effective_cap": 8, "source": "env"},
         "state_counts": {"blocked": 33, "review_ready": 33, "running": 34},
         "terminal_substatus_counts": {"review_ready": 33, "validation_failed": 33},
+        "problems": [
+            {
+                "request_id": f"request-{index:03d}",
+                "task_id": "",
+                "state": "blocked",
+                "reason": "review_ready" if index % 2 else "validation_failed",
+            }
+            for index in (2, 5, 8, 11, 14)
+        ],
         "timing": {
             "newest_timestamp": "2026-08-11T01:39:00+00:00",
             "oldest_timestamp": "2026-08-11T00:00:00+00:00",
@@ -415,6 +424,47 @@ def test_list_processes_summary_bounds_adversarial_aggregate_values(monkeypatch)
     assert summary["timing"]["oldest_timestamp"]["utf8_bytes"] > 4096
     assert "界" * 100 not in encoded.decode("utf-8")
     assert "ლ" * 100 not in encoded.decode("utf-8")
+
+
+def test_list_processes_summary_names_why_a_run_failed_or_is_blocked(monkeypatch):
+    # The shape a ledger row really has: the cause is in terminal_reason.
+    def row(request_id, state, message):
+        return {
+            "request_id": request_id,
+            "task_id": f"task-{request_id}",
+            "state": state,
+            "terminal_reason": {"code": state, "message": message, "missing_cause": False},
+        }
+
+    fake = _FakeManager()
+    fake.list_payload = {
+        "ok": True,
+        "processes": [
+            row("r1", "blocked", "serialized_behind:card-a"),
+            row("r2", "running", "ignored:not-a-failure"),
+            row("r3", "validation_failed", "validation_failed:unclassified:exit_code=0"),
+            {"request_id": "r4", "state": "blocked"},
+            *(row(f"b{index}", "blocked", "serialized_behind:" + "x" * 500) for index in range(6)),
+        ],
+    }
+    monkeypatch.setattr(process_launcher, "default_manager", lambda: fake)
+
+    summary = server.aiworkhub_agent_list_processes()
+
+    assert summary["terminal_substatus_counts"] == {
+        "reason_not_recorded": 1,
+        "serialized_behind": 7,
+        "unclassified": 1,
+    }
+    assert [item["request_id"] for item in summary["problems"]] == ["r1", "r3", "r4", "b0", "b1"]
+    assert summary["problems"][0] == {
+        "request_id": "r1",
+        "task_id": "task-r1",
+        "state": "blocked",
+        "reason": "serialized_behind:card-a",
+    }
+    assert max(len(item["reason"]) for item in summary["problems"]) == 160
+    assert len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) <= 4096
 
 
 def test_list_processes_full_is_exact_legacy_payload(monkeypatch):

@@ -190,6 +190,34 @@ def test_failed_and_cancelled_dependency_routes_child_to_review_visible_blocked(
     assert row == ("blocked", "pending")
 
 
+def test_a_dependency_still_in_review_makes_the_child_wait_and_start_once_accepted(tmp_path):
+    repo = _init_repo(tmp_path)
+    db = repo / ".aiworkhub" / "tasking" / "task_queue.sqlite"
+    for tid, worker, substatus in (
+        ("RED", "validation_failed", "validation_failed"),
+        ("DEAD", "review", "worker_failed"),
+        ("BLOCKED", "review", "dependency_blocked"),
+    ):
+        _add(repo, tid, status="review", worker=worker)
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE tasks SET card_json=json_set(card_json, '$.substatus', ?) WHERE task_id=?", (substatus, tid))
+        conn.commit()
+        conn.close()
+    _add(repo, "CHILD", deps=["RED", "DEAD", "BLOCKED"])
+    calls: list[str] = []
+    launch = _canonical_claim_start(repo, calls)
+    outcome = autolaunch.reconcile_startup(repo, launch)
+    assert outcome["blocked"] == []
+    assert {"task_id": "CHILD", "reason": "waiting_dependencies", "dependencies": ["RED", "DEAD", "BLOCKED"]} in outcome["delayed"]
+    assert _state(repo, "CHILD")[:2] == ("pending", "unclaimed")
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE tasks SET status='finished', worker_status='done' WHERE task_id<>'CHILD'")
+    conn.commit()
+    conn.close()
+    autolaunch.reconcile_startup(repo, launch)
+    assert calls == ["CHILD"]
+
+
 def test_adapter_families_and_two_repository_isolation(tmp_path):
     repo1 = _init_repo(tmp_path / "one")
     repo2 = _init_repo(tmp_path / "two")
