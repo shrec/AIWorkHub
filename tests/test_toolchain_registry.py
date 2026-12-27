@@ -427,7 +427,7 @@ def _run(monkeypatch, workspace, argv, sink):
 def test_appcontainer_launch_grants_and_env_for_the_registered_head(env, monkeypatch, tmp_path) -> None:
     env.write(_document(env.tools))
     gcc = env.make("esp/bin/g++.exe")
-    workspace = SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path)
+    workspace = SimpleNamespace(repo=env.repo, path=tmp_path, home=tmp_path)
     sink: list = []
     request = _run(monkeypatch, workspace, [str(gcc), "--version"], sink)
     grant = windows_appcontainer.ContainerGrant(str(env.tools / "esp"), "read_execute", persistent=True)
@@ -459,7 +459,7 @@ def test_a_registered_entry_reaches_an_unregistered_pytest_launch(env, monkeypat
     monkeypatch.setattr(card_read_roots, "_FORBIDDEN_COMPONENTS", frozenset())
     monkeypatch.setattr(card_read_roots, "_nearest_git_ancestor", lambda key: None)
     env.write(_document(env.tools))
-    workspace = SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path)
+    workspace = SimpleNamespace(repo=env.repo, path=tmp_path, home=tmp_path)
     request = _run(monkeypatch, workspace, ["pytest", "-q"], [])
     assert request.environment["IDF_PATH"] == str(env.tools / "esp" / "idf")
     parts = request.environment["PATH"].split(os.pathsep)
