@@ -578,6 +578,8 @@ class _Lexer:
         self.segments: list[_Segment] = []
         self.nested: list[str] = []
         self.heredocs: list[tuple[str, bool, _Segment]] = []
+        # ``(start, stop)`` text offsets of every heredoc body read, delimiter line included.
+        self.heredoc_spans: list[tuple[int, int]] = []
         self.segment = _Segment(False)
         self.redirect: str | None = None
         self.chars: list[str] = []
@@ -713,6 +715,7 @@ class _Lexer:
         text, at = self.text, self.at
         for delimiter, strip_tabs, segment in self.heredocs:
             lines: list[str] = []
+            start = min(at, self.end)
             while at < self.end:
                 newline = text.find("\n", at)
                 stop = self.end if newline < 0 else newline
@@ -724,6 +727,7 @@ class _Lexer:
                     break
                 lines.append(line)
             segment.stdin = "\n".join(lines)
+            self.heredoc_spans.append((start, min(at, self.end)))
         self.heredocs = []
         self.at = min(at, self.end)
 
@@ -2289,11 +2293,31 @@ def _record_denial(root: str, rule: str, tool: object, target: str, session_id: 
     _append_runtime_row(root, _DENIALS_PARTS, row)
 
 
+def _without_heredoc_bodies(text: str) -> str:
+    """``text`` minus the body of every bash heredoc, split by ``_Lexer``.
+
+    A body is data fed to a program, not a command, so words in it never make a
+    hand command. A body starts after the newline that ends its ``<<WORD`` line;
+    that newline stays, so the line after the delimiter still starts a command.
+    """
+
+    lexer = _Lexer(text, "bash")
+    lexer.run()
+    kept: list[str] = []
+    at = 0
+    for start, stop in lexer.heredoc_spans:
+        kept.append(text[at:start])
+        at = stop
+    kept.append(text[at:])
+    return "".join(kept)
+
+
 def hand_command_match(tool_name: object, tool_input: object) -> tuple[str, str] | None:
     """``(class, recipe_id)`` of the first ``HAND_COMMAND_CLASSES`` row a shell call matches.
 
     Pure and bounded: only a Bash/PowerShell ``command`` string is read, and only
-    its first ``_RECIPE_GATE_SCAN_CHARS`` characters. Anything else is no match.
+    its first ``_RECIPE_GATE_SCAN_CHARS`` characters, without heredoc bodies
+    (NF-2026-03270). Anything else is no match.
     """
 
     if tool_name not in ("Bash", "PowerShell") or not isinstance(tool_input, dict):
@@ -2302,9 +2326,103 @@ def hand_command_match(tool_name: object, tool_input: object) -> tuple[str, str]
     if not isinstance(command, str) or not command.strip():
         return None
     text = command[:_RECIPE_GATE_SCAN_CHARS]
+    if tool_name == "Bash" and "<<" in text:
+        text = _without_heredoc_bodies(text)
     for class_id, recipe_id, pattern in _HAND_COMMAND_PATTERNS:
         if pattern.search(text):
             return class_id, recipe_id
+    return None
+
+
+# NF-2026-03269: a seat's own script under ``.scratch/`` that prints line ranges or
+# searches files by pattern does what Source Graph ``lines`` / ``bodygrep`` do.
+# Not a ``HAND_COMMAND_CLASSES`` row (those are pinned to registered operator
+# recipes), so it has its own class; the log's recipe_id column names the modes.
+SCRATCH_READER_CLASS = "scratch_code_reader"
+SCRATCH_READER_RECIPE_ID = "source_graph.lines_bodygrep"
+_PYTHON_VALUED_FLAGS = ("-W", "-X")
+
+
+def _script_operand(name: str, args: list[str]) -> int | None:
+    """Index in ``args`` of the script file a python/node command runs, else None.
+
+    An inline program (``-c``, ``-e``) or stdin has no script. ``-m`` names a
+    module, which never lies under ``.scratch/``.
+    """
+
+    node = name.startswith("node")
+    if (_node_program(args) if node else _python_program(args)) is not None:
+        return None
+    valued = _NODE_VALUED if node else _PYTHON_VALUED_FLAGS
+    at = 0
+    while at < len(args):
+        arg = args[at]
+        if not arg.startswith("-") or arg == "-":
+            return at
+        at += 2 if arg in valued else 1
+    return None
+
+
+def _indexed_operand(ctx: _Context, arg: str, script: Path | None) -> bool:
+    """True when ``arg`` names an existing indexed file, or a glob below an indexed folder."""
+
+    if not arg or arg.startswith("-"):
+        return False
+    if _GLOB.search(arg):
+        # A bare pattern such as ``def.*foo`` is no path: a glob needs a folder part.
+        return ("/" in arg or "\\" in arg) and ctx.indexed_glob(arg) is not None
+    path = ctx.path(arg)
+    return (
+        path is not None
+        and path != script
+        and path.is_file()
+        and ctx.indexed_rel(path, is_dir=False) is not None
+    )
+
+
+def scratch_reader_match(
+    tool_name: object, tool_input: object, root: str | os.PathLike[str], cwd: object = None
+) -> tuple[str, str] | None:
+    """``(class, recipe_id)`` when a python/node command runs a ``.scratch/`` script on an indexed path.
+
+    Advice only. Silent when the script is not under ``.scratch/`` of ``root``,
+    when no other argument is an existing indexed file or a glob below an indexed
+    folder, and while Source Graph's database is missing or unreadable (the
+    membership is then unknown, never "indexed"). The script is never opened.
+    """
+
+    if tool_name not in ("Bash", "PowerShell") or not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or SCRATCH_DIR not in command[:_RECIPE_GATE_SCAN_CHARS].lower():
+        return None
+    text = command[:_RECIPE_GATE_SCAN_CHARS]
+    base = Path(os.path.realpath(os.fspath(root)))
+    where = base
+    if isinstance(cwd, (str, Path)) and str(cwd).strip():
+        where = Path(os.path.realpath(base / cwd))
+    dialect = "pwsh" if tool_name == "PowerShell" else "bash"
+    membership = SourceGraphMembership(base)
+    try:
+        ctx = _Context(base, where, dialect, load_index_policy(base), membership)
+        segments, _ = _Lexer(text, dialect).run()
+        for segment in segments:
+            words = _command_words(segment.words, dialect)
+            if not words or _INTERPRETER.fullmatch(_command_name(words[0])) is None:
+                continue
+            args = words[1:]
+            at = _script_operand(_command_name(words[0]), args)
+            if at is None:
+                continue
+            script = ctx.path(args[at])
+            if script is None or ctx.scratch(script) is None or not script.is_file():
+                continue
+            if membership.member(".", True) is None:
+                return None
+            if any(_indexed_operand(ctx, arg, script) for i, arg in enumerate(args) if i != at):
+                return SCRATCH_READER_CLASS, SCRATCH_READER_RECIPE_ID
+    finally:
+        membership.close()
     return None
 
 
@@ -2312,6 +2430,13 @@ def recipe_gate_hint(match: tuple[str, str]) -> str:
     """The advisory ``additionalContext`` for one matched hand command; never a deny."""
 
     class_id, recipe_id = match
+    if class_id == SCRATCH_READER_CLASS:
+        return (
+            "AIWorkHub recipe gate: this scratch script reads an indexed file or glob by hand. "
+            'Source Graph does that bounded and receipted: mode="lines" reads several line '
+            'ranges of a file in one call and mode="bodygrep" searches indexed files by pattern. '
+            "Advisory only: this call is allowed."
+        )
     return (
         f"AIWorkHub recipe gate: this is a '{class_id}' hand command. The registered "
         f"recipe {recipe_id} does this job bounded and receipted; run it with "
@@ -3718,7 +3843,9 @@ def main(argv: list[str] | None = None) -> int:
             # allowed; it only gains an advisory hint and one count-only row.
             # The hint names a manager-only tool and the log counts manager hand
             # commands, so a worker or MCP-less session gets neither.
-            match = hand_command_match(tool_name, payload.get("tool_input"))
+            match = hand_command_match(tool_name, payload.get("tool_input")) or scratch_reader_match(
+                tool_name, payload.get("tool_input"), root, payload.get("cwd")
+            )
             if (
                 match is not None
                 and Path(root, ".aiworkhub").is_dir()
@@ -3750,6 +3877,9 @@ __all__ = [
     "DEFAULT_EXCLUDE_GLOBS",
     "EXCLUDED_DIRS",
     "HAND_COMMAND_CLASSES",
+    "SCRATCH_READER_CLASS",
+    "SCRATCH_READER_RECIPE_ID",
+    "scratch_reader_match",
     "HEARTBEAT_STALE_FACTOR",
     "RECIPE_GATE_HAND_COMMANDS_PARTS",
     "hand_command_match",
