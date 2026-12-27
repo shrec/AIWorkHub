@@ -954,8 +954,7 @@ def drain_projection(
     returns without reading or hashing any chain row. A tampered terminal
     chain is still noticed by ``lifecycle_counts`` (whole-store
     verification), which the reconciler's slower GC pass runs through
-    ``task_reconciler._audit_review_chains`` and every non-empty orchestrator
-    drain runs after its pass, and by ``reserve_next_action`` /
+    ``task_reconciler._audit_review_chains``, and by ``reserve_next_action`` /
     ``complete_action`` on that chain.
     """
 

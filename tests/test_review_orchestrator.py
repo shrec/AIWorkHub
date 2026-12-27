@@ -4149,6 +4149,18 @@ def test_nf888_a_planned_model_alias_and_its_launched_canonical_name_are_one_rou
         assert attempts[1]["model"] == "sonnet"
 
 
+def test_drain_counts_verify_open_chains_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole-store verification belongs to the reconciler's GC audit, not the drain."""
+    _manager, driver, _chain = _nf888_alias_chain(tmp_path, "counts")
+    with monkeypatch.context() as patch:
+        patch.delattr(review_lifecycle, "lifecycle_counts")
+        result = driver.drain(max_actions=1, now=NOW)
+    assert result.completed == 1
+    assert dict(result.counts) == review_lifecycle.lifecycle_counts(driver.db_path)
+
+
 def test_nf888_historical_binding_failure_recovers_after_alias_fix(
     tmp_path: Path,
 ) -> None:

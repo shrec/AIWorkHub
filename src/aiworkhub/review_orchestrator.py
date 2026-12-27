@@ -5035,7 +5035,8 @@ class ReviewOrchestrator:
         failed += relaunches.failed
         return DrainResult(
             attempted, completed, failed, pending,
-            review_lifecycle.lifecycle_counts(self.db_path),
+            # Open chains only (3 s -> 10 ms on 2,900 chains); the reconciler GC audits the rest.
+            review_lifecycle.drain_projection(self.db_path, max_actions=0, now=instant).counts,
         )
 
     def _route_attempts(self, chain_id: int, lens: str) -> list[dict[str, Any]]:
