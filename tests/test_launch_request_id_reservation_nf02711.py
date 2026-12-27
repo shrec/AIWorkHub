@@ -28,7 +28,6 @@ if str(SRC) not in sys.path:
 
 from aiworkhub import (  # noqa: E402
     launch_request_reservation,
-    mcp_stateless,
     process_launcher,
     process_launcher_ext8,
     server,
@@ -158,9 +157,7 @@ def test_a_launch_outliving_the_bound_replies_dispatching_with_the_reserved_id(
         assert server.aiworkhub_agent_task_status(request_id=request_id)["state"] == (
             "dispatching"
         )
-        poll = server._task_poll_status(request_id)
-        assert poll["state"] == "dispatching"
-        assert mcp_stateless.task_status_for(poll) == "working"
+        # NF-2026-03257: the reply is the ordinary one; no task-poll mapping.
         # NF-2026-02861: a running launch does not hold the launch lock.
         assert launcher.lock_free_elsewhere is True
         assert _launch_lock_free_from_another_thread()
@@ -177,18 +174,6 @@ def test_a_launch_outliving_the_bound_replies_dispatching_with_the_reserved_id(
     assert latest["state"] == "blocked"
     assert latest["blocked_reason"] == "launch_gate_closed"
     assert len(launcher.calls) == 1
-
-
-def test_the_tasks_extension_wraps_a_dispatching_reply_as_a_working_task(manager):
-    request_id = _reserve(manager)
-    created = mcp_stateless._created_task(
-        server._launch_dispatching_reply(TASK_ID, request_id)
-    )
-    assert created is not None
-    assert created["taskId"] == request_id
-    assert created["status"] == "working"
-    assert created["statusMessage"] == "dispatching"
-    assert mcp_stateless.task_status_for(server._task_poll_status(request_id)) == "working"
 
 
 def test_a_launch_within_the_bound_replies_as_before_under_the_reserved_id(

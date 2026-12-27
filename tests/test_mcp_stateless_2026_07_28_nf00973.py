@@ -1,13 +1,12 @@
-"""NF-2026-00973: MCP 2026-07-28 stateless core and Tasks extension.
+"""NF-2026-00973: MCP 2026-07-28 stateless core.
 
 Both stdio paths -- ``server._stdio_dispatch`` (production stdlib backend) and
 ``stdio_fastmcp._dispatch`` (worker MCP) -- route through the one owner
 ``aiworkhub.mcp_stateless``: initialize stays exactly as before for
 <=2025-11-25 clients, a ``_meta``-versioned 2026-07-28 request is served
-without initialize, an unknown ``_meta`` version is refused with -32022,
-``server/discover`` answers in both modes, and only a client that declares
-``io.modelcontextprotocol/tasks`` gets a CreateTaskResult from
-``aiworkhub_agent_launch_task``.
+without initialize, an unknown ``_meta`` version is refused with -32022, and
+``server/discover`` answers in both modes. The tasks extension is not served
+(NF-2026-03257): a launch is always the ordinary tool result.
 """
 
 from __future__ import annotations
@@ -26,11 +25,12 @@ import pytest
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from aiworkhub import mcp_stateless, stdio_fastmcp, task_fsm  # noqa: E402
+from aiworkhub import mcp_stateless, stdio_fastmcp  # noqa: E402
 
 STATELESS = "2026-07-28"
 NEWEST_INITIALIZE = "2025-11-25"
-TASKS = mcp_stateless.TASKS_EXTENSION
+# The extension a client may still declare; the server ignores it.
+TASKS = "io.modelcontextprotocol/tasks"
 
 
 @pytest.fixture()
@@ -227,9 +227,9 @@ def test_server_discover_answers_in_both_modes(dispatcher, meta):
     assert result["cacheScope"] == "private"
 
 
-def test_server_discover_advertises_tasks_only_with_task_tools(dispatcher):
+def test_server_discover_never_advertises_the_tasks_extension(dispatcher):
     result = dispatcher(FakeLauncher().tools(), "server/discover", {"_meta": _meta()})
-    assert result["capabilities"]["extensions"] == {TASKS: {}}
+    assert result["capabilities"] == {"tools": {}, "resources": {}}
 
 
 def test_launch_without_declared_extension_is_unchanged(dispatcher):
@@ -252,118 +252,24 @@ def test_launch_without_declared_extension_is_unchanged(dispatcher):
     assert launcher.launches == ["T-1", "T-1", "T-1"]
 
 
-def test_task_create_get_cancel(dispatcher):
-    launcher = FakeLauncher()
-    tools = launcher.tools()
-    meta = _meta(tasks=True)
-    created = dispatcher(tools, "tools/call", _launch_params(meta))
-    _assert_stamped(created, "task")
-    assert created["taskId"] == "req-1"
-    assert created["status"] == "working"
-    assert created["ttlMs"] == mcp_stateless.TASK_TTL_MS
-    assert created["pollIntervalMs"] == mcp_stateless.TASK_POLL_INTERVAL_MS
-    assert "content" not in created
-
-    polled = dispatcher(tools, "tasks/get", {"taskId": "req-1", "_meta": meta})
-    _assert_stamped(polled)
-    assert polled["taskId"] == "req-1" and polled["status"] == "working"
-    assert "result" not in polled and "error" not in polled
-
-    launcher.status = {"state": "review_ready", "task_card": {"status": "review"}}
-    done = dispatcher(tools, "tasks/get", {"taskId": "req-1", "_meta": meta})
-    assert done["status"] == "completed"
-    assert done["result"]["resultType"] == "complete"
-    payload = json.loads(done["result"]["content"][0]["text"])
-    assert payload["state"] == "review_ready"
-
-    launcher.status = {"state": "worker_failed", "task_card": {"status": "review"}}
-    failed = dispatcher(tools, "tasks/get", {"taskId": "req-1", "_meta": meta})
-    assert failed["status"] == "failed"
-    assert failed["error"]["data"]["state"] == "worker_failed"
-    assert "result" not in failed
-
-    cancelled = dispatcher(tools, "tasks/cancel", {"taskId": "req-1", "_meta": meta})
-    _assert_stamped(cancelled)
-    assert _unstamped(cancelled) == {}
-    assert launcher.cancels == [("req-1", mcp_stateless.TASK_CANCEL_REASON)]
-
-
-def test_tasks_update_is_invalid_params(dispatcher):
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("method", ["tasks/get", "tasks/cancel", "tasks/update"])
+def test_tasks_methods_are_method_not_found(dispatcher, method, declared):
+    # NF-2026-03257: the tasks extension is gone, declared or not.
+    meta = _meta(tasks=declared)
     with pytest.raises(dispatcher.error_type) as caught:
-        dispatcher(
-            FakeLauncher().tools(),
-            "tasks/update",
-            {"taskId": "req-1", "inputResponses": {}, "_meta": _meta(tasks=True)},
-        )
-    assert caught.value.code == -32602
+        dispatcher(FakeLauncher().tools(), method, {"taskId": "req-1", "_meta": meta})
+    assert caught.value.code == mcp_stateless.METHOD_NOT_FOUND == -32601
+    assert caught.value.message == f"method_not_found:{method}"
 
 
-def test_tasks_methods_require_declared_extension(dispatcher):
-    with pytest.raises(dispatcher.error_type) as caught:
-        dispatcher(FakeLauncher().tools(), "tasks/get", {"taskId": "req-1", "_meta": _meta()})
-    assert caught.value.code == mcp_stateless.MISSING_REQUIRED_CLIENT_CAPABILITY == -32021
-
-
-def test_tasks_get_unknown_or_missing_task_is_invalid_params(dispatcher):
-    tools = FakeLauncher().tools()
-    for params in ({"taskId": "req-404"}, {}, {"taskId": ""}):
-        with pytest.raises(dispatcher.error_type) as caught:
-            dispatcher(tools, "tasks/get", {**params, "_meta": _meta(tasks=True)})
-        assert caught.value.code == -32602
-
-
-def test_tasks_methods_absent_without_task_tools(dispatcher):
-    with pytest.raises(dispatcher.error_type) as caught:
-        dispatcher(_echo_tools(), "tasks/get", {"taskId": "req-1", "_meta": _meta(tasks=True)})
-    assert caught.value.code == -32601
-
-
-@pytest.mark.parametrize(
-    ("status", "expected"),
-    [
-        ({"state": "running"}, "working"),
-        ({"state": "pending"}, "working"),
-        ({"state": "starting"}, "working"),
-        ({"state": "worker_failed"}, "failed"),
-        ({"state": "launch_failed"}, "failed"),
-        ({"state": "blocked"}, "failed"),
-        ({"state": "exited_without_review"}, "failed"),
-        ({"state": "review_ready"}, "completed"),
-        ({"state": "accepted"}, "completed"),
-        ({"state": "cancelled"}, "cancelled"),
-        # state decides when present; the card is only a fallback.
-        ({"state": "running", "task_card": {"status": "done"}}, "working"),
-        ({"task_card": {"status": "done"}}, "completed"),
-        ({"task_card": {"status": "blocked"}}, "failed"),
-        ({"task_card": {"status": "failed"}}, "failed"),
-        ({"task_card": {"status": "cancelled"}}, "cancelled"),
-        ({"task_card": {"status": "archived"}}, "cancelled"),
-        ({"task_card": {"status": "processing"}}, "working"),
-        ({"task_card": "not-a-dict"}, "working"),
-        # The brief payload has no task_state key; it must not decide anything.
-        ({"task_state": "review_ready"}, "working"),
-        ({}, "working"),
-    ],
-)
-def test_task_status_mapping(status, expected):
-    assert mcp_stateless.task_status_for(status) == expected
-
-
-@pytest.mark.parametrize("state", sorted(task_fsm.LAUNCHER_TERMINAL_SUBSTATUSES))
-def test_every_launcher_terminal_state_is_terminal(state):
-    mapped = mcp_stateless.task_status_for({"state": state})
-    assert mapped != "working"
-    expected = {"review_ready": "completed", "cancelled": "cancelled"}.get(state, "failed")
-    assert mapped == expected
-
-
-def test_failed_set_is_derived_from_the_launcher_vocabulary():
-    assert mcp_stateless.TASK_STATE_FAILED == (
-        task_fsm.LAUNCHER_TERMINAL_SUBSTATUSES
-        - mcp_stateless.TASK_STATE_COMPLETED
-        - mcp_stateless.TASK_STATE_CANCELLED
-    )
-    assert "worker_failed" in mcp_stateless.TASK_STATE_FAILED
+def test_resources_list_carries_cache_hints(dispatcher):
+    result = dispatcher(FakeLauncher().tools(), "resources/list", {"_meta": _meta()})
+    assert result["resources"] == []
+    assert result["ttlMs"] == mcp_stateless.RESOURCES_LIST_TTL_MS > 0
+    assert result["cacheScope"] == "private"
+    legacy = dispatcher(FakeLauncher().tools(), "resources/list", {})
+    assert "ttlMs" not in legacy and "cacheScope" not in legacy
 
 
 def test_worker_stdio_subprocess_speaks_both_modes(tmp_path):

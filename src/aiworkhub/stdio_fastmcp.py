@@ -357,8 +357,8 @@ def _dispatch(
     input_schema_transform: Any = None,
 ) -> Any:
     params = _validate_rpc_params(method, params, request_id=request_id)
-    # NF-2026-00973: the 2026-07-28 stateless core, server/discover and the
-    # Tasks extension have one owner shared with server._stdio_dispatch.
+    # NF-2026-00973: the 2026-07-28 stateless core and server/discover have
+    # one owner shared with server._stdio_dispatch.
     return mcp_stateless.dispatch(
         server_name=server_name,
         method=method,
@@ -371,7 +371,6 @@ def _dispatch(
             input_schema_transform=input_schema_transform,
         ),
         error_type=ProtocolError,
-        tool_available=lambda tool_name: tool_name in tools,
     )
 
 
