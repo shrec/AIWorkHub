@@ -45,6 +45,7 @@
 - The review packet shows the callers of every changed symbol with their lines, so a reviewer reads what the change touches instead of searching for it (NF-2026-03224)
 - A manager edits a file in one call instead of a prepare and an apply call, and the tools a manager uses on every card are always loaded, so a session no longer spends a turn to load them again after each compaction (NF-2026-03226)
 - The cheapest worker is chosen by comparing the same kind of work, reviews with reviews and implementation with implementation, and a route without recent runs is priced from the published prices instead of being put last. In two hosted projects reviews stayed on the model that costs three times more per review (NF-2026-03236)
+- After a compaction a session is told which manager tools can be loaded and to load one only when it is about to use it. Before that the reminder listed twelve tools and sessions loaded all of them at once, used or not. The reminder also names the one-call edit and asks for independent lookups in one turn (NF-2026-03227)
 
 ### Fixed
 
