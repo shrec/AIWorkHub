@@ -287,33 +287,46 @@ def test_abandoned_staging_generation_is_removed_under_writer_lease(tmp_path):
     _assert_public_reads(root, "committed")
 
 
-def test_failed_recommendation_candidate_never_mutates_readonly_canonical(
+def _generation_payload(root: Path, **extra) -> dict:
+    conn = source_graph.connect(source_graph.resolve_db_path(root), read_only=True)
+    try:
+        last_build = source_graph.summary(conn)["last_build"]
+    finally:
+        conn.close()
+    return {
+        "ok": True, "finished_at": last_build["finished_at"],
+        "build_revision": last_build["build_revision"], **extra,
+    }
+
+
+def _published_verdict(root: Path):
+    conn = source_graph.connect(source_graph.resolve_db_path(root), read_only=True)
+    try:
+        return source_graph.summary(conn)["recommendation_resolvability"]
+    finally:
+        conn.close()
+
+
+def test_recommendation_record_never_publishes_or_mutates_the_canonical(
     tmp_path, monkeypatch
 ):
     root = _repo(tmp_path)
     source_graph.build_index(root, incremental=False)
     canonical = source_graph.resolve_db_path(root)
     original_bytes = canonical.read_bytes()
-    payload = {"ok": True, "finished_at": "staged-but-unpublished"}
-    original_publish = source_graph._publish_staged_generation
+    payload = _generation_payload(root)
 
-    def interrupt_after_mutation(staging_path, canonical_path, **kwargs):
-        assert canonical_path == canonical
-        conn = source_graph.connect(staging_path, read_only=True)
-        try:
-            assert source_graph.summary(conn)["recommendation_resolvability"] == payload
-        finally:
-            conn.close()
-        raise RuntimeError("simulated interruption before recommendation publication")
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("recording a self-check must not stage or publish the database")
 
-    monkeypatch.setattr(
-        source_graph, "_publish_staged_generation", interrupt_after_mutation
-    )
-    with pytest.raises(RuntimeError, match="simulated interruption"):
-        source_graph.record_recommendation_roundtrip(root, payload)
+    monkeypatch.setattr(source_graph, "_publish_staged_generation", forbidden)
+    monkeypatch.setattr(source_graph, "_staged_generation", forbidden)
+    monkeypatch.setattr(source_graph, "atomic_replace", forbidden)
+    source_graph.record_recommendation_roundtrip(root, payload)
 
     assert canonical.read_bytes() == original_bytes
     assert not list(canonical.parent.glob(f".{canonical.name}.building-*"))
+    assert _published_verdict(root) == payload
     source_graph_daemon.stop_daemon(root)
     canonical.chmod(0o444)
     canonical.parent.chmod(0o555)
@@ -322,57 +335,42 @@ def test_failed_recommendation_candidate_never_mutates_readonly_canonical(
     finally:
         canonical.parent.chmod(0o755)
         canonical.chmod(0o644)
-    monkeypatch.setattr(
-        source_graph, "_publish_staged_generation", original_publish
-    )
 
 
-def test_recommendation_becomes_visible_only_after_atomic_publication(
-    tmp_path, monkeypatch
-):
+def test_sidecar_of_another_generation_or_damaged_falls_back_to_the_meta_row(tmp_path):
     root = _repo(tmp_path)
     source_graph.build_index(root, incremental=False)
     canonical = source_graph.resolve_db_path(root)
-    payload = {"ok": True, "finished_at": "atomically-published"}
-    candidate_ready = threading.Event()
-    release_publication = threading.Event()
-    original_atomic_replace = source_graph.atomic_replace
-    errors: list[BaseException] = []
-
-    def gated_atomic_replace(source, destination):
-        if Path(destination) == canonical:
-            candidate_ready.set()
-            assert release_publication.wait(10)
-        return original_atomic_replace(source, destination)
-
-    monkeypatch.setattr(source_graph, "atomic_replace", gated_atomic_replace)
-
-    def record() -> None:
-        try:
-            source_graph.record_recommendation_roundtrip(root, payload)
-        except BaseException as exc:  # pragma: no cover - asserted below
-            errors.append(exc)
-
-    thread = threading.Thread(target=record)
-    thread.start()
-    assert candidate_ready.wait(10)
-
-    conn = source_graph.connect(canonical, read_only=True)
+    legacy = {"ok": True, "finished_at": "2020-01-01T00:00:00+00:00", "legacy": True}
+    conn = source_graph.connect(canonical)
     try:
-        assert source_graph.summary(conn)["recommendation_resolvability"] is None
+        with conn:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('recommendation_roundtrip', ?)",
+                (json.dumps(legacy),),
+            )
     finally:
         conn.close()
+    # An old generation that carries the row and has no sidecar keeps working.
+    assert _published_verdict(root) == legacy
 
-    release_publication.set()
-    thread.join(10)
-    assert not thread.is_alive()
-    assert errors == []
+    payload = _generation_payload(root, marker="current")
+    source_graph.record_recommendation_roundtrip(root, payload)
+    assert _published_verdict(root) == payload
 
-    conn = source_graph.connect(canonical, read_only=True)
-    try:
-        assert source_graph.summary(conn)["recommendation_resolvability"] == payload
-    finally:
-        conn.close()
+    for foreign in (
+        {**payload, "finished_at": "2020-01-01T00:00:00+00:00"},
+        {**payload, "build_revision": "older.revision"},
+    ):
+        source_graph.record_recommendation_roundtrip(root, foreign)
+        assert _published_verdict(root) == legacy
+
+    sidecar = canonical.with_name(f".{canonical.name}.roundtrip.json")
+    for damaged in (b"{not json", b"[1, 2]", b"\xff\xfe"):
+        sidecar.write_bytes(damaged)
+        assert _published_verdict(root) == legacy
+    sidecar.unlink()
+    assert _published_verdict(root) == legacy
 
 
 def test_windows_generation_publication_uses_durable_atomic_replace(monkeypatch):
@@ -632,19 +630,17 @@ def test_source_graph_reconciles_published_but_uncertain_generation(
         raise platform_io.PublicationDurabilityError("directory sync failed")
 
     monkeypatch.setattr(source_graph, "atomic_replace", publish_then_report_uncertain)
+    (root / "app.py").write_text(
+        "def republished():\n    return 'searchable marker'\n", encoding="utf-8"
+    )
     with pytest.raises(
         source_graph.SourceGraphError,
         match="durability_uncertain:published=true:canonical_probe_succeeded",
     ):
-        source_graph.record_recommendation_roundtrip(root, {"published": True})
+        source_graph.build_index(root)
 
-    conn = source_graph.connect(source_graph.resolve_db_path(root), read_only=True)
-    try:
-        assert source_graph.summary(conn)["recommendation_resolvability"] == {
-            "published": True
-        }
-    finally:
-        conn.close()
+    monkeypatch.undo()
+    _assert_public_reads(root, "republished")
 
 
 def test_staging_symlink_swap_cannot_publish_or_overwrite_target(tmp_path, monkeypatch):
@@ -662,8 +658,11 @@ def test_staging_symlink_swap_cannot_publish_or_overwrite_target(tmp_path, monke
         return real_probe(staging_path, **kwargs)
 
     monkeypatch.setattr(source_graph, "probe_generation", swap_before_probe)
+    (root / "app.py").write_text(
+        "def swapped():\n    return 'searchable marker'\n", encoding="utf-8"
+    )
     with pytest.raises((source_graph.SourceGraphError, sqlite3.Error)):
-        source_graph.record_recommendation_roundtrip(root, {"ok": True})
+        source_graph.build_index(root)
     assert canonical.read_bytes() == original
     assert target.read_bytes() == b"untouched"
 

@@ -73,6 +73,7 @@ from .source_graph_bodygrep_text import (
     _bodygrep_stream_file, _bodygrep_unquote,
 )
 from . import source_graph_analytics as sganalytics
+from . import source_graph_ext3 as sgext3
 from . import source_graph_generation_spare as sgspare
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
@@ -1984,6 +1985,8 @@ class BuildReport:
     database_bytes_after_compaction: int = 0
     freelist_ratio_before_compaction: float = 0.0
     compaction_error: str = ""
+    fts_optimized: bool = False  # NF-2026-03245: the FTS5 index was merged in the candidate
+    fts_optimize_error: str = ""
     compaction_recommended: bool = False
     compaction_deferred_reason: str = ""
     extraction_workers: int = 1
@@ -2027,6 +2030,7 @@ class BuildReport:
             "database_bytes_after_compaction": self.database_bytes_after_compaction,
             "freelist_ratio_before_compaction": self.freelist_ratio_before_compaction,
             "compaction_error": self.compaction_error,
+            "fts_optimized": self.fts_optimized, "fts_optimize_error": self.fts_optimize_error,
             "compaction_recommended": self.compaction_recommended,
             "compaction_deferred_reason": self.compaction_deferred_reason,
             "index_quality": self.index_quality,
@@ -5248,6 +5252,9 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
                 # here never blocks a reader; publication stays one atomic rename
                 # of an already compact file.
                 staging_path = candidate.enter()
+                # NF-2026-03245: merge a bloated FTS index first, so the freelist
+                # compaction below reclaims what the merge freed.
+                report = sgext3.optimize_fts_if_bloated(staging_path, report, connect=connect)
                 report = _compact_staged_generation(staging_path, report)
                 _publish_staged_generation(
                     staging_path, canonical_path, expected_report=report
@@ -7872,18 +7879,14 @@ def summary(conn: sqlite3.Connection) -> dict[str, Any]:
     }
     last_build_row = conn.execute("SELECT value FROM meta WHERE key='last_build'").fetchone()
     quality_row = conn.execute("SELECT value FROM meta WHERE key='index_quality'").fetchone()
-    roundtrip_row = conn.execute(
-        "SELECT value FROM meta WHERE key='recommendation_roundtrip'"
-    ).fetchone()
+    roundtrip = sgext3.summary_roundtrip(conn, last_build_row["value"] if last_build_row else None)
     return {
         "files": file_count, "entities": entity_count, "edges": edge_count,
         "entities_by_kind": by_kind, "edges_by_evidence_label": by_evidence,
         "files_by_status": by_status, "files_by_language": by_language,
         "last_build": json.loads(last_build_row["value"]) if last_build_row else None,
         "index_quality": json.loads(quality_row["value"]) if quality_row else None,
-        "recommendation_resolvability": (
-            json.loads(roundtrip_row["value"]) if roundtrip_row else None
-        ),
+        "recommendation_resolvability": roundtrip,
     }
 
 
@@ -7891,31 +7894,13 @@ def record_recommendation_roundtrip(
     repo_root: Path,
     payload: dict[str, Any],
 ) -> None:
-    """Atomically publish a self-check without mutating the canonical generation."""
+    """Publish a self-check beside the generation, never inside it (NF-2026-03244).
 
-    repo_root = repo_root.resolve()
-    with index_write_lease(repo_root) as acquired:
-        if not acquired:
-            raise SourceGraphBuildInProgressError(
-                f"source_graph_build_in_progress:{repo_root}"
-            )
-        canonical_path = resolve_db_path(repo_root)
-        _cleanup_abandoned_staging(canonical_path)
-        with _staged_generation(
-            canonical_path, copy_existing=True
-        ) as staging_path:
-            conn = connect(staging_path)
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT INTO meta(key, value) "
-                        "VALUES('recommendation_roundtrip', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (json.dumps(payload, ensure_ascii=False, sort_keys=True),),
-                    )
-            finally:
-                conn.close()
-            _publish_staged_generation(staging_path, canonical_path)
+    One small atomic sidecar write: no staged copy of the database, no second
+    publication. Readers compare it with the generation's last_build.
+    """
+
+    sgext3.write_roundtrip(resolve_db_path(repo_root.resolve()), payload)
 
 
 # ---------------------------------------------------------------------------

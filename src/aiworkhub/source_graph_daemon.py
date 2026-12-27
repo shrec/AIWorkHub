@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from . import source_graph
+from . import source_graph_ext3 as sgext3
 from . import source_graph_verified as sgverified
 from . import source_graph_writer
 from . import platform_io
@@ -954,7 +955,11 @@ def _read_canonical_meta_readonly(
     conn: sqlite3.Connection | None = None
     try:
         conn = source_graph.connect(db_path, read_only=True)
-        return _with_verified(db_path, _execute_canonical_meta_query(conn))
+        # NF-2026-03244: the self-check is a sidecar; a stale or damaged one yields
+        # the older generation's meta row, never an error.
+        return sgext3.with_roundtrip(
+            db_path, _with_verified(db_path, _execute_canonical_meta_query(conn))
+        )
     except sqlite3.Error as exc:
         _close_query_connection(conn)
         conn = None
@@ -2513,7 +2518,10 @@ class SourceGraphDaemon:
                         source_graph.record_recommendation_roundtrip(
                             self.repo_root, recommendation,
                         )
-                    except (OSError, sqlite3.Error, source_graph.SourceGraphError) as exc:
+                    except (
+                        OSError, ValueError, TypeError, sqlite3.Error,
+                        source_graph.SourceGraphError,
+                    ) as exc:
                         recommendation["persistence_error"] = (
                             f"{type(exc).__name__}:{exc}"[:300]
                         )
