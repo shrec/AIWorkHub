@@ -103,6 +103,16 @@ def test_allowed_writes_glob_seeds_tracked_files_but_not_gitignored_build_output
         assert SCRATCH not in rows
 
 
+def test_a_build_tree_past_the_seed_limit_does_not_refuse_the_card(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    for number in range(8):
+        (repo / f"out/build/{number}.o").write_text("object\n", encoding="utf-8")
+    monkeypatch.setattr(worker_workspace, "MAX_SEED_FILES", 4)
+    _live, _support, seeded = _closure(repo, _card(["out/**"]))
+    assert KEEP in seeded
+    assert not [row for row in seeded if row.startswith("out/build/")]
+
+
 def test_non_terminal_allowed_writes_glob_also_filters_untracked_files(tmp_path):
     repo = _repo(tmp_path)
     _live, _support, seeded = _closure(repo, _card(["out/*.txt"]))

@@ -366,10 +366,18 @@ def _declared_workspace_seed_closure(
             declared += allowed_globs
         else:
             # Filtered, never re-expanded: a tracked ``[ab].txt`` would glob
-            # into siblings git never tracked.
+            # into siblings git never tracked.  A directory without a tracked
+            # file is not walked: a build tree under ``out/**`` cost a full
+            # walk and, past MAX_SEED_FILES, refused a card that seeds none of it.
+            known = set(tracked)
+            for row in tracked:
+                while (row := row.rpartition("/")[0]) and row not in known:
+                    known.add(row)
             allowed_seeded = [
                 relative
-                for relative in _expand_declared(source_root, allowed_globs)
+                for relative in _expand_declared(
+                    source_root, allowed_globs, skip=lambda path, _is_dir: path not in known
+                )
                 if relative in tracked
             ]
     # The vetted materialize paths join AFTER the expansion; expanding them
