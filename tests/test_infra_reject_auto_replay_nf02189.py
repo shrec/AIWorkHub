@@ -477,9 +477,13 @@ def _validation_only_reject(task_id: str) -> None:
 
 
 def _pinned_candidate_code_validation_only(repo: Path, task_id: str) -> dict[str, Any]:
+    # NF-2026-03260: a validation_only reject without a category whose terminal
+    # classification is candidate_code is stored as validation_environment
+    # (the replay judged the environment, not the worker's code).
     pinned = _card(repo, task_id)["rejection_disposition"]
-    assert pinned["failure_category"] == FailureCategory.CANDIDATE_CODE.value
-    assert pinned["failure_category"] not in accept_failure_cause.INFRA_REJECT_REPLAY_CATEGORIES
+    assert pinned["failure_category"] == FailureCategory.VALIDATION_ENVIRONMENT.value
+    assert pinned["failure_category"] in accept_failure_cause.INFRA_REJECT_REPLAY_CATEGORIES
+    assert pinned["failure_category_source"] == "validation_only_replay"
     assert pinned["validation_only"] is True
     return pinned
 
@@ -533,16 +537,23 @@ def test_a_validation_only_reject_of_a_replay_does_not_replay_again(
     task_id = "NF01156_VALIDATION_ONLY_ONE_SHOT"
     _retained_review(nf1112_coord, task_id)
     _validation_only_reject(task_id)
+    _pinned_candidate_code_validation_only(nf1112_coord, task_id)
+    # NF-2026-03260: validation_environment is a capped category, so its
+    # replay-of-replay is bounded by the recovery cap (NF-2026-02929), not by
+    # this one-shot refusal.  A kept classification (provider_runtime) is
+    # still one-shot at the gate: pin that for the marked reject.
     _patch_card(
         nf1112_coord,
         task_id,
         rejection_disposition={
             **_card(nf1112_coord, task_id)["rejection_disposition"],
+            "failure_category": FailureCategory.PROVIDER_RUNTIME.value,
             "rejected_validation_only_replay": True,
         },
     )
-    pinned = _pinned_candidate_code_validation_only(nf1112_coord, task_id)
+    pinned = _card(nf1112_coord, task_id)["rejection_disposition"]
     assert pinned["rejected_validation_only_replay"] is True
+    assert pinned["validation_only"] is True
     before = _row(nf1112_coord, task_id)
 
     result = core.recover_blocked_rework(

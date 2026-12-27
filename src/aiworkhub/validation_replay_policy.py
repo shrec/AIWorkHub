@@ -262,6 +262,43 @@ def replay_feedback(predecessor_request_id: str) -> str:
     )
 
 
+# NF-2026-03260: a validation-only return names no code change, so the terminal
+# evidence's ``candidate_code`` verdict is not the cause it judged.  Its own
+# ``failure_category_source`` value keeps it apart from every other source.
+VALIDATION_ONLY_REPLAY_SOURCE = "validation_only_replay"
+VALIDATION_ONLY_REPLAY_DEFAULT_CATEGORY = "validation_environment"
+
+
+def validation_only_replay_pin(
+    category: str,
+    source: str,
+    *,
+    applies: bool,
+    base_red: Callable[[], bool],
+) -> tuple[str, str]:
+    """``(category, source)`` a reject pins, reclassifying a validation-only replay.
+
+    ``applies`` is true only for a ``validation_only`` reject to ``pending`` that
+    names no category and has no failed-accept category: an explicit or accept
+    category keeps its own value and source.  Only ``candidate_code`` is
+    replaced (``provider_runtime`` and the rest stay).  ``base_red`` reads the
+    base triage evidence already recorded for the rejected request and runs
+    nothing; it answers True only when that evidence proves the failure red on
+    its base, and is asked only when a replacement is due.  Any other answer
+    (including an unreadable one) yields ``validation_environment``.
+    """
+    if not applies or category != "candidate_code":
+        return category, source
+    try:
+        red = base_red() is True
+    except Exception:  # noqa: BLE001 -- unreadable evidence is not base-red
+        red = False
+    return (
+        DRIFT_CATEGORY if red else VALIDATION_ONLY_REPLAY_DEFAULT_CATEGORY,
+        VALIDATION_ONLY_REPLAY_SOURCE,
+    )
+
+
 # NF-2026-02986: a blocking quality-gate check that fails in a test file the
 # candidate did not touch is a red base or a flake, never the worker's code:
 # the card earns one validation-only replay under this category (capped per

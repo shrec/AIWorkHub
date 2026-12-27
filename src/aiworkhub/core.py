@@ -6125,6 +6125,14 @@ def reject_review(
     from . import launch_replay_guard, validation_replay_policy  # local: launch_replay_guard imports core
     if refusal := validation_replay_policy.repeated_replay_refusal(card, terminal_disposition, rejected_request_id, _review_identity_request_id(card), validation_only and disposition == "pending", _lifecycle_error):
         return refusal  # NF-2026-02491: refused before the first write
+    # NF-2026-03260: after that bound, which judges the original classification.
+    from . import validation_auto_rework  # local: validation_auto_rework imports core
+
+    terminal_disposition, failure_category_source = validation_replay_policy.validation_only_replay_pin(
+        terminal_disposition, failure_category_source,
+        applies=validation_only and disposition == "pending" and explicit_failure_category is None and accept_failure_category is None,
+        base_red=lambda: bool(validation_auto_rework.replay_base_red_commands(repo_root(), task_id, rejected_request_id)),
+    )
 
     judged_contract_identity = launch_replay_guard.task_contract_identity(card)
     command = [

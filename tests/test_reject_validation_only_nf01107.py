@@ -171,17 +171,19 @@ def test_validation_only_reject_starts_one_validation_only_replay(
 
     assert reply["ok"] is True, reply
     assert reply["validation_only"] is True
+    # NF-2026-03260: the nameless validation-only reject is pinned as
+    # validation_environment, so the replay is reported under that category.
     assert reply["automatic_validation_replay"] == {
         "attempted": True,
         "succeeded": True,
-        "reason": "validation_only_replay_started:manager_validation_only",
+        "reason": "validation_only_replay_started:validation_environment",
         "request_id": REPLAY_REQUEST_ID,
     }
     # The existing validation-only replay path, once, for this exact card.
     assert len(recovery.calls) == 1
     assert recovery.calls[0]["args"] == (TASK_ID,)
     assert recovery.calls[0]["validation_only_replay"] is True
-    assert "infrastructure" not in recovery.calls[0]["feedback_reason"]
+    assert recovery.calls[0]["feedback_reason"]
     assert manager.launch.calls == [{"args": (), "task_id": TASK_ID}]
     # No provider relaunch, and the reject itself landed exactly once.
     assert launches.calls == []
