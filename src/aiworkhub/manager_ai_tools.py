@@ -2055,6 +2055,26 @@ def _manager_edit_result(
     return payload
 
 
+def _manager_edit_path(
+    file_path: str, *, tool: str, manager: dict[str, Any]
+) -> tuple[str, dict[str, Any] | None]:
+    """Normalize ``file_path`` and apply this seat's edit scope.
+
+    Returns ``(relative, None)``, or ``("", refusal)`` ready to hand back; the
+    one place prepare and apply both answer to, before any target is minted.
+    """
+
+    try:
+        relative = semantic_edit.normalize_relative_path(file_path)
+    except semantic_edit.SemanticEditError as exc:
+        reason = str(exc)[:240]
+    else:
+        reason = _manager_edit_scope_refusal(relative)
+        if not reason:
+            return relative, None
+    return "", _manager_edit_result({"ok": False, "tool": tool, "reason": reason}, manager)
+
+
 def semantic_edit_prepare(
     *, file_path: str, start_line: int, end_line: int,
     include_fragment: bool = False,
@@ -2066,18 +2086,11 @@ def semantic_edit_prepare(
     session, manager = _manager_edit_session()
     if session is None:
         return manager
-    tool = "semantic_edit_prepare"
-    try:
-        relative = semantic_edit.normalize_relative_path(file_path)
-    except semantic_edit.SemanticEditError as exc:
-        return _manager_edit_result(
-            {"ok": False, "tool": tool, "reason": str(exc)[:240]}, manager
-        )
-    refusal = _manager_edit_scope_refusal(relative)
-    if refusal:
-        return _manager_edit_result(
-            {"ok": False, "tool": tool, "reason": refusal}, manager
-        )
+    relative, refused = _manager_edit_path(
+        file_path, tool="semantic_edit_prepare", manager=manager
+    )
+    if refused is not None:
+        return refused
     prepared = session.prepare(
         file_path=relative,
         start_line=start_line,
@@ -2233,11 +2246,63 @@ def _apply_config_target(
         return result
 
 
-def semantic_edit_apply(
-    *, target_id: str, new: str, idempotency_key: str,
-    allow_escape_level_change: bool = False,
+# One-call edits of a project config, by idempotency_key: the request each bound
+# and the target it minted.  A repeat replays through that target; preparing
+# again would hold it to anchors its own edit has since changed.  Bounded like
+# the rollback cache beside it.
+_MANAGER_ONE_CALL_CONFIG_EDITS: dict[str, dict[str, Any]] = {}
+
+
+def _one_call_config_apply(
+    session: worker_tools.WorkerSemanticEditSession,
+    *, relative: str, start_line: int, end_line: int,
+    expected_first_line: str, expected_last_line: str, new: str,
+    idempotency_key: str, allow_escape_level_change: bool,
 ) -> dict[str, Any]:
-    """MANAGER: replace exactly the prepared range, refusing a moved file."""
+    """Bind a config range through this module's prepare, write it through
+    ``_apply_config_target`` so the loader check and rollback still hold."""
+
+    request = (
+        relative, start_line, end_line, expected_first_line, expected_last_line,
+        hashlib.sha256(new.encode("utf-8")).hexdigest(),
+    )
+    with _MANAGER_EDIT_LOCK:
+        recorded = _MANAGER_ONE_CALL_CONFIG_EDITS.get(idempotency_key)
+    if recorded is not None and recorded["request"] == request:
+        target_id = recorded["target_id"]
+    else:
+        prepared = semantic_edit_prepare(
+            file_path=relative, start_line=start_line, end_line=end_line,
+            expected_first_line=expected_first_line,
+            expected_last_line=expected_last_line,
+        )
+        if prepared.get("ok") is not True or not prepared.get("target_id"):
+            return prepared
+        target_id = str(prepared["target_id"])
+    result = _apply_config_target(
+        session, relative=relative, target_id=target_id, new=new,
+        idempotency_key=idempotency_key,
+        allow_escape_level_change=allow_escape_level_change,
+    )
+    if recorded is None and (result.get("ok") is True or result.get("rolled_back") is True):
+        with _MANAGER_EDIT_LOCK:
+            _MANAGER_ONE_CALL_CONFIG_EDITS[idempotency_key] = {
+                "request": request, "target_id": target_id,
+            }
+            while len(_MANAGER_ONE_CALL_CONFIG_EDITS) > _MAX_MANAGER_CONFIG_TARGETS:
+                _MANAGER_ONE_CALL_CONFIG_EDITS.pop(next(iter(_MANAGER_ONE_CALL_CONFIG_EDITS)))
+    return {**result, "mode": "one_shot"}
+
+
+def semantic_edit_apply(
+    *, new: str, idempotency_key: str, target_id: str = "",
+    allow_escape_level_change: bool = False,
+    file_path: str | None = None, start_line: int | None = None,
+    end_line: int | None = None, expected_first_line: str | None = None,
+    expected_last_line: str | None = None,
+) -> dict[str, Any]:
+    """MANAGER: replace one range, in one call (file_path + range + both anchors)
+    or through a prepared ``target_id``, refusing a moved file."""
 
     session, manager = _manager_edit_session()
     if session is None:
@@ -2264,10 +2329,40 @@ def semantic_edit_apply(
             ),
             manager,
         )
+    if not target_id and not worker_tools._input_left_out(file_path):
+        # Before anything else, exactly as prepare does: no scope-refused path
+        # reaches the session or a config's own check.
+        relative, refused = _manager_edit_path(
+            file_path, tool="semantic_edit_apply", manager=manager
+        )
+        if refused is not None:
+            return refused
+        file_path = relative
+        if (
+            manager_config_edit.is_editable_config(relative)
+            and not any(
+                worker_tools._input_left_out(value)
+                for value in (start_line, end_line, expected_first_line, expected_last_line)
+            )
+            and not worker_tools._invalid_apply_text_fields(new, idempotency_key)
+        ):
+            return _manager_edit_result(
+                _one_call_config_apply(
+                    session, relative=relative, start_line=start_line,
+                    end_line=end_line, expected_first_line=expected_first_line,
+                    expected_last_line=expected_last_line, new=new,
+                    idempotency_key=idempotency_key,
+                    allow_escape_level_change=allow_escape_level_change,
+                ),
+                manager,
+            )
     return _manager_edit_result(
-        session.apply(
+        session.apply_or_one_shot(
             target_id=target_id, new=new, idempotency_key=idempotency_key,
             allow_escape_level_change=allow_escape_level_change,
+            file_path=file_path, start_line=start_line, end_line=end_line,
+            expected_first_line=expected_first_line,
+            expected_last_line=expected_last_line,
         ),
         manager,
     )

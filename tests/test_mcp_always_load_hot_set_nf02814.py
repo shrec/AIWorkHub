@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from aiworkhub import mcp_tool_metadata, stdio_fastmcp  # noqa: E402
 
 KEY = "anthropic/alwaysLoad"
-BUDGET = 32768
+BUDGET = mcp_tool_metadata.MCP_ALWAYS_LOAD_BUDGET_BYTES
 HOT = mcp_tool_metadata.MCP_ALWAYS_LOAD_HOT_SET
 MANAGER_HOT = HOT[mcp_tool_metadata.MCP_HOT_SURFACE_MANAGER]
 WORKER_HOT = HOT[mcp_tool_metadata.MCP_HOT_SURFACE_WORKER]
@@ -113,7 +113,37 @@ def test_helper_preserves_existing_meta_and_ignores_cold_or_unknown():
     assert mcp_tool_metadata.with_always_load(unknown, "nope") == {"name": "aiworkhub_task_show"}
 
 
+def _listed_manager_hot(server_module) -> list[dict]:
+    entries = server_module._stdio_tools_list(server_module.mcp._tools)["tools"]
+    return [entry for entry in entries if entry["name"] in MANAGER_HOT]
+
+
 def test_hot_set_sizes_are_pinned():
-    assert len(MANAGER_HOT) == 12
+    assert MANAGER_HOT == {
+        "aiworkhub_manager_source_graph_query",
+        "aiworkhub_manager_semantic_edit_apply",
+        "aiworkhub_review_packet",
+        "aiworkhub_claude_callback_wait",
+        "aiworkhub_claude_callback_ack",
+        "aiworkhub_task_show",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_launch_task",
+        "aiworkhub_agent_accept_review",
+    }
     assert len(WORKER_HOT) == 4
-    assert mcp_tool_metadata.MCP_ALWAYS_LOAD_BUDGET_BYTES == BUDGET
+
+
+def test_manager_hot_entries_are_all_listed_and_fit_the_budget(fallback_server):
+    hot = _listed_manager_hot(fallback_server)
+    assert {entry["name"] for entry in hot} == MANAGER_HOT
+    measured = _compact_bytes(hot)
+    assert measured <= 24 * 1024, measured
+    # The budget sits at most 1 KB above the measured size, so new prose cannot grow back unnoticed.
+    assert measured <= BUDGET <= measured + 1024, (measured, BUDGET)
+
+
+def test_no_always_loaded_description_carries_measurement_history_or_card_ids(fallback_server):
+    for entry in _listed_manager_hot(fallback_server):
+        text = json.dumps(entry, ensure_ascii=False)
+        for forbidden in ("NF-20", "Measured", "measured over"):
+            assert forbidden not in text, (entry["name"], forbidden)

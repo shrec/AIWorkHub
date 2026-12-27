@@ -3091,21 +3091,33 @@ def aiworkhub_manager_semantic_edit_prepare(
 
 @mcp.tool()
 def aiworkhub_manager_semantic_edit_apply(
-    target_id: str,
     new: str,
     idempotency_key: str,
+    target_id: str = "",
     allow_escape_level_change: bool = False,
+    file_path: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    expected_first_line: str | None = None,
+    expected_last_line: str | None = None,
 ) -> dict[str, Any]:
-    """MANAGER EDIT: replace exactly one prepared, hash-bound range.
+    """MANAGER EDIT: replace one line range, in ONE call or via a prepared target.
 
-    `new` replaces the WHOLE prepared range; re-emit every line you keep.
-    allow_escape_level_change: true only for an intentional regex/escape fix.
+    One call: file_path, start_line, end_line and both exact anchor lines; both
+    anchors must be non-blank lines. Several ranges of one file = several calls
+    in one turn, from the bottom to the top. `new` replaces the WHOLE range;
+    re-emit every line you keep.
 
     Args:
-        target_id: Target id returned by aiworkhub_manager_semantic_edit_prepare for the range being replaced.
-        new: Replacement text for the WHOLE prepared range; re-emit every line you keep.
+        new: Replacement text for the WHOLE range; re-emit every line you keep.
         idempotency_key: Caller-chosen key; replaying the same key with the same content is a no-op.
+        target_id: Target id returned by aiworkhub_manager_semantic_edit_prepare, instead of the one-call inputs; never both.
         allow_escape_level_change: true only for an intentional regex/escape fix; otherwise a re-emitted line whose backslash level changed is refused.
+        file_path: One-call edit: repo-relative path of the file to edit.
+        start_line: One-call edit: first line of the range to replace (1-based).
+        end_line: One-call edit: last line of the range to replace.
+        expected_first_line: One-call edit: exact text of the first line to replace; non-blank.
+        expected_last_line: One-call edit: exact text of the last line to replace; non-blank.
     """
 
     return manager_ai_tools.semantic_edit_apply(
@@ -3113,6 +3125,11 @@ def aiworkhub_manager_semantic_edit_apply(
         new=new,
         idempotency_key=idempotency_key,
         allow_escape_level_change=allow_escape_level_change,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        expected_first_line=expected_first_line,
+        expected_last_line=expected_last_line,
     )
 
 
@@ -6772,40 +6789,15 @@ def aiworkhub_task_show(
     """Show a single task card by task_id.
 
     Use this for one card by task_id; use aiworkhub_task_list to find cards or
-    aiworkhub_agent_task_status for a launched request's live state.
+    aiworkhub_agent_task_status for a launched request's live state. A red
+    card still returns its validation_failed_packet.
 
-    ``detail="brief"`` (default) keeps the card's lifecycle facts only (status,
-    substatus, title, runner, topic, current/last request ids and the
-    terminal_review verdict and blocker) plus the identity fields. Measured over
-    21 days the former summary default averaged 11,255 B/call (424 calls, 96%
-    the stdout card string). A red card still returns its validation_failed_packet.
-
-    ``detail="summary"``: retained baseline hash maps (tree, workspace and
-    parent baselines) are folded to entry count plus sha256, and the evidence
-    blobs (terminal_review.evidence.{validation, quality_gate, quality_review,
-    quality_review_receipt, worker_mcp_gate, workspace} and
-    accept_evidence.{validation, quality_gate}) are folded to
-    {summarized, bytes, sha256, verdict/status, failed_count, first_failure}.
-    ``terminal_failure`` and ``rework_predecessor`` are folded to the facts a
-    reviewer reads (substatus/reason/category/first_error and
-    task_id/request_id/outcome/reason); ``template_provenance.expanded_contract``
-    is folded to identity only. ``detail="evidence"`` keeps all of the above
-    exact (baselines still folded); ``detail="full"`` or ``full=True`` returns
-    the exact stored card. Summary/evidence renders are compact JSON; ``full``
-    keeps the indented one.
-
-    The manager-authored bodies (``review_feedback``, ``recovery_feedback``,
-    ``history``) fold to identity plus their counts in the summary render, and
-    every summary/evidence reply carries ``card_sha256``/``card_bytes`` plus
-    ``review_findings_count`` when the card records reviewer reports: measured
-    avg 11.5 KB/call over 31 calls (NF-2026-01447).
-
-    ``detail="evidence"`` is bounded (NF-2026-02256): when the card's compact
-    JSON exceeds ``evidence_paging.EVIDENCE_PAGE_CAP_BYTES`` (64 KB) ``stdout``
-    holds the leading card keys that fit and the reply carries
-    ``evidence_truncated``, ``evidence_total_bytes``, ``evidence_sha256`` and
-    ``continuation_cursor``; pass that cursor back to read the next page. A
-    cursor for a card that changed since refuses with ``evidence_cursor_stale``.
+    Summary and evidence replies carry ``card_sha256``/``card_bytes`` plus
+    ``review_findings_count`` when the card records reviewer reports; they are
+    compact JSON, ``full`` keeps the indented one. A paged evidence reply
+    carries ``evidence_truncated``, ``evidence_total_bytes``,
+    ``evidence_sha256`` and ``continuation_cursor``; a cursor for a card that
+    changed since refuses with ``evidence_cursor_stale``.
 
     Args:
         task_id: Id of the task card to show.
@@ -9929,27 +9921,17 @@ def aiworkhub_review_packet(
 ) -> dict[str, Any]:
     """READ-ONLY: ONE bounded review packet for a ``review_ready`` candidate.
 
-    Every fact a manager needs to decide a candidate is already persisted --
-    validation rows with their declared commands and output tails, the quality
-    gate's checks and blockers, the worker MCP gate and its receipt-conformance
+    Returns together what a manager needs to decide a candidate: validation
+    rows with their declared commands and output tails, the quality gate's
+    checks and blockers, the worker MCP gate and its receipt-conformance
     verdict, required outputs, destructive-diff checks, the effective tier and
-    its per-lens status, the deduped reviewer findings, the reachability
-    observation -- spread across six nested objects on one card. This returns
-    them together, under a measured byte bound.
+    its per-lens status, the deduped reviewer findings and the reachability
+    observation.
 
-    Measured over all 419 real cards carrying a quality gate: min 1,662 B, p50
-    6,387 B, p90 8,813 B, max 13,799 B, 0 needing truncation. It replaces per
-    candidate 10 task-scoped calls at p50 (p90 21) and, session-wide, 1,688
-    hand-written Bash re-derivations (pytest 611, attempt-artifact reads 242,
-    task_queue.sqlite scripts 250, log tails 113, git diff 155) totalling
-    1.45 MB.
-
-    Nothing here is a verdict: every status was decided by the gate that
-    recorded it, and accepting still runs the whole fold in
+    Nothing here is a verdict: accepting still runs the whole fold in
     ``aiworkhub_agent_accept_review``. The one live computation is
-    ``aiworkhub_agent_accept_preview`` -- itself read-only -- which
-    ``aiworkhub_completion_inbox`` cannot call because it holds no launch
-    authority, so it is computed here and passed in.
+    ``aiworkhub_agent_accept_preview`` (read-only); it is computed here
+    because ``aiworkhub_completion_inbox`` holds no launch authority.
 
     The ``decision`` section prefills the argument dicts for
     aiworkhub_agent_accept_review, one aiworkhub_manager_review_finding_dispose
@@ -9957,10 +9939,10 @@ def aiworkhub_review_packet(
     never picks a disposition or a verdict and is never dropped before an
     evidence section.
 
-    ``view="checklist"`` (NF-2026-00977) answers the queue-wide review
-    question instead: the review queue grouped by topic/runner with validation
-    commands, allowed_writes counts and a Codex-ready review checklist, optionally
-    narrowed by task_ids. It takes task_ids/batch_label, never a request id.
+    ``view="checklist"`` answers the queue-wide review question instead: the
+    review queue grouped by topic/runner with validation commands,
+    allowed_writes counts and a Codex-ready review checklist. It takes
+    task_ids/batch_label, never a request id.
 
     Args:
         request_id: Id of the review_ready worker request to build the packet for; leave empty when request_ids is given, or pass task_id alone to use that card's current review request (the reply's request_id_source says which).
@@ -10264,39 +10246,13 @@ def aiworkhub_agent_task_status(
 
     Use this for one launched request and its card; use
     aiworkhub_agent_list_processes to find recent requests or
-    aiworkhub_task_show for a card by task_id alone.
+    aiworkhub_task_show for a card by task_id alone. Review decisions come
+    from aiworkhub_review_packet.
 
-    ``detail="brief"`` (default) keeps only the lifecycle facts a manager reads
-    to learn state: the identity and lifecycle fields, the card's scalar
-    lifecycle fields and the latest event's state, exit code, timestamps and
-    usage totals. Measured over 21 days the former summary default averaged
-    12,765 B/call (792 calls); review decisions come from aiworkhub_review_packet.
-    ``detail="summary"`` folds the card's baseline hash maps and
-    evidence blobs, its ``terminal_failure``/``rework_predecessor``/
-    ``template_provenance.expanded_contract``, and its static contract text
-    (objective/acceptance/validation/read_first/template_provenance/
-    project_context/forbidden/required_outputs/mandatory_changed_outputs) to
-    {summarized, bytes, sha256} -- identity and lifecycle fields (task_id,
-    title, status, substatus, runner, topic, request ids, allowed_writes
-    count) stay exact. The latest event's validation/quality_gate/
-    worker_mcp_gate/token_budget/project_context fold the same way, without
-    redundant field-name inventories. Repeated retry/reroute reasons and the
-    minimality contract fold to identity; named artifact/delivery/review receipts
-    retain status, errors and explicit observed/unknown flags alongside identity.
-    Failure/liveness fields and usage metrics stay exact.
-    The manager-authored bodies (``review_feedback``, ``recovery_feedback``,
-    ``history``) fold the same way, and the reply carries
-    ``card_sha256``/``card_bytes`` plus ``review_findings_count`` when the card
-    records reviewer reports: measured avg 11 KB/call over 48 calls, max 33 KB
-    (NF-2026-01447).
-    ``"evidence"`` keeps all of the above exact (baselines still folded);
-    ``"full"`` returns the raw status payload.
-    ``"evidence"`` is bounded (NF-2026-02256): when the compact JSON of the
-    ``task_card`` and ``latest_event`` sections exceeds
-    ``evidence_paging.EVIDENCE_PAGE_CAP_BYTES`` (64 KB) the reply carries the
-    leading section keys that fit plus ``evidence_truncated``,
-    ``evidence_total_bytes``, ``evidence_sha256`` and ``continuation_cursor``;
-    pass that cursor back to read the next page. A cursor for a card that
+    Summary and evidence replies carry ``card_sha256``/``card_bytes`` plus
+    ``review_findings_count`` when the card records reviewer reports. A paged
+    evidence reply carries ``evidence_truncated``, ``evidence_total_bytes``,
+    ``evidence_sha256`` and ``continuation_cursor``; a cursor for a card that
     changed since refuses with ``evidence_cursor_stale``.
 
     Args:

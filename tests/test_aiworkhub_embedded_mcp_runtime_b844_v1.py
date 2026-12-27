@@ -366,6 +366,11 @@ def test_stdlib_fallback_exposes_manager_semantic_edit_pair(
         "new": "replacement",
         "idempotency_key": "manager-edit-1",
         "allow_escape_level_change": False,
+        "file_path": None,
+        "start_line": None,
+        "end_line": None,
+        "expected_first_line": None,
+        "expected_last_line": None,
     }
 
 

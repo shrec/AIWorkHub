@@ -1026,18 +1026,14 @@ MCP_HOT_SURFACE_WORKER = "worker"
 MCP_ALWAYS_LOAD_HOT_SET: Mapping[str, frozenset[str]] = MappingProxyType({
     MCP_HOT_SURFACE_MANAGER: frozenset({
         "aiworkhub_manager_source_graph_query",
+        "aiworkhub_manager_semantic_edit_apply",
         "aiworkhub_review_packet",
         "aiworkhub_claude_callback_wait",
         "aiworkhub_claude_callback_ack",
-        "aiworkhub_manager_callback_wait",
-        "aiworkhub_manager_callback_ack",
         "aiworkhub_task_show",
         "aiworkhub_agent_task_status",
-        # NF-2026-03221: the most reloaded manager tools (ToolSearch reload counts).
-        "aiworkhub_needfix_convert",
+        "aiworkhub_agent_launch_task",
         "aiworkhub_agent_accept_review",
-        "aiworkhub_needfix_add",
-        "aiworkhub_needfix_show",
     }),
     MCP_HOT_SURFACE_WORKER: frozenset({
         "aiworkhub_worker_source_graph_query",
@@ -1047,7 +1043,7 @@ MCP_ALWAYS_LOAD_HOT_SET: Mapping[str, frozenset[str]] = MappingProxyType({
     }),
 })
 # Byte budget for the compact-JSON of one surface's hot entries.
-MCP_ALWAYS_LOAD_BUDGET_BYTES = 32768
+MCP_ALWAYS_LOAD_BUDGET_BYTES = 23296
 
 
 def with_always_load(entry: dict[str, Any], hot_surface: str) -> dict[str, Any]:
