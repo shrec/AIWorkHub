@@ -73,6 +73,14 @@ _READONLY_STORAGE_MARKERS = (
 # only thing in this module that ever opens the database or its sidecars.
 _PROBE_SQL = "SELECT 1 FROM sqlite_master LIMIT 1"
 
+# Windows only. Without a mapping SQLite issues one ReadFile per 4 KB page: one
+# scan of a 1.08 GB task store took 141,229 calls (576 MB), mapped 9 calls and
+# 20-40 % less time. SQLite clamps this to its compiled limit (about 2 GiB) and
+# reads the rest, or everything when a mapping is refused, with ReadFile. Not on
+# POSIX: pread is cheap there and a 9p/drvfs mount cannot map a file the Windows
+# host changes. A page that fails to load ends the process, as for WAL's -shm.
+_MMAP_BYTES = 1 << 31
+
 
 class ReadonlyConnection(sqlite3.Connection):
     """A read-only connection that remembers how it had to be opened.
@@ -173,6 +181,8 @@ def _open(
         conn.execute("PRAGMA query_only=ON")
         if probe:
             conn.execute(_PROBE_SQL).fetchone()
+            if platform_io.is_windows():
+                conn.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")
         opened = True
     finally:
         if not opened:

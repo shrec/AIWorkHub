@@ -214,7 +214,11 @@ def test_nf01162_read_only_probe_runs_for_wal_and_non_wal_alike(
         with monkeypatch.context() as mp:
             mp.setattr(sqlite_readonly.ReadonlyConnection, "execute", recording)
             connect_readonly(db).close()
-        assert statements == ["PRAGMA query_only=ON", sqlite_readonly._PROBE_SQL], db.name
+        # The mapping PRAGMA (NF-2026-03281) reads nothing from the file.
+        mapped = [f"PRAGMA mmap_size={sqlite_readonly._MMAP_BYTES}"] * (sys.platform == "win32")
+        assert statements == [
+            "PRAGMA query_only=ON", sqlite_readonly._PROBE_SQL, *mapped,
+        ], db.name
 
 
 def test_nf01162_sidecar_proof_is_required_before_any_fallback(tmp_path: Path) -> None:
@@ -281,11 +285,12 @@ def test_nf01162_fallback_open_is_still_read_only_and_writes_nothing(
     """The degraded read must not become a writable seat by another name."""
 
     source = Path(sqlite_readonly.__file__).read_text(encoding="utf-8")
-    # Every statement the shared opener issues, pinned: one read-only PRAGMA
+    # Every statement the shared opener issues, pinned: two read-only PRAGMAs
     # and one SELECT. A write statement cannot be added here unnoticed.
     assert [line.strip() for line in source.splitlines() if ".execute(" in line] == [
         'conn.execute("PRAGMA query_only=ON")',
         "conn.execute(_PROBE_SQL).fetchone()",
+        'conn.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")',
     ]
     assert sqlite_readonly._PROBE_SQL.upper().startswith("SELECT")
 
