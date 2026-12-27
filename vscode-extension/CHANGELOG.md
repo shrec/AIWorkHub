@@ -49,6 +49,36 @@
 
 ### Fixed
 
+- A read-only database is mapped into memory on Windows. One scan of a 1 GB task store made 141,229 read calls and now makes 9; the MCP server had been reading 80 MB a second in the background (NF-2026-03281)
+- The review queue verifies only the reviews that are still open after each step instead of its whole history: up to 2.9 s of processor time became 10 ms
+- Finding out which card a fix belongs to no longer walks the history of old cards commit by commit; the background scan had spent up to two minutes on it (NF-2026-03264)
+- A busy database lock in the first phase of the background scan skips that phase only, not the whole scan (NF-2026-03265)
+- A lock error that is over in milliseconds is retried instead of being reported as an unavailable task database (NF-2026-03253)
+- The status of a card tells the truth: no findings count before a reviewer reported, no waiting review on a finished card, and no failure of an earlier attempt on a clean run (NF-2026-03255)
+- A Source Graph search in ordinary words answers fast and lists source files before tests (NF-2026-03241)
+- A worker's edit tool knows exactly which lines the worker has already read, so it neither skips unseen lines nor sends seen ones again (NF-2026-03268)
+- A worker's prompt always contains the code its card names; older memory notes come only when the card asks for them (NF-2026-03261)
+- A new card copies the scratch files its glob names and says which glob matched nothing, and `read_first` accepts a file that an earlier card will create (NF-2026-03252)
+- The mailbox notice is added to a reply only when it changed or a callback waits, not to every reply (NF-2026-03273)
+- The recipe hint looks at the command, not at the text of a script inside it, and names Source Graph when a script only reads code (NF-2026-03270)
+- The git objects of a validation tree are kept apart and go away with the tree. They used to stay in the project's own `.git` for ever (NF-2026-03280)
+- Worktrees of accepted, cancelled, failed and superseded requests are reclaimed by the ordinary repository cleanup; the cleanup used to be tried once at accept and never again. The newest attempt of an open card, a tree that a card names and a tree with a live process or reviewer stay (NF-2026-03278)
+- A launch refused because the disk is nearly full now starts the repository cleanup once and says so together with the free bytes and the floor; the doctor reply carries a storage row with free space, worktree size and what can be reclaimed (NF-2026-03279)
+- A replay that only re-validates unchanged code is no longer counted as the worker's failure (NF-2026-03260)
+- A launch reply is a plain tool reply and not a background MCP task, so the manager is no longer woken a second time for a launch it has already read (NF-2026-03257)
+- Of several cards waiting for the same work the oldest starts first, and waiting in the queue is no longer written down as a failed launch attempt (NF-2026-03277)
+- Bytes that were copied into a worktree while they were uncommitted and were committed a moment later are no longer treated as dirty when the candidate is promoted (NF-2026-03274)
+- A file that is newly listed in `deny_read` leaves every Source Graph reply at once, in every mode; the analytic and graph modes used to name it until the next refresh (NF-2026-03243)
+- The search for stray crash dumps walks the repository at most once a day instead of on every cleanup pass; one walk took 54 seconds and deleted nothing (NF-2026-03282)
+- Proof that a runtime is deployed reads the accepted receipts once per pass instead of once per task (NF-2026-03284)
+- One place decides which card caused a bug, and it can also record that no card caused it (NF-2026-03263)
+- The wake that announces a finished background accept is kept until the manager reads it; the queue clean-up used to delete it when it ran first, 72 of 296 in eight days (NF-2026-03287)
+- A reviewer launch that failed before its provider started is repeated under the same card instead of leaving the review without a reviewer (NF-2026-03256)
+- A Source Graph refresh publishes its database once instead of twice and rebuilds a bloated text index (NF-2026-03244)
+- Source Graph replies to the manager leave out fields that only repeat the expected value (NF-2026-03271)
+- A manual launch of a card that is already starting or running answers with that run instead of a refusal (NF-2026-03258)
+- The scheduled compaction of old cards runs at most once a day instead of on every pass (NF-2026-03283)
+- A card that has already waited once is not parked again behind a younger card (NF-2026-03286)
 - After an update of AIWorkHub an accept no longer fails because an earlier version had checked the candidate: the check was repeated by itself, but the accept gave up instead of waiting for it, and the manager had to call it again
 - The file list on the first page of a candidate's diff is six to fourteen times shorter: it repeated every symbol of a new file whose text follows anyway, and wrote each path twice. On three measured cards it took a third of the page and now takes 3 to 6 %, so the review gets nearly all changes with one call instead of two
 - A provider that reached its limit gets work again only after it really served a launch. Three waiting cards had been started 132 times in three hours, each time to be refused (NF-2026-03249)
