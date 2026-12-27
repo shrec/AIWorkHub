@@ -57,9 +57,7 @@ _NAMES_FIELD = ":failed_tests="
 # attempted nothing and must write nothing (NF-2026-01626), so it gets no row.
 # NF-2026-03217: nor does the wait for the background host validation. It judged
 # nothing, and as the newest row it hid an earlier real refusal from the reject.
-_NOT_A_FAILED_ACCEPT = frozenset(
-    {"accept_in_progress", "accept_in_flight_marker_unreadable", host_validation_stage.PENDING_REFUSAL}
-)
+_NOT_A_FAILED_ACCEPT = frozenset({"accept_in_progress", "accept_in_flight_marker_unreadable"})
 # NF-2026-02189: the reject causes that leave the sealed candidate sound, so one
 # provider-free validation replay is the recovery.  Named as strings because
 # task_store reads this and must not import learning_commit; a test pins them
@@ -78,7 +76,12 @@ def record_accept_failures(accept: _AcceptFn) -> _AcceptFn:
         if not isinstance(result, dict):
             return result
         results = result.pop(PRIVATE_RESULTS_KEY, None)
-        if result.get("ok") is False and result.get("error") not in _NOT_A_FAILED_ACCEPT:
+        error = result.get("error")
+        if (
+            result.get("ok") is False
+            and error not in _NOT_A_FAILED_ACCEPT
+            and not host_validation_stage.pending_refusal(error)
+        ):
             rows = _validation_rows(results)
             if rows:
                 # One packet answers both the reply's names and the row's commands.

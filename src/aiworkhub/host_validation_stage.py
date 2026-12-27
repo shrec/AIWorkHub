@@ -84,13 +84,23 @@ HOST_PENDING_POLL_SECONDS = 15
 REASON_HOST_PENDING_TIMEOUT = "host_validation_pending_timeout"
 
 
+def pending_refusal(error: Any) -> bool:
+    """Whether ``error`` only says that the host stage runs: started, or restarted.
+
+    ``accept_step`` answers ``host_stage_version_skew:...`` exactly when it waits
+    for, or has just restarted, the stage of another runtime (after an update).
+    """
+
+    return str(error or "").partition(":")[0] in (PENDING_REFUSAL, VERSION_SKEW_REFUSAL)
+
+
 def host_pending(accepted: Any) -> bool:
     """True for the transient refusal ``accept_step`` answers while host validation starts."""
 
     return (
         isinstance(accepted, Mapping)
         and accepted.get("ok") is not True
-        and str(accepted.get("error") or "") == PENDING_REFUSAL
+        and pending_refusal(accepted.get("error"))
     )
 
 

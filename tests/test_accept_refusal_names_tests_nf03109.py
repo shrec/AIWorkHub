@@ -155,8 +155,9 @@ def test_waiting_for_the_host_validation_is_not_recorded_as_a_failed_accept(monk
     """NF-2026-03217: 762 of about 950 recorded failures were this wait."""
     recorded: list = []
 
-    reply = _run(None, monkeypatch, error="host_validation_pending", recorded=recorded)
-    assert reply["error"] == "host_validation_pending"
+    for wait in ("host_validation_pending", "host_stage_version_skew:0.1.1@schema1:0.1.2@schema1"):
+        reply = _run(None, monkeypatch, error=wait, recorded=recorded)
+        assert reply["error"] == wait
     assert recorded == []
 
     _run(None, monkeypatch, error="host_validation_stage_failed", recorded=recorded)

@@ -203,6 +203,8 @@ def test_an_incompatible_schema_is_refused_by_name_and_restarted_never_accepted(
     assert refusal == hvs.version_skew_refusal(result)
     assert refusal.startswith(f"{hvs.VERSION_SKEW_REFUSAL}:{OLDER}@{label}:")
     assert refusal not in ("", hvs.PENDING_REFUSAL)
+    # The stage was restarted: whoever accepts waits for it instead of giving up.
+    assert hvs.host_pending({"ok": False, "error": refusal})
     assert _poll(lambda: len(stage.calls) == 1)
     assert not (directory / hvs.RESULT_FILE).exists()
     (kept,) = _superseded(directory)

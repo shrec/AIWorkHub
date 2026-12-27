@@ -49,6 +49,7 @@
 
 ### Fixed
 
+- After an update of AIWorkHub an accept no longer fails because an earlier version had checked the candidate: the check was repeated by itself, but the accept gave up instead of waiting for it, and the manager had to call it again
 - The file list on the first page of a candidate's diff is six to fourteen times shorter: it repeated every symbol of a new file whose text follows anyway, and wrote each path twice. On three measured cards it took a third of the page and now takes 3 to 6 %, so the review gets nearly all changes with one call instead of two
 - A provider that reached its limit gets work again only after it really served a launch. Three waiting cards had been started 132 times in three hours, each time to be refused (NF-2026-03249)
 - After a session change the messages and the cards follow the manager that is alive now: a card launched again from a new session wakes that session, not the closed one (NF-2026-03254)
