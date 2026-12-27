@@ -4576,6 +4576,18 @@ _TASK_PLAN_ALLOWED_FIELDS: frozenset[str] = frozenset(
     + _TASK_PLAN_CHECKOUT_FIELDS
     + _TASK_PLAN_READ_SURFACE_FIELDS
 )
+_TASK_PLAN_ITEM_MAX_CHARS = 1000
+_TASK_PLAN_TEXT_MAX_CHARS = 4000
+
+
+def _require_plan_text(value: Any, name: str, limit: int) -> None:
+    """Refuse a bad plan string naming its size, so one resend fixes it."""
+    if not isinstance(value, str) or not value.strip():
+        raise NeedFixValidationError(f"{name} must be a non-empty string")
+    if len(value) > limit:
+        raise NeedFixValidationError(
+            f"{name} is {len(value)} characters; the limit is {limit}"
+        )
 
 
 def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -4602,19 +4614,15 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
         if not isinstance(value, list) or len(value) > 128:
             raise NeedFixValidationError(f"task_plan.{field} must be a bounded list of strings")
         items: list[str] = []
-        for item in value:
-            if not isinstance(item, str) or not item.strip() or len(item) > 1000:
-                raise NeedFixValidationError(
-                    f"task_plan.{field} entries must be non-empty bounded strings"
-                )
+        for index, item in enumerate(value):
+            _require_plan_text(item, f"task_plan.{field}[{index}]", _TASK_PLAN_ITEM_MAX_CHARS)
             items.append(item)
         validated[field] = items
     for field in _TASK_PLAN_STR_FIELDS:
         if field not in task_plan:
             continue
         value = task_plan[field]
-        if not isinstance(value, str) or not value.strip() or len(value) > 4000:
-            raise NeedFixValidationError(f"task_plan.{field} must be a non-empty bounded string")
+        _require_plan_text(value, f"task_plan.{field}", _TASK_PLAN_TEXT_MAX_CHARS)
         validated[field] = value
     from . import task_templates
 
@@ -4690,20 +4698,22 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
         value = task_plan[field]
         if not isinstance(value, list) or len(value) > 128:
             raise NeedFixValidationError(f"task_plan.{field} must be a bounded list of strings")
-        if any(not isinstance(item, str) or not item.strip() or len(item) > 1000 for item in value):
-            raise NeedFixValidationError(
-                f"task_plan.{field} entries must be non-empty bounded strings"
-            )
+        for index, item in enumerate(value):
+            _require_plan_text(item, f"task_plan.{field}[{index}]", _TASK_PLAN_ITEM_MAX_CHARS)
         validated[field] = list(value)
     return validated
 
 
 # NF-2026-01920: the fillable shape errors that made 20-23% of
-# needfix_preview_convert calls fail and be retried. Only these two are
+# needfix_preview_convert calls fail and be retried. Only these are
 # coerced; every other unsupported field or wrong type still fails closed in
 # ``validate_task_plan``.
 TASK_PLAN_STRAY_KEYS = ("action", "task_id")
 TASK_PLAN_STR_TO_LIST_FIELDS = ("acceptance",)
+TASK_PLAN_VALUE_SYNONYMS = {
+    "priority": {"medium": "normal"},
+    "work_kind": {"feature": "generic"},
+}
 
 
 def coerce_task_plan_shape(
@@ -4712,7 +4722,8 @@ def coerce_task_plan_shape(
     """Coerce a plan's known fillable shape errors before strict validation.
 
     Returns ``(plan, normalizations)``: ``acceptance`` given as one non-empty
-    string becomes a one-item list, and the stray keys ``action``/``task_id``
+    string becomes a one-item list, a known value synonym (priority
+    ``medium``) its vocabulary word, and the stray keys ``action``/``task_id``
     (``task_id`` is never caller-controlled) are dropped with a warning. Each
     change is listed as ``{field, normalization[, warning]}`` in a fixed order
     so the same input always yields the same plan and the same list. A
@@ -4727,6 +4738,11 @@ def coerce_task_plan_shape(
         if isinstance(value, str) and value.strip():
             plan[field] = [value]
             normalizations.append({"field": field, "normalization": "str_to_list"})
+    for field, synonyms in TASK_PLAN_VALUE_SYNONYMS.items():
+        value = plan.get(field)
+        if isinstance(value, str) and value in synonyms:
+            plan[field] = synonyms[value]
+            normalizations.append({"field": field, "normalization": f"{value}->{synonyms[value]}"})
     for key in TASK_PLAN_STRAY_KEYS:
         if key in plan:
             del plan[key]

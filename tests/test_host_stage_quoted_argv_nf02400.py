@@ -67,6 +67,8 @@ def test_candidate_changed_route_is_accepted_too() -> None:
         ["pytest", "-k", "it's a or b"],
         ["pytest", "tests\\sub dir\\test_a.py"],
         ["pytest", "-k", '"quoted" and spaced'],
+        ["ctest", "-R", "^(a|b)$"],
+        ["pytest", "a | b"],
     ],
 )
 def test_spaced_and_quoted_tokens_round_trip(argv: list[str]) -> None:
@@ -86,7 +88,6 @@ def test_spaced_and_quoted_tokens_round_trip(argv: list[str]) -> None:
         ([["x"]] * (hvs.MAX_HOST_COMMANDS + 1), "host_commands_invalid"),
         ("pytest -q", "host_commands_invalid"),
         ([["PYTHONPATH=src", "pytest", "-q"]], "host_command_invalid:0:validation_env_assignment_not_supported:PYTHONPATH:denied"),
-        ([["pytest", "a | b"]], "host_command_invalid:0:validation_shell_syntax_forbidden"),
         ([["pytest", "a\nb"]], "host_command_invalid:0:validation_shell_syntax_forbidden"),
     ],
 )

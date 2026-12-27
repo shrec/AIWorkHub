@@ -40,12 +40,15 @@ def test_token_merely_containing_operator_chars_is_accepted(token: str) -> None:
     assert card_host_fields([argv], None) == {"host_commands": [argv]}
 
 
-@pytest.mark.parametrize("token", ["a|b", "x>y", "--out=>x", "|>", "2>&1x"])
-def test_partial_operator_token_is_not_a_shell_operator_refusal(token: str) -> None:
-    # The exact-token check lets these through; the pre-existing round-trip
-    # tokenizer still refuses `|`, `>` and `<` anywhere in the command text.
+@pytest.mark.parametrize("token", ["a|b", "x>y", "--out=>x", "2>&1x"])
+def test_token_containing_pipe_or_redirect_chars_is_one_argument(token: str) -> None:
+    argv = ["python", "-m", "pytest", "-q", token]
+    assert card_host_fields([argv], None) == {"host_commands": [argv]}
+
+
+def test_token_of_only_operator_chars_is_refused_by_the_tokenizer() -> None:
     with pytest.raises(HostStageError) as info:
-        card_host_fields([["python", "-m", "pytest", "-q", token]], None)
+        card_host_fields([["python", "-m", "pytest", "-q", "|>"]], None)
     text = str(info.value)
     assert ":shell_operator:" not in text
     assert text.startswith("host_command_invalid:0:validation_shell_syntax_forbidden")

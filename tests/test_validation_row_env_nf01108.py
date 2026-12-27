@@ -432,6 +432,24 @@ def test_quoted_semicolon_stays_inside_its_argument() -> None:
     assert len(argv) == 3
 
 
+@pytest.mark.parametrize(
+    ("row", "argument"),
+    [
+        ('ctest -R "^(a|b)$"', "^(a|b)$"),
+        ("python -c 'print(1 > 0)'", "print(1 > 0)"),
+        ('pytest -k "a<b;c"', "a<b;c"),
+    ],
+)
+def test_quoted_pipe_and_redirect_stay_inside_their_argument(row: str, argument: str) -> None:
+    assert worker_workspace.validation_argv(row)[-1] == argument
+
+
+@pytest.mark.parametrize("row", ["pytest|tee x", "pytest >out", "pytest 2>&1", "sort <x", "a || b"])
+def test_unquoted_pipe_and_redirect_are_still_shell_syntax(row: str) -> None:
+    with pytest.raises(worker_workspace.WorkspaceError, match="validation_shell_syntax_forbidden"):
+        worker_workspace.parse_validation_command(row)
+
+
 # ---------------------------------------------------------------------------
 # Review rework (r1): one test per confirmed defect
 # ---------------------------------------------------------------------------

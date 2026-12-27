@@ -41,9 +41,11 @@
 - The worktree of a large repository is ready much sooner: on a 1 GB checkout 88 s became 16 s for a worker and 80 s became 23 s for an accept
 - A full index build reads the calling files on several cores: 590 s became 237 s on this repository, both on the same busy machine
 - When a caller cannot be attributed to one definition, `calls` and `impact` name the files to look in
+- The wake of a background accept carries its outcome, and an empty wait says that the session is woken by itself, so a manager no longer polls (NF-2026-03228)
 
 ### Fixed
 
+- A card plan is no longer refused for text a check never runs: a `;`, `|`, `<` or `>` inside a quoted argument is plain text, objectives and list items may be longer, and `medium` and `feature` are understood (NF-2026-03229)
 - A Python call or read through an imported module, a re-export, a relative import or a class in another file is linked to its definition; before, `impact` and `calls` missed most of those callers
 - A name read without a call is linked too: an imported constant, a function passed as a value, a class in `except` or an annotation. Before, none of the 395 imported constants that product files use here had a reader, and a function that is only passed on was reported as unused
 - An index updated in place equals one built from nothing: adding, moving or deleting a file links the files that import from it again

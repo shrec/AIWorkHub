@@ -228,8 +228,11 @@ def test_no_step_ever_runs_with_a_shell(repo: Path, db: Path, monkeypatch: pytes
     ("argv", "reasons"),
     [
         ("python job.py build", {"host_job_argv_not_a_list"}),
-        ([PY, "job.py", "a|b"], {"host_job_argv_refused"}),
-        ([PY, "-c", "print(1) > x"], {"host_job_argv_refused"}),
+        ([PY, "job.py", "a`b"], {"host_job_argv_refused"}),
+        ([PY, "job.py", "|", "x"], {"host_job_argv_not_shell_free", "host_job_argv_refused"}),
+        # cmd.exe would re-parse a batch file's argument, quoted or not.
+        (["build.CMD", "a|b"], {"host_job_argv_refused"}),
+        (["tools/run.bat", "print(1) > x"], {"host_job_argv_refused"}),
         # The parser strips (or refuses) an env prefix; either way it never runs altered.
         (["FOO=1", PY, "job.py"], {"host_job_argv_not_shell_free", "host_job_argv_refused"}),
         ([], {"host_job_argv_size_invalid"}),
@@ -239,6 +242,11 @@ def test_shell_shaped_argv_is_refused(argv, reasons: set) -> None:
     with pytest.raises(host_job.HostJobError) as caught:
         host_job.parse_spec([{"name": "bad", "argv": argv}])
     assert caught.value.reason in reasons
+
+
+def test_operator_characters_inside_a_native_argument_are_kept() -> None:
+    argv = [PY, "-c", "print(1 | 2 > 0); pass"]
+    assert host_job.validate_argv(argv) == argv
 
 
 def test_pinned_commit_tree_is_used_even_if_head_moves(repo: Path, db: Path) -> None:

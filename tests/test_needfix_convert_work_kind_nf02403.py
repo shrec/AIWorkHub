@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from aiworkhub import core, needfix_store, quality_evidence, server  # noqa: E402
 
-INVALID_WORK_KIND = "feature"
+INVALID_WORK_KIND = "unknown_kind"  # "feature" is a coerced synonym of generic
 GENERIC_WORK_KIND = "generic"
 SCOPE = "src/aiworkhub/target_output.py"
 

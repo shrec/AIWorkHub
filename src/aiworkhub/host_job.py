@@ -206,7 +206,8 @@ def validate_argv(argv: object, *, step: str = "") -> list[str]:
     """The step's argv, refused unless the validation-command parser returns it unchanged.
 
     ``worker_workspace.validation_argv`` is the one shell-free command parser
-    (no pipes, redirections, separators, newlines or backticks); the argv is
+    (no newline or backtick; an operator character only inside an argument of a
+    native program, never of a batch file); the argv is
     joined with POSIX quoting and must lex back to exactly itself, so an env
     assignment or ``cd`` prefix it would strip is refused rather than altered.
     """

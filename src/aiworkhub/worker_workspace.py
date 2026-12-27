@@ -10563,13 +10563,18 @@ def _lex_validation_command(command: str, punctuation_chars: str = "") -> list[s
 def _tokenize_validation_command(command: str) -> list[str]:
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise WorkspaceError("invalid_validation_command")
-    if any(ch in command for ch in ("\n", "\r", "|", "`", ">", "<")):
+    if any(ch in command for ch in ("\n", "\r", "`")):
         raise WorkspaceError(f"validation_shell_syntax_forbidden:{command[:120]}")
     try:
         argv = _lex_validation_command(command)
-        # NF-2026-01108: only an UNQUOTED ``;`` separates; ``-c "a; b"`` is one argument.
-        lexed = _lex_validation_command(command, ";") if ";" in command else []
-        separated = any(set(token) == {";"} for token in lexed)
+        operators = set(";|<>")
+        # Rows run without a shell, so only an UNQUOTED operator is refused:
+        # ``-c "a; b"`` and ``ctest -R "a|b"`` are one argument each.
+        lexed = _lex_validation_command(command, ";|<>") if set(command) & operators else []
+        separated = any(token and set(token) <= operators for token in lexed)
+        # cmd.exe re-parses a batch file's arguments, quoted or not.
+        if lexed and any(token.casefold().endswith((".cmd", ".bat")) for token in argv):
+            separated = True
     except ValueError as exc:
         raise WorkspaceError(f"validation_parse_failed:{exc}") from exc
     if separated:

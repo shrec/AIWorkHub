@@ -217,6 +217,38 @@ def test_shape_coercion_is_deterministic_and_leaves_the_input_untouched() -> Non
     assert blank == {"acceptance": "   "} and notes == []  # validation still refuses it
 
 
+def test_known_value_synonyms_become_the_vocabulary_word() -> None:
+    plan, notes = needfix_store.coerce_task_plan_shape(
+        {"priority": "medium", "work_kind": "feature"}
+    )
+    assert needfix_store.validate_task_plan(plan) == {"priority": "normal", "work_kind": "generic"}
+    assert notes == [
+        {"field": "priority", "normalization": "medium->normal"},
+        {"field": "work_kind", "normalization": "feature->generic"},
+    ]
+    # Only the listed synonyms; any other word is still refused.
+    same, notes = needfix_store.coerce_task_plan_shape({"priority": "urgent"})
+    assert same == {"priority": "urgent"} and notes == []
+
+
+@pytest.mark.parametrize(
+    ("plan", "message"),
+    [
+        ({"objective": "x" * 4001}, "task_plan.objective is 4001 characters; the limit is 4000"),
+        (
+            {"acceptance": ["ok", "x" * 1001]},
+            r"task_plan.acceptance\[1\] is 1001 characters; the limit is 1000",
+        ),
+        ({"title": " "}, "task_plan.title must be a non-empty string"),
+    ],
+)
+def test_a_refused_plan_text_names_its_length_and_the_limit(
+    plan: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(needfix_store.NeedFixValidationError, match=message):
+        needfix_store.validate_task_plan(plan)
+
+
 def test_plan_less_preview_is_unchanged(store: _Store, rank_calls: list[dict[str, Any]]) -> None:
     with pytest.raises(needfix_store.NeedFixValidationError, match="runner"):
         server.needfix_preview_convert(NEEDFIX_ID)
