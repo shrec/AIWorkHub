@@ -574,8 +574,10 @@ def test_distant_hunks_select_only_the_symbols_they_touch(
     packet = wrapped["packet"]
     assert _targets(wrapped) == {"src/mod.py.first", "src/mod.py.last"}
     impact = _impact_text(wrapped)
-    for name in ("first_callee", "last_callee", "call_first", "call_last"):
+    for name in ("call_first", "call_last"):
         assert any(name in text for text in impact), (name, impact)
+    # The callees live inside the changed file: the diff shows them, the graph rows do not.
+    assert not any("_callee" in text for text in impact), impact
     assert not any("middle" in text for text in impact), impact
     assert any(row["path"] == "tests/test_mod.py" for row in packet["test_evidence"])
     assert packet["unknowns"] == []
@@ -678,7 +680,8 @@ def test_changed_lines_outside_every_symbol_fall_back_to_the_module(
     assert _targets(wrapped) == {"src/mod.py.a", "src/mod.py"}
 
 
-def test_late_hunk_edges_are_not_cut_by_the_row_bound(tmp_path: Path) -> None:
+def test_edges_inside_the_changed_file_are_not_impact_evidence(tmp_path: Path) -> None:
+    # NF-2026-03224: 70 calls inside the changed file filled the row cap and cut every real caller.
     calls = "".join(f"    call_{number}()\n" for number in range(70))
     source = f"def early():\n{calls}\n\ndef late():\n    return late_callee()\n"
     candidate, digest = _candidate_file(tmp_path, "src/mod.py", source)
@@ -695,7 +698,7 @@ def test_late_hunk_edges_are_not_cut_by_the_row_bound(tmp_path: Path) -> None:
 
     impact = _impact_text(wrapped)
     assert _targets(wrapped) == {"src/mod.py.late"}
-    assert any("late_callee" in text for text in impact), impact
+    assert impact == [], impact
     assert not any("call_0" in text for text in impact), impact
 
 

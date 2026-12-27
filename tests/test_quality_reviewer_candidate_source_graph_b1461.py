@@ -450,7 +450,7 @@ def test_quality_review_prewarm_same_packet_single_flights(
     def fake_index_file(repo_root: Path, path: str, expected_hash: str, **kwargs):
         with call_lock:
             call_count["n"] += 1
-        release.wait(timeout=10)
+        release.wait(timeout=60)
         return real_index_file(repo_root, path, expected_hash, **kwargs)
 
     monkeypatch.setattr(source_graph, "index_file", fake_index_file)
@@ -470,15 +470,17 @@ def test_quality_review_prewarm_same_packet_single_flights(
 
     first = threading.Thread(target=run)
     first.start()
-    deadline = time.monotonic() + 5
+    # Hang guards only: reaching the first index call takes 4-9 s on an idle
+    # host and longer when the suite shares its cores.
+    deadline = time.monotonic() + 60
     while call_count["n"] == 0 and time.monotonic() < deadline:
         time.sleep(0.005)
     assert call_count["n"] == 1
     second = threading.Thread(target=run)
     second.start()
     release.set()
-    first.join(timeout=15)
-    second.join(timeout=15)
+    first.join(timeout=90)
+    second.join(timeout=90)
 
     assert not errors, errors
     assert call_count["n"] == 1

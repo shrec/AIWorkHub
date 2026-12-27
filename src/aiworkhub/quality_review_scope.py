@@ -317,10 +317,6 @@ def _owners(
     return owners, uncovered
 
 
-def _edge_line(edge: Any) -> int:
-    return max(1, int(edge.line or 1))
-
-
 def _path_list(paths: Iterable[str]) -> str:
     text = ", ".join(paths)
     return text if len(text) <= 600 else f"{text[:597]}..."
@@ -419,6 +415,189 @@ def _finalize_unknowns(
     return tuple(rows) + tuple(records[name] for name in sorted(records))
 
 
+# NF-2026-03224: callers are the edges INTO a changed symbol from code the diff
+# does not show.  Production callers in a changed path rank nearest-segment first.
+MAX_CHANGED_PRODUCTION_CALLERS = 8
+MAX_OTHER_PRODUCTION_CALLERS = 16
+MAX_TEST_EVIDENCE_FILES = 8
+# Rows read per graph query; the rest is counted in drops, never read.
+MAX_CALLER_SCAN_ROWS = 4096
+_CALLER_EDGE_KINDS = ("calls", "inherits", "references", "imports", "decorates")
+_CALLABLE_TARGET_KINDS = frozenset({"function", "class", "method"})
+
+
+class _PathChange(NamedTuple):
+    spans: tuple[_Span, ...]  # changed lines, rank key only
+    removed: tuple[_Span, ...]  # baseline lines the candidate deleted or overwrote
+    segments: tuple[Mapping[str, Any], ...]  # the exact hunk rows
+
+
+class _Caller(NamedTuple):
+    path: str
+    line: int  # candidate line when the path is changed, else canonical
+    src: str
+    target: str
+    label: str
+    confidence: float
+    resolved: bool
+    rank: int
+    changed: bool
+
+
+def _candidate_line(line: int, segments: Iterable[Mapping[str, Any]]) -> int:
+    """Candidate line of an untouched baseline ``line``: shifted by the lines added or removed above it."""
+    shift = 0
+    for segment in segments:
+        base = _line_pair(segment, "baseline_start_line", "baseline_end_line")
+        if base is None:
+            continue
+        changed = _line_pair(
+            segment, "changed_start_line", "changed_end_line"
+        ) or _line_pair(segment, "candidate_start_line", "candidate_end_line")
+        kind = segment.get("kind")
+        added = 0 if changed is None or kind == "delete" else changed[1] - changed[0] + 1
+        if kind == "insert":
+            # An insert's baseline pair names the line it precedes.
+            if base[0] <= line:
+                shift += added
+        elif base[1] < line:
+            shift += added - (base[1] - base[0] + 1)
+    return line + shift
+
+
+def _exact_callers(
+    conn: sqlite3.Connection,
+    targets: Mapping[str, TargetSymbol],
+    changes: Mapping[str, _PathChange],
+    drops: dict[str, int],
+) -> tuple[list[_Caller], list[_Caller]]:
+    """Production callers and one test row per test file for the changed symbols.
+
+    Resolved edges match ``dst_qualname``; unresolved ones match a bare name
+    only when it has one definition and at most MAX_SCOPE_ROWS such edges (a
+    ``get`` defined once would otherwise match every dict.get).  Two queries,
+    never one OR, so idx_edges_dst_qualname and idx_edges_dst_name each answer.
+    """
+
+    # Local import: the owner of the path-shape test pulls in the task stores.
+    from .sdlc_attribution import is_test_path
+
+    qualnames = sorted(
+        symbol.qualified_name
+        for symbol in targets.values()
+        if symbol.symbol_kind in _CALLABLE_TARGET_KINDS
+    )
+    if not qualnames:
+        return [], []
+    rank_sql, rank_params = _caller_rank_sql(
+        {path: change.spans for path, change in changes.items()}
+    )
+    kinds = ",".join("?" for _ in _CALLER_EDGE_KINDS)
+
+    def scan(where: str, params: Iterable[str]) -> list[Any]:
+        inner = (
+            "SELECT file_path,src_qualname,dst_qualname,MIN(line) AS line,"
+            "evidence_label,confidence FROM edges "
+            f"WHERE {where} AND kind IN ({kinds}) AND file_path NOT LIKE '.%' "
+            "GROUP BY file_path,src_qualname,dst_qualname"
+        )
+        args = (*params, *_CALLER_EDGE_KINDS)
+        rows = conn.execute(
+            f"SELECT *,{rank_sql} AS caller_rank FROM ({inner}) "
+            "ORDER BY caller_rank,file_path,line,src_qualname LIMIT ?",
+            (*rank_params, *args, MAX_CALLER_SCAN_ROWS + 1),
+        ).fetchall()
+        if len(rows) > MAX_CALLER_SCAN_ROWS:
+            total = conn.execute(f"SELECT COUNT(*) FROM ({inner})", args).fetchone()[0]
+            drops["caller_edges"] = (
+                drops.get("caller_edges", 0) + int(total) - MAX_CALLER_SCAN_ROWS
+            )
+            rows = rows[:MAX_CALLER_SCAN_ROWS]
+        return list(rows)
+
+    found: dict[tuple[str, str, str], _Caller] = {}
+
+    def keep(row: Any, target: str, resolved: bool) -> None:
+        path = str(row["file_path"])
+        src = str(row["src_qualname"])
+        if src == target:
+            return
+        line = max(1, int(row["line"] or 1))
+        change = changes.get(path)
+        if change is not None:
+            if _within(change.removed, line):
+                return  # the diff already shows this call
+            line = _candidate_line(line, change.segments)
+        found.setdefault(
+            (path, src, target),
+            _Caller(
+                path,
+                line,
+                src,
+                target,
+                str(row["evidence_label"]),
+                float(row["confidence"]),
+                resolved,
+                int(row["caller_rank"]),
+                change is not None,
+            ),
+        )
+
+    marks = ",".join("?" for _ in qualnames)
+    for row in scan(f"dst_qualname IN ({marks})", qualnames):
+        keep(row, str(row["dst_qualname"]), True)
+    names = {qualname.rsplit(".", 1)[-1]: qualname for qualname in qualnames}
+    name_marks = ",".join("?" for _ in names)
+    sole = {
+        str(row[0]): str(row[1])
+        for row in conn.execute(
+            "SELECT name,MIN(qualname) FROM entities "
+            f"WHERE name IN ({name_marks}) GROUP BY name HAVING COUNT(*)=1",
+            sorted(names),
+        )
+    }
+    for name, qualname in sorted(names.items()):
+        if sole.get(name) != qualname:
+            continue
+        unresolved = conn.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM edges "
+            "WHERE dst_name=? AND dst_qualname IS NULL LIMIT ?)",
+            (name, MAX_SCOPE_ROWS + 1),
+        ).fetchone()[0]
+        if int(unresolved) > MAX_SCOPE_ROWS:
+            continue
+        for row in scan("dst_qualname IS NULL AND dst_name=?", [name]):
+            keep(row, qualname, False)
+
+    ordered = sorted(found.values(), key=lambda c: (c.rank, c.path, c.line, c.src, c.target))
+    production = [c for c in ordered if not is_test_path(c.path)]
+    near = [c for c in production if c.changed]
+    far = sorted(
+        (c for c in production if not c.changed),
+        key=lambda c: (not c.resolved, c.path, c.line, c.src, c.target),
+    )
+    cut = max(0, len(near) - MAX_CHANGED_PRODUCTION_CALLERS) + max(
+        0, len(far) - MAX_OTHER_PRODUCTION_CALLERS
+    )
+    if cut:
+        drops["caller_edges"] = drops.get("caller_edges", 0) + cut
+    # A changed test path is already listed as a changed test target.
+    by_file: dict[str, list[_Caller]] = {}
+    for caller in ordered:
+        if is_test_path(caller.path) and not caller.changed:
+            by_file.setdefault(caller.path, []).append(caller)
+    files = sorted(by_file.items(), key=lambda item: (-len(item[1]), item[0]))
+    if len(files) > MAX_TEST_EVIDENCE_FILES:
+        drops["test_evidence"] = (
+            drops.get("test_evidence", 0) + len(files) - MAX_TEST_EVIDENCE_FILES
+        )
+    tests = [
+        min(rows, key=lambda c: (c.line, c.src, c.target))
+        for _, rows in files[:MAX_TEST_EVIDENCE_FILES]
+    ]
+    return near[:MAX_CHANGED_PRODUCTION_CALLERS] + far[:MAX_OTHER_PRODUCTION_CALLERS], tests
+
+
 def build_scoped_audits(
     *,
     authority_repo: Path,
@@ -438,13 +617,14 @@ def build_scoped_audits(
 ) -> dict[str, dict[str, Any]]:
     """Return deterministic scoped-audit payloads for selected lenses.
 
-    Candidate entities/edges are extracted directly from the exact retained
-    workspace bytes.  The canonical Source Graph contributes bounded incoming
-    callers and related tests.  This avoids mutating either repository while
-    still covering newly added symbols that are absent from the canonical
-    generation.
+    Candidate entities are extracted directly from the exact retained
+    workspace bytes.  The canonical Source Graph contributes the callers of
+    the changed symbols that the diff does not show, and the tests with an
+    edge to them; edges inside the changed file are already in the diff.
+    This avoids mutating either repository while still covering newly added
+    symbols that are absent from the canonical generation.
 
-    Symbols and edges are selected by intersection with the union of the exact
+    Symbols are selected by intersection with the union of the exact
     changed segments, never with the min-max span enclosing them.  Deleted lines
     and the baseline lines a replace overwrote resolve against canonical baseline
     symbols, so removed or renamed code keeps its callers; a deletion no symbol
@@ -480,8 +660,7 @@ def build_scoped_audits(
         drops: dict[str, int] = {}
         required_output_paths = {str(value) for value in required_outputs}
 
-        target_names: set[str] = set()
-        changed_spans: dict[str, tuple[_Span, ...]] = {}
+        changes: dict[str, _PathChange] = {}
         unresolved_lines: list[str] = []
         unresolved_deletions: list[str] = []
         for path, digest_value in sorted(changed_path_hashes.items()):
@@ -516,10 +695,8 @@ def build_scoped_audits(
                     )
 
             entity_rows: list[Any] = []
-            edge_rows: list[Any] = []
             if extraction is not None:
                 entity_rows = list(extraction.entities)
-                edge_rows = list(extraction.edges)
             elif conn is not None:
                 entity_rows = _canonical_entities(conn, path)
 
@@ -527,8 +704,13 @@ def build_scoped_audits(
             candidate_spans = () if deleted_file else segments.candidate
             deleted_spans = _WHOLE_FILE if deleted_file else segments.baseline
             replaced_spans = () if deleted_file else segments.replaced
-            changed_spans[path] = _merge_spans(
-                (*candidate_spans, *deleted_spans, *replaced_spans)
+            raw_segments = evidence_row.get("segments")
+            changes[path] = _PathChange(
+                _merge_spans((*candidate_spans, *deleted_spans, *replaced_spans)),
+                _merge_spans((*deleted_spans, *replaced_spans)),
+                tuple(row for row in raw_segments if isinstance(row, Mapping))
+                if isinstance(raw_segments, list)
+                else (),
             )
             baseline_rows: list[Any] = []
             if deleted_file:
@@ -562,35 +744,6 @@ def build_scoped_audits(
                 if not qualname:
                     continue
                 targets.setdefault(qualname, TargetSymbol(qualname, kind))
-                target_names.add(entity_name or qualname.rsplit(".", 1)[-1])
-
-            scoped_edges = [
-                edge
-                for edge in edge_rows
-                if _within(candidate_spans, _edge_line(edge))
-                or (edge.src_qualname in targets and edge.src_qualname != path)
-            ]
-            for edge in _cap(scoped_edges, "edges", drops):
-                edge_line = _edge_line(edge)
-                description = (
-                    f"Candidate Source Graph {edge.kind}: {edge.src_qualname} -> "
-                    f"{edge.dst_qualname or edge.dst_name}; "
-                    f"evidence={edge.evidence_label}; confidence={edge.confidence:.3f}"
-                )
-                identity = _stable_id(
-                    "impact", path, edge.kind, edge.src_qualname, edge.dst_name, edge_line
-                )
-                impact[identity] = EvidenceReference(
-                    identity=identity,
-                    evidence_kind=(
-                        "call_graph" if edge.kind in {"calls", "inherits"} else "data_flow"
-                    ),
-                    evidence_level=EvidenceLevel.STATIC_EVIDENCE,
-                    path=path,
-                    line_start=edge_line,
-                    line_end=edge_line,
-                    description=description[:1024],
-                )
 
             if "test" in path.casefold() or "spec" in path.casefold():
                 identity = _stable_id("test", path, line_start, line_end)
@@ -647,68 +800,37 @@ def build_scoped_audits(
                 why_relevant="The candidate extractor returned no supported symbol identity.",
             )
 
-        if conn is not None and target_names:
-            placeholders = ",".join("?" for _ in sorted(target_names))
-            rank_sql, rank_params = _caller_rank_sql(changed_spans)
-            rows = conn.execute(
-                "SELECT file_path,kind,src_qualname,dst_name,dst_qualname,line,"
-                "evidence_label,confidence FROM edges WHERE dst_name IN ("
-                + placeholders
-                + f") ORDER BY {rank_sql},file_path,line,src_qualname LIMIT ?",
-                (*sorted(target_names), *rank_params, MAX_SCOPE_ROWS + 1),
-            ).fetchall()
-            if len(rows) > MAX_SCOPE_ROWS:
-                total_callers = conn.execute(
-                    "SELECT COUNT(*) FROM edges WHERE dst_name IN ("
-                    + placeholders
-                    + ")",
-                    sorted(target_names),
-                ).fetchone()[0]
-                drops["caller_edges"] = drops.get("caller_edges", 0) + (
-                    int(total_callers) - MAX_SCOPE_ROWS
-                )
-                rows = rows[:MAX_SCOPE_ROWS]
-            for row in rows:
-                path = str(row["file_path"])
-                line = max(1, int(row["line"] or 1))
+        if conn is not None:
+            production, test_files = _exact_callers(conn, targets, changes, drops)
+            for caller in production:
                 identity = _stable_id(
-                    "caller", path, row["src_qualname"], row["dst_name"], line
+                    "caller", caller.path, caller.src, caller.target, caller.line
                 )
                 impact[identity] = EvidenceReference(
                     identity=identity,
                     evidence_kind="callers",
                     evidence_level=EvidenceLevel.STATIC_EVIDENCE,
-                    path=path,
-                    line_start=line,
-                    line_end=line,
+                    path=caller.path,
+                    line_start=caller.line,
+                    line_end=caller.line,
                     description=(
-                        f"Canonical Source Graph caller {row['src_qualname']} -> "
-                        f"{row['dst_qualname'] or row['dst_name']}; "
-                        f"evidence={row['evidence_label']}; confidence={float(row['confidence']):.3f}"
+                        f"Canonical Source Graph caller {caller.src} -> {caller.target}; "
+                        f"evidence={caller.label}; confidence={caller.confidence:.3f}"
                     )[:1024],
                 )
-
-            stems = {Path(path).stem.casefold() for path in changed_path_hashes}
-            test_rows = conn.execute(
-                "SELECT file_path,MIN(line_start) AS line_start,MAX(line_end) AS line_end "
-                "FROM entities WHERE lower(file_path) LIKE '%test%' "
-                "OR lower(file_path) LIKE '%spec%' GROUP BY file_path "
-                "ORDER BY file_path LIMIT 256"
-            ).fetchall()
-            for row in test_rows:
-                test_path = str(row["file_path"])
-                lowered = test_path.casefold()
-                if stems and not any(stem in lowered for stem in stems):
-                    continue
-                identity = _stable_id("testmap", test_path)
+            for caller in test_files:
+                identity = _stable_id("testmap", caller.path)
                 tests[identity] = EvidenceReference(
                     identity=identity,
                     evidence_kind="test_target",
                     evidence_level=EvidenceLevel.STATIC_EVIDENCE,
-                    path=test_path,
-                    line_start=max(1, int(row["line_start"] or 1)),
-                    line_end=max(1, int(row["line_end"] or row["line_start"] or 1)),
-                    description="Canonical Source Graph related-test target.",
+                    path=caller.path,
+                    line_start=caller.line,
+                    line_end=caller.line,
+                    description=(
+                        f"Canonical Source Graph test edge {caller.src} -> {caller.target}; "
+                        f"evidence={caller.label}; confidence={caller.confidence:.3f}"
+                    )[:1024],
                 )
 
         # Executed validation is the strongest test evidence: it ranks before
@@ -753,11 +875,13 @@ def build_scoped_audits(
             )
         tests = {**executed, **tests}
 
-        if not impact:
+        # A lookup that ran and found no caller is an answer; only a missing
+        # graph leaves impact unknown (a non-sampling unknown forbids a clean result).
+        if conn is None:
             unknowns["impact-unresolved"] = KnownUnknown(
                 identity="impact-unresolved",
                 question="Are there callers, callees or state consumers outside the changed paths?",
-                why_relevant="No bounded impact edge was available from candidate or canonical graph evidence.",
+                why_relevant="The canonical Source Graph was unavailable, so no caller lookup ran.",
             )
         if not tests:
             unknowns["tests-unresolved"] = KnownUnknown(
@@ -850,13 +974,15 @@ REVIEW_SCOPE_SCHEMA_ID = "aiworkhub.review_scope.v1"
 REVIEW_SCOPE_PROJECTION = "semantic_projection"
 REVIEW_SCOPE_FULL_FILE = "full_file"
 REVIEW_SCOPE_MODES = (REVIEW_SCOPE_PROJECTION, REVIEW_SCOPE_FULL_FILE)
-# Lines of plain context kept on each side of an enclosing symbol.
+# Lines of plain context kept on each side of a projected window.
 PROJECTION_CONTEXT_LINES = 3
+# An enclosing symbol longer than this is named, not shown whole: its window
+# is the changed lines plus PROJECTION_CONTEXT_LINES.
+PROJECTION_MAX_SYMBOL_LINES = 80
 # A projection showing more than this fraction of a file's lines is a
 # whole-file edit in all but name: the path keeps its full-file evidence.
 PROJECTION_MAX_FILE_FRACTION = 0.5
 MAX_PROJECTION_RANGES = 32
-MAX_PROJECTION_IMPACT_ROWS = MAX_SCOPE_ROWS
 MAX_REVIEW_SCOPE_REASON_CHARS = 200
 _PROJECTION_SYMBOL_KINDS = frozenset({"class", "function", "method", "protocol"})
 # Header markers of generated sources, read from the first few lines only.
@@ -1010,7 +1136,7 @@ def _render_projection(
         labels = sorted(
             symbol.qualname
             for symbol in owners.values()
-            if start <= symbol.start and symbol.end <= end
+            if start <= symbol.end and symbol.start <= end
         )
         body: list[str] = [
             f"@@ path:{header_path} candidate:{start}-{end} projection "
@@ -1028,48 +1154,6 @@ def _render_projection(
     return "".join(chunks)
 
 
-def _impacted_rows(
-    graph: Any, path: str, names: list[str]
-) -> tuple[str, list[dict[str, Any]]]:
-    """Directly impacted callers/tests of the enclosing symbols, or a named fallback."""
-
-    if not names:
-        return "no_enclosing_symbol", []
-    conn = graph()
-    if conn is None:
-        return "graph_unavailable", []
-    placeholders = ",".join("?" for _ in names)
-    try:
-        rows = conn.execute(
-            "SELECT file_path,src_qualname,line FROM edges WHERE dst_name IN ("
-            + placeholders
-            + ") ORDER BY file_path,line,src_qualname LIMIT ?",
-            (*names, MAX_PROJECTION_IMPACT_ROWS + 1),
-        ).fetchall()
-    except sqlite3.Error as exc:
-        raise _ProjectionFallback(
-            f"impact_lookup_failed:{type(exc).__name__}"
-        ) from exc
-    if len(rows) > MAX_PROJECTION_IMPACT_ROWS:
-        # More callers than the bounded projection can name: which of them a
-        # reviewer must read is ambiguous, so the path is reviewed whole.
-        raise _ProjectionFallback("impact_lookup_ambiguous")
-    impacted: list[dict[str, Any]] = []
-    for row in rows:
-        caller_path = str(row[0] or "")
-        line = row[2]
-        lowered = caller_path.casefold()
-        impacted.append(
-            {
-                "path": caller_path[:1024],
-                "line": max(1, int(line)) if isinstance(line, int) else 1,
-                "symbol": str(row[1] or "")[:512],
-                "role": "test" if ("test" in lowered or "spec" in lowered) else "caller",
-            }
-        )
-    return "resolved", impacted
-
-
 def _project_path(
     *,
     path: str,
@@ -1077,7 +1161,6 @@ def _project_path(
     row: Mapping[str, Any],
     authority_repo: Path,
     candidate_repo: Path,
-    graph: Any,
 ) -> tuple[str, dict[str, Any]]:
     """The projected excerpt and scope record of one joined path, or a fallback."""
 
@@ -1137,7 +1220,10 @@ def _project_path(
             symbol = _innermost(symbols, line)
             if symbol is not None:
                 owners.setdefault(symbol.qualname, symbol)
-                low, high = min(low, symbol.start), max(high, symbol.end)
+                # A long symbol is named but not shown whole: its window is the
+                # changed lines plus context.
+                if symbol.end - symbol.start + 1 <= PROJECTION_MAX_SYMBOL_LINES:
+                    low, high = min(low, symbol.start), max(high, symbol.end)
         windows.append(
             (max(1, low - PROJECTION_CONTEXT_LINES), min(line_count, high + PROJECTION_CONTEXT_LINES))
         )
@@ -1149,9 +1235,6 @@ def _project_path(
         raise _ProjectionFallback("projection_spans_most_of_file")
     excerpt = _render_projection(
         path, merged, owners, candidate_lines, baseline_lines, added, removed
-    )
-    impact_state, impacted = _impacted_rows(
-        graph, path, sorted({symbol.name for symbol in owners.values() if symbol.name})
     )
     record = {
         "path": path,
@@ -1167,13 +1250,11 @@ def _project_path(
                 "symbols": sorted(
                     symbol.qualname[:512]
                     for symbol in owners.values()
-                    if start <= symbol.start and symbol.end <= end
+                    if start <= symbol.end and symbol.start <= end
                 ),
             }
             for start, end in merged
         ],
-        "impact_state": impact_state,
-        "impacted": impacted,
     }
     return excerpt, record
 
@@ -1192,19 +1273,20 @@ def project_review_scope(
     semantic-edit receipts joined the candidate bytes (``edit_joins``, built by
     ``semantic_edit_evidence.semantic_edit_review_joins``) gets an excerpt of
     its exact changed segments expanded to their innermost enclosing
-    function/class (Python via ast, other languages via the Source Graph
-    extractor), plus ``PROJECTION_CONTEXT_LINES`` lines either side, and a
-    scope record naming the ranges, the symbols and the directly impacted
-    callers/tests the canonical graph returns.  ``segments`` and every other
-    field of the row are kept unchanged, so scoped audits, delta and
-    prior-finding line status are computed exactly as before.
+    function/class of at most ``PROJECTION_MAX_SYMBOL_LINES`` lines (Python
+    via ast, other languages via the Source Graph extractor), plus
+    ``PROJECTION_CONTEXT_LINES`` lines either side, and a scope record naming
+    the ranges and the symbols.  Callers and tests live in the scoped audit
+    only.  ``segments`` and every other field of the row are kept unchanged,
+    so scoped audits, delta and prior-finding line status are computed
+    exactly as before.
 
     Every other path FAILS CLOSED to today's row, the very same object, and
     records ``review_scope=full_file`` with a named reason: deleted, new,
     generated or data files, unjoined/mismatched receipts, incomplete
-    evidence, unparseable source, a projection spanning most of the file or
-    over the evidence budget, and a failed or ambiguous impact lookup.  This
-    only bounds what reviewers are shown; nothing here admits or refuses.
+    evidence, unparseable source, and a projection spanning most of the file
+    or over the evidence budget.  This only bounds what reviewers are shown;
+    nothing here admits or refuses.
     """
 
     # Local import: quality_reviewer imports this module lazily as well.
@@ -1218,58 +1300,46 @@ def project_review_scope(
     projected: dict[str, dict[str, Any]] = {}
     scope_rows: dict[str, dict[str, Any]] = {}
     total = sum(len(str(row.get("excerpt") or "")) for row in source_evidence.values())
-    opened: dict[str, sqlite3.Connection | None] = {}
 
-    def graph() -> sqlite3.Connection | None:
-        if "conn" not in opened:
-            opened["conn"] = _graph_connection(authority_repo)
-        return opened["conn"]
-
-    try:
-        for path in sorted(changed_path_hashes):
-            row = source_evidence[path]
-            projected[path] = row  # type: ignore[assignment]
-            digest = changed_path_hashes[path]
-            join = joins.get(path)
-            try:
-                if digest is None:
-                    raise _ProjectionFallback("deleted_file")
-                if not isinstance(join, Mapping):
-                    raise _ProjectionFallback("edit_join_missing")
-                if join.get("joined") is not True:
-                    raise _ProjectionFallback(str(join.get("reason") or "edit_join_unjoined"))
-                if path.endswith(quality_reviewer.DATA_FILE_SUFFIXES):
-                    raise _ProjectionFallback("data_file_not_projected")
-                excerpt, record = _project_path(
-                    path=path,
-                    digest=str(digest),
-                    row=row,
-                    authority_repo=authority_repo,
-                    candidate_repo=candidate_repo,
-                    graph=graph,
-                )
-                original = len(str(row.get("excerpt") or ""))
-                if (
-                    len(excerpt) > quality_reviewer.MAX_SOURCE_EVIDENCE_CHARS
-                    or total - original + len(excerpt)
-                    > quality_reviewer.MAX_SOURCE_EVIDENCE_TOTAL_CHARS
-                ):
-                    raise _ProjectionFallback("projection_exceeds_evidence_budget")
-            except _ProjectionFallback as fallback:
-                scope_rows[path] = _full_file_scope(path, fallback.reason)
-                continue
-            total += len(excerpt) - original
-            projected_row = dict(row)
-            projected_row["excerpt"] = excerpt
-            projected_row["excerpt_bytes"] = len(excerpt.encode("utf-8"))
-            projected_row["truncated"] = False
-            projected_row["diff_complete"] = True
-            projected[path] = projected_row
-            scope_rows[path] = record
-    finally:
-        conn = opened.get("conn")
-        if conn is not None:
-            conn.close()
+    for path in sorted(changed_path_hashes):
+        row = source_evidence[path]
+        projected[path] = row  # type: ignore[assignment]
+        digest = changed_path_hashes[path]
+        join = joins.get(path)
+        try:
+            if digest is None:
+                raise _ProjectionFallback("deleted_file")
+            if not isinstance(join, Mapping):
+                raise _ProjectionFallback("edit_join_missing")
+            if join.get("joined") is not True:
+                raise _ProjectionFallback(str(join.get("reason") or "edit_join_unjoined"))
+            if path.endswith(quality_reviewer.DATA_FILE_SUFFIXES):
+                raise _ProjectionFallback("data_file_not_projected")
+            excerpt, record = _project_path(
+                path=path,
+                digest=str(digest),
+                row=row,
+                authority_repo=authority_repo,
+                candidate_repo=candidate_repo,
+            )
+            original = len(str(row.get("excerpt") or ""))
+            if (
+                len(excerpt) > quality_reviewer.MAX_SOURCE_EVIDENCE_CHARS
+                or total - original + len(excerpt)
+                > quality_reviewer.MAX_SOURCE_EVIDENCE_TOTAL_CHARS
+            ):
+                raise _ProjectionFallback("projection_exceeds_evidence_budget")
+        except _ProjectionFallback as fallback:
+            scope_rows[path] = _full_file_scope(path, fallback.reason)
+            continue
+        total += len(excerpt) - original
+        projected_row = dict(row)
+        projected_row["excerpt"] = excerpt
+        projected_row["excerpt_bytes"] = len(excerpt.encode("utf-8"))
+        projected_row["truncated"] = False
+        projected_row["diff_complete"] = True
+        projected[path] = projected_row
+        scope_rows[path] = record
     return projected, {"schema_id": REVIEW_SCOPE_SCHEMA_ID, "paths": scope_rows}
 
 

@@ -2,7 +2,7 @@
 
 A changed path whose authenticated semantic-edit receipts join the candidate
 bytes is shown to reviewers as its edited ranges expanded to their enclosing
-symbols (plus impacted callers/tests when the graph has them) and records
+symbols and records
 ``review_scope=semantic_projection``.  Every fallback keeps the exact evidence
 produced today, the very same row, and records ``review_scope=full_file`` with
 a named reason -- one test per fallback.
@@ -11,7 +11,6 @@ a named reason -- one test per fallback.
 from __future__ import annotations
 
 import hashlib
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -189,8 +188,7 @@ def test_joined_small_edit_projects_to_the_enclosing_function(tmp_path: Path) ->
     assert len(row["ranges"][0]["symbols"]) == 1
     assert row["ranges"][0]["symbols"][0].endswith("gamma")
     assert row["projected_lines"] < row["file_lines"] / 2
-    assert row["impact_state"] == "graph_unavailable"
-    assert row["impacted"] == []
+    assert "impact_state" not in row and "impacted" not in row
 
     original = result.evidence[PATH]
     projected = result.projected[PATH]
@@ -208,39 +206,21 @@ def test_joined_small_edit_projects_to_the_enclosing_function(tmp_path: Path) ->
     assert projected["source_bytes"] == original["source_bytes"]
 
 
-def test_impacted_callers_and_tests_are_listed_when_the_graph_has_them(
+def test_projection_record_carries_no_graph_derived_impact_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE edges (file_path TEXT, kind TEXT, src_qualname TEXT, "
-        "dst_name TEXT, dst_qualname TEXT, line INTEGER, evidence_label TEXT, "
-        "confidence REAL)"
-    )
-    conn.executemany(
-        "INSERT INTO edges VALUES (?,?,?,?,?,?,?,?)",
-        [
-            ("tests/test_module.py", "calls", "tests.test_gamma", "gamma", None, 7, "EXTRACTED", 1.0),
-            ("src/app.py", "calls", "src.app.run", "gamma", None, 12, "EXTRACTED", 1.0),
-            ("src/other.py", "calls", "src.other.go", "alpha", None, 3, "EXTRACTED", 1.0),
-        ],
-    )
-    monkeypatch.setattr(quality_review_scope, "_graph_connection", lambda repo: conn)
+    # Callers and tests are packet evidence (build_scoped_audits), never part
+    # of the projection record, so the graph is not even opened here.
+    def _unexpected(repo: Path) -> None:
+        raise AssertionError("the projection must not open the Source Graph")
+
+    monkeypatch.setattr(quality_review_scope, "_graph_connection", _unexpected)
 
     result = _project(tmp_path, gate=_gate(_small_edit_receipt()))
 
     row = result.scope["paths"][PATH]
     assert row["review_scope"] == "semantic_projection"
-    assert row["impact_state"] == "resolved"
-    assert row["impacted"] == [
-        {"path": "src/app.py", "line": 12, "symbol": "src.app.run", "role": "caller"},
-        {
-            "path": "tests/test_module.py",
-            "line": 7,
-            "symbol": "tests.test_gamma",
-            "role": "test",
-        },
-    ]
+    assert "impact_state" not in row and "impacted" not in row
 
 
 def test_build_lens_packet_carries_the_projection_to_every_lens(tmp_path: Path) -> None:
@@ -391,26 +371,6 @@ def test_fallback_for_unparseable_source(tmp_path: Path) -> None:
     )
     result = _project(tmp_path, candidate=candidate, gate=_gate(receipt))
     _assert_full_file(result, "unparseable_source:parse_error_fail_closed")
-
-
-def test_fallback_when_the_impact_lookup_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class _LockedGraph:
-        closed = False
-
-        def execute(self, *args: object, **kwargs: object) -> Any:
-            raise sqlite3.OperationalError("database is locked")
-
-        def close(self) -> None:
-            _LockedGraph.closed = True
-
-    monkeypatch.setattr(
-        quality_review_scope, "_graph_connection", lambda repo: _LockedGraph()
-    )
-    result = _project(tmp_path, gate=_gate(_small_edit_receipt()))
-    _assert_full_file(result, "impact_lookup_failed:OperationalError")
-    assert _LockedGraph.closed is True
 
 
 def test_fallback_when_non_dict_rows_fill_the_ledger_cap(tmp_path: Path) -> None:

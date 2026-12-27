@@ -225,7 +225,6 @@ def test_sampling_only_unknowns_are_reported_as_an_observation(
     audit = _large_file_scope(tmp_path, monkeypatch)["correctness"]
     assert {row["identity"] for row in audit["packet"]["unknowns"]} == {
         "scope-rows-truncated-caller_edges",
-        "scope-rows-truncated-impact_evidence",
     }
 
     prompt = _prompt(audit)

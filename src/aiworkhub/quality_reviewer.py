@@ -1070,13 +1070,12 @@ def _review_scope_section(
     """Validate the per-path review_scope records (NF-2026-00893), fail closed.
 
     Exactly one record per changed path, a known mode and a named reason;
-    a projection additionally carries bounded ranges and impacted rows.
+    a projection additionally carries its bounded ranges.
     """
 
     # Local import: quality_review_scope owns the vocabulary and imports
     # this module lazily itself.
     from .quality_review_scope import (
-        MAX_PROJECTION_IMPACT_ROWS,
         MAX_PROJECTION_RANGES,
         MAX_REVIEW_SCOPE_REASON_CHARS,
         REVIEW_SCOPE_MODES,
@@ -1112,13 +1111,10 @@ def _review_scope_section(
         }
         if mode == REVIEW_SCOPE_PROJECTION:
             ranges = row.get("ranges")
-            impacted = row.get("impacted")
             if (
                 not isinstance(ranges, list)
                 or not ranges
                 or len(ranges) > MAX_PROJECTION_RANGES
-                or not isinstance(impacted, list)
-                or len(impacted) > MAX_PROJECTION_IMPACT_ROWS
             ):
                 raise ReviewerEvidenceError("invalid_review_scope")
             range_rows: list[dict[str, Any]] = []
@@ -1137,26 +1133,12 @@ def _review_scope_section(
                         "symbols": [str(name)[:512] for name in symbols[:MAX_PACKET_COMMANDS]],
                     }
                 )
-            impacted_rows: list[dict[str, Any]] = []
-            for item in impacted:
-                if not isinstance(item, Mapping):
-                    raise ReviewerEvidenceError("invalid_review_scope")
-                impacted_rows.append(
-                    {
-                        "path": str(item.get("path") or "")[:1024],
-                        "line": positive_int(item.get("line")),
-                        "symbol": str(item.get("symbol") or "")[:512],
-                        "role": str(item.get("role") or "")[:32],
-                    }
-                )
             result.update(
                 {
                     "file_lines": positive_int(row.get("file_lines")),
                     "projected_lines": positive_int(row.get("projected_lines")),
                     "context_lines": positive_int(row.get("context_lines")),
                     "ranges": range_rows,
-                    "impact_state": str(row.get("impact_state") or "")[:64],
-                    "impacted": impacted_rows,
                 }
             )
         rows[path] = result
