@@ -148,6 +148,11 @@ class _Store:
     def seed_missing_review_callbacks(self, conn, **kwargs) -> None:
         self._maybe_fail("seed")
 
+    def rebind_pending_callbacks(self, conn, **kwargs) -> int:
+        # NF-2026-03254: the wait adopts dead origins' rows after the seed; the
+        # fake holds none, and the call is not a step that can time out.
+        return 0
+
     def acknowledge_then_claim(self, conn, **kwargs):
         self._maybe_fail("ack")
         self.acknowledged.append((kwargs["ack_batch_id"], kwargs["ack_lease_id"]))

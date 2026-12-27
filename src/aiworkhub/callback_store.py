@@ -418,6 +418,41 @@ def _record_route_origin_seen(conn: sqlite3.Connection, provider: str, origin_th
     conn.commit()
 
 
+def _route_origin_last_seen(
+    conn: sqlite3.Connection, provider: str, origin_thread_id: str, *, readonly: bool = False,
+) -> datetime | None:
+    """The one read of a (provider, origin) route's last-seen stamp.
+
+    None when the route was never stamped or the stamp is unparseable. With
+    ``readonly`` a missing stamp table is read as no stamp and never created
+    (NF-2026-01903)."""
+    if readonly:
+        if not _table_exists(conn, "callback_route_seen"):
+            return None
+    else:
+        _ensure_callback_route_seen_table(conn)
+    row = conn.execute(
+        "SELECT last_seen_at FROM callback_route_seen WHERE provider=? AND origin_thread_id=?",
+        (provider, origin_thread_id),
+    ).fetchone()
+    return _parse_instant(row[0]) if row is not None else None
+
+
+def route_origin_last_seen_age_seconds(
+    conn: sqlite3.Connection, provider: str, origin_thread_id: str,
+) -> float | None:
+    """Seconds since ``origin_thread_id`` last waited; None when never seen.
+
+    Read-only. Shares :func:`_route_origin_last_seen` with the liveness test,
+    so the age a blocked wait reports is the age that test judged."""
+    seen_at = _route_origin_last_seen(
+        conn, str(provider or "").strip().lower(), str(origin_thread_id or "").strip(), readonly=True,
+    )
+    if seen_at is None:
+        return None
+    return round(max(0.0, (datetime.now(timezone.utc) - seen_at).total_seconds()), 1)
+
+
 def _route_origin_seen_recently(
     conn: sqlite3.Connection,
     provider: str,
@@ -434,17 +469,7 @@ def _route_origin_seen_recently(
     no stamp."""
     if origin_thread_id in cache:
         return cache[origin_thread_id]
-    if readonly:
-        if not _table_exists(conn, "callback_route_seen"):
-            cache[origin_thread_id] = False
-            return False
-    else:
-        _ensure_callback_route_seen_table(conn)
-    row = conn.execute(
-        "SELECT last_seen_at FROM callback_route_seen WHERE provider=? AND origin_thread_id=?",
-        (provider, origin_thread_id),
-    ).fetchone()
-    seen_at = _parse_instant(row[0]) if row is not None else None
+    seen_at = _route_origin_last_seen(conn, provider, origin_thread_id, readonly=readonly)
     live = seen_at is not None and datetime.now(timezone.utc) - seen_at < ROUTE_LIVE_WINDOW
     cache[origin_thread_id] = live
     return live
@@ -516,6 +541,42 @@ def read_origin_thread(conn: sqlite3.Connection, task_id: str) -> str | None:
     if row is None:
         return None
     return row["origin_thread_id"] or None
+
+
+def bind_task_origin(conn: sqlite3.Connection, task_id: str, origin_thread_id: str) -> bool:
+    """NF-2026-03254: file one task on the verified manager that launched it.
+
+    A launch or relaunch by a verified manager makes that manager the task's
+    callback owner, so the next terminal callback goes to whoever launched
+    last. Writes the ``tasks.origin_thread_id`` column and the card's
+    ``origin_thread_id`` together, on the caller's transaction (no commit
+    here). Idempotent: True only when something changed; a blank origin or an
+    unknown task changes nothing. Review/release transitions never call this:
+    they keep the persisted origin immutable.
+    """
+    origin = str(origin_thread_id or "").strip()
+    if not origin:
+        return False
+    _ensure_tasks_origin_thread_column(conn)
+    row = conn.execute(
+        "SELECT origin_thread_id, card_json FROM tasks WHERE task_id=?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        card = json.loads(row["card_json"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        card = {}
+    if not isinstance(card, dict):
+        card = {}
+    if str(row["origin_thread_id"] or "") == origin and str(card.get("origin_thread_id") or "") == origin:
+        return False
+    card["origin_thread_id"] = origin
+    conn.execute(
+        "UPDATE tasks SET origin_thread_id=?, card_json=? WHERE task_id=?",
+        (origin, json.dumps(card, ensure_ascii=False, sort_keys=True), task_id),
+    )
+    return True
 
 
 def current_claim_episode(conn: sqlite3.Connection, task_id: str) -> str:
@@ -2601,17 +2662,55 @@ def acknowledge_batch_by_reference(
     return {"acknowledged": False, "batch_id": "", "reason": "no_inflight_member_reference"}
 
 
+def _rebind_candidate_rows(
+    conn: sqlite3.Connection, provider: str, origin_thread_id: str, skip_live_origins: bool,
+) -> list[sqlite3.Row]:
+    """Pending rows of ``provider`` filed on an origin other than the target.
+
+    With ``skip_live_origins`` the rows of an origin seen within
+    ROUTE_LIVE_WINDOW are left out: that seat is still waiting, so its wakes
+    are not this route's to take. Liveness is read through
+    :func:`_route_origin_seen_recently`, never a second predicate; the stamp
+    table must exist already (the caller ensures it before any transaction).
+    """
+    rows = conn.execute(
+        "SELECT outbox_id, batch_id, task_id, transition, episode_id, request_id, origin_thread_id "
+        "FROM callback_outbox "
+        "WHERE provider=? AND state='pending' AND origin_thread_id<>?",
+        (provider, origin_thread_id),
+    ).fetchall()
+    if not skip_live_origins:
+        return rows
+    live_cache: dict[str, bool] = {}
+    return [
+        row for row in rows
+        if not _route_origin_seen_recently(
+            conn, provider, str(row["origin_thread_id"] or ""), live_cache, readonly=True,
+        )
+    ]
+
+
 def rebind_pending_callbacks(
     conn: sqlite3.Connection,
     *,
     provider: str,
     origin_thread_id: str,
+    skip_live_origins: bool = False,
 ) -> int:
     """Move only durable, unconsumed callbacks to a verified manager route.
 
     This is the reload/session-rollover path.  Inflight deliveries are never
     stolen.  Existing pending batches are superseded and their members become
     unbatched so the new manager can claim them immediately.
+
+    NF-2026-03254: a waiting manager passes ``skip_live_origins=True`` so it
+    adopts only the rows of a same-provider origin that was NOT seen within
+    ROUTE_LIVE_WINDOW (a closed or replaced seat); a seat still waiting keeps
+    its wakes, and another provider's rows are never selected. The waiting
+    seat stamps its own liveness before it calls this, so of two managers
+    waiting at once the first takes a dead origin's rows (one write
+    transaction) and the second then sees them on a live origin. With nothing
+    to take it returns 0 without opening a write transaction.
     """
     _ensure_callback_outbox_table(conn)
     _ensure_callback_batches_table(conn)
@@ -2619,14 +2718,15 @@ def rebind_pending_callbacks(
     origin_thread_id = str(origin_thread_id or "").strip()
     if not provider or not origin_thread_id:
         raise ValueError("provider and origin_thread_id are required")
+    if skip_live_origins:
+        # The stamp-table DDL commits, so it runs before BEGIN IMMEDIATE; the
+        # cheap pre-read keeps a wait loop from taking the write lock per poll.
+        _ensure_callback_route_seen_table(conn)
+        if not _rebind_candidate_rows(conn, provider, origin_thread_id, True):
+            return 0
     conn.execute("BEGIN IMMEDIATE")
     try:
-        candidates = conn.execute(
-            "SELECT outbox_id, batch_id, task_id, transition, episode_id, request_id "
-            "FROM callback_outbox "
-            "WHERE provider=? AND state='pending' AND origin_thread_id<>?",
-            (provider, origin_thread_id),
-        ).fetchall()
+        candidates = _rebind_candidate_rows(conn, provider, origin_thread_id, skip_live_origins)
         rows = []
         now = utc_now()
         for row in candidates:

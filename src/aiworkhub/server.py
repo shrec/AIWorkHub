@@ -7481,6 +7481,9 @@ def _bounded_launch(
         # launch, so it runs synchronously with the unchanged reply shape and
         # no reservation exists that could be stranded in ``dispatching``.
         return launch(None)
+    # NF-2026-03254: whoever launched last owns the card's next callback.  Bound
+    # here, before a detached launch process (which has no manager route) starts.
+    core.bind_launch_origin(task_id)
     # ``finish(request_id, reply)``: what the detached launch's reply still needs
     # on this server (the relaunch's capped continuation).
     mode, detail = launch_job.run_detached(

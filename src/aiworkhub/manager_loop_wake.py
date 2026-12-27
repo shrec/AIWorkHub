@@ -567,8 +567,11 @@ def default_callback_source(
                 claimed_family = ""
                 batch = None
                 if family:
+                    # NF-2026-03254: a polling seat adopts only origins that
+                    # have not waited within the live window.
                     callback_store.rebind_pending_callbacks(
                         conn, provider=family, origin_thread_id=active_id,
+                        skip_live_origins=True,
                     )
                     batch = callback_store.claim_pending_callback_batch(
                         conn,

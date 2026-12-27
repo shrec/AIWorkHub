@@ -589,6 +589,69 @@ def _callback_review_waiting(
     return result
 
 
+def _callback_wait_blockers(provider: str, session_id: str) -> dict[str, Any]:
+    """NF-2026-03254: what keeps this wait from taking pending wakes.
+
+    Names every card (bounded to ``CALLBACK_WAIT_REVIEW_WAITING_LIMIT``) whose
+    pending wake of this lane sits on another origin -- the rows the waiting
+    seat's adoption left alone -- with the card's ``status``, its
+    ``terminal_substatus`` and how long ago the owning route last waited
+    (``owner_last_seen_age_seconds``, None when it never has;
+    ``owner_live`` is the same ROUTE_LIVE_WINDOW verdict the adoption used).
+    The owner's origin id is never echoed. Empty (no key) when nothing blocks;
+    read-only; evidence never breaks the wait.
+    """
+    from . import core  # lazy: core re-exports this module
+
+    blockers: list[dict[str, Any]] = []
+    try:
+        conn = core._canonical_connect(readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT o.task_id, o.origin_thread_id, t.status, t.card_json "
+                "FROM callback_outbox o JOIN tasks t ON t.task_id=o.task_id "
+                "WHERE o.provider=? AND o.state='pending' AND o.origin_thread_id<>? "
+                "AND (t.archived_at IS NULL OR t.archived_at='') "
+                "ORDER BY o.created_at ASC, o.outbox_id ASC LIMIT ?",
+                (provider, session_id, CALLBACK_WAIT_REVIEW_WAITING_SCAN_LIMIT),
+            ).fetchall()
+            ages: dict[str, float | None] = {}
+            listed: set[str] = set()
+            live_seconds = core.callback_store.ROUTE_LIVE_WINDOW.total_seconds()
+            for row in rows:
+                task_id = str(row["task_id"] or "")
+                if len(blockers) >= CALLBACK_WAIT_REVIEW_WAITING_LIMIT:
+                    break
+                if task_id in listed:
+                    continue
+                listed.add(task_id)
+                origin = str(row["origin_thread_id"] or "")
+                if origin not in ages:
+                    ages[origin] = core.callback_store.route_origin_last_seen_age_seconds(
+                        conn, provider, origin,
+                    )
+                try:
+                    card = json.loads(row["card_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    card = {}
+                substatus = str(card.get("terminal_substatus") or "") if isinstance(card, dict) else ""
+                age = ages[origin]
+                blockers.append(
+                    {
+                        "task_id": task_id,
+                        "status": str(row["status"] or ""),
+                        "terminal_substatus": substatus,
+                        "owner_last_seen_age_seconds": age,
+                        "owner_live": age is not None and age < live_seconds,
+                    }
+                )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 -- evidence must never break the wait
+        return {"callback_wait_blockers_error": type(exc).__name__}
+    return {"callback_wait_blockers": blockers} if blockers else {}
+
+
 def _callback_launch_blocked(provider: str) -> dict[str, Any]:
     """NF-2026-01850: pending, unclaimed cards of ``provider`` carrying a
     pre-claim ``operational_blocker`` (launch_blocked, quota_circuit_reroute),
@@ -876,10 +939,21 @@ def route_callback_wait(
         nonlocal ack_pending, ack_result
         conn = core._canonical_connect()
         try:
+            # The seed stamps this seat's liveness first; the rebind then
+            # adopts the same-provider rows of an origin NOT seen within the
+            # live window (NF-2026-03254), so a closed or replaced seat's
+            # cards reach whoever waits. It reuses the one rebind and never
+            # takes a live seat's rows or another provider's.
             core.callback_store.seed_missing_review_callbacks(
                 conn,
                 provider=provider,
                 origin_thread_id=session_id,
+            )
+            core.callback_store.rebind_pending_callbacks(
+                conn,
+                provider=provider,
+                origin_thread_id=session_id,
+                skip_live_origins=True,
             )
             # Claim at route level, not just provider level: pass this verified
             # manager's own session identity through so a second manager on the
@@ -1015,6 +1089,7 @@ def route_callback_wait(
                         "ack": ack_result,
                         "liveness": core._claude_session_liveness_snapshot(identity, watch),
                         **_callback_launch_blocked(provider),
+                        **_callback_wait_blockers(provider, session_id),
                         **core._callback_review_waiting(
                             provider, session_id, include_other_origin=include_other_origin
                         ),
@@ -1036,6 +1111,7 @@ def route_callback_wait(
                     "ack": ack_result,
                     "liveness": core._claude_session_liveness_snapshot(identity, watch),
                     **blocked_now,
+                    **_callback_wait_blockers(provider, session_id),
                     **core._callback_review_waiting(
                         provider, session_id, include_other_origin=include_other_origin
                     ),
@@ -1052,6 +1128,7 @@ def route_callback_wait(
                 "ack": ack_result,
                 "liveness": core._claude_session_liveness_snapshot(identity, watch),
                 **_callback_launch_blocked(provider),
+                **_callback_wait_blockers(provider, session_id),
                 **core._callback_review_waiting(
                     provider, session_id, include_other_origin=include_other_origin
                 ),

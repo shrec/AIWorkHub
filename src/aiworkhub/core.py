@@ -2332,6 +2332,50 @@ def auto_pickup(runner: str, topic: str | None = None) -> dict[str, Any]:
     return result
 
 
+def _verified_launch_origin() -> str:
+    """NF-2026-03254: the verified manager route launching now, '' when none.
+
+    A launch/relaunch binds the task to this route's thread/session id. An
+    unverified process (a worker, a watchdog) has no route and binds nothing.
+    """
+    for resolver in (_claude_manager_identity, _codex_manager_identity):
+        try:
+            identity = resolver()
+        except Exception:  # noqa: BLE001 -- no verified route means bind nothing
+            continue
+        if isinstance(identity, dict):
+            origin = str(identity.get("thread_id") or identity.get("session_id") or "").strip()
+            if _valid_origin_thread_id(origin):
+                return origin
+    return ""
+
+
+def bind_launch_origin(task_id: str) -> bool:
+    """NF-2026-03254: file a pending card on the verified manager launching it.
+
+    For an EXPLICIT manager launch or relaunch only (``server._bounded_launch``):
+    an automatic launch must never move a card off another live manager. A card
+    no longer pending keeps its origin. Never raises: a launch is not refused
+    over its callback address, and an origin that dies is adopted by the waiter.
+    """
+    origin = _verified_launch_origin()
+    if not origin or not writes_allowed():
+        return False
+    try:
+        conn = _canonical_connect()
+        try:
+            pending = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id=? AND status='pending'", (task_id,)
+            ).fetchone()
+            bound = pending is not None and callback_store.bind_task_origin(conn, task_id, origin)
+            conn.commit()
+            return bound
+        finally:
+            conn.close()
+    except (task_store.TaskStoreError, sqlite3.Error, OSError):
+        return False
+
+
 def claim_start_exact(
     task_id: str, runner: str, topic: str, request_id: str = ""
 ) -> dict[str, Any]:
