@@ -1,36 +1,69 @@
 # AIWorkHub for VS Code — Changelog
 
-## 0.13.58 — 2026-12-26
+## 0.13.59 — 2026-12-27
 
 ### Highlights
 
 - **Projects no longer stop on a full counter.** On Windows a worker process that had already exited could still be counted as running, until no worker or reviewer could start. The exit code decides now, and a full counter names the requests that hold it.
 - **Running workers survive a renewed Claude login.** When the login on your machine is renewed during a run, the isolated worker gets the new one. Before, the run ended.
-- **An index refresh does less work.** An automatic refresh repeats only what its changed files need, and the next index generation starts from the previous one and writes only the blocks that differ.
-- **A faster launch check.** The import closure of a card is resolved once instead of once per check command.
+- **Source Graph sees who uses what across Python files.** Of the calls written `module.function()` in this repository it linked 4 % to their definition and now links 98 %; of the imported names that product files use, 35 % and now 99 %. An impact question names the real callers and the readers of a constant. A full index build takes less than half the time.
+- **The index no longer saturates the disk.** A refresh that finds nothing changed writes nothing, a refresh of a few files makes about a sixth of the disk writes it made before, and the next index generation starts from the previous one.
+- **More of the routine work left the model.** A new card gets its related tests by itself, a manager correction is edited in a prepared copy and passed by path, and the Linux test replay takes a candidate and a patch.
+- **Measure what AIWorkHub adds.** `scripts/model_uplift.py` gives a model the same tasks with and without AIWorkHub and compares the results.
 - **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
 - **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
+- **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
 
 ### Added
 
+- `scripts/model_uplift.py`: runs the same tasks with and without AIWorkHub and reports the difference for each model (NF-2026-03215)
+- A manager correction can be edited in a prepared copy of the candidate and passed as `patch_path`; the manager no longer types the patch into the call (NF-2026-03221)
+- The Linux test replay recipe can test a sealed candidate and a patch on top of it (NF-2026-03218)
+- `release_metadata.py project-notes`: the changelog section fills the extension changelog and both READMEs, and the release cut runs it (NF-2026-03222)
 - `native_exclude`: tracked data folders that the whole-tree copy of a native build leaves out (NF-2026-03206)
 - `AWH_CHANGED_PATHS_FILE`: a check command can read which files the candidate changed (NF-2026-03208)
+- A registered ccache serves the native builds of every fresh validation worktree: 540 compilations took 199 s cold and 74 s in the next worktree. See `docs/VALIDATION_LANE.md`
 - A full launch counter names the requests that hold its slots (NF-2026-03203)
+- `calls` and `impact` list who reads a constant or passes a function on, as `incoming_reads`; a constant can be asked for by its name
 
 ### Changed
 
+- A card made from a NeedFix gets the related tests in its write scope by itself (NF-2026-03216)
+- A NeedFix with a long description becomes a card with an objective and acceptance items instead of being refused (NF-2026-03223)
+- The recipe hint and the compaction rules reach every manager session (NF-2026-03214)
+- Four more tools that a manager uses in every session are loaded from the start (NF-2026-03221)
+- A pushed release cut waits for its CI run and says what failed (NF-2026-03219)
 - An automatic index refresh repeats only the work its changed files need (NF-2026-03199)
 - The next index generation starts from the retired one and writes only the blocks that differ (NF-2026-03195)
 - The launch check resolves the import closure once per card (NF-2026-03204)
 - A failed native build or CTest check carries the lines that say why it failed (NF-2026-03209)
+- A native build in a validation run uses the idle processor cores; with a Makefiles generator it compiled one file at a time
+- The worktree of a large repository is ready much sooner: on a 1 GB checkout 88 s became 16 s for a worker and 80 s became 23 s for an accept
+- A full index build reads the calling files on several cores: 590 s became 237 s on this repository, both on the same busy machine
+- When a caller cannot be attributed to one definition, `calls` and `impact` name the files to look in
 
 ### Fixed
 
+- A Python call or read through an imported module, a re-export, a relative import or a class in another file is linked to its definition; before, `impact` and `calls` missed most of those callers
+- A name read without a call is linked too: an imported constant, a function passed as a value, a class in `except` or an annotation. Before, none of the 395 imported constants that product files use here had a reader, and a function that is only passed on was reported as unused
+- An index updated in place equals one built from nothing: adding, moving or deleting a file links the files that import from it again
+- Two AIWorkHub versions open on one repository no longer rebuild each other's index: the older one reads the newer index and updates only what changed
+- A refresh that finds nothing changed no longer writes the index at all (NF-2026-03213)
+- A refresh that changes a few files makes about a sixth of the disk writes it made before: the unfinished index copy no longer forces every step to disk, only the finished one is flushed
+- An index refresh whose result could not be published because another program was reading the index keeps its prepared copy, so the next refresh stays small, and a reviewer's private index leaves no spare file behind
 - An exited Windows process is never taken for a running one (NF-2026-03202)
 - A renewed Claude login on the host reaches running workers (NF-2026-03205)
 - The tree that proves a candidate is rebuilt when another accept changes one of its files during the build (NF-2026-03212)
 - A card launched in parallel by explicit choice keeps that choice for its rework (NF-2026-03210)
 - An automatic return names every red gate and does not reopen an inventory test (NF-2026-03201)
+- An automatic return for a declared invariant names the breach instead of the first lines of the report
+- Waiting for host validation is no longer recorded as a failed accept (NF-2026-03217)
+- The janitor keeps the tree of a live candidate by name instead of reporting a failure (NF-2026-03220)
+- A slow git call at the end of a worker run no longer makes AIWorkHub hash the whole tree: in one 1 GB project 285 of 761 runs lost up to six minutes each to it
+- A build or test output that git ignores is no longer sealed into a candidate; an accept could refuse such a card after its whole validation
+- A commit made while an accept prepares its combined tree no longer discards a tree that is still consistent
+- A card that may write to `out/**` is no longer refused because the project's own build folder there holds more than 20 000 files
+- A refused card that brings its own check command says what that card lacks
 - README: the proof list and the site carry dated lower bounds, and the `uvx` example runs the release wheel
 
 ## 0.13.57 — 2026-12-26

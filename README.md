@@ -310,16 +310,19 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.58
+## What's new in 0.13.59
 
 Highlights since 0.13.57:
 
 - **Projects no longer stop on a full counter.** On Windows a worker process that had already exited could still be counted as running, until no worker or reviewer could start. The exit code decides now, and a full counter names the requests that hold it.
 - **Running workers survive a renewed Claude login.** When the login on your machine is renewed during a run, the isolated worker gets the new one. Before, the run ended.
-- **An index refresh does less work.** An automatic refresh repeats only what its changed files need, and the next index generation starts from the previous one and writes only the blocks that differ.
-- **A faster launch check.** The import closure of a card is resolved once instead of once per check command.
+- **Source Graph sees who uses what across Python files.** Of the calls written `module.function()` in this repository it linked 4 % to their definition and now links 98 %; of the imported names that product files use, 35 % and now 99 %. An impact question names the real callers and the readers of a constant. A full index build takes less than half the time.
+- **The index no longer saturates the disk.** A refresh that finds nothing changed writes nothing, a refresh of a few files makes about a sixth of the disk writes it made before, and the next index generation starts from the previous one.
+- **More of the routine work left the model.** A new card gets its related tests by itself, a manager correction is edited in a prepared copy and passed by path, and the Linux test replay takes a candidate and a patch.
+- **Measure what AIWorkHub adds.** `scripts/model_uplift.py` gives a model the same tasks with and without AIWorkHub and compares the results.
 - **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
 - **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
+- **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
 
 ## Documentation
 
