@@ -130,8 +130,9 @@ RETRY_HINT = (
 # apart from -- never deduplicated against -- the card's own review wake.
 CALLBACK_TRANSITION = "review_ready"
 VALIDATING_HINT = (
-    "the accept validates in the background; its outcome arrives as a callback"
-    " wake -- call again with the same parameters to read it"
+    "the accept validates in the background: end the turn or do other work, do not send this"
+    " call again to poll. Its outcome arrives with the callback wake (members[].accept_outcome);"
+    " aiworkhub_agent_task_status of this request reads it any time (accept_job)"
 )
 # NF-2026-03021: a restart replays a stored refusal only while it depends on the
 # candidate and canonical bytes alone and those are unchanged. A named subset of
@@ -501,7 +502,7 @@ def job_in_flight(directory: Path) -> bool:
 ACCEPT_IN_PROGRESS_REFUSAL = "accept_in_progress"
 ACCEPT_IN_PROGRESS_HINT = (
     "a detached accept job validates this card's review; reject after its outcome"
-    " arrives (read it with aiworkhub_agent_accept_review, same parameters)"
+    " arrives with the callback wake (members[].accept_outcome)"
 )
 
 

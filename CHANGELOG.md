@@ -47,6 +47,7 @@ noted by package/extension version and release tag.
 - The worktree of a large repository is ready much sooner: on a 1 GB checkout 88 s became 16 s for a worker and 80 s became 23 s for an accept
 - A full index build reads the calling files on several cores: 590 s became 237 s on this repository, both on the same busy machine
 - When a caller cannot be attributed to one definition, `calls` and `impact` name the files to look in
+- The wake of a background accept carries its outcome, and an empty wait says that the session is woken by itself, so a manager no longer polls (NF-2026-03228)
 
 ### Fixed
 

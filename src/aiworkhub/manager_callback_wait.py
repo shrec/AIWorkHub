@@ -698,6 +698,41 @@ def _member_review_phase(entry: Mapping[str, Any]) -> dict[str, Any]:
         "manager_ready": ready,
     }
 
+# What the manager acts on after a landed accept; the whole receipt stays readable
+# as ``accept_job`` of aiworkhub_agent_task_status.
+ACCEPT_OUTCOME_OK_KEYS = (
+    "ok", "status", "commit", "needfix_closure", "learning_clean_accept",
+    "learning_commit_owed", "orphan_reviewer_cards", "dependency_autolaunch",
+)
+# The reply of an empty wait whose session the Stop hook wakes: measured 2026-12-27,
+# 2139 empty waits in five days, each one a model turn that learned nothing.
+TIMEOUT_NEXT_ARMED = (
+    "nothing is pending: do other work or end the turn; the Stop hook wakes this session"
+    " on a callback, do not call this tool again to poll"
+)
+
+
+def _member_accept_outcome(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The finished detached accept a wake announces, or None for any other wake.
+
+    The outcome rides on the wake itself, so the manager never sends the accept
+    call (with its whole correction) again only to read it. Read-only: a refusal
+    stays stored. A refusal is complete; a landed accept keeps what is acted on.
+    """
+    from . import accept_job, core  # lazy: core re-exports this module
+
+    if not str(entry.get("event_id") or "").startswith(accept_job.JOB_ID_PREFIX):
+        return None
+    peeked = accept_job.peek(
+        core.repo_root(), str(entry.get("request_id") or ""), str(entry.get("task_id") or ""), lambda: None
+    )
+    outcome = (peeked or {}).get("outcome")
+    if not isinstance(outcome, dict):
+        return None
+    if not outcome.get("ok"):
+        return {key: value for key, value in outcome.items() if key != "accept_phase_seconds"}
+    return {key: outcome[key] for key in ACCEPT_OUTCOME_OK_KEYS if outcome.get(key)}
+
 
 def _attach_review_digests(members: list[dict[str, Any]]) -> None:
     """Add ``review_digest`` to each review_ready member; other members untouched.
@@ -709,6 +744,13 @@ def _attach_review_digests(members: list[dict[str, Any]]) -> None:
     """
     for entry in members:
         if entry.get("state") != CALLBACK_REVIEW_DIGEST_STATE:
+            continue
+        try:
+            outcome = _member_accept_outcome(entry)
+        except Exception:  # noqa: BLE001 -- the review digest below still answers
+            outcome = None
+        if outcome is not None:
+            entry["accept_outcome"] = outcome
             continue
         try:
             entry["review_digest"] = _member_review_digest(entry)
@@ -1014,6 +1056,7 @@ def route_callback_wait(
                     provider, session_id, include_other_origin=include_other_origin
                 ),
                 **({"skipped_stale": list(skipped_stale)} if skipped_stale else {}),
+                **({"next": TIMEOUT_NEXT_ARMED} if core.manager_mailbox.wake_armed(core.repo_root(), provider) else {}),
                 **timing,
             }
         time.sleep(min(0.5, remaining))

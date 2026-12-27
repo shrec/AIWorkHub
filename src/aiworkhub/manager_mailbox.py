@@ -539,6 +539,12 @@ def watch_argv(root: str | Path, provider: str, origin_thread_id: str) -> tuple[
     return argv, dict(env)
 
 
+def wake_armed(root: str | Path, provider: str) -> bool:
+    """True when the harness itself wakes this route's session on a callback."""
+
+    return provider == CLAUDE_PROVIDER and tool_guard_hook.watch_wake_armed(root)
+
+
 def mailbox_loop_text(root: str | Path, provider: str, wait_tool: str) -> str:
     """The ``mailbox.loop`` instruction for one route.
 
@@ -548,7 +554,7 @@ def mailbox_loop_text(root: str | Path, provider: str, wait_tool: str) -> str:
     other route keeps the manual watcher loop.
     """
 
-    if provider == CLAUDE_PROVIDER and tool_guard_hook.watch_wake_armed(root):
+    if wake_armed(root, provider):
         return (
             "the Stop hook arms the wake for this repository: do not start watch_argv; end the turn, "
             f"and when woken call {wait_tool} with the previous reply's batch_id/lease_id as "
@@ -635,7 +641,8 @@ def _notice_from_store(root: str | Path, route: MailboxRoute, state: Mapping[str
         "waiting_callbacks": int(wake["waiting_callbacks"]),
         "waiting_cards": int(wake["waiting_cards"]),
         "oldest_waiting_at": str(wake["oldest_waiting_at"]),
-        "next": f"aiworkhub_manager_bootstrap returns mailbox.watch_argv; or call {wait_tool}",
+        "next": f"call {wait_tool}" if wake_armed(root, route.provider)
+        else f"aiworkhub_manager_bootstrap returns mailbox.watch_argv; or call {wait_tool}",
     }
 
 
