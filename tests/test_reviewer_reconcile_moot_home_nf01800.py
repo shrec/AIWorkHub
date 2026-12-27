@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -83,11 +82,11 @@ def _moot(manager: process_launcher.ProcessManager) -> str | None:
 def test_exited_process_identity_verdict_is_measured() -> None:
     """The verdict ``_request_pid_identity`` sees for a cleanly exited process.
 
-    Windows: MATCH while any handle to the exited process stays open (here the
-    ``Popen`` itself, in production the monitoring manager's), because
-    OpenProcess succeeds and the creation time is still readable. POSIX: a
-    reaped child is MISMATCH (``ProcessLookupError``). Liveness says dead on
-    both, which is why the moot decision must not hinge on the verdict.
+    Windows: OpenProcess still succeeds while any handle stays open (here the
+    ``Popen`` itself, in production the monitoring manager's), so the exit code
+    decides MISMATCH. POSIX: a reaped child is MISMATCH (``ProcessLookupError``).
+    A process that really exited with 259 (STILL_ACTIVE) still reads MATCH, which
+    is why the moot decision must not hinge on the verdict.
     """
     with subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.read()"],
@@ -104,8 +103,7 @@ def test_exited_process_identity_verdict_is_measured() -> None:
 
         evidence = process_launcher._pid_identity_evidence(proc.pid, ticks)  # noqa: SLF001
         assert process_launcher._pid_matches(proc.pid, ticks) is False  # noqa: SLF001
-        expected = Verdict.MATCH if os.name == "nt" else Verdict.MISMATCH
-        assert evidence.verdict is expected, evidence
+        assert evidence.verdict is Verdict.MISMATCH, evidence
         # Missing start ticks can never be decided on any platform.
         assert process_launcher._pid_identity_evidence(  # noqa: SLF001
             proc.pid, None
