@@ -620,13 +620,25 @@ _notice_clock = time.monotonic
 _NOTICE_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = OrderedDict()
 _NOTICE_LOCK = threading.Lock()
 NOTICE_CACHE_STATS = {"hits": 0, "misses": 0}
+# NF-2026-03273: what was last sent per route, ``(sent_at, (waiting_callbacks,
+# waiting_cards))``; same lock, clock and LRU bound as the cache above.  A notice
+# repeats on a changed count, or while a callback waits every this many seconds.
+MAILBOX_NOTICE_RESEND_S = 300.0
+_NOTICE_SENT: OrderedDict[tuple[str, str, str], tuple[float, tuple[int, int]]] = OrderedDict()
+
+
+def _notice_key(root: str | Path, route: MailboxRoute) -> tuple[str, str, str]:
+    """The per-route key of both notice maps: ``(repository, provider, origin)``."""
+
+    return (Path(root).resolve().as_posix(), route.provider, route.origin)
 
 
 def clear_mailbox_notice_cache() -> None:
-    """Drop every cached notice and reset the hit/miss counters."""
+    """Drop every cached and every sent notice and reset the hit/miss counters."""
 
     with _NOTICE_LOCK:
         _NOTICE_CACHE.clear()
+        _NOTICE_SENT.clear()
         NOTICE_CACHE_STATS.update(hits=0, misses=0)
 
 
@@ -668,7 +680,7 @@ def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | N
         state = _subscription(root, mailbox)
         if state["delivery_mode"] == SUBSCRIBED_DELIVERY:
             return None
-        key = (Path(root).resolve().as_posix(), mailbox.provider, mailbox.origin)
+        key = _notice_key(root, mailbox)
         now = _notice_clock()
         with _NOTICE_LOCK:
             cached = _NOTICE_CACHE.get(key)
@@ -686,5 +698,41 @@ def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | N
                 while len(_NOTICE_CACHE) > MAX_MAILBOX_NOTICE_CACHE_ENTRIES:
                     _NOTICE_CACHE.popitem(last=False)
         return None if notice is None else dict(notice)
+    except Exception:  # noqa: BLE001 -- a notice never fails the reply it rides on
+        return None
+
+
+def mailbox_notice_once(root: str | Path, route: MailboxRoute | Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """:func:`mailbox_notice`, but only when it is news for this route (NF-2026-03273).
+
+    Sent when the route has none on record, when ``waiting_callbacks`` or
+    ``waiting_cards`` differs from the last one sent, or when a callback waits
+    and :data:`MAILBOX_NOTICE_RESEND_S` have passed since it was sent
+    (``oldest_waiting_at`` alone is not a change).  A healthy wake path
+    (``mailbox_notice`` is ``None``) forgets the route, so the next missing
+    path is announced at once.  The decision and its record are one step under
+    the cache lock, so two parallel tool calls never both send.  Never raises.
+    """
+
+    try:
+        mailbox = route if isinstance(route, MailboxRoute) else mailbox_route_from(route)
+        if mailbox is None or not mailbox.origin:
+            return None
+        key = _notice_key(root, mailbox)
+        notice = mailbox_notice(root, mailbox)  # takes the lock itself: call it outside ours
+        with _NOTICE_LOCK:
+            if notice is None:
+                _NOTICE_SENT.pop(key, None)
+                return None
+            now = _notice_clock()
+            counts = (int(notice["waiting_callbacks"]), int(notice["waiting_cards"]))
+            last = _NOTICE_SENT.get(key)
+            if last is not None and last[1] == counts and not (counts[0] > 0 and now - last[0] >= MAILBOX_NOTICE_RESEND_S):
+                return None
+            _NOTICE_SENT[key] = (now, counts)
+            _NOTICE_SENT.move_to_end(key)
+            while len(_NOTICE_SENT) > MAX_MAILBOX_NOTICE_CACHE_ENTRIES:
+                _NOTICE_SENT.popitem(last=False)
+        return notice
     except Exception:  # noqa: BLE001 -- a notice never fails the reply it rides on
         return None

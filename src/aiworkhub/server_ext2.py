@@ -35,7 +35,7 @@ def with_mailbox_notice(result: Any, *, manager_profile: bool) -> Any:
         route = manager_mailbox.resolve_mailbox_route()
         if route is None:
             return result
-        notice = manager_mailbox.mailbox_notice(core.repo_root(), route)
+        notice = manager_mailbox.mailbox_notice_once(core.repo_root(), route)
     except Exception:  # noqa: BLE001 -- the notice never fails the tool call
         return result
     if notice is None:
