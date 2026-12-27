@@ -155,7 +155,7 @@ def test_accepted_request_is_diffed_from_git_over_the_promoted_paths(
     assert "return 3" not in text and "later" not in text
     symbols = {(row["path"], row["symbol"]): row["change"] for row in result["symbols"]}
     assert symbols[("src/pkg/mod.py", "changed_fn")] == "modified"
-    assert symbols[("src/pkg/new.py", "fresh")] == "added"
+    assert ("src/pkg/new.py", "fresh") not in symbols  # its hunk is the whole file
     assert result["truncated"] is False and result["next_cursor"] is None
 
 

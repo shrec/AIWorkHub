@@ -665,10 +665,10 @@ def _changed_symbols(
         if symbol in old and symbol in new and old[symbol][2] == new[symbol][2]:
             continue
         change = "added" if symbol not in old else "deleted" if symbol not in new else "modified"
-        kind, qualname, _body = new.get(symbol) or old[symbol]
+        kind, _qualname, _body = new.get(symbol) or old[symbol]
+        # No qualname: it is ``path.symbol``, and cost a third of the inventory.
         changes.append({
-            "path": row["path"], "symbol": symbol, "qualname": qualname,
-            "kind": kind, "change": change,
+            "path": row["path"], "symbol": symbol, "kind": kind, "change": change,
         })
     return changes
 
@@ -898,7 +898,11 @@ def _assemble(
             )
             continue
         hunks.extend(_file_hunks(row, before, after))
-        symbols.extend(_changed_symbols(root_old, root_new, row, before, after))
+        changed = _changed_symbols(root_old, root_new, row, before, after)
+        if row["status"] != "added":
+            # A new file's only hunk is the whole file: its symbols are named there,
+            # and rows for them pushed the hunks of the real edits off the page.
+            symbols.extend(changed)
     fingerprint = _fingerprint(files, hunks)
     inventory = {"files": files, "symbols": symbols, "skipped": skipped}
     return _paginate(

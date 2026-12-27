@@ -55,6 +55,12 @@ noted by package/extension version and release tag.
 
 ### Fixed
 
+- The file list on the first page of a candidate's diff is six to fourteen times shorter: it repeated every symbol of a new file whose text follows anyway, and wrote each path twice. On three measured cards it took a third of the page and now takes 3 to 6 %, so the review gets nearly all changes with one call instead of two
+- A provider that reached its limit gets work again only after it really served a launch. Three waiting cards had been started 132 times in three hours, each time to be refused (NF-2026-03249)
+- After a session change the messages and the cards follow the manager that is alive now: a card launched again from a new session wakes that session, not the closed one (NF-2026-03254)
+- Source Graph finds the module's own test in repositories with more than a thousand test paths (NF-2026-03242)
+- A returned card may create a new file under a folder pattern it was allowed to write: the repeat was refused because the file did not exist at the start (NF-2026-03250)
+- A card that could not be read while its result was being finalized says why, not only the kind of error
 - The manager is no longer woken for a card while its automatic accept is still running: the message comes with the outcome. In one week 197 messages came too early, each one a turn in which nothing could be decided (NF-2026-03266)
 - A card returned because it broke a declared rule says which rule, file and line. The message was the first 400 bytes of a report that lists the rules that passed first, so the worker saw none of the broken ones, and two different violations looked like the same failure twice and stopped the automatic return (NF-2026-03259)
 - A NeedFix search that asks for archived records finds them: it searched only the active ones and said nothing about it (NF-2026-03262)

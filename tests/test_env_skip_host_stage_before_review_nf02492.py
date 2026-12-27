@@ -380,7 +380,7 @@ def test_unreadable_card_fails_closed_by_name(tmp_path, stage, monkeypatch):
 
     monkeypatch.setattr(process_launcher, "_parse_card", _boom)
     evidence = _evidence(_skip_row())
-    with pytest.raises(WorkspaceError, match=r"^host_validation_error:card_unreadable:ValueError"):
+    with pytest.raises(WorkspaceError, match=r"^host_validation_error:card_unreadable:ValueError:card_json_unreadable$"):
         hvs.env_skip_host_stage_before_review(
             _Launcher(tmp_path), {"task_id": TASK}, REQUEST, _workspace(tmp_path),
             evidence["validation"], evidence["changed_path_hashes"], _Heartbeat(),

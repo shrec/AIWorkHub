@@ -246,7 +246,7 @@ def wide_diff(tmp_path: Path) -> tuple[Path, Path, Path]:
     root = (tmp_path / "repo").resolve()
     (root / ".git").mkdir(parents=True)
     old, new = root / "cmp" / "a", root / "cmp" / "b"
-    for index in range(60):
+    for index in range(80):
         _write(old / f"pkg/m{index:02d}.py", _module(index, 0))
         _write(new / f"pkg/m{index:02d}.py", _module(index, 1))
     # One hunk larger than a whole page, so pieces split across pages.

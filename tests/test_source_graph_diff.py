@@ -120,11 +120,12 @@ def test_registered_worktree_diff_classifies_and_names_symbols(repo: Path) -> No
 
     symbols = {(row["path"], row["symbol"]): row for row in result["symbols"]}
     assert symbols[("src/pkg/mod.py", "changed_fn")]["change"] == "modified"
-    assert symbols[("src/pkg/mod.py", "changed_fn")]["qualname"] == "src/pkg/mod.py.changed_fn"
+    assert set(symbols[("src/pkg/mod.py", "changed_fn")]) == {"path", "symbol", "kind", "change"}
     assert symbols[("src/pkg/mod.py", "Widget.render")]["change"] == "modified"
     assert ("src/pkg/mod.py", "stable_fn") not in symbols
     assert ("src/pkg/mod.py", "Widget.keep") not in symbols
-    assert symbols[("src/pkg/new.py", "fresh")]["change"] == "added"
+    # A new file's one hunk is the whole file; its symbols get no rows of their own.
+    assert not [row for row in result["symbols"] if row["path"] == "src/pkg/new.py"]
     assert symbols[("src/pkg/old.py", "gone")]["change"] == "deleted"
     assert not [row for row in result["symbols"] if row["path"] == "src/pkg/renamed.py"]
 
@@ -388,7 +389,7 @@ def test_oversized_file_is_skipped_while_the_rest_still_diffs(
     assert files["src/pkg/renamed.py"]["status"] == "renamed"
     assert {hunk["path"] for hunk in result["hunks"]} == {"src/pkg/new.py", "src/pkg/old.py"}
     assert not [row for row in result["symbols"] if row["path"] == "src/pkg/mod.py"]
-    assert ("src/pkg/new.py", "fresh") in {
+    assert ("src/pkg/old.py", "gone") in {
         (row["path"], row["symbol"]) for row in result["symbols"]
     }
 
@@ -524,7 +525,7 @@ def test_symbol_extraction_failure_is_marked_without_a_spurious_delta(repo: Path
     assert not [row for row in result["symbols"] if row["path"] == "src/pkg/mod.py"]
     assert "src/pkg/mod.py" in {hunk["path"] for hunk in result["hunks"]}
     # Other files keep their symbol deltas and carry no marker.
-    assert ("src/pkg/new.py", "fresh") in {
+    assert ("src/pkg/old.py", "gone") in {
         (row["path"], row["symbol"]) for row in result["symbols"]
     }
     assert "symbols_unavailable" not in files["src/pkg/new.py"]

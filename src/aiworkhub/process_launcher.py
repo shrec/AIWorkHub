@@ -12065,7 +12065,7 @@ class ProcessManager:
         except Exception as exc:  # noqa: BLE001 - an unreadable card IS the refusal
             return (
                 f"{_launcher_validation.HOST_LANE_SEAL_UNVERIFIED}:card_unreadable:"
-                + type(exc).__name__
+                + f"{type(exc).__name__}:{exc}"[:240]
             )
         try:
             # The seal names only the paths that were already changed when it

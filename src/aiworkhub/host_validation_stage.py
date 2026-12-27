@@ -4493,7 +4493,7 @@ def env_skip_host_stage_before_review(
     try:
         card = process_launcher._parse_card(launcher._show_task(task_id), task_id)
     except Exception as exc:  # noqa: BLE001 -- a named refusal, never a silent skip
-        raise WorkspaceError(f"{ERROR_REFUSAL}:card_unreadable:{type(exc).__name__}"[:300]) from exc
+        raise WorkspaceError(f"{ERROR_REFUSAL}:card_unreadable:{type(exc).__name__}:{exc}"[:300]) from exc
     heartbeat.note(FINALIZER_HOST_STAGE_PHASE, len(validations))
     try:
         result = run_env_skip_stage_before_review(
