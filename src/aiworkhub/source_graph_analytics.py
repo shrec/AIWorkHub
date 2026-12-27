@@ -1150,6 +1150,32 @@ def bound_symbol_rows(
     return bind_rows_to_query_tokens(corpus, str(payload.get("query") or ""))
 
 
+# Modes whose one result list is cut to exactly the ``budget`` the analytic is
+# given, mapped to the largest row count they can still honour: ``symbols``
+# reads at most 80 metric rows, the ranked and ``tags`` modes the clamp of 200.
+# A mode absent here cannot prove a page complete from one extra row, so its
+# caller keeps the corpus row count (NF-2026-03247).
+_LOOKAHEAD_ROW_CAPS: dict[str, int] = {
+    "symbols": 80, "tags": 200, "hotspots": 200, "complexity": 200, "bottlenecks": 200,
+}
+
+
+def lookahead_honored(mode: str, rows: int) -> bool:
+    """True when ``mode`` can still return ``rows`` rows, so one extra row is provable."""
+
+    return rows <= _LOOKAHEAD_ROW_CAPS.get(mode, 0)
+
+
+def trim_lookahead_row(payload: dict[str, Any], key: str, keep: int) -> bool:
+    """Cut ``payload[key]`` to ``keep`` rows; True when a row beyond them existed."""
+
+    rows = payload.get(key)
+    if not isinstance(rows, list) or len(rows) <= keep:
+        return False
+    del rows[keep:]
+    return True
+
+
 def query(
     conn: sqlite3.Connection,
     repo_root: Path,

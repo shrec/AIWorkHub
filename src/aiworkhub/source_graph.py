@@ -94,7 +94,6 @@ from .source_graph_cross_file import (
     _python_owner_class,
     _resolve_cpp_cross_file_edges,
     _resolve_python_imported_names,
-    _resolve_python_self_method_calls,
 )
 from .sqlite_readonly import connect_readonly
 from .repository_state import HUB_DIRNAME, RepositoryStateError, inspect_repository
@@ -3228,9 +3227,7 @@ def _resolve_python_imports(
     _resolve_python_imported_names(
         conn, repo_root, changed_files=files, affected_names=names, links=links
     )
-    _resolve_python_self_method_calls(
-        conn, repo_root, changed_files=files, affected_names=names
-    )
+    # No self-call pass: the extractor proves ``self.m()`` receivers; text cannot prove the rest.
 
 
 def _python_import_context(conn: sqlite3.Connection) -> tuple[
@@ -4876,7 +4873,8 @@ def _staging_prefix(canonical_path: Path) -> str:
 
 
 def _reap_stale_build_result_tmp(canonical_path: Path, *, now: float | None = None) -> None:
-    """Delete leaked ``..build-result.*.json.*.tmp`` files older than one hour.
+    """Delete leaked ``..build-result.*.json.*.tmp``, ``.build-result.*.json`` and
+    ``.build-process.json.*.tmp`` files older than one hour.
 
     The age gate is what keeps a tmp a live build is still writing safe: an
     atomic write finishes in far less than the grace period.
@@ -4890,9 +4888,14 @@ def _reap_stale_build_result_tmp(canonical_path: Path, *, now: float | None = No
     for leaked in candidates:
         name = leaked.name
         if not (
-            name.startswith(SOURCE_GRAPH_BUILD_RESULT_TMP_PREFIX)
-            and ".json." in name
-            and name.endswith(".tmp")
+            (name.startswith(SOURCE_GRAPH_BUILD_RESULT_TMP_PREFIX) and ".json." in name
+             and name.endswith(".tmp"))
+            # NF-2026-03246: a finished per-build result record and the tmp of an
+            # interrupted identity write; ``build-process.json``/``.lock`` start
+            # without a dot and match neither.
+            or (name.startswith(SOURCE_GRAPH_BUILD_RESULT_TMP_PREFIX[1:])
+                and name.endswith(".json"))
+            or (name.startswith(".build-process.json.") and name.endswith(".tmp"))
         ):
             continue
         try:
@@ -10109,7 +10112,10 @@ def analytics_query(
         # consistent ranking and the window is taken from that, so page two is
         # the next rows of the same ranking instead of a fresh ranking of the
         # next arbitrary input rows (NF-2026-00564 / NF-2026-00566).
-        analytic_budget = offset + budget if is_pageable_mode else budget
+        # One extra row, where the mode can honour it, tells a complete page
+        # from a truncated one without trusting the corpus row count.
+        lookahead = is_pageable_mode and sganalytics.lookahead_honored(mode, offset + budget + 1)
+        analytic_budget = offset + budget + int(lookahead) if is_pageable_mode else budget
         page_len = max(0, min(budget, total_eligible - offset))
         pending_next_offset = offset + page_len
         if line_target is not None and line_symbol is None:
@@ -10164,6 +10170,10 @@ def analytics_query(
             # Related evidence (testmap/coverage test rows, call peers) is drawn
             # from the whole index, so include-root copies are dropped here too.
             payload = _omit_include_root_rows(payload, omit_roots, corpus_omitted)
+        # The page keeps ``budget`` rows; a row beyond it is the proof of a next page.
+        has_more = lookahead and sganalytics.trim_lookahead_row(
+            payload, _ANALYTICS_RESULT_KEYS[mode][0], budget,
+        )
         payload["target"] = normalized_target or None
         # Reserve room for the coverage/cursor block BEFORE fitting content
         # to the byte cap, then fit the fully assembled payload (content
@@ -10215,12 +10225,18 @@ def analytics_query(
         # restores forward progress there while still refusing an aggregate's
         # duplicate second page. Issuance then follows from eligible rows alone.
         paginates_corpus = scans_per_symbol or returned > 0
+        # A lookahead page knows from the one extra row it fetched whether more
+        # exists; the corpus count over-reports for a mode whose rows are a
+        # subset of the corpus (NF-2026-03247).
+        more = has_more if lookahead else (
+            is_pageable_mode and paginates_corpus and pending_next_offset < total_eligible
+        )
         next_cursor = (
             _encode_analytics_cursor(
-                pending_next_offset, mode=mode, query=query,
-                target=normalized_target, budget=budget,
+                offset + budget if lookahead else pending_next_offset, mode=mode,
+                query=query, target=normalized_target, budget=budget,
             )
-            if is_pageable_mode and paginates_corpus and pending_next_offset < total_eligible
+            if more
             else None
         )
         # A related-evidence mode (coverage/testmap) never mints a cursor, so the

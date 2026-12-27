@@ -28,7 +28,8 @@ from aiworkhub import source_graph_ast as sgast
 from aiworkhub import source_graph_cross_file as cross_file
 
 SOURCE_GRAPH_MAX_LINES = 13000
-MOVED_BLOCK_MIN_LINES = 800
+# NF-2026-03248: 800 before the dead self-method resolver (~126 lines) was deleted.
+MOVED_BLOCK_MIN_LINES = 600
 
 # (moved function, seam tuple attribute on the new module)
 EXTRACTIONS: tuple[tuple[str, str], ...] = (
@@ -38,7 +39,6 @@ EXTRACTIONS: tuple[tuple[str, str], ...] = (
     ("_indexed_python_source", "INDEXED_PYTHON_SOURCE_SEAM_NAMES"),
     ("_resolve_python_imported_names", "RESOLVE_PYTHON_IMPORTED_NAMES_SEAM_NAMES"),
     ("_SELF_CALL_RE", "SELF_CALL_RE_SEAM_NAMES"),
-    ("_resolve_python_self_method_calls", "RESOLVE_PYTHON_SELF_METHOD_CALLS_SEAM_NAMES"),
 )
 EXTRACTION_IDS = [entry[0] for entry in EXTRACTIONS]
 MOVED_CONSTANTS = (
