@@ -22,6 +22,8 @@ metadata so finalize and promote never re-derive it.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -215,6 +217,101 @@ def _committed_unchanged(
         return False
 
 
+# NF-2026-03274: commits of one path searched for the seeded blob.
+_RECENT_COMMITS = 20
+_COMMIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _seed_digest(recorded: str | None) -> str | None:
+    """The sha256 of a recorded ``file:<mode>:<digest>`` hash, else ``None``."""
+    if not isinstance(recorded, str) or not recorded.startswith("file:"):
+        return None
+    digest = recorded.rsplit(":", 1)[-1]
+    return digest if _SHA256_HEX.fullmatch(digest) else None
+
+
+def _blob_matches_seed(digest: str, blob: bytes) -> bool:
+    """The seeded digest is that of ``blob`` modulo CRLF (as :func:`_normalised`).
+
+    Only the seeded digest is recorded, so the blob is tried as stored, as
+    all-LF and as all-CRLF; mixed endings must match byte for byte.
+    """
+    unix = _normalised(blob)
+    variants = (blob, unix, unix.replace(b"\n", b"\r\n"))
+    return any(hashlib.sha256(data).hexdigest() == digest for data in variants)
+
+
+def _committed_in_recent_history(
+    repo: Path, relative: str, seeded_hash: str | None, run: Callable[..., Any]
+) -> bool:
+    """The seeded bytes are the blob of ``relative`` in a recent ``HEAD`` commit.
+
+    NF-2026-03274: a worker seeded between another accept's file write and its
+    commit holds bytes the owner then committed; a later commit touching the
+    same file moves canonical off the seeded bytes, so :func:`_committed_unchanged`
+    can never forgive it.  One ``git log -n 20 -- <path>`` lists the commits
+    that touched the path and one ``git cat-file --batch`` reads its blob in
+    each; a commit that deleted the path has no blob and is skipped.  A missing
+    seed hash, a failed probe or an unreadable reply returns ``False`` so the
+    refusal stands: an unknown state never reads as committed.
+    """
+    digest = _seed_digest(seeded_hash)
+    if digest is None or "\n" in relative:
+        return False
+    from .worker_workspace import GitCommandTimeout
+
+    try:
+        log = run(
+            [
+                "git", "--no-optional-locks", "--literal-pathspecs", "log",
+                "-n", str(_RECENT_COMMITS), "--format=%H", "--", relative,
+            ],
+            cwd=repo,
+            phase="promotion_dirty_at_seed_probe",
+            text=False,
+        )
+        if log.returncode != 0 or not isinstance(log.stdout, bytes):
+            return False
+        commits = _as_text(log.stdout).split()
+        if not commits or not all(_COMMIT_OID.fullmatch(oid) for oid in commits):
+            return False
+        batch = run(
+            ["git", "--no-optional-locks", "cat-file", "--batch"],
+            cwd=repo,
+            phase="promotion_dirty_at_seed_probe",
+            input_text="".join(f"{oid}:{relative}\n" for oid in commits).encode(
+                "utf-8"
+            ),
+            text=False,
+        )
+        if batch.returncode != 0 or not isinstance(batch.stdout, bytes):
+            return False
+        out: bytes = batch.stdout
+        offset = 0
+        for _oid in commits:
+            newline = out.find(b"\n", offset)
+            if newline < 0:
+                return False
+            header = out[offset:newline]
+            offset = newline + 1
+            if header.endswith(b" missing"):
+                continue
+            fields = header.split()
+            if len(fields) != 3 or fields[1] != b"blob":
+                return False
+            size = int(fields[2])
+            blob = out[offset : offset + size]
+            if len(blob) != size:
+                return False
+            offset += size + 1
+            if _blob_matches_seed(digest, blob):
+                return True
+        return False
+    except (GitCommandTimeout, OSError, ValueError, UnicodeError):
+        return False
+
+
 def refuse_dirty_at_seed(
     workspace: Any, paths: Iterable[str], run: Callable[..., Any] | None = None
 ) -> None:
@@ -226,8 +323,11 @@ def refuse_dirty_at_seed(
     write and is not refused.  Neither is a path whose current canonical bytes
     still equal the seeded bytes when the owner has since committed exactly
     those bytes to ``HEAD``: the candidate no longer carries an uncommitted
-    owner hunk.  The tail names the expected (seeded canonical), observed
-    (current canonical) and candidate hashes (NF-2026-01960).
+    owner hunk.  Nor is a path whose seeded bytes were committed and then
+    followed by a further commit to the same file (NF-2026-03274); the
+    ordinary drift merge decides about that later commit.  The tail names the
+    expected (seeded canonical), observed (current canonical) and candidate
+    hashes (NF-2026-01960).
     """
     from .promotion_conflict_detail import conflict_detail
     from .worker_workspace import WorkspaceError, _hash_path
@@ -246,6 +346,15 @@ def refuse_dirty_at_seed(
             and _committed_unchanged(
                 Path(workspace.repo), relative, run or _default_run
             )
+        ):
+            continue
+        # The seeded bytes themselves are ``workspace_baseline``; a rework
+        # pins ``parent_baseline`` to the predecessor's parent instead.
+        seed_bytes_hash = (getattr(workspace, "workspace_baseline", None) or {}).get(
+            relative
+        )
+        if _committed_in_recent_history(
+            Path(workspace.repo), relative, seed_bytes_hash, run or _default_run
         ):
             continue
         raise WorkspaceError(
