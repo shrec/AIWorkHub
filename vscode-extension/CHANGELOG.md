@@ -45,6 +45,8 @@
 
 ### Fixed
 
+- A window that waits while another one writes the index is no longer reported as stale: the launch check refused every launch there although the index was fresh and searches worked. A call from a script to a tool in another language no longer lowers the index quality either (NF-2026-03230)
+- A click anywhere in a dashboard table row selects its task: a click beside the id highlighted the row while the details still said "No task selected" (NF-2026-03231)
 - A card plan is no longer refused for text a check never runs: a `;`, `|`, `<` or `>` inside a quoted argument is plain text, objectives and list items may be longer, and `medium` and `feature` are understood (NF-2026-03229)
 - A Python call or read through an imported module, a re-export, a relative import or a class in another file is linked to its definition; before, `impact` and `calls` missed most of those callers
 - A name read without a call is linked too: an imported constant, a function passed as a value, a class in `except` or an annotation. Before, none of the 395 imported constants that product files use here had a reader, and a function that is only passed on was reported as unused

@@ -2319,14 +2319,18 @@ def _index_quality_scorecard(
         "AND e.dst_qualname != '' AND EXISTS ("
         "SELECT 1 FROM entities d WHERE d.qualname=e.dst_qualname)"
     ).fetchone()[0])
-    cross_language_edges = int(conn.execute(
-        "SELECT COUNT(DISTINCT e.id) FROM edges e "
+    # A JavaScript call that names an MCP tool is bound to its Python handler
+    # on purpose, so those edges are counted but never called a degradation.
+    cross_language_edges, cross_language_protocol_edges = map(int, conn.execute(
+        "SELECT COUNT(DISTINCT e.id), "
+        "COUNT(DISTINCT CASE WHEN e.extractor=? THEN e.id END) FROM edges e "
         "JOIN files sf ON sf.file_path=e.file_path "
         "JOIN entities d ON d.qualname=e.dst_qualname "
         "JOIN files df ON df.file_path=d.file_path "
         "WHERE sf.language != df.language "
-        f"AND e.extractor NOT IN {sgxlang.extractor_sql_list()}"
-    ).fetchone()[0])
+        f"AND e.extractor NOT IN {sgxlang.extractor_sql_list()}",
+        (_MCP_TOOL_PROTOCOL_EXTRACTOR,),
+    ).fetchone())
     cross_language_rule_edges = sgxlang.count_rule_edges(conn)  # NF-2026-02507: kept apart
     junk_destination_edges = int(conn.execute(
         "SELECT COUNT(*) FROM edges WHERE "
@@ -2437,7 +2441,7 @@ def _index_quality_scorecard(
     degraded_reasons: list[str] = []
     if total_edges and resolved_edges == 0:
         degraded_reasons.append("no_resolved_edges")
-    if cross_language_edges:
+    if cross_language_edges > cross_language_protocol_edges:
         degraded_reasons.append("cross_language_edges_present")
     if artifact_ratio is not None and artifact_ratio > 0.25:
         degraded_reasons.append("artifact_entity_share_above_25_percent")

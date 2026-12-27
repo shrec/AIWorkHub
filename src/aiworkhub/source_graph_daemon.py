@@ -74,6 +74,9 @@ STATUS_RECOVERY = "recovery"
 # A malformed index answers some reads and fails every write, so it is a hard
 # failure of its own rather than a flavour of degraded/stale (NF-2026-01017).
 STATUS_CORRUPT = "corrupt"
+_UNHEALTHY_STATUSES = frozenset(
+    {STATUS_STOPPED, STATUS_DEGRADED, STATUS_STALE, STATUS_RECOVERY}
+)
 
 _RECOVERY_PHASE_DETECT = "journal_detect"
 _RECOVERY_PHASE_OPEN = "writable_open_recover"
@@ -3054,21 +3057,13 @@ class SourceGraphDaemon:
             consumer = self._refresh_consumer_locked(
                 running, str(refresh_job.get("state") or "")
             )
-            refreshable = bool(
-                consumer["live"]
-                and reported_status
-                not in {STATUS_STOPPED, STATUS_DEGRADED, STATUS_STALE, STATUS_RECOVERY}
-                and self._last_error != "build_start_fenced"
-                and refresh_job.get("state") != "failed"
-            )
             writer_state = (
                 "standby"
                 if status == STATUS_STANDBY
                 else ("stopped" if status == STATUS_STOPPED else "active")
             )
-            return {
-                "ok": reported_status
-                not in {STATUS_STOPPED, STATUS_DEGRADED, STATUS_STALE, STATUS_RECOVERY},
+            out: dict[str, Any] = {
+                "ok": reported_status not in _UNHEALTHY_STATUSES,
                 "status": reported_status,
                 "running": running,
                 "repo_root": str(self.repo_root),
@@ -3095,7 +3090,6 @@ class SourceGraphDaemon:
                 "last_error": self._last_error,
                 "last_slot_contention_at": self._last_slot_contention_at,
                 "writer_state": writer_state,
-                "refreshable": refreshable,
                 "language_capabilities": dict(source_graph.LANGUAGE_CAPABILITIES),
                 "indexed_extensions": list(source_graph.INDEXED_EXTENSIONS),
                 "indexed_filenames": list(source_graph.INDEXED_FILENAMES),
@@ -3108,6 +3102,8 @@ class SourceGraphDaemon:
                 # cross-process writer owner, or which process is.
                 "writer_owner": dict(self._writer_state),
             }
+            out["refreshable"] = _is_refreshable(out)
+            return out
 
 
 _REGISTRY: dict[str, SourceGraphDaemon] = {}
@@ -3322,6 +3318,17 @@ def daemon_health(repo_root: Path | str) -> dict[str, Any]:
     return _project_canonical_generation(out, daemon, repo_root, registered=registered)
 
 
+def _is_refreshable(out: dict[str, Any]) -> bool:
+    """Whether a refresh asked of this process now would be served."""
+
+    return bool(
+        (out.get("refresh_consumer") or {}).get("live")
+        and out.get("status") not in _UNHEALTHY_STATUSES
+        and out.get("last_error") != "build_start_fenced"
+        and (out.get("refresh_job") or {}).get("state") != "failed"
+    )
+
+
 def _refresh_unavailable_reason(out: dict[str, Any]) -> str:
     """Name why ``refreshable`` is false, from the gates that made it false.
 
@@ -3437,13 +3444,17 @@ def _project_canonical_generation(
                     if age > float(stale_after):
                         out["ok"] = False
                         out["stale_reason"] = "last_success_exceeded_threshold"
-                    elif out.get("status") == STATUS_STALE:
-                        # The stale label was computed from process-local
-                        # startup state. A newer canonical generation is the
-                        # freshness authority, while current writer activity
-                        # remains visible through writer_state/running.
-                        out["ok"] = True
+                    elif daemon is not None and out.get("status") == STATUS_STALE:
+                        # The stale label came from this process's own last
+                        # success. The canonical generation, usually built by
+                        # the writer in another process, is the freshness
+                        # authority for every field a caller gates on: a
+                        # launch preflight reads ``status`` and
+                        # ``refreshable``, not only ``ok``.
+                        out["status"] = daemon._status
+                        out["ok"] = daemon._status not in _UNHEALTHY_STATUSES
                         out["stale_reason"] = ""
+                        out["refreshable"] = _is_refreshable(out)
             for meta_key, health_key in (
                 ("index_quality", "index_quality"),
                 ("recommendation_roundtrip", "recommendation_resolvability"),

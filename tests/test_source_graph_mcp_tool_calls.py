@@ -43,6 +43,18 @@ def test_string_call_tool_binds_the_registered_function(tmp_path: Path) -> None:
     sg.build_index(repo, incremental=False)
     assert _edges(repo, "aiworkhub_dashboard_health") == {"server.py.health_view"}
 
+    # The deliberate binding is counted, but it is not an index degradation.
+    db_path = sg.resolve_db_path(repo)
+    conn = sg.connect(db_path, read_only=True)
+    try:
+        quality = sg._index_quality_scorecard(
+            conn, db_path, finished_at="2026-08-14T00:00:00+00:00", previous=None,
+        )
+    finally:
+        conn.close()
+    assert quality["edges"]["cross_language"] == 1
+    assert "cross_language_edges_present" not in quality["degraded_reasons"]
+
 
 def test_const_and_property_call_tool_bind(tmp_path: Path) -> None:
     repo = tmp_path / "repo"

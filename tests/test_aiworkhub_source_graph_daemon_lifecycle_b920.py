@@ -710,6 +710,40 @@ def test_daemon_health_hydrates_fresh_canonical_generation_for_standby(
     assert health["files_seen"] == report.files_seen
 
 
+@pytest.mark.parametrize("other_writer_is_fresh", (True, False))
+def test_standby_daemon_older_than_the_threshold_follows_the_canonical_generation(
+    tmp_path, monkeypatch, other_writer_is_fresh,
+):
+    """Another process owns the writer, so this one never records a success."""
+
+    root = _init_repo(tmp_path, "long_standby_reader")
+    source_graph.build_index(root, incremental=False)
+    daemon = source_graph_daemon.SourceGraphDaemon(root)
+    daemon._status = source_graph_daemon.STATUS_STANDBY
+    daemon._started_at = (
+        datetime.now(timezone.utc) - timedelta(seconds=daemon.stale_after_seconds + 60)
+    ).isoformat()
+    monkeypatch.setattr(daemon, "is_running", lambda: True)
+    monkeypatch.setattr(source_graph_daemon, "get_daemon", lambda _root: daemon)
+    if not other_writer_is_fresh:
+        daemon.stale_after_seconds = -1.0
+
+    assert daemon.health()["status"] == source_graph_daemon.STATUS_STALE
+    health = source_graph_daemon.daemon_health(root)
+
+    if other_writer_is_fresh:
+        assert health["status"] == source_graph_daemon.STATUS_STANDBY
+        assert health["ok"] is True
+        assert health["stale_reason"] == ""
+        assert health["refreshable"] is True
+        assert health["refresh_unavailable_reason"] == ""
+    else:
+        assert health["status"] == source_graph_daemon.STATUS_STALE
+        assert health["ok"] is False
+        assert health["stale_reason"] == "last_success_exceeded_threshold"
+        assert health["refreshable"] is False
+
+
 def test_daemon_health_hydrates_generation_without_registered_daemon(tmp_path):
     root = _init_repo(tmp_path, "one_shot_reader")
     report = source_graph.build_index(root, incremental=False)
