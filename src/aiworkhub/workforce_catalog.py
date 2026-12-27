@@ -1218,6 +1218,15 @@ def _route_circuit(
             state in _ROUTE_SUCCESS_STATES and not _route_failure_kind(process)
         ):
             observed.append((epoch, process))
+    # NF-2026-03288: a success anywhere in the window proves the route has run
+    # on this host, so the orchestrator can tell a proven route from one that
+    # has only ever failed. Counted over every observed row, not only the run
+    # up to the break below.
+    success_in_window = any(
+        str(process.get("state") or "").strip().casefold() in _ROUTE_SUCCESS_STATES
+        and not _route_failure_kind(process)
+        for _epoch, process in observed
+    )
     observed.sort(key=lambda item: item[0], reverse=True)
     consecutive = 0
     latest_kind = ""
@@ -1315,6 +1324,7 @@ def _route_circuit(
         "latest_failure_age_seconds": failure_age,
         "cooldown_seconds": cooldown,
         "mcp_control_plane_affected": False,
+        "success_in_window": success_in_window,
     }
     if latest_reset_epoch is not None:
         circuit["reset_at"] = datetime.fromtimestamp(

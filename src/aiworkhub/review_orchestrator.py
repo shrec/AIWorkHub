@@ -385,6 +385,16 @@ def reviewer_route_adapter_refusal(route: Mapping[str, Any]) -> str:
 # such a route as the last resort only.
 CREDENTIAL_UNRECOVERED_REASON = "credential_unrecovered"
 
+# NF-2026-03288: the soft refusal of a half_open route of another failure kind
+# that has not succeeded in its window. While a proven route exists on this
+# host the lens waits for it; with none, the route is the last resort only.
+UNPROVEN_FAILING_REASON = "failing_never_succeeded"
+# The soft refusals a selection may keep as its last resort, in preference order.
+_DEMOTED_LAST_RESORT_REASONS = frozenset({
+    "credential_unrecovered_last_resort",
+    "failing_never_succeeded_last_resort",
+})
+
 
 def _review_route_refusal(
     repo: Path,
@@ -430,6 +440,14 @@ def _review_route_refusal(
         and failure_kind in workforce_catalog.QUOTA_REROUTE_FAILURE_KINDS
     ):
         return CREDENTIAL_UNRECOVERED_REASON
+    # NF-2026-03288: a half_open route of another kind with no success in its
+    # window. A circuit without the field skips nothing.
+    if (
+        state == "half_open"
+        and failure_kind not in workforce_catalog.QUOTA_REROUTE_FAILURE_KINDS
+        and circuit.get("success_in_window") is False
+    ):
+        return UNPROVEN_FAILING_REASON
     return ""
 
 
@@ -790,6 +808,7 @@ def select_reviewer_route(
     excluded_models: frozenset[str] = frozenset(),
     capability_floor_strict: bool = False,
     candidate_profile: Mapping[str, Any] | None = None,
+    proven_routes: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> Mapping[str, Any]:
     """Select a reviewer route sized to the candidate (NF-2026-01202).
 
@@ -804,6 +823,8 @@ def select_reviewer_route(
         "excluded_models": excluded_models,
         "capability_floor_strict": capability_floor_strict,
     }
+    if proven_routes:
+        options["proven_routes"] = proven_routes
     signals = reviewer_floor_signals(candidate_profile)
     if not signals:
         return _select_reviewer_route_once(repo, reviewer_task_id, lens, **options)
@@ -818,7 +839,7 @@ def select_reviewer_route(
         skipped = list(exc.skipped)
     else:
         fallback = first.get("route_fallback") or {}
-        if fallback.get("reason") != "credential_unrecovered_last_resort":
+        if fallback.get("reason") not in _DEMOTED_LAST_RESORT_REASONS:
             return first
         stronger = first
     try:
@@ -832,7 +853,7 @@ def select_reviewer_route(
     if (
         stronger is not None
         and (route.get("route_fallback") or {}).get("reason")
-        == "credential_unrecovered_last_resort"
+        in _DEMOTED_LAST_RESORT_REASONS
     ):
         # Both are half-open: the stronger one wins and nothing was downgraded.
         return stronger
@@ -851,6 +872,7 @@ def _select_reviewer_route_once(
     capability_floor_strict: bool = False,
     avoid_cheapest_tier: bool = False,
     skipped_out: list[dict[str, str]] | None = None,
+    proven_routes: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> Mapping[str, Any]:
     """Select one currently available review worker through canonical policy.
 
@@ -980,6 +1002,10 @@ def _select_reviewer_route_once(
     # NF-2026-02404: the first DEMOTED route (credential_unrecovered), kept as
     # the last resort only; every other refusal is recorded exactly as before.
     demoted: list[dict[str, str]] = []
+    # NF-2026-03288: the first route refused as failing_never_succeeded, kept as
+    # the last resort only when no proven route exists on this host.
+    unproven: list[dict[str, str]] = []
+    unproven_ids: set[tuple[str, str, str]] = set()
 
     def _refuse(route: Mapping[str, str], why: str) -> None:
         _record_skip(route, why)
@@ -990,6 +1016,15 @@ def _select_reviewer_route_once(
             and not (avoid_cheapest_tier and _route_cheapest_tier(route))
         ):
             demoted.append(dict(route))
+        # NF-2026-03288: the same first-route rule for a failing route that has
+        # never succeeded, under the same cheapest-tier guard.
+        if (
+            why == UNPROVEN_FAILING_REASON and not unproven
+            and not (avoid_cheapest_tier and _route_cheapest_tier(route))
+        ):
+            unproven.append(dict(route))
+        if why == UNPROVEN_FAILING_REASON:
+            unproven_ids.add(_review_route_identity(route))
 
     started = frozenset(started_routes)
     first_launchable: dict[str, str] | None = None
@@ -1086,6 +1121,27 @@ def _select_reviewer_route_once(
         return {
             **demoted[0],
             "route_fallback": {"reason": "credential_unrecovered_last_resort"},
+        }
+    # NF-2026-03288: a proven route counts only while the owner's model settings
+    # enable it and no exclusion names it, so a switched-off route never parks a
+    # lens. The unproven route itself is never proof of anything.
+    def _proven_usable(identity: tuple[str, str, str]) -> bool:
+        if identity in excluded_routes or identity[1] in excluded_adapters:
+            return False
+        route = {"runner": identity[0], "adapter_id": identity[1], "model": identity[2]}
+        if _route_model_excluded(route, excluded_models):
+            return False
+        return _review_route_policy_enabled(model_policy, route)
+
+    if unproven and not any(
+        identity not in unproven_ids and _proven_usable(identity)
+        for identity in proven_routes
+    ):
+        if skipped_out is not None:
+            skipped_out.extend(skipped)
+        return {
+            **unproven[0],
+            "route_fallback": {"reason": "failing_never_succeeded_last_resort"},
         }
     raise ReviewRouteUnavailable(lens, skipped)
 
@@ -6190,6 +6246,7 @@ class ReviewOrchestrator:
         excluded_models: frozenset[str] = frozenset(),
         capability_floor_strict: bool = False,
         candidate_profile: Mapping[str, Any] | None = None,
+        proven_routes: frozenset[tuple[str, str, str]] = frozenset(),
     ) -> dict[str, Any]:
         if self.route_selector is select_reviewer_route:
             selected = select_reviewer_route(
@@ -6200,6 +6257,8 @@ class ReviewOrchestrator:
                 excluded_models=excluded_models,
                 capability_floor_strict=capability_floor_strict,
                 candidate_profile=candidate_profile,
+                # Passed only when non-empty: a fixed-signature stub never sees it.
+                **({"proven_routes": proven_routes} if proven_routes else {}),
             )
         else:
             selected = self.route_selector(self.manager.repo, reviewer_task_id, lens)
@@ -6241,6 +6300,27 @@ class ReviewOrchestrator:
                 if isinstance(row, Mapping)
             ]
         return route
+
+    def _proven_routes(self) -> frozenset[tuple[str, str, str]]:
+        """Reviewer routes that have launched on this host and never failed to start.
+
+        NF-2026-03288. A route is proven when at least one of its recorded
+        attempts reached a launched state with a bound reviewer request and no
+        failure reason. Same readonly ledger, scan limit and fail-open reading
+        as ``_started_routes``: an unreadable ledger proves nothing.
+        """
+        try:
+            with closing(_side_table_connection(self.db_path, readonly=True)) as conn:
+                rows = conn.execute(
+                    "SELECT runner,adapter_id,model "
+                    "FROM review_orchestrator_route_attempts "
+                    "WHERE state='launched' AND reviewer_request_id<>'' "
+                    "AND failure_reason='' ORDER BY rowid DESC LIMIT ?",
+                    (_STARTED_ROUTE_SCAN_LIMIT,),
+                ).fetchall()
+        except (sqlite3.Error, OSError):
+            return frozenset()
+        return frozenset((str(runner), str(adapter_id), str(model)) for runner, adapter_id, model in rows)
 
     def _started_routes(self) -> tuple[tuple[str, str, str], ...]:
         """Reviewer routes with a recorded successful start on this host, best first.
@@ -6521,6 +6601,9 @@ class ReviewOrchestrator:
             "excluded_models": _timeout_excluded_models(timed_out),
             "capability_floor_strict": timed_out is not None,
         }
+        # NF-2026-03288: proven routes are read on every selection, the first
+        # attempt of a lens included, not only on a retry.
+        floor["proven_routes"] = self._proven_routes()
         # NF-2026-01202: the candidate's size and risk, read once per selection.
         profile = self._candidate_profile(target)
         if profile is not None:
