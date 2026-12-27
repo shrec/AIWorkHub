@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from aiworkhub import sdlc_outcome_metrics, storage_retention, task_engine, task_store
+from aiworkhub import sdlc_outcome_metrics, storage_retention, task_engine, task_store, terminal_log_retention
 from aiworkhub import task_store_compaction as compaction
 
 
@@ -343,6 +343,11 @@ def test_second_cleanup_run_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_p
     compacted = _store_bytes(repo)
     assert compacted != original
 
+    # NF-2026-03283: the first sweep stamped the daily pass; remove the stamp so
+    # the second sweep really compacts again instead of skipping.
+    stamp = terminal_log_retention._daily_stamp_path(repo, storage_retention.TASK_STORE_COMPACTION_PASS_NAME)
+    assert stamp is not None and stamp.is_file()
+    stamp.unlink()
     second = storage_retention._run_repository_cleanup(repo, base=tmp_path, now=2_000_000_000.0)
     assert second["task_store"]["ok"] is True
     for counter in ("cards_compacted", "events_compacted", "bytes_saved", "write_conflicts"):

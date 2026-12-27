@@ -3062,6 +3062,9 @@ def _janitor_records(root: Path) -> dict[str, Any]:
     return task_retention.run_records_janitor(root)
 
 
+TASK_STORE_COMPACTION_PASS_NAME = "task-store-compaction"
+
+
 def _janitor_task_store(root: Path) -> dict[str, Any]:
     """Phase A compaction of old finished cards, run by the sweep (NF-2026-02106).
 
@@ -3072,9 +3075,22 @@ def _janitor_task_store(root: Path) -> dict[str, Any]:
     is a named skip, not a pass. Any other refusal raises into
     ``_janitor_step``, which records it in the sweep result and files the
     ``janitor:task_store:<ExcClass>`` NeedFix; it never leaves the sweep.
-    """
-    from . import task_store, task_store_compaction  # local import: cycle-safe
 
+    The pass runs at most once in 24 hours per repository (NF-2026-03283), using
+    ``terminal_log_retention``'s daily-pass stamp. Only a report that is ok with
+    ``write_conflicts == 0`` writes the stamp: a not-ready store, a failed
+    report, an exception or a conflicted card leaves the pass due, so the next
+    sweep retries it. The command line and direct calls of
+    ``task_store_compaction`` are never throttled.
+    """
+    from . import (  # local import: cycle-safe
+        task_store,
+        task_store_compaction,
+        terminal_log_retention,
+    )
+
+    if not terminal_log_retention.daily_pass_due(root, TASK_STORE_COMPACTION_PASS_NAME):
+        return {"ok": True, "skipped": "ran_within_24h"}
     try:
         report = task_store_compaction.compact_finished_cards(
             root,
@@ -3087,6 +3103,9 @@ def _janitor_task_store(root: Path) -> dict[str, Any]:
         vacuum = report.get("vacuum")
         detail = (vacuum.get("error") if isinstance(vacuum, dict) else None) or report.get("error")
         raise task_store_compaction.CompactionError(str(detail or "compaction_not_ok")[:300])
+    conflicts = report.get("write_conflicts")
+    if conflicts == 0 and not isinstance(conflicts, bool):
+        terminal_log_retention.mark_daily_pass(root, TASK_STORE_COMPACTION_PASS_NAME)
     return report
 
 
