@@ -5194,7 +5194,9 @@ def test_source_graph_continuation_cursor_binds_to_authority(tmp_path, monkeypat
     # A stale generation fails closed at the earliest deterministic authority
     # boundary: the canonical binding rejects the wrong-revision generation
     # before the continuation bind comparison can even run.
-    assert stale["reason"] == "authority_source_graph_db_wrong_revision:stale-revision"
+    assert stale["reason"].startswith(
+        "authority_source_graph_db_wrong_revision:stale-revision needs "
+    )
 
 
 def test_source_graph_continuation_binds_every_current_request_field(

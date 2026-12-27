@@ -65,18 +65,21 @@ def _detail(payload: Mapping[str, Any]) -> str:
 
 
 def _source_graph_generation_problem(result: Mapping[str, Any]) -> str | None:
-    """Name a never-built or stale Source Graph index (NF-2026-02081).
+    """Name a never-built, old-revision or stale Source Graph index (NF-2026-02081).
 
     Only a payload carrying the canonical-generation projection
     (``readable_generation``) is judged. An index that has never produced a
-    readable generation, or whose generation is older than the stale threshold,
-    is a problem even when the writer process itself answers ``ok``.
+    readable generation, that another build revision wrote, or whose generation
+    is older than the stale threshold, is a problem even when the writer
+    process itself answers ``ok``.
     """
     if "readable_generation" not in result:
         return None
     if result.get("readable_generation") is not True:
         detail = result.get("generation_read_error") or result.get("status") or "unknown"
         return _bounded(f"source_graph_never_built: no readable generation ({detail})")
+    if result.get("revision_problem"):
+        return _bounded(f"source_graph_old_revision: {result['revision_problem']}")
     age = result.get("index_age_seconds")
     if isinstance(age, bool) or not isinstance(age, (int, float)):
         return None
@@ -124,6 +127,7 @@ REPAIR_SURFACES: Mapping[str, str] = types.MappingProxyType(
     {
         STALE_PROCESSING_PROBE: "aiworkhub_manager_reconcile_dead_processing",
         "aiworkhub_dispatcher_health": "aiworkhub_dispatcher_ensure_started",
+        "aiworkhub_source_graph_health": "aiworkhub_source_graph_refresh_now",
     }
 )
 

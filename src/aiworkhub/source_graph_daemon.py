@@ -1263,6 +1263,21 @@ class SourceGraphDaemon:
             self._note_writer_error("claim_requests", exc)
             return []
 
+    def _later_version_waits(self) -> bool:
+        """Whether a live process of a later build revision queued a refresh."""
+        try:
+            return any(
+                sgverified.earlier(
+                    source_graph.BUILD_REVISION, str(record.get("build_revision") or "")
+                )
+                and source_graph_writer.identity_liveness(record.get("requester"))
+                == source_graph_writer.LIVENESS_ALIVE
+                for record in source_graph_writer.pending_requests(self.repo_root)
+            )
+        except (OSError, source_graph_writer.WriterOwnerError) as exc:
+            self._note_writer_error("pending_requests", exc)
+            return False
+
     def _settle_writer_requests(self, request_ids: list[str]) -> None:
         """Publish this build's outcome to the requests it claimed.
 
@@ -1347,6 +1362,7 @@ class SourceGraphDaemon:
                     requested_at=requested_at,
                     job_id=job_id,
                     origin="standby_refresh",
+                    build_revision=source_graph.BUILD_REVISION,
                 )["request_id"]
             )
         except (OSError, source_graph_writer.WriterOwnerError) as exc:
@@ -2335,6 +2351,14 @@ class SourceGraphDaemon:
                 with self._state_lock:
                     self._status = STATUS_STOPPED
                     self._last_error = "build_start_fenced"
+                return True
+            if self._later_version_waits():
+                # Its index holds all of this one's: let it take the writer over.
+                self._release_writer()
+                with self._state_lock:
+                    self._status = STATUS_STANDBY
+                    self._last_error = ""
+                    self._last_run_at = _utcnow()
                 return True
             # B953: only the repository's single cross-process writer owner
             # builds. Any other process stays a healthy standby reader and
@@ -3371,6 +3395,22 @@ def _refresh_unavailable_reason(out: dict[str, Any]) -> str:
     return f"refresh_unavailable:status_{status or 'unknown'}"
 
 
+def _revision_problem(out: dict[str, Any]) -> str:
+    """Name an index another build revision wrote, and the process that keeps it.
+
+    Its age and status can both look healthy while an older version still open
+    in another window holds the writer and rebuilds it (NF-2026-03232).
+    """
+
+    recorded = out["build_revision"]
+    if source_graph.revision_is_current(recorded):
+        return ""
+    writer = out.get("writer_owner") or {}
+    pid = None if writer.get("owner") else (writer.get("holder") or {}).get("pid")
+    held = f"; writer pid {pid} may run an older version: reload its window" if pid else ""
+    return f"index is {recorded}, this version builds {source_graph.BUILD_REVISION}{held}"
+
+
 def _project_canonical_generation(
     out: dict[str, Any],
     daemon: SourceGraphDaemon | None,
@@ -3410,6 +3450,7 @@ def _project_canonical_generation(
         and out.get("build_revision")
         and int(out.get("files_seen") or 0) > 0
     )
+    out["revision_problem"] = ""
     out["generation_read_error"] = ""
     out["index_quality"] = None
     out["recommendation_resolvability"] = None
@@ -3428,6 +3469,7 @@ def _project_canonical_generation(
                 freshest = _freshest(finished_at, str(rows.get("verified_at") or ""))
                 out["last_success_at"] = freshest
                 out["build_revision"] = build_revision
+                out["revision_problem"] = _revision_problem(out)
                 out["files_seen"] = files_seen
                 out["readable_generation"] = True
                 try:

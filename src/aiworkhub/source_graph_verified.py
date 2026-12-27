@@ -33,6 +33,7 @@ from typing import Any, Callable, ContextManager
 
 from . import platform_io
 from . import source_graph_xlang as sgxlang
+from .sqlite_readonly import connect_readonly
 
 SCHEMA_ID = "aiworkhub.source_graph.verified.v1"
 # The receipt is four short strings; anything larger is not ours.
@@ -93,6 +94,28 @@ def covers(recorded: object, own: str) -> bool:
     return recorded == own or (
         name == series and later.isdecimal() and number.isdecimal() and int(later) >= int(number)
     )
+
+
+def earlier(recorded: object, own: str) -> bool:
+    """True for an earlier revision of ``own``'s series (``x.v6`` for ``x.v8``)."""
+
+    return recorded != own and covers(own, str(recorded))
+
+
+def readable(db_path: Path, recorded: object, own: str, schema: str) -> bool:
+    """Whether a runtime of revision ``own`` can answer from what ``recorded`` wrote.
+
+    An earlier index of its series answers until it is rebuilt when it has the
+    whole ``schema``: its rows are true, only what later revisions added is absent.
+    """
+
+    if not earlier(recorded, own):
+        return covers(recorded, own)
+    try:
+        with contextlib.closing(connect_readonly(db_path)) as conn:
+            return _schema_current(conn, schema)
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def continued_revision(conn: sqlite3.Connection, own: str) -> str:

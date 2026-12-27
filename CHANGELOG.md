@@ -48,9 +48,11 @@ noted by package/extension version and release tag.
 - A full index build reads the calling files on several cores: 590 s became 237 s on this repository, both on the same busy machine
 - When a caller cannot be attributed to one definition, `calls` and `impact` name the files to look in
 - The wake of a background accept carries its outcome, and an empty wait says that the session is woken by itself, so a manager no longer polls (NF-2026-03228)
+- The review packet shows the callers of every changed symbol with their lines, so a reviewer reads what the change touches instead of searching for it (NF-2026-03224)
 
 ### Fixed
 
+- An index that an earlier version wrote keeps answering after an update until it is rebuilt: every search was refused although the health check and the doctor said that all is well. The rebuild is requested by itself, a later version takes the writer over from an earlier one, and the doctor and the error text name the revision and the way out (NF-2026-03232)
 - A window that waits while another one writes the index is no longer reported as stale: the launch check refused every launch there although the index was fresh and searches worked. A call from a script to a tool in another language no longer lowers the index quality either (NF-2026-03230)
 - A click anywhere in a dashboard table row selects its task: a click beside the id highlighted the row while the details still said "No task selected" (NF-2026-03231)
 - A card plan is no longer refused for text a check never runs: a `;`, `|`, `<` or `>` inside a quoted argument is plain text, objectives and list items may be longer, and `medium` and `feature` are understood (NF-2026-03229)

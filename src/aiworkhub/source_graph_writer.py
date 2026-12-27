@@ -501,8 +501,12 @@ def submit_request(
     requested_at: str = "",
     job_id: str = "",
     origin: str = "",
+    build_revision: str = "",
 ) -> dict[str, Any]:
-    """Durably queue one refresh/build request for the writer owner."""
+    """Durably queue one refresh/build request for the writer owner.
+
+    An owner of an earlier ``build_revision`` hands the writer over instead.
+    """
 
     try:
         directory = _requests_dir(repo_root, create=True)
@@ -519,6 +523,7 @@ def submit_request(
             "requester": current_identity(),
             "job_id": str(job_id or ""),
             "origin": str(origin or "")[:120],
+            "build_revision": str(build_revision or "")[:96],
             "claimed_by": None,
             "claimed_at": "",
             "finished_at": "",

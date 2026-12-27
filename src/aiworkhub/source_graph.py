@@ -4139,6 +4139,12 @@ def revision_is_current(recorded: object) -> bool:
     return sgverified.covers(recorded, BUILD_REVISION)
 
 
+def revision_is_readable(recorded: object, db_path: Path) -> bool:
+    """Whether this runtime can answer from the index ``recorded`` wrote at ``db_path``."""
+
+    return sgverified.readable(db_path, recorded, BUILD_REVISION, SCHEMA)
+
+
 def _build_index_locked(
     repo_root: Path, *, db_path: Path | None = None, incremental: bool = True,
     staging: dict[str, Any] | None = None,

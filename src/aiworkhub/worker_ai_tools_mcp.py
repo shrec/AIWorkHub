@@ -1635,9 +1635,9 @@ def _canonical_source_graph_binding_for_repo(authority_repo: Path) -> AuthorityB
     entry, any state other than a verified canonical cutover (rejecting
     shadow/rolled-back/forged entries), a resolved path that escapes
     ``authority_repo`` or is symlinked, a missing/empty/unreadable file, a
-    schema-incomplete database, or a database whose recorded generation
-    ``build_revision`` does not match this runtime's own -- a stale or
-    wrong-generation database is never treated as authoritative.
+    schema-incomplete database, or a database another build revision wrote.
+    An earlier revision of this runtime's series with its whole schema is
+    served while its rebuild, asked for here, is due (NF-2026-03232).
     """
 
     from . import source_graph as _source_graph_mod
@@ -1699,10 +1699,16 @@ def _canonical_source_graph_binding_for_repo(authority_repo: Path) -> AuthorityB
     )
     if not identity["finished_at"]:
         raise WorkerToolError("authority_source_graph_db_generation_unrecorded")
-    if not _source_graph_mod.revision_is_current(identity["build_revision"]):
-        raise WorkerToolError(
-            f"authority_source_graph_db_wrong_revision:{identity['build_revision']}"
-        )
+    recorded = identity["build_revision"]
+    if not _source_graph_mod.revision_is_current(recorded):
+        # The rebuild is asked for once per process and revision, not per read.
+        _source_graph_mod.notify_stale_read(resolved_repo, "", "old_revision", recorded)
+        if not _source_graph_mod.revision_is_readable(recorded, db_path):
+            raise WorkerToolError(
+                f"authority_source_graph_db_wrong_revision:{recorded} "
+                f"needs {_source_graph_mod.BUILD_REVISION}; "
+                "call aiworkhub_source_graph_refresh_now"
+            )
     return AuthorityBinding(
         db_path=db_path,
         authority_source="canonical",
