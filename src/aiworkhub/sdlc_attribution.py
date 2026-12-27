@@ -21,11 +21,18 @@ description or any other prose, and nothing here calls a model:
    promoted the same path and its own first canonical holding commit IS the
    blamed commit. Identity, never resemblance.
 4. The receipt explaining the most blamed lines is the cause. A tie, a purely
-   additive fix, and a blamed commit no receipt explains are each ``unknown``
-   with a typed reason -- and ``unknown`` never writes.
+   additive fix, and a line that could not be proven unexplained are each
+   ``unknown`` with a typed reason -- and ``unknown`` never writes.
+5. When every blamed line is PROVEN explained by no accepted receipt, the
+   verdict is ``non_card``: the bug was not introduced by an accepted card.
+   Proof means ``explaining_card`` answered ``None`` with nothing undecided
+   -- a failed git read, an unreadable history, or a path with no readable
+   bytes at the blamed commit (a rename) is undecided, never a proof.
 
-Only step 4's single winner is written, as ``caused_by`` through
-``needfix_store`` with its own ``validate_caused_by`` verification. Every git
+Only step 4's single winner is written as ``caused_by`` (through
+``needfix_store`` with its own ``validate_caused_by`` verification), and only
+step 5's proof is written as the write-once ``attribution_json`` verdict
+(state ``non_card_change``, through ``validate_attribution_json``). Every git
 call is an argument list; ``shell=True`` appears nowhere in this module.
 """
 
@@ -48,8 +55,10 @@ from . import needfix_store, task_store
 SCHEMA_ID = "aiworkhub.sdlc_attribution.v1"
 REPORT_SCHEMA_ID = "aiworkhub.sdlc_attribution_report.v1"
 
-#: The one reason that writes. Every other reason below leaves the row alone.
+#: The reasons that write: a cause, or a proven absence of one. Every other
+#: reason below leaves the row alone.
 ATTRIBUTED = "attributed"
+NON_CARD = "non_card"
 UNKNOWN_ADDITIVE_ONLY = "additive_only"
 UNKNOWN_NO_RECEIPT = "no_receipt"
 UNKNOWN_TIE = "tie"
@@ -706,7 +715,11 @@ class Attribution:
 
 @dataclass(frozen=True)
 class AttributionReport:
-    """Whole-repository counts. One unreadable row is counted, never raised."""
+    """Whole-repository counts. One unreadable row is counted, never raised.
+
+    ``non_card`` rows are decided (a proven "no accepted card wrote it"), so
+    they are in neither ``attributed`` nor ``unknown``.
+    """
 
     schema_id: str
     repository_id: str
@@ -714,6 +727,7 @@ class AttributionReport:
     attributed: int
     unknown: int
     written: int
+    non_card: int = 0
     unknown_by_reason: dict[str, int] = field(default_factory=dict)
     attributions: tuple[Attribution, ...] = ()
 
@@ -752,6 +766,9 @@ class AcceptedCatalog:
         # ``stop_at`` walk examined per card (bounded by the card count).
         self._blob_sha: dict[str, str] = {}
         self._stopped_through: dict[tuple[str, str], str] = {}
+        # NF-2026-03263: how many ``explaining_card`` answers were ``None``
+        # without proof; a caller diffs it around a call (one pass, one thread).
+        self.undecided_lookups = 0
 
     @property
     def cards(self) -> tuple[AcceptedCard, ...]:
@@ -871,34 +888,56 @@ class AcceptedCatalog:
         and for a survivor the question is only whether ``commit`` is the FIRST
         holder after ``card.base_oid``, so its walk stops at ``commit``.
         Survivors are verified in the same card order as before.
+
+        ``None`` is not always a proof (NF-2026-03263). It is one only when
+        :attr:`undecided_lookups` did not move during the call: a read that
+        failed, a path with no readable bytes at ``commit`` (git cannot tell a
+        failed read from an absent file, and blame follows a rename to a
+        commit that holds the file under another name), and an unreadable
+        history each add one and leave the answer undecided.
         """
-        observed: str | None = None
-        looked_up = False
+        observed = self.path_sha256(commit, path)
+        if observed is None:
+            self.undecided_lookups += 1
+            return None
         for card in self._cards:
             if card.key == exclude or path not in card.promoted_paths:
                 continue
-            if not looked_up:
-                observed = self.path_sha256(commit, path)
-                looked_up = True
-                if observed is None:
-                    # No regular-file bytes at ``commit``: no card can hold it.
-                    return None
             if card.changed_path_hashes.get(path) != observed:
                 continue
-            if not self._tree_carries_every_hash(card, commit):
+            carries = self._tree_carries_every_hash(card, commit)
+            if carries is None:
+                self.undecided_lookups += 1
+            if not carries:
                 continue
-            if self.holding_commit(card, deadline=deadline, stop_at=commit)[0] == commit:
+            holder, failure = self.holding_commit(card, deadline=deadline, stop_at=commit)
+            if holder == commit:
                 return card
+            if holder is None and failure == GIT_UNAVAILABLE:
+                self.undecided_lookups += 1
         return None
 
-    def _tree_carries_every_hash(self, card: AcceptedCard, commit: str) -> bool:
-        """Whether ``commit``'s tree holds every promoted-path hash of ``card``."""
+    def _tree_carries_every_hash(self, card: AcceptedCard, commit: str) -> bool | None:
+        """Whether ``commit``'s tree holds every promoted-path hash of ``card``.
+
+        ``False`` is a proven no: the card's own path set disagrees with its
+        hashes, or a readable blob differs. ``None`` means some promoted path
+        has no readable regular-file bytes at ``commit`` -- absent or a failed
+        git read, which ``path_sha256`` cannot tell apart -- and no other path
+        already refuted the card. Callers that only branch on truth treat
+        ``None`` like ``False``.
+        """
         expected = card.changed_path_hashes
+        if {*card.promoted_paths} != {*expected}:
+            return False
+        unread = False
         for promoted in card.promoted_paths:
             digest = self.path_sha256(commit, promoted)
-            if digest is None or digest != expected.get(promoted):
+            if digest is None:
+                unread = True
+            elif digest != expected.get(promoted):
                 return False
-        return {*card.promoted_paths} == {*expected}
+        return None if unread else True
 
     def verify_accepted_outcome(
         self, identity: Mapping[str, Any]
@@ -1039,6 +1078,55 @@ def _attribution(
     )
 
 
+#: ``needfix_store.validate_attribution_json`` accepts only 40-hex commit names.
+_STORE_OID_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _non_card_verdict(
+    repo: Path,
+    repository_id: str,
+    needfix_id: str,
+    row: Mapping[str, Any],
+    *,
+    blamed: Sequence[str],
+    write: bool,
+    measured: Mapping[str, Any],
+) -> Attribution:
+    """The proven "no accepted card wrote the deleted lines" verdict.
+
+    The caller has proven every blamed line unexplained (``explaining_card``
+    answered ``None`` with nothing undecided). The verdict is write-once, so a
+    row that already carries ``caused_by`` or ``attribution_json`` is left
+    alone, and anything ``needfix_store`` could not store keeps today's
+    ``no_receipt`` reason and writes nothing. ``write=False`` writes nothing.
+    """
+    fix_commit = str(measured.get("fix_commit") or "")
+    if (
+        row.get("caused_by")
+        or not blamed
+        or not _STORE_OID_RE.fullmatch(fix_commit)
+        or not all(_STORE_OID_RE.fullmatch(commit) for commit in blamed)
+    ):
+        return _attribution(needfix_id, repository_id, UNKNOWN_NO_RECEIPT, **measured)
+    written = False
+    if write and not row.get("attribution_json"):
+        updated = needfix_store.update_needfix(
+            repo,
+            needfix_id,
+            attribution_json={
+                "schema_id": needfix_store.ATTRIBUTION_SCHEMA_ID,
+                "state": "non_card_change",
+                "method": "szz_blame_v1",
+                "fix_commit": fix_commit,
+                "introducing_commits": list(blamed),
+                "evidence": {"unexplained_lines": int(measured["unexplained_lines"])},
+            },
+            repository_id=repository_id,
+        )
+        written = "attribution_json" in updated["update_receipt"]["fields_changed"]
+    return _attribution(needfix_id, repository_id, NON_CARD, written=written, **measured)
+
+
 def attribute_needfix(
     repo_root: str | Path,
     repository_id: str,
@@ -1107,6 +1195,10 @@ def attribute_needfix(
     counts: dict[tuple[str, str], int] = {}
     preimage_lines = 0
     unexplained = 0
+    # Blamed lines explaining_card could not prove unexplained (git failed, or
+    # the path is absent at the commit): they forbid the write-once verdict.
+    undecided = 0
+    blamed_seen: set[str] = set()
     for path in subject:
         if _expired():
             raise BudgetExceeded(needfix_id)
@@ -1132,11 +1224,15 @@ def attribute_needfix(
                 # and reaches that walk too (NF-2026-02342).
                 if _expired():
                     raise BudgetExceeded(needfix_id)
+                undecided_before = index.undecided_lookups
                 cause = index.explaining_card(
                     path, commit, exclude=fix.key, deadline=deadline,
                 )
+                blamed_seen.add(commit)
                 if cause is None:
                     unexplained += 1
+                    if index.undecided_lookups != undecided_before:
+                        undecided += 1
                 else:
                     counts[cause.key] = counts.get(cause.key, 0) + 1
 
@@ -1149,7 +1245,13 @@ def attribute_needfix(
     if not preimage_lines:
         return _attribution(needfix_id, repository_id, UNKNOWN_ADDITIVE_ONLY, **measured)
     if not counts:
-        return _attribution(needfix_id, repository_id, UNKNOWN_NO_RECEIPT, **measured)
+        if undecided:
+            # At least one blamed line could not be proven unexplained.
+            return _attribution(needfix_id, repository_id, UNKNOWN_NO_RECEIPT, **measured)
+        return _non_card_verdict(
+            repo, repository_id, needfix_id, row,
+            blamed=sorted(blamed_seen), write=write, measured=measured,
+        )
     most = max(counts.values())
     winners = sorted(key for key, lines in counts.items() if lines == most)
     if len(winners) > 1:
@@ -1229,16 +1331,19 @@ def attribute_all(
 
     unknown_by_reason: dict[str, int] = {}
     for result in results:
-        if not result.attributed:
+        # A proven non-card verdict is a decided answer, not an unknown one.
+        if not result.attributed and result.reason != NON_CARD:
             unknown_by_reason[result.reason] = unknown_by_reason.get(result.reason, 0) + 1
     attributed = sum(1 for result in results if result.attributed)
+    non_card = sum(1 for result in results if result.reason == NON_CARD)
     return AttributionReport(
         schema_id=REPORT_SCHEMA_ID,
         repository_id=repository_id,
         considered=len(results),
         attributed=attributed,
-        unknown=len(results) - attributed,
+        unknown=len(results) - attributed - non_card,
         written=sum(1 for result in results if result.written),
+        non_card=non_card,
         unknown_by_reason=unknown_by_reason,
         attributions=tuple(results),
     )

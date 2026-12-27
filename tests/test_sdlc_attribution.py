@@ -286,7 +286,6 @@ def test_the_cause_is_the_identity_of_a_commit_not_a_resemblance(mixed_repo: dic
     ("key", "reason"),
     [
         ("additive", sdlc_attribution.UNKNOWN_ADDITIVE_ONLY),
-        ("no_receipt", sdlc_attribution.UNKNOWN_NO_RECEIPT),
         ("malformed", sdlc_attribution.UNKNOWN_FIX_NOT_ACCEPTED),
     ],
 )
@@ -301,15 +300,20 @@ def test_an_unknown_verdict_writes_nothing(mixed_repo: dict, key: str, reason: s
     assert needfix_store.get_needfix(repo, mixed_repo[key])["caused_by"] is None
 
 
-def test_a_blamed_commit_without_a_receipt_is_counted_not_guessed(mixed_repo: dict) -> None:
-    """``no_receipt`` must be reached with the line actually measured."""
-    result = sdlc_attribution.attribute_needfix(
-        mixed_repo["repo"], REPOSITORY_ID, mixed_repo["no_receipt"],
-    )
+def test_a_blamed_commit_without_a_receipt_is_a_proven_non_card_change(mixed_repo: dict) -> None:
+    """The blamed line is measured, and no accepted card explains it: proven, not guessed."""
+    repo = mixed_repo["repo"]
+    result = sdlc_attribution.attribute_needfix(repo, REPOSITORY_ID, mixed_repo["no_receipt"])
 
-    assert result.reason == sdlc_attribution.UNKNOWN_NO_RECEIPT
+    assert result.reason == sdlc_attribution.NON_CARD
+    assert result.attributed is False
+    assert result.caused_by is None
     assert result.unexplained_lines == 1
     assert result.blamed_lines == {}
+    assert result.written is True
+    row = needfix_store.get_needfix(repo, mixed_repo["no_receipt"])
+    assert row["caused_by"] is None
+    assert row["attribution_json"]["state"] == "non_card_change"
 
 
 def test_a_needfix_with_no_converted_task_is_not_converted(tmp_path: Path) -> None:
@@ -402,11 +406,13 @@ def test_attribute_all_reports_exact_counts_per_reason(mixed_repo: dict) -> None
     assert report.schema_id == sdlc_attribution.REPORT_SCHEMA_ID
     assert report.considered == 4
     assert report.attributed == 1
-    assert report.unknown == 3
-    assert report.written == 1
+    # ``no_receipt`` is a proven non-card change now: it is neither attributed
+    # nor unknown, and it is written (as attribution_json, not caused_by).
+    assert report.non_card == 1
+    assert report.unknown == 2
+    assert report.written == 2
     assert report.unknown_by_reason == {
         sdlc_attribution.UNKNOWN_ADDITIVE_ONLY: 1,
-        sdlc_attribution.UNKNOWN_NO_RECEIPT: 1,
         sdlc_attribution.UNKNOWN_FIX_NOT_ACCEPTED: 1,
     }
     assert {row.needfix_id for row in report.attributions} == {

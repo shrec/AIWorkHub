@@ -2742,15 +2742,14 @@ def close_for_accepted_task(
     task_id: str,
     *,
     accepted_request_id: str,
-    repository_id: str = "",
-    accepted_receipts: Sequence[Mapping[str, Any]] = (),
-    verify_accepted_outcome: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Durably resolve the one NeedFix linked to an accepted canonical task.
 
     The task id is the fail-closed join key.  The durable closure identity is
     bound to the task and its canonical accepting request, so retries and lost
     acknowledgements return the same result without another audit event.
+    Who caused the defect is decided elsewhere, by
+    ``sdlc_attribution.attribute_needfix``.
     """
     linked_task_id = str(task_id or "").strip()
     request_id = str(accepted_request_id or "").strip()
@@ -2816,23 +2815,6 @@ def close_for_accepted_task(
             },
         )
         conn.commit()
-        if verify_accepted_outcome is not None:
-            try:
-                from aiworkhub import defect_attribution
-
-                defect_attribution.attribute_needfix(
-                    repo_root,
-                    needfix_id,
-                    repository_id=repository_id,
-                    accepted_receipts=accepted_receipts,
-                    verify_accepted_outcome=verify_accepted_outcome,
-                )
-            except Exception:
-                import logging
-
-                logging.getLogger(__name__).exception(
-                    "defect attribution failed for needfix %s", needfix_id
-                )
         return {
             "state": "closed",
             "task_id": linked_task_id,
