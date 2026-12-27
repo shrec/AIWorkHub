@@ -9,7 +9,7 @@ import re
 import socket
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -347,6 +347,7 @@ class _TaskRow:
     worker_status: str
     card: dict[str, Any]
     updated_at: str = ""
+    claimed_at: str = ""
 
 
 def _now() -> str:
@@ -477,13 +478,15 @@ def _task_row(row: sqlite3.Row) -> _TaskRow:
         worker_status=str(row["worker_status"] or card.get("worker_status") or ""),
         card=card,
         updated_at=str(row["updated_at"] or ""),
+        # Not every caller's SELECT carries the claim instant (NF-2026-03249).
+        claimed_at=str(row["claimed_at"] or "") if "claimed_at" in row.keys() else "",
     )
 
 
 def _read_rows(conn: sqlite3.Connection) -> dict[str, _TaskRow]:
     rows: dict[str, _TaskRow] = {}
     for row in conn.execute(
-        "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at "
+        "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at, claimed_at "
         "FROM tasks WHERE COALESCE(archived_at, '') = ''"
     ):
         task = _task_row(row)
@@ -2047,6 +2050,212 @@ def _release_quota_lane(root: Path, card: Any, now: str) -> tuple[list[str], str
         return [], "quota_lane_release_failed:" + type(exc).__name__[:80]
 
 
+# NF-2026-03249: a launch the claim accepted is not proof the provider answered.
+# A quota lane is released only once the provider SERVED a launch newer than the
+# parked card's own refusal.  Evidence, cheapest first: (1) provider token usage
+# the supervisor observed for the claimed request (a refusal prints text but
+# reports no usage, so raw stdout growth is deliberately NOT evidence); (2) the
+# claimed run still processing this long after its claim -- a refusal ends in
+# 20-31 s; (3) the run ended for a reason that is not a quota refusal.  The age
+# is release evidence only: nothing here ends, times out or kills a run.
+QUOTA_SERVED_FALLBACK_SECONDS = 180
+_QUOTA_USAGE_PHASE = "provider_usage"
+_QUOTA_REFUSAL_MARKERS = ("quota", "rate_limit", "429", "provider_limit")
+_QUOTA_ENDED_FIELDS = ("blocker_reason", "terminal_substatus", "substatus", "terminal_failure")
+
+
+@dataclass
+class _QuotaLanePlan:
+    """What this scan knows about each quota lane (NF-2026-03249)."""
+
+    parked: dict[str, dict[str, datetime]] = field(default_factory=dict)
+    in_flight: set[str] = field(default_factory=set)
+    released: set[str] = field(default_factory=set)
+    errors: list[dict[str, str]] = field(default_factory=list)
+
+
+def _quota_lane_of(card: Any) -> str:
+    """The normalised quota lane a card's launches run on, or ``""`` (no lane)."""
+    from . import process_launcher_provider_failures, task_store
+
+    if not isinstance(card, dict):
+        return ""
+    if is_quota_wait_parked(card):
+        provider: object = card["transient_retry"].get("provider")
+    else:
+        provider = process_launcher_provider_failures._quota_provider(card)
+    lane = task_store._quota_lane_key(provider)
+    return "" if lane == "unknown" else lane
+
+
+def _quota_recorded_at(card: Mapping[str, Any]) -> datetime:
+    """When the card's park was recorded; an unreadable stamp is never older than a launch."""
+    from . import task_store
+
+    transient = card.get("transient_retry")
+    recorded = task_store._utc_instant(
+        transient.get("recorded_at") if isinstance(transient, dict) else None
+    )
+    return recorded or datetime.max.replace(tzinfo=timezone.utc)
+
+
+def _provider_usage_observed(log_path: Path, request_id: str) -> bool:
+    """Whether the supervisor of ``request_id`` observed provider token usage (read-only)."""
+    if not request_id:
+        return False
+    from . import process_event_ledger, process_launcher
+
+    events = process_event_ledger.events_for_requests(log_path, [request_id]).get(request_id, [])
+    for event in reversed(events):
+        raw = event.get("supervisor_status_path")
+        if raw:
+            status = process_launcher.read_supervisor_status(Path(str(raw)))
+            if status.get("last_meaningful_phase") == _QUOTA_USAGE_PHASE:
+                return True
+    return False
+
+
+def _ended_for_non_quota_reason(card: Mapping[str, Any]) -> bool:
+    text = " ".join(str(card.get(key) or "") for key in _QUOTA_ENDED_FIELDS).lower()
+    return not any(marker in text for marker in _QUOTA_REFUSAL_MARKERS)
+
+
+def _quota_launch_verdict(
+    row: _TaskRow, claimed: datetime, now_dt: datetime, usage_probe: Callable[[dict[str, Any]], bool]
+) -> str:
+    """``served``, ``in_flight`` or ``none`` for the launch claimed at ``claimed``."""
+    state = _state(row)
+    if state in {"review", "success"}:
+        return "served"
+    if state == "failed":
+        return "served" if _ended_for_non_quota_reason(row.card) else "none"
+    if state != "processing":
+        return "none"
+    if (now_dt - claimed).total_seconds() >= QUOTA_SERVED_FALLBACK_SECONDS:
+        return "served"
+    return "served" if usage_probe(row.card) else "in_flight"
+
+
+def _quota_lane_plan(
+    root: Path, rows: Mapping[str, _TaskRow], now: str, process_log_path: Path | str | None
+) -> _QuotaLanePlan:
+    """Release the lanes whose provider served a launch newer than a parked card's refusal.
+
+    Runs on every scan, so a manual launch the provider served counts too.  A
+    card is released only when the served launch is newer than its own recorded
+    refusal; a sibling refused after it stays parked.  When every parked card of
+    the lane qualifies the lane is released through the single writer
+    ``task_store.release_quota_lane``; otherwise only the qualifying cards'
+    in-memory gate moves.  A lane with an unserved launch still in flight is
+    recorded so the scan starts no second probe on it.
+    """
+    from . import task_store
+
+    plan = _QuotaLanePlan()
+    now_dt = task_store._utc_instant(now) or datetime.now(timezone.utc)
+    for row in rows.values():
+        if (
+            is_quota_wait_parked(row.card)
+            and _state(row) == "pending"
+            and row.worker_status.strip().lower() in ACTIVE_WORKER_STATUSES
+        ):
+            lane = _quota_lane_of(row.card)
+            if lane:
+                plan.parked.setdefault(lane, {})[row.task_id] = _quota_recorded_at(row.card)
+    if not plan.parked:
+        return plan
+    floor = min(rec for cards in plan.parked.values() for rec in cards.values())
+
+    def usage_probe(card: dict[str, Any]) -> bool:
+        try:
+            if process_log_path:
+                log_path = Path(process_log_path)
+            else:
+                from . import process_launcher
+
+                log_path = Path(
+                    os.environ.get(
+                        process_launcher.PROCESS_LOG_ENV,
+                        str(root / process_launcher.PROCESS_LOG_DEFAULT_REL),
+                    )
+                )
+            return _provider_usage_observed(log_path, str(card.get("launch_request_id") or ""))
+        except Exception as exc:  # noqa: BLE001 -- unreadable evidence is named, never "served"
+            plan.errors.append(
+                {"error": "quota_lane_evidence_unreadable:" + type(exc).__name__[:80]}
+            )
+            return False
+
+    served_at: dict[str, datetime] = {}
+    for row in rows.values():
+        claimed = task_store._utc_instant(row.claimed_at)
+        if claimed is None or _state(row) == "pending":
+            continue
+        young = (now_dt - claimed).total_seconds() < QUOTA_SERVED_FALLBACK_SECONDS
+        if not (claimed > floor or young):
+            continue
+        lane = _quota_lane_of(row.card)
+        if lane not in plan.parked:
+            continue
+        verdict = _quota_launch_verdict(row, claimed, now_dt, usage_probe)
+        if verdict == "served":
+            if lane not in served_at or claimed > served_at[lane]:
+                served_at[lane] = claimed
+        elif verdict == "in_flight":
+            plan.in_flight.add(lane)
+    for lane, cards in plan.parked.items():
+        served = served_at.get(lane)
+        eligible = [tid for tid, recorded in cards.items() if served is not None and recorded < served]
+        if not eligible:
+            continue
+        if len(eligible) == len(cards):
+            _released, error = _release_quota_lane(root, rows[eligible[0]].card, now)
+            if error:
+                plan.errors.append({"lane": lane, "error": error})
+                continue
+        for task_id in eligible:
+            rows[task_id].card["retry_not_before"] = now
+        plan.released.update(eligible)
+    return plan
+
+
+def _quota_probe_refusal(
+    child: _TaskRow,
+    rows: Mapping[str, _TaskRow],
+    now: str,
+    plan: _QuotaLanePlan,
+    probed_lanes: set[str],
+) -> tuple[str, str] | None:
+    """``(reason, lane)`` when a due quota-parked card must not probe now, else ``None``.
+
+    While no launch on the lane was served, one probe per backoff step: none
+    while a launch on the lane is in flight or was started earlier in this
+    scan, and none for a card whose lane sibling refused later and is still
+    inside its own (doubled) backoff.  A card released by served evidence is
+    exempt.
+    """
+    from . import core
+
+    if child.task_id in plan.released:
+        return None
+    lane = _quota_lane_of(child.card)
+    if not lane:
+        return None
+    if lane in probed_lanes or lane in plan.in_flight:
+        return "quota_lane_probe_in_flight", lane
+    mine = _quota_recorded_at(child.card)
+    for task_id, recorded in plan.parked.get(lane, {}).items():
+        other = rows.get(task_id)
+        if (
+            task_id != child.task_id
+            and other is not None
+            and recorded > mine
+            and core._transient_retry_backoff_active(other.card, now)
+        ):
+            return "quota_lane_probe_backoff", lane
+    return None
+
+
 def _reviewer_relaunch_refusal(
     db: Path, task_id: str, reviewer_launch: LaunchFn | None, *, quota_wait: bool = False,
 ) -> str:
@@ -2079,6 +2288,7 @@ def reconcile_transient_due(
     capacity: int | None = None,
     online: Callable[[], bool] | None = None,
     reviewer_launch: LaunchFn | None = None,
+    process_log_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Relaunch pending/unclaimed cards whose transient-retry backoff elapsed.
 
@@ -2134,8 +2344,17 @@ def reconcile_transient_due(
         rows = _read_rows(conn)
 
     now = _now()
-    # NF-2026-02996: a lane release is only owed while some card is quota-parked.
+    # NF-2026-03249: a lane release is only owed while some card is quota-parked,
+    # and only on evidence that the provider SERVED a launch (see ``_quota_lane_plan``).
     quota_parked_present = any(is_quota_wait_parked(row.card) for row in rows.values())
+    lane_plan = _QuotaLanePlan()
+    probed_lanes: set[str] = set()
+    if quota_parked_present:
+        lane_plan = _quota_lane_plan(root, rows, now, process_log_path)
+        if lane_plan.released:
+            outcome["quota_lane_released"] = sorted(lane_plan.released)
+        if lane_plan.errors:
+            outcome["quota_lane_release_errors"] = list(lane_plan.errors)
     launched_count = 0
     reachable: bool | None = None
     for child in sorted(rows.values(), key=lambda r: r.task_id):
@@ -2154,6 +2373,13 @@ def reconcile_transient_due(
                 }
             )
             continue
+        if quota_parked_present and is_quota_wait_parked(child.card):
+            probe_refusal = _quota_probe_refusal(child, rows, now, lane_plan, probed_lanes)
+            if probe_refusal:
+                outcome["delayed"].append(
+                    {"task_id": child.task_id, "reason": probe_refusal[0], "lane": probe_refusal[1]}
+                )
+                continue
         deps = _depends_on(child.card)
         release: list[str] = []
         if deps:
@@ -2256,21 +2482,13 @@ def reconcile_transient_due(
                 conn.execute("BEGIN IMMEDIATE")
                 _clear_hold(conn, child.task_id)
                 conn.commit()
-            # NF-2026-02996: the lane served a launch, so its other parked
-            # cards are due now, in this same pass.
-            released, release_error = (
-                _release_quota_lane(root, child.card, now) if quota_parked_present else ([], "")
-            )
-            for task_id in released:
-                row = rows.get(task_id)
-                if row is not None and isinstance(row.card, dict):
-                    row.card["retry_not_before"] = now
-            if released:
-                outcome.setdefault("quota_lane_released", []).extend(released)
-            if release_error:
-                outcome.setdefault("quota_lane_release_errors", []).append(
-                    {"task_id": child.task_id, "error": release_error}
-                )
+            # NF-2026-03249: an accepted launch is not proof the provider answered
+            # (three parked cards woke each other 132 times in 2 h 50 min, each
+            # refused in 20-31 s).  The lane is released only by ``lane_plan``
+            # evidence at the start of a later scan; this launch just occupies
+            # the lane's one probe for the rest of this scan.
+            if quota_parked_present and is_quota_wait_parked(child.card):
+                probed_lanes.add(_quota_lane_of(child.card))
             outcome["launched"].append(
                 {
                     "task_id": child.task_id,

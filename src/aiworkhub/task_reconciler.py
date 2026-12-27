@@ -1443,7 +1443,11 @@ def _scan_transient_retry_relaunch(mgr: process_launcher.ProcessManager) -> dict
         "capacity": TRANSIENT_RETRY_RELAUNCH_CAPACITY,
         "online": dependency_autolaunch.network_reachable,
         "reviewer_launch": _relaunch_reviewer,
+        # NF-2026-03249: the ledger the quota-lane release reads served evidence from.
+        "process_log_path": getattr(mgr, "process_log_path", None),
     }
+    # Keyword arguments a substituted callable (a test seam) may not declare.
+    optional_kwargs = {"reviewer_launch", "process_log_path"}
     try:
         # The canonical pass takes every argument; only a substituted callable
         # (a test seam) is called with what it declares, as for sdlc_sync.
@@ -1454,7 +1458,7 @@ def _scan_transient_retry_relaunch(mgr: process_launcher.ProcessManager) -> dict
         return dependency_autolaunch.reconcile_transient_due(
             Path(mgr.repo).resolve(),
             **{name: value for name, value in reconcile_kwargs.items()
-               if name != "reviewer_launch" or name in params},
+               if name not in optional_kwargs or name in params},
         )
     except Exception as exc:  # noqa: BLE001 -- never block worker reconcile
         return {"ok": False, "state": "skipped", "reason": f"{type(exc).__name__}"[:80]}

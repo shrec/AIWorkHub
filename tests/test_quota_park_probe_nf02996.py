@@ -158,15 +158,17 @@ def test_a_refusal_after_the_window_passed_starts_again_at_the_first_park(tmp_pa
     assert later + FIRST_PARK <= resume <= later + FIRST_PARK + JITTER
 
 
-# --- (3) a successful launch on the lane releases its parked cards --------- #
+# --- (3) an accepted launch alone never releases the lane (NF-2026-03249) --- #
+# The lane is released only once the provider SERVED a launch; the release
+# itself is pinned in ``test_quota_lane_served_nf03249.py``.
 
 
-def test_successful_launch_on_the_lane_makes_the_other_parked_cards_eligible(
+def test_accepted_launch_on_the_lane_does_not_release_the_other_parked_cards(
     tmp_path, monkeypatch,
 ):
     root = nf02499._init_repo(tmp_path)
     nf02499._insert_processing_card(root, "L1", runner="runner_l1")
-    assert nf02499._park(root, "L1", "runner_l1", reset_at=_iso(DAYS_AHEAD))[0]
+    # L1 is parked last (below): it is then the lane's newest refusal.
     # L2 (same lane) and L3 (another lane) were each refused twice: level 1.
     for task_id, provider in (("L2", "claude"), ("L3", "codex")):
         runner = f"runner_{task_id.lower()}"
@@ -179,7 +181,12 @@ def test_successful_launch_on_the_lane_makes_the_other_parked_cards_eligible(
             root, task_id, runner, reset_at=_iso(DAYS_AHEAD), provider=provider,
             now=REFUSED_AT + timedelta(minutes=1),
         )[0]
+    # L1 is the lane's newest refusal, so it is the lane's one probe.
+    assert nf02499._park(
+        root, "L1", "runner_l1", reset_at=_iso(DAYS_AHEAD), now=REFUSED_AT + timedelta(minutes=2),
+    )[0]
     l1_resume = _resume(root, "L1")
+    l2_before = nf02499._card(root, "L2")
     l3_before = nf02499._card(root, "L3")
     assert _resume(root, "L2") > l1_resume + timedelta(minutes=10)
     assert nf02499._instant(l3_before["retry_not_before"]) > l1_resume + timedelta(minutes=10)
@@ -189,20 +196,17 @@ def test_successful_launch_on_the_lane_makes_the_other_parked_cards_eligible(
     monkeypatch.setattr(autolaunch, "_now", lambda: now.isoformat())
     outcome = autolaunch.reconcile_transient_due(root, launch=nf02499._fake_launch(root, calls))
 
-    # L1's launch released L2 at once, in the same pass; L3's lane is untouched.
-    assert outcome["quota_lane_released"] == ["L2"]
-    assert calls == [("L1", "runner_l1", "task_mcp"), ("L2", "runner_l2", "task_mcp")]
-    l2 = nf02499._card(root, "L2")
-    assert (l2["_status"], l2["_worker_status"]) == ("processing", "claimed")
-    # Only the gate moved: the quota record and its level are intact, so a
-    # refusal of the relaunched card still doubles instead of looping.
-    assert l2["transient_retry"]["probe_level"] == 1
-    assert l2["retry_not_before"] == now.isoformat()
-    assert l2["transient_retry"]["resume_at"] != l2["retry_not_before"]
-    l3 = nf02499._card(root, "L3")
-    assert l3["_status"] == "pending"
-    assert l3["retry_not_before"] == l3_before["retry_not_before"]
-    assert [row for row in outcome["delayed"] if row["task_id"] == "L3"]
+    # L1's launch was accepted, which proves nothing about the provider: the
+    # lane's other cards stay on their own resume instant.
+    assert calls == [("L1", "runner_l1", "task_mcp")]
+    assert "quota_lane_released" not in outcome
+    for task_id, before in (("L2", l2_before), ("L3", l3_before)):
+        card = nf02499._card(root, task_id)
+        assert card["_status"] == "pending"
+        assert card["retry_not_before"] == before["retry_not_before"]
+        assert [row for row in outcome["delayed"] if row["task_id"] == task_id]
+    # The quota record and its level are intact, so a refusal still doubles.
+    assert nf02499._card(root, "L2")["transient_retry"]["probe_level"] == 1
 
 
 def test_release_names_a_lane_or_releases_nothing(tmp_path):
