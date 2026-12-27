@@ -640,8 +640,8 @@ def _typical_project_context_bundle() -> str:
     evidence = {
         "development_rules": rules,
         "source_graph": {"matches": [{"qualname": "SG_ROW_" + "s" * 90} for _ in range(80)]},
-        # Each of kb/ai_memory alone exceeds the 8 KiB budget, so both are
-        # always replaced by retrieval pointers (unconditional assertions).
+        # The ~9 KB packet fits the 14 KiB cap; kb/ai_memory (~9 KB each) do not
+        # fit beside it, so both are replaced by retrieval pointers.
         "kb": {"data": {"results": [{"body": "KB_BODY_" + "k" * 2200} for _ in range(4)]}},
         "ai_memory": {"data": {"results": [{"value": "MEM_VALUE_" + "m" * 3000} for _ in range(3)]}},
         "skills": {"skills": [{"procedure_steps": ["SKILL_STEP_" + "p" * 700]} for _ in range(4)]},
@@ -667,8 +667,8 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
     context = _fenced_context(prompt)
     rendered = process_launcher._wcb.render_worker_project_context(bundle, card=card, rework=False)
     rendered_bytes = len(rendered.text.encode("utf-8"))
-    # NF-2026-03098: development_rules is counted outside the 8 KiB cap.
-    assert budget["project_context_budgeted_bytes"] <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 8192
+    # NF-2026-03098: development_rules is counted outside the cap (14 KiB, NF-2026-03261).
+    assert budget["project_context_budgeted_bytes"] <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 14 * 1024
     assert budget["project_context_budgeted_bytes"] == rendered_bytes - budget["project_context_required_bytes"]
     assert budget["project_context_required_bytes"] > 0
     assert len(context.encode("utf-8")) < rendered_bytes
@@ -688,7 +688,8 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
     # Every original section is present: verbatim, a named pointer, or trusted rules.
     assert set(evidence) | {"development_rules"} == set(original)
     pointers = {name: v for name, v in evidence.items() if isinstance(v, dict) and v.get("omitted")}
-    assert {"source_graph", "kb", "ai_memory"} <= set(pointers)
+    assert {"kb", "ai_memory"} <= set(pointers)
+    assert "source_graph" not in pointers
     assert "development_rules" not in pointers
     for name, pointer in pointers.items():
         assert pointer["omitted"] == "context_budget"
@@ -698,8 +699,10 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
     assert pointers["ai_memory"]["retrieve"] == {
         "tool": "aiworkhub_worker_ai_memory_search", "query": "MEMORY_BUDGET_QUERY",
     }
-    assert pointers["source_graph"]["retrieve"]["query"] == "SG_BUDGET_QUERY"
-    for marker in ("KB_BODY_", "MEM_VALUE_", "SG_ROW_"):
+    # NF-2026-03261: the card's own Source Graph packet reaches the prompt verbatim.
+    assert evidence["source_graph"] == original["source_graph"]
+    assert "SG_ROW_" in prompt
+    for marker in ("KB_BODY_", "MEM_VALUE_"):
         assert marker not in prompt
     assert payload["context_budget"]["original_bytes"] == len(bundle.encode("utf-8"))
     assert budget["project_context_over_budget"] is False
@@ -872,7 +875,7 @@ def test_required_sections_travel_outside_the_initial_cap() -> None:
     # NF-2026-03098: the verbatim rules are counted outside the 8 KiB cap, so
     # huge rules neither flag the context over budget nor crowd out the kb.
     bundle = "PROJECT_CONTEXT_BUNDLE:\n" + json.dumps({"evidence": {
-        "development_rules": {"rules": ["HUGE_RULE_" + "r" * 10000]},
+        "development_rules": {"rules": ["HUGE_RULE_" + "r" * 16000]},
         "kb": {"body": "KB_BODY_" + "k" * 3000},
     }})
     budget: dict = {}
@@ -887,8 +890,8 @@ def test_required_sections_travel_outside_the_initial_cap() -> None:
     assert budget["project_context_budgeted_bytes"] <= budget["project_context_max_bytes"]
     # A non-required section that alone exceeds the cap still degrades.
     bundle = "PROJECT_CONTEXT_BUNDLE:\n" + json.dumps({"evidence": {
-        "development_rules": {"rules": ["HUGE_RULE_" + "r" * 10000]},
-        "kb": {"body": "KB_BODY_" + "k" * 9000},
+        "development_rules": {"rules": ["HUGE_RULE_" + "r" * 16000]},
+        "kb": {"body": "KB_BODY_" + "k" * 15000},
     }})
     budget = {}
     prompt = process_launcher.build_worker_prompt(

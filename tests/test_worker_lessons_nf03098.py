@@ -337,17 +337,17 @@ def test_typical_bundle_keeps_ai_memory_and_kb_with_rules_outside_the_cap() -> N
     rules = _rules(6000)
     bundle = _bundle({
         "development_rules": rules,
-        "ai_memory": {"results": [{"value": "MEM_3K_" + "m" * 3000}]},
-        "kb": {"results": [{"body": "KB_3K_" + "k" * 3000}]},
+        "ai_memory": {"results": [{"value": "MEM_5K_" + "m" * 5000}]},
+        "kb": {"results": [{"body": "KB_5K_" + "k" * 5000}]},
         "project_tools": "project.json_get - Print one value.",
     })
     assert len(bundle.encode("utf-8")) > worker_context_budget.MAX_INITIAL_PROJECT_CONTEXT_BYTES
     card = _card("T-BUDGET")
     budget: dict = {}
     prompt = _build(card, repo_root=None, budget=budget, bundle=bundle)
-    assert "MEM_3K_" in prompt and "KB_3K_" in prompt
+    assert "MEM_5K_" in prompt and "KB_5K_" in prompt
     assert budget["project_context_required_bytes"] == _compact_len(rules) >= 6000
-    assert budget["project_context_budgeted_bytes"] <= 8192
+    assert budget["project_context_budgeted_bytes"] <= worker_context_budget.MAX_INITIAL_PROJECT_CONTEXT_BYTES
     assert budget["project_context_over_budget"] is False
     assert budget["project_context_sections"] == {
         "present": ["development_rules", "project_tools", "ai_memory", "kb"], "omitted": [],
@@ -360,10 +360,12 @@ def test_over_budget_bundle_still_degrades_by_priority_deterministically() -> No
     evidence = {
         "development_rules": rules,
         "project_tools": "project.json_get - Print one value.",
-        "source_graph": {"matches": [{"qualname": "SG_" + "s" * 90} for _ in range(48)]},
+        # NF-2026-03261: sized against the 14 KiB cap: the packet (~10.5 KB) fits,
+        # each later section on its own (5 KB) no longer does.
+        "source_graph": {"matches": [{"qualname": "SG_" + "s" * 200} for _ in range(48)]},
         "skills": {"skills": [{"steps": "SKILL_" + "p" * 5000}]},
-        "ai_memory": {"results": [{"value": "MEM_3K_" + "m" * 3000}]},
-        "kb": {"results": [{"body": "KB_3K_" + "k" * 3000}]},
+        "ai_memory": {"results": [{"value": "MEM_5K_" + "m" * 5000}]},
+        "kb": {"results": [{"body": "KB_5K_" + "k" * 5000}]},
     }
     bundle = _bundle(evidence)
     card = _card("T-BUDGET")
@@ -372,7 +374,8 @@ def test_over_budget_bundle_still_degrades_by_priority_deterministically() -> No
     assert first == second
     assert first.mode == "initial_budget" and first.over_budget is False
     assert first.required_bytes == _compact_len(rules)
-    assert first.budgeted_bytes == len(first.text.encode("utf-8")) - first.required_bytes <= 8192
+    cap = worker_context_budget.MAX_INITIAL_PROJECT_CONTEXT_BYTES
+    assert first.budgeted_bytes == len(first.text.encode("utf-8")) - first.required_bytes <= cap
     payload = json.loads(first.text.split("PROJECT_CONTEXT_BUNDLE:\n", 1)[1])["evidence"]
     assert payload["development_rules"] == rules
     assert payload["source_graph"] == evidence["source_graph"]

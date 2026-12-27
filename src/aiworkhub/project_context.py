@@ -665,6 +665,22 @@ def _suppress_irrelevant_sections(sections: list[dict[str, Any]]) -> list[dict[s
     return out
 
 
+def _is_derived_default_query(card: dict[str, Any], query: str) -> bool:
+    """True when ``query`` is the card-creation filler, not a declared query.
+
+    NF-2026-03261: ``core_task_create`` writes ``"{title} {topic}"`` (512 bytes
+    max) as the ai_memory/kb query of EVERY card; it matched filler words in
+    September rows and displaced the card's own Source Graph packet. Such a
+    query names nothing the card chose, so it is neither searched nor listed as
+    an omitted section; the live ai_memory/kb worker tools stay available. Any
+    other query is an explicit declaration and is honoured unchanged.
+    """
+
+    derived = f"{card.get('title') or ''} {card.get('topic') or ''}"
+    derived = derived.encode("utf-8")[:MAX_QUERY_BYTES].decode("utf-8", errors="ignore")
+    return query.strip() == derived.strip()
+
+
 def _validate_contract(
     card: dict[str, Any], repo_root: Path | None = None
 ) -> dict[str, Any] | None:
@@ -787,8 +803,16 @@ def _validate_contract(
             "targets_origin": targets_origin,
         },
         "session": {"topic": session_topic, "limit": session_limit},
-        "kb": {"query": kb_query, "limit": kb_limit} if kb_query else None,
-        "ai_memory": {"query": memory_query, "limit": memory_limit} if memory_query else None,
+        "kb": (
+            {"query": kb_query, "limit": kb_limit}
+            if kb_query and not _is_derived_default_query(card, kb_query)
+            else None
+        ),
+        "ai_memory": (
+            {"query": memory_query, "limit": memory_limit}
+            if memory_query and not _is_derived_default_query(card, memory_query)
+            else None
+        ),
         "input_shard": input_shard,
         # Present only when set, so an unflagged contract stays byte-identical.
         **({"blind": True} if blind else {}),

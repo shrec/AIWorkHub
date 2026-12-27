@@ -21,7 +21,15 @@ import json
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-MAX_INITIAL_PROJECT_CONTEXT_BYTES = 8 * 1024
+# NF-2026-03261: the card's own Source Graph packet (up to
+# SOURCE_GRAPH_ORIENTATION_OUTPUT_BYTES = 8 KiB, 6.7-7.9 KB measured) was dropped
+# in 61 of 94 initial launches under an 8 KiB cap once project_tools took part of
+# the room. Smallest round cap that holds, in the worst case, the bundle skeleton
+# (~0.5 KB) + project_tools at its own cap (4 KiB, project_context.TOOL_CAPS) +
+# a full 8 KiB orientation packet + the pointers of the other sections
+# (session, skills, ai_memory, kb at ~0.3 KB each): 14 KiB. development_rules
+# stay outside the cap. A section that still does not fit keeps its pointer.
+MAX_INITIAL_PROJECT_CONTEXT_BYTES = 14 * 1024
 # Rework cap for the *budgeted* part of project_context (pointer/digest). The
 # verbatim development_rules section is required on every launch and is
 # counted OUTSIDE this cap (reported as project_context_required_bytes).
@@ -30,6 +38,10 @@ PROJECT_CONTEXT_BUNDLE_MARKER = "PROJECT_CONTEXT_BUNDLE:\n"
 PROJECT_CONTEXT_POINTER_MARKER = "PROJECT_CONTEXT_POINTER:\n"
 PROJECT_CONTEXT_EXCERPT_MARKER = "\nPROJECT_CONTEXT_EXCERPT:\n"
 PROJECT_CONTEXT_POINTER_SCHEMA_ID = "aiworkhub.worker_project_context_pointer.v1"
+REWORK_OMITTED_REASON = "context_not_delivered_to_this_session"
+REWORK_NOT_DELIVERED_NOTE = (
+    "This session did not receive these sections; fetch what you need with the tools in retrieve."
+)
 # Card-required evidence is never replaced by a pointer: development rules are
 # a contract the worker must see verbatim. The rest is ranked by how directly
 # it serves the card's own scope; ties fall back to name order.
@@ -437,7 +449,9 @@ def rework_project_context_pointer(
     pointer: dict[str, Any] = {
         "schema_id": PROJECT_CONTEXT_POINTER_SCHEMA_ID,
         "mode": "rework_delta",
-        "omitted_reason": "unchanged_context_already_delivered",
+        # A rework worker is a NEW session: nothing was delivered to it.
+        "omitted_reason": REWORK_OMITTED_REASON,
+        "note": REWORK_NOT_DELIVERED_NOTE,
         "bundle_bytes": len(data),
         "bundle_sha256": hashlib.sha256(data).hexdigest(),
         "sections": [name for name in _context_section_order(evidence) if name not in required],
