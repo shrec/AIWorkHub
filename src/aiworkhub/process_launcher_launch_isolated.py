@@ -71,6 +71,57 @@ _EARLY_EXIT_TERMINAL_EVENT_KEYS: tuple[str, ...] = (
     "provider_failure",
 )
 
+# NF-2026-03258: the refusal codes ``ProcessManager._assert_no_duplicate_task``
+# raises for a card that already has a live launch; the code text is unchanged.
+DUPLICATE_LAUNCH_PREFIXES: tuple[str, ...] = (
+    "duplicate_live_task:",
+    "duplicate_persisted_task:",
+    "duplicate_reserved_task:",
+)
+
+
+def duplicate_live_request_id(reason: str) -> str:
+    """The live request a ``duplicate_*:<request_id>`` refusal names, else ``""``."""
+
+    if not str(reason).startswith(DUPLICATE_LAUNCH_PREFIXES):
+        return ""
+    return str(reason).partition(":")[2].strip()
+
+
+def duplicate_launch_reply(
+    task_id: str,
+    runner: str,
+    topic: str,
+    adapter_id: str,
+    reason: str,
+    duplicate_of_request_id: str,
+    *,
+    launch_implemented: bool,
+) -> dict[str, Any]:
+    """Refusal of a launch whose card is already launching or running.
+
+    Shaped like the ``already_attached`` observation: no ledger or task-store
+    write.  ``blocked_reason`` keeps the ``duplicate_*`` code for background and
+    reviewer callers; ``duplicate_of_request_id`` is what the manager entry
+    verifies and turns into an attach.
+    """
+
+    return {
+        "ok": False,
+        "launch_implemented": launch_implemented,
+        "launch_enabled": True,
+        "request_id": duplicate_of_request_id,
+        "duplicate_of_request_id": duplicate_of_request_id,
+        "task_id": task_id,
+        "runner": runner,
+        "topic": topic,
+        "adapter_id": adapter_id,
+        "state": "refused",
+        "blocked_reason": reason,
+        "idempotent": True,
+        "shell": False,
+    }
+
 
 def _persist_rework_conflicts_or_reject(
     repo: Any,
@@ -209,6 +260,8 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "core",
     "create_quality_review_workspace",
     "create_workspace",
+    "duplicate_launch_reply",
+    "duplicate_live_request_id",
     "exception_text_with_site",
     "finalize_superseded_reviewer",
     "hashlib",
@@ -261,6 +314,8 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
 LAUNCH_ISOLATED_LOCAL_SEAM_NAMES: tuple[str, ...] = (
     "_appcontainer_supervisor_identity",
     "_persist_rework_conflicts_or_reject",
+    "duplicate_launch_reply",
+    "duplicate_live_request_id",
     "finalize_superseded_reviewer",
     "launch_release_failures",
     "recheck_reviewer_target",
@@ -2434,6 +2489,21 @@ def launch_isolated(
                 "idempotent": True,
                 "shell": False,
             }
+        # NF-2026-03258: a duplicate refusal of an unclaimed launch only observes
+        # a launch the card already has.  It records no launch blocker and no
+        # blocked process event, and names the live request for the manager entry.
+        duplicate_of = duplicate_live_request_id(reason)
+        if (
+            reserved_request_id is None
+            and not claimed
+            and isinstance(exc, LaunchRejected)
+            and duplicate_of
+        ):
+            _release_unspawned_artifacts()
+            return duplicate_launch_reply(
+                task_id, runner, topic, adapter_id, reason, duplicate_of,
+                launch_implemented=LAUNCH_IMPLEMENTED,
+            )
         # NF-2026-02932: a launch whose reservation was cancelled never claims
         # the card here either, and records no blocker or admission deferral.
         cancelled_cause = (

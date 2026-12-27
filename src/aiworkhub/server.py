@@ -7244,7 +7244,8 @@ def _relaunch_launch_reply(
         return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
     if not isinstance(launched, dict):
         return {"ok": False, "error": "relaunch_reply_invalid"}
-    return {**launched, "ok": launched.get("ok") is True}
+    # NF-2026-03258: a relaunch that only attached to a live run launched nothing.
+    return {**launched, "ok": launched.get("ok") is True and not launched.get("attached")}
 
 
 def _reject_depth_cap_refusal(launched: Mapping[str, Any]) -> str:
@@ -10076,7 +10077,7 @@ def _launch_task_internal(
     passed to ``manager.launch`` only when given.
     """
 
-    from . import server_ext3
+    from . import server_ext3, server_ext4
 
     # NF-2026-00851: the same typed refusal as the tool, before any manager work.
     refusal = server_ext3.launch_identity_refusal(task_id, runner, topic)
@@ -10133,6 +10134,11 @@ def _launch_task_internal(
                 "succeeded": recovery.get("ok") is True,
                 "reason": blocked_reason,
             }
+    # NF-2026-03258: a launch of a card that already has a live launch attaches to it.
+    result = server_ext4.attach_live_duplicate(
+        manager, task_id, result, request_id=request_id,
+        owner_prompt=owner_prompt, adapter_id=adapter_id, model=model,
+    )
     if isinstance(result, dict):
         result["timeout_seconds"] = timeout_seconds
         result["timeout_enforced"] = False

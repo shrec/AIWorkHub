@@ -5008,11 +5008,11 @@ class ProcessManager:
         slot.  Reporting callers omit it and take the plain read.
         """
 
-        dead = [rid for rid, live in self._live.items() if live.process.poll() is not None]
+        dead = [rid for rid, live in list(self._live.items()) if live.process.poll() is not None]
         for rid in dead:
             self._live.pop(rid, None)
         active = {
-            rid for rid, live in self._live.items() if live.process.poll() is None
+            rid for rid, live in list(self._live.items()) if live.process.poll() is None
         }
         if latest is None:
             latest = self._latest_by_request()
@@ -6370,7 +6370,7 @@ class ProcessManager:
                 }
             return self._reviewer_receipt(request_id, latest)
 
-        for live in self._live.values():
+        for live in list(self._live.values()):
             if live.task_id == reviewer_task_id and live.process.poll() is None:
                 return _admit(live.request_id)
         for request_id, event in latest.items():
@@ -6560,7 +6560,7 @@ class ProcessManager:
         """
 
         running = {
-            live.request_id for live in self._live.values() if live.process.poll() is None
+            live.request_id for live in list(self._live.values()) if live.process.poll() is None
         }
         return [
             (request_id, event, request_id in running or self._reviewer_event_live(event))
@@ -6590,7 +6590,7 @@ class ProcessManager:
         """
 
         running = {
-            live.request_id for live in self._live.values() if live.process.poll() is None
+            live.request_id for live in list(self._live.values()) if live.process.poll() is None
         }
         if index is None:
             candidates = _sealed_lens_attempts(
@@ -7595,7 +7595,7 @@ class ProcessManager:
         append hides is exactly the live duplicate this guard exists to find.
         """
 
-        for live in self._live.values():
+        for live in list(self._live.values()):
             if live.task_id == task_id and live.process.poll() is None:
                 raise LaunchRejected(f"duplicate_live_task:{live.request_id}")
         if latest is None:
@@ -7703,7 +7703,7 @@ class ProcessManager:
                 provider_refusal = self._provider_launch_refusal(model)
                 if provider_refusal:
                     raise LaunchRejected(provider_refusal)
-                for live in self._live.values():
+                for live in list(self._live.values()):
                     if live.task_id == task_id and live.process.poll() is None:
                         raise LaunchRejected(f"duplicate_live_task:{live.request_id}")
                 for event in self._latest_by_request().values():
