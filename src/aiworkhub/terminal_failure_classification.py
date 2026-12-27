@@ -320,6 +320,9 @@ _VALIDATION_LANE_FORBIDDEN = "validation_lane_forbidden"
 # NF-2026-02480: the workspace seeder's own refusals (``symlink_seed_forbidden:<path>``,
 # ``non_regular_seed_forbidden:<path>``) -- a workspace fact, never a credential one.
 _WORKSPACE_SEED_FORBIDDEN = "workspace_seed_forbidden"
+# NF-2026-03251: ``worker_workspace_ext.TRACKED_LISTING_FAILED`` -- named, not
+# imported, like the other launcher-minted literals; a test asserts they are equal.
+_TRACKED_LISTING_FAILED = "tracked_listing_failed"
 
 # ``windows_appcontainer.AppContainerReason.FILESYSTEM_GRANT_FAILED``, reached
 # here inside the launcher-minted ``AppContainerError:<reason>: <detail>``.
@@ -373,6 +376,10 @@ _SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     # NF-2026-02924: ``worker_workspace`` / ``python_import_closure`` refusals.
     (_whole_token_pattern("symlink_path_component_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
     (_whole_token_pattern("path_escapes_workspace"), _WORKSPACE_SEED_FORBIDDEN),
+    # NF-2026-03251: the seeder's own failed-listing refusal.  Its message carries a
+    # git stderr tail (``fatal:``, ``Permission denied``), so it must outrank the
+    # ``forbidden|permission denied`` and catch-all prose signatures below.
+    (_whole_token_pattern(_TRACKED_LISTING_FAILED), _TRACKED_LISTING_FAILED),
     (re.compile(r"invalid credential|re-?authenticat", re.I), "auth_invalid_credential"),
     (re.compile(r"cause_not_distinguished", re.I), "auth_cause_not_distinguished"),
     (re.compile(r"unauthoriz", re.I), "auth_unauthorized"),
@@ -3825,6 +3832,11 @@ _REASON_CAUSE: dict[str, str] = {
     "claude_subscription_session_refresh_required": CAUSE_PROVIDER_CREDENTIAL,
     "claude_env_oauth_token_rejected": CAUSE_PROVIDER_CREDENTIAL,
     "validation_unsupported_in_sandbox": CAUSE_SANDBOX_UNSUPPORTED,
+    # NF-2026-03251: a git tracked-file listing that failed or timed out on every
+    # bounded attempt.  The candidate's bytes were never judged, so this is a
+    # validation-environment fault: the provider-free validation-only replay, no
+    # candidate rework.
+    _TRACKED_LISTING_FAILED: CAUSE_VALIDATION_ENVIRONMENT,
     # NF-2026-00993: an OpenCode worker launched with no worker MCP tools. Same
     # shape as WORKER_MCP_CONNECT_FAILED: infrastructure, one distinct-route retry.
     WORKER_MCP_TOOLS_UNAVAILABLE: CAUSE_PROVIDER_TRANSIENT,

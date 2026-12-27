@@ -121,9 +121,15 @@ def test_pytest_only_card_seed_set_is_unchanged(
 def test_native_card_without_a_tracked_listing_is_refused_by_name(
     tmp_path: Path,
 ) -> None:
+    # NF-2026-03251: a repository that really tracks nothing under the root is
+    # the by-name refusal; a failed listing (not a repository at all) is a
+    # different, typed error and is pinned in test_tracked_listing_failure_nf03251.
+    if shutil.which("git") is None:
+        pytest.skip("git executable is required for the tracked-tree fixture")
     repo = tmp_path / "plain"
     repo.mkdir()
     (repo / "CMakeLists.txt").write_text("project(x)\n", encoding="utf-8")
+    _git(repo, "init", "-q")
     with pytest.raises(worker_workspace.WorkspaceError) as caught:
         native_build_support(repo, ["cmake -S . -B build"])
     assert "validation_native_build_tree_unlisted" in str(caught.value)

@@ -255,10 +255,13 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
     ``make -C DIR``/``--directory DIR``: then only ``DIR`` plus the tracked
     files its Makefiles include are seeded, never the repository root.
     Tracked symlinks, gitlinks and tracked-but-deleted paths are not regular
-    files the seed copier accepts and are left out.  An empty tracked listing
-    (git unavailable, not a repository, a root with no tracked file) is
-    refused by name rather than seeding a tree the declared driver cannot
-    build, and the result is bounded by ``MAX_SEED_FILES`` like every other
+    files the seed copier accepts and are left out.  A successful but empty
+    tracked listing (a root with no tracked file) is refused by name rather
+    than seeding a tree the declared driver cannot build.  A listing that
+    *fails* (git unavailable, not a repository, a timeout) is not an empty one:
+    ``_tracked_repository_paths`` retries it and then raises
+    ``TrackedListingError`` (NF-2026-03251), which propagates from here.  The
+    result is bounded by ``MAX_SEED_FILES`` like every other
     support expansion.
     """
     roots = native_build_roots(rows)

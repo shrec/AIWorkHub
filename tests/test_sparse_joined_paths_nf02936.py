@@ -19,6 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -239,7 +241,7 @@ def test_only_declared_tests_are_scanned(tmp_path):
     assert "vscode-extension/media/app.css" not in without_validation
 
 
-def test_untracked_repository_yields_no_segment_seeds(tmp_path):
+def _loose_tree(tmp_path: Path) -> Path:
     loose = tmp_path / "loose"
     (loose / "tests").mkdir(parents=True)
     (loose / "data").mkdir()
@@ -248,7 +250,36 @@ def test_untracked_repository_yields_no_segment_seeds(tmp_path):
         'from pathlib import Path\nP = Path(__file__).parents[1] / "data" / "x.txt"\n',
         encoding="utf-8",
     )
+    return loose
+
+
+def test_untracked_repository_yields_no_segment_seeds(tmp_path, monkeypatch):
+    # NF-2026-03251: git answers successfully with no rows (the files exist but
+    # no index tracks them): an empty listing, not an error.  Scripted, so it
+    # holds on hosts where native git cannot run.
+    from aiworkhub import worker_workspace
+
+    loose = _loose_tree(tmp_path)
+    monkeypatch.setattr(
+        worker_workspace,
+        "_run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", ""),
+    )
     assert joined_path_segment_support(loose, ["tests/test_x.py"]) == ()
+
+
+def test_failed_listing_is_an_environment_error_not_an_empty_seed(tmp_path, monkeypatch):
+    from aiworkhub import worker_workspace, worker_workspace_ext
+
+    loose = _loose_tree(tmp_path)
+    monkeypatch.setattr(worker_workspace_ext, "TRACKED_LISTING_RETRY_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(
+        worker_workspace,
+        "_run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 128, "", "fatal: not a git repository"),
+    )
+    with pytest.raises(worker_workspace_ext.TrackedListingError):
+        joined_path_segment_support(loose, ["tests/test_x.py"])
 
 
 def test_js_tokens_skip_comments_strings_and_regex_literals():

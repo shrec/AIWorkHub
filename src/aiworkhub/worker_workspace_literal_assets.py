@@ -163,10 +163,18 @@ def _tracked_repository_paths(repo: Path, candidates: Iterable[str]) -> set[str]
     into a provider-visible worktree would disclose it.  ``--literal-pathspecs``
     stops a ``*`` or ``[`` inside a declared path from being read as a glob that
     widens the answer, and ``--full-name`` anchors the reply to the repository
-    root so any disagreement denies rather than mis-resolves.  Every git failure
-    yields the empty set, which seeds nothing.
+    root so any disagreement denies rather than mis-resolves.
+
+    NF-2026-03251: a failed or timed-out listing is not an empty one.  It is
+    retried a small bounded number of times with a short pause; a listing that
+    still fails raises :class:`worker_workspace_ext.TrackedListingError` naming
+    the command, its exit code or timeout and a bounded stderr tail, which the
+    terminal classifier files as a validation-environment fault.  Only a listing
+    that *succeeds* with no rows is the empty set (a repository that really
+    tracks nothing there), so every caller sees the difference.
     """
     from . import worker_workspace as _ww
+    from . import worker_workspace_ext as _ext
 
     GitCommandTimeout = _ww.GitCommandTimeout
     _LITERAL_ASSET_TRACKED_TIMEOUT_SECONDS = _ww._LITERAL_ASSET_TRACKED_TIMEOUT_SECONDS
@@ -175,26 +183,32 @@ def _tracked_repository_paths(repo: Path, candidates: Iterable[str]) -> set[str]
     paths = tuple(candidates)
     if not paths:
         return set()
-    try:
-        completed = _run(
-            [
-                "git",
-                "--literal-pathspecs",
-                "ls-files",
-                "-z",
-                "--full-name",
-                "--",
-                *paths,
-            ],
-            cwd=repo,
-            timeout=_LITERAL_ASSET_TRACKED_TIMEOUT_SECONDS,
-            phase="workspace_provision",
-        )
-    except (GitCommandTimeout, subprocess.SubprocessError, OSError, ValueError):
-        return set()
-    if completed.returncode != 0:
-        return set()
-    return {row for row in completed.stdout.split("\x00") if row}
+    argv = ["git", "--literal-pathspecs", "ls-files", "-z", "--full-name", "--", *paths]
+    attempts = max(1, _ext.TRACKED_LISTING_ATTEMPTS)
+    failure: dict[str, object] = {}
+    for attempt in range(1, attempts + 1):
+        failure = {}
+        try:
+            completed = _run(
+                argv,
+                cwd=repo,
+                timeout=_LITERAL_ASSET_TRACKED_TIMEOUT_SECONDS,
+                phase="workspace_provision",
+            )
+        except GitCommandTimeout as exc:
+            failure = {"timeout": exc.timeout}
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            failure = {"error": type(exc).__name__, "stderr": str(exc)}
+        else:
+            if completed.returncode == 0:
+                return {row for row in completed.stdout.split("\x00") if row}
+            failure = {
+                "returncode": completed.returncode,
+                "stderr": completed.stderr or "",
+            }
+        if attempt < attempts:
+            _ext.pause_before_retry(attempt)
+    raise _ext.TrackedListingError(argv=argv, attempts=attempts, **failure)
 
 
 def _imported_module_file(repo: Path, tree: ast.Module, name: str) -> Path | None:
