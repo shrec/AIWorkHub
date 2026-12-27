@@ -124,6 +124,64 @@ def _safe_lines(repo_root: Path, relative_path: str) -> list[str]:
         return []
 
 
+# LIKE patterns bound per statement (far below SQLite's variable limit) and the
+# most rows one statement may return; both only bound the work, the stem filter
+# decides what is returned.
+_LIKE_PATTERN_CHUNK = 200
+_STEM_PATH_ROW_CAP = 20000
+_EXACT_NAME_SUFFIXES = ("_test", ".test", ".spec")
+
+
+def _like_escape(text: str) -> str:
+    """Escape LIKE wildcards so a stem matches only its own characters."""
+
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _exact_name_patterns(escaped_stem: str) -> list[str]:
+    """LIKE patterns for test_<stem>.*, <stem>_test.*, <stem>.test.*, <stem>.spec.*."""
+
+    return [
+        f"%test\\_{escaped_stem}.%",
+        f"%{escaped_stem}\\_test.%",
+        f"%{escaped_stem}.test.%",
+        f"%{escaped_stem}.spec.%",
+    ]
+
+
+def _exact_test_stem(path: str) -> str:
+    """The stem an exactly named test file targets, or '' for any other path."""
+
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base, dot, _extension = name.rpartition(".")
+    if not dot:
+        return ""
+    if base.startswith("test_"):
+        return base[len("test_"):]
+    for suffix in _EXACT_NAME_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return ""
+
+
+def _paths_like(conn: sqlite3.Connection, patterns: list[str]) -> set[str]:
+    """Test/spec paths matching any LIKE pattern; the stem is in the SQL itself."""
+
+    found: set[str] = set()
+    ordered = sorted(set(patterns))
+    for start in range(0, len(ordered), _LIKE_PATTERN_CHUNK):
+        chunk = ordered[start:start + _LIKE_PATTERN_CHUNK]
+        clause = " OR ".join("lower(file_path) LIKE ? ESCAPE '\\'" for _ in chunk)
+        rows = conn.execute(
+            "SELECT file_path FROM files WHERE (lower(file_path) LIKE '%test%' "
+            "OR lower(file_path) LIKE '%spec%') AND (" + clause + ") "
+            "ORDER BY file_path LIMIT ?",
+            (*chunk, _STEM_PATH_ROW_CAP),
+        ).fetchall()
+        found.update(str(row[0]) for row in rows)
+    return found
+
+
 def _test_candidates(
     conn: sqlite3.Connection,
     files: list[str],
@@ -155,18 +213,28 @@ def _test_candidates(
             entry["reasons"].append(f"calls:{row['dst_qualname']}")
 
     stems = {Path(path).stem.lower().removeprefix("test_").removesuffix("_test") for path in files}
-    rows = conn.execute(
-        "SELECT file_path FROM files WHERE lower(file_path) LIKE '%test%' "
-        "OR lower(file_path) LIKE '%spec%' ORDER BY file_path LIMIT 1000"
-    ).fetchall()
-    for row in rows:
-        path = str(row["file_path"])
+    # Short stems match too much to say anything; the same floor applies to the
+    # SQL filter, the substring overlap and the exact-name rule.
+    usable = sorted(stem for stem in stems if len(stem) >= 3)
+    exact_bonus = 2 * (len(usable) + 1)
+    # The stem is part of the SQL condition, so a repository with thousands of
+    # test paths still yields every path that names a stem; the exactly named
+    # patterns are looked up separately so a broad substring never hides them.
+    stem_paths = _paths_like(conn, [f"%{_like_escape(stem)}%" for stem in usable])
+    stem_paths |= _paths_like(conn, [
+        pattern
+        for stem in usable
+        for pattern in _exact_name_patterns(_like_escape(stem))
+    ])
+    for path in sorted(stem_paths):
         lowered = path.lower()
-        overlap = [stem for stem in stems if len(stem) >= 3 and stem in lowered]
+        overlap = [stem for stem in usable if stem in lowered]
         if not overlap:
             continue
         entry = scored.setdefault(path, {"file_path": path, "score": 0, "reasons": []})
         entry["score"] += len(overlap) * 2
+        if _exact_test_stem(path) in usable:
+            entry["score"] += exact_bonus
         entry["reasons"].append("path_stem_match")
 
     results = sorted(scored.values(), key=lambda row: (-int(row["score"]), row["file_path"]))
