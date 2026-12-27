@@ -333,6 +333,29 @@ def test_final_archive_fence_rejects_live_reserved_retained_and_bad_ledger(
     assert reason == expected_reason
 
 
+@pytest.mark.parametrize(
+    ("status", "worker_status", "archivable"),
+    [("finished", "done", True), ("superseded", "superseded", True), ("blocked", "blocked", False)],
+)
+def test_a_decided_card_outlives_its_process_ledger_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, worker_status: str, archivable: bool
+) -> None:
+    """The ledger deletes its old segments; a decided card must not wait for them forever."""
+    card = {
+        "task_id": "FAMILY_V1",
+        "launch_request_id": "req-v1",
+        "status": status,
+        "worker_status": worker_status,
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    monkeypatch.setattr(task_store, "get_task", lambda _root, _task_id: card)
+    monkeypatch.setattr(task_retention, "_latest_process_row", lambda _root, _request: None)
+
+    fenced, reason = task_retention._final_archive_fence(_repo(tmp_path), "FAMILY_V1", "req-v1")
+
+    assert (fenced, reason) == ((card, "") if archivable else (None, "ledger_missing"))
+
+
 def test_final_archive_fence_decision_is_unchanged_by_a_dropped_packet_field(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

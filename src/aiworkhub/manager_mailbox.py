@@ -595,7 +595,9 @@ def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> 
         "delivery_mode_reason": state["reason"],
         "watch_argv": argv,
         "watch_env": env,
-        "watch_importable": "PYTHONPATH" in env,
+        # Importable through the stable entry, which finds the package itself
+        # (argv is [python, entry, module]), or through ``-m`` with a PYTHONPATH.
+        "watch_importable": argv[1] != "-m" or "PYTHONPATH" in env,
         "wait_tool": wait_tool,
         "ack_tool": ack_tool,
         "loop": mailbox_loop_text(root, route.provider, wait_tool),

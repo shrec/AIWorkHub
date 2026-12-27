@@ -568,6 +568,20 @@ def test_the_claude_mailbox_block_names_the_aliases(repo):
     ]
 
 
+def test_the_stable_entry_command_is_reported_as_importable(repo, monkeypatch):
+    """An installed extension starts the watcher without a PYTHONPATH; that is no defect."""
+    route = {"provider": "claude", "session_id": _CLAUDE_SESSION}
+    prefixes = {
+        "stable": (["python", "C:/x/aiworkhub-runtime-entry.py", "aiworkhub.manager_callback_watch"], {}),
+        "bare": (["python", "-m", "aiworkhub.manager_callback_watch"], {}),
+    }
+    seen = {}
+    for name, launcher in prefixes.items():
+        monkeypatch.setattr(tool_guard_hook, "watcher_launcher", lambda root=None, found=launcher: found)
+        seen[name] = manager_mailbox.mailbox_block(route, repo)["watch_importable"]
+    assert seen == {"stable": True, "bare": False}
+
+
 def _health(monkeypatch) -> dict:
     fake = type("Bridge", (), {"dispatcher_health": staticmethod(lambda root: {
         "dispatcher_running": False, "registered": False, "repo_id": "", "last_start_error": "",

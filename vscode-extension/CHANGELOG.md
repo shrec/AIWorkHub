@@ -46,6 +46,8 @@
 
 ### Fixed
 
+- Finished cards older than the kept process history are archived again: they were refused forever because their process record was already deleted (NF-2026-03234)
+- The bootstrap reply no longer says that the callback watcher command cannot be imported when it can (NF-2026-03235)
 - An index that an earlier version wrote keeps answering after an update until it is rebuilt: every search was refused although the health check and the doctor said that all is well. The rebuild is requested by itself, a later version takes the writer over from an earlier one, and the doctor and the error text name the revision and the way out (NF-2026-03232)
 - A window that waits while another one writes the index is no longer reported as stale: the launch check refused every launch there although the index was fresh and searches worked. A call from a script to a tool in another language no longer lowers the index quality either (NF-2026-03230)
 - A click anywhere in a dashboard table row selects its task: a click beside the id highlighted the row while the details still said "No task selected" (NF-2026-03231)

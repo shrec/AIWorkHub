@@ -1237,6 +1237,11 @@ def _final_archive_fence(
         return None, "callback_live"
     ledger = _latest_process_row(root, request_id)
     if not isinstance(ledger, Mapping):
+        # The ledger deletes its old segments (``process_ledger_history_bounds``),
+        # so a decided card outlives its row. Nothing can revive that card, and
+        # refusing it here would keep it out of the archive forever.
+        if status in DECIDED_TASK_STATUSES:
+            return card, ""
         return None, "ledger_missing"
     if str(ledger.get("task_id") or "") != task_id:
         return None, "ledger_task_mismatch"
