@@ -123,7 +123,9 @@ def test_every_kept_orphan_carries_a_named_reason(
         young: _gone(tmp_path, young),
         reviewed: _gone(tmp_path, reviewed),
         ready: _gone(tmp_path, ready, state="review_ready"),
-        with_record: _gone(tmp_path, with_record,
+        # A retained terminal row with its record is the workspace GC's
+        # (NF-2026-03278: an unretained one is reclaimed here).
+        with_record: _gone(tmp_path, with_record, workspace_retained=True,
                            metadata_path=str(_write_metadata(tmp_path, repo, with_record))),
     }
     _wire(monkeypatch, tmp_path, latest, active={live}, reviewing={reviewed})

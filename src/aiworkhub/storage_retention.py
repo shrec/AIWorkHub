@@ -4776,36 +4776,123 @@ def _request_record_present(event: Mapping[str, Any]) -> bool:
     return stat.S_ISREG(info.st_mode)
 
 
+# NF-2026-03278: a reviewer attempt shares its target's ``task_id`` but is not a
+# worker attempt of the card, so it never orders (or supersedes) one.
+_REVIEWER_ATTEMPT_FIELD = "quality_review_attempt"
+
+
+def _attempt_stamp(event: Mapping[str, Any]) -> str:
+    """The ledger ``timestamp`` that orders worker attempts, or ``""`` when absent."""
+    stamp = event.get("timestamp")
+    return stamp if isinstance(stamp, str) else ""
+
+
+def _newest_worker_attempts(
+    latest: Mapping[str, Any], open_cards: Any
+) -> dict[str, tuple[str, str] | None]:
+    """Newest ``(timestamp, request_id)`` worker attempt of each open card.
+
+    A card with any worker attempt that carries no timestamp maps to ``None``:
+    the order is unprovable, so no attempt of that card is called superseded.
+    """
+    newest: dict[str, tuple[str, str] | None] = {}
+    unordered: set[str] = set()
+    for request_id, event in latest.items():
+        if not isinstance(event, Mapping) or event.get(_REVIEWER_ATTEMPT_FIELD):
+            continue
+        task_id = str(event.get("task_id") or "")
+        if task_id not in open_cards:
+            continue
+        stamp = _attempt_stamp(event)
+        if not stamp:
+            unordered.add(task_id)
+            continue
+        key = (stamp, str(request_id))
+        current = newest.get(task_id)
+        if current is None or key > current:
+            newest[task_id] = key
+    for task_id in unordered:
+        newest[task_id] = None
+    return newest
+
+
+def _superseded_attempt(
+    request_id: str, event: Mapping[str, Any], newest: Mapping[str, tuple[str, str] | None]
+) -> bool:
+    """True when a strictly newer worker attempt of the same open card exists."""
+    stamp = _attempt_stamp(event)
+    top = newest.get(str(event.get("task_id") or ""))
+    if top is None or not stamp or event.get(_REVIEWER_ATTEMPT_FIELD):
+        return False
+    return (stamp, request_id) < top
+
+
 def _orphan_tree_rows(
     root: Path, base: Path, ctx: Mapping[str, Any], now: float
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Classify the trees the workspace GC cannot reach whole (NF-2026-02727).
+    """Classify the trees the workspace GC cannot reach whole (NF-2026-02727/03278).
 
     A tree is in scope when its request has a ledger row whose metadata file
-    is gone (``orphan``: the GC finds the home only through that file), or
-    when its card is blocked on it (``blocked_candidate``). A tree with no
-    ledger row belongs to the unattributed step and is not listed here. Each
-    row is ``{"id", "kind", "reason", "reclaimable"}``; a kept row's reason is
-    the first guard that holds it: the shared stranded guards
+    is gone (``orphan``: the GC finds the home only through that file), when
+    its card is blocked on it (``blocked_candidate``), when its request state
+    is a post-decision final one (``accepted``: the GC never takes it and the
+    one cleanup at accept may have been refused by a hold since gone), when a
+    terminal row is not ``workspace_retained`` (``terminal_unretained``: the GC
+    skips it), or when a newer worker attempt of the same open card exists
+    (``superseded_attempt``). A tree with no ledger row belongs to the
+    unattributed step and is not listed here. Each row is
+    ``{"id", "kind", "reason", "reclaimable"}``; a kept row's reason is the
+    first guard that holds it: the shared stranded guards
     (:func:`_stranded_keep_reason`), then ``blocked_without_sealed_delta`` /
-    a delta-index reason, ``unfinished_card_attempt`` (the card is open;
-    closed or unknown cards pass), ``home_unreadable`` and ``under_age``
-    (``JANITOR_MIN_AGE_SECONDS``). The second value reports a cut scan.
+    a delta-index reason, ``unfinished_card_attempt`` (the card is open and
+    this is its newest attempt; closed or unknown cards pass), ``home_unreadable``
+    and ``under_age`` (``JANITOR_MIN_AGE_SECONDS``; an accepted tree waits for
+    no age), then ``live_candidate_retained`` when a card still holds the
+    request (:func:`workspace_cleanup_retry.live_candidate_hold`, the same
+    answer ``cleanup_workspace`` gives). The second value reports a cut scan.
     """
-    from . import process_launcher  # local import: cycle-safe
+    from . import process_launcher, workspace_cleanup_retry  # local import: cycle-safe
 
     rows, truncated = _managed_request_dirs(base)
-    terminal_states = process_launcher.GC_CANDIDATE_PROCESS_STATES
+    terminal_states = (
+        frozenset(process_launcher.GC_CANDIDATE_PROCESS_STATES) | _POST_DECISION_FINAL_STATES
+    )
+    newest = _newest_worker_attempts(ctx["latest"], ctx["unfinished"])
     deltas: list[tuple[dict[str, list[dict[str, Any]]], str]] = []
     trees: list[dict[str, Any]] = []
     for request_id, request_dir, unsafe in rows:
         event = ctx["latest"].get(request_id)
         if not isinstance(event, Mapping):
             continue
+        state = str(event.get("state") or "")
         blocked = ctx["protected"].get(request_id) == _BLOCKED_CANDIDATE_REASON
-        if not blocked and _request_record_present(event):
-            continue  # the workspace GC owns it
-        kind = "blocked_candidate" if blocked else "orphan"
+        accepted = state in _POST_DECISION_FINAL_STATES
+        record = _request_record_present(event)
+        superseded = False
+        unretained = False
+        if not blocked and record:
+            # The GC owns a retained terminal row with its record; anything it
+            # skips (accepted, not retained) or never takes (superseded) is ours.
+            if state not in terminal_states or event.get("workspace_quarantined"):
+                continue
+            superseded = _superseded_attempt(request_id, event, newest)
+            unretained = not accepted and not event.get("workspace_retained")
+            if not (accepted or unretained or superseded):
+                continue
+        else:
+            superseded = not blocked and state in terminal_states and _superseded_attempt(
+                request_id, event, newest
+            )
+        if blocked:
+            kind = "blocked_candidate"
+        elif accepted:
+            kind = "accepted"
+        elif superseded:
+            kind = "superseded_attempt"
+        elif record:
+            kind = "terminal_unretained"
+        else:
+            kind = "orphan"
         if not ctx["verified"]:
             reason = "protection_unverified"
         elif unsafe:
@@ -4819,15 +4906,26 @@ def _orphan_tree_rows(
             if not deltas:
                 deltas.append(_sealed_rework_delta_index(root))
             reason = _sealed_delta_keep_reason(root, deltas[0], request_id)
-        elif not reason and str(event.get("task_id") or "") in ctx["unfinished"]:
+        elif (
+            not reason
+            and not accepted
+            and not superseded
+            and str(event.get("task_id") or "") in ctx["unfinished"]
+        ):
             reason = "unfinished_card_attempt"
-        if not reason:
+        if not reason and not accepted:
             try:
                 idle = now - _stranded_home_mtime(request_dir, request_dir / "home")
             except OSError:
                 idle, reason = 0.0, "home_unreadable"
             if not reason and idle < JANITOR_MIN_AGE_SECONDS:
                 reason = "under_age"
+        if not reason:
+            # Last, and only for a tree about to be planned: the same hold
+            # ``cleanup_workspace`` re-asks, so the dry run lists what is removed.
+            hold = workspace_cleanup_retry.live_candidate_hold(root, request_id)
+            if hold:
+                reason = f"live_candidate_retained:{hold}"[:200]
         trees.append({
             "id": request_id,
             "kind": kind,
@@ -5008,7 +5106,9 @@ def _janitor_orphan_trees(
     plan = _orphan_tree_plan(root, base, clock)
     return _reclaim_planned_trees(
         root, base, plan, result,
-        still_idle=lambda request_dir, _row: (
+        # An accepted tree waits for no age (NF-2026-03278); its liveness and
+        # hold were proved by the plan and are re-asked by ``cleanup_workspace``.
+        still_idle=lambda request_dir, row: row.get("kind") == "accepted" or (
             clock - _stranded_home_mtime(request_dir, request_dir / "home")
             >= JANITOR_MIN_AGE_SECONDS
         ),
