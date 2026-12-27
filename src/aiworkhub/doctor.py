@@ -267,6 +267,7 @@ def diagnose(
         "probes": entries,
     }
     reply["task_db_holders"] = task_db_holders()
+    reply["storage"] = _storage_check()
     if heap_census:
         reply["server_process"] = server_process(heap_census=True)
         census = reply["server_process"]["heap_census"]
@@ -296,6 +297,77 @@ def diagnose(
             holder["cmdline"] = ""
         reply["holder_cmdlines_dropped"] = True
     return reply
+
+
+# Storage row (NF-2026-03279).  ``warning`` below this multiple of the launch floor.
+STORAGE_WARNING_FLOOR_MULTIPLE = 2
+STORAGE_OK = "ok"
+STORAGE_WARNING = "warning"
+STORAGE_FAILED = "failed"
+STORAGE_NOT_MEASURED = "not_measured"
+
+
+def _storage_int(value: Any) -> int:
+    """A snapshot byte/count field; a negative or non-int value (bool included) reads as 0."""
+    return value if type(value) is int and value > 0 else 0
+
+
+def storage_row(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Fold a stored ``storage_observability.snapshot`` into the doctor storage row.
+
+    Pure: reads only the given snapshot, never the disk.  ``failed`` when free
+    space is below the launch floor (the level at which ``disk_space_low``
+    refuses launches), ``warning`` below twice the floor, else ``ok``.  A
+    snapshot that never measured (no scan, scan error, unreadable disk) is
+    ``not_measured``: unknown is never ``ok``.
+    """
+    from . import launch_preflight
+
+    snap = snapshot if isinstance(snapshot, Mapping) else {}
+    total = _storage_int(snap.get("disk_total_bytes"))
+    free = _storage_int(snap.get("disk_free_bytes"))
+    row: dict[str, Any] = {"status": STORAGE_NOT_MEASURED}
+    readable = total > 0 and not snap.get("disk_error")
+    if readable:
+        row.update(free_bytes=free, floor_bytes=launch_preflight.disk_space_floor_bytes(total))
+    measured = snap.get("scan_status") in ("ready", "refreshing") and bool(snap.get("scanned_at"))
+    if not measured or not readable:
+        row["reason"] = "disk_unreadable" if not readable else "no_stored_snapshot"
+        return row
+    floor = row["floor_bytes"]
+    preview = snap.get("retention_preview")
+    preview = preview if isinstance(preview, Mapping) else {}
+    if free < floor:
+        row["status"] = STORAGE_FAILED
+    elif free < floor * STORAGE_WARNING_FLOOR_MULTIPLE:
+        row["status"] = STORAGE_WARNING
+    else:
+        row["status"] = STORAGE_OK
+    row.update(
+        total_bytes=total,
+        worktree_bytes=_storage_int(snap.get("worker_tree_bytes")),
+        worktree_count=_storage_int(snap.get("worker_tree_count")),
+        worktrees_reclaimable_count=_storage_int(preview.get("eligible_count")),
+        worktrees_protected_count=_storage_int(preview.get("protected_count")),
+        reclaimable_bytes=_storage_int(snap.get("safe_reclaimable_bytes")),
+        scanned_at=_bounded(snap.get("scanned_at")),
+    )
+    return row
+
+
+def _stored_storage_snapshot() -> Mapping[str, Any]:
+    """The stored snapshot of this repository; never starts a disk scan."""
+    from . import repository_state, storage_observability
+
+    root = repository_state.inspect_repository().root
+    return storage_observability.snapshot(root, schedule_refresh=False)
+
+
+def _storage_check() -> dict[str, Any]:
+    try:
+        return storage_row(_stored_storage_snapshot())
+    except Exception as exc:  # noqa: BLE001 -- the doctor reply must survive
+        return {"status": STORAGE_NOT_MEASURED, "reason": _bounded(f"snapshot_failed:{type(exc).__name__}")}
 
 
 def _or_none(call: Callable[[], Any]) -> Any:

@@ -874,7 +874,7 @@ def _scan_error(exc: BaseException) -> dict[str, Any]:
     return _scan_failure(type(exc).__name__)
 
 
-def snapshot(repo_root: Path | str) -> dict[str, Any]:
+def snapshot(repo_root: Path | str, *, schedule_refresh: bool = True) -> dict[str, Any]:
     """Return bounded disk telemetry and schedule stale managed-size scans.
 
     The returned object contains no absolute paths. ``disk_*`` capacity is
@@ -924,7 +924,7 @@ def snapshot(repo_root: Path | str) -> dict[str, Any]:
         # A refresh that lost the cross-process measure lock backs off briefly
         # instead of re-polling the lock on every dashboard request.
         deferred = now < _deferred_until.get(key, 0.0)
-        if stale and key not in _running and not deferred:
+        if stale and key not in _running and not deferred and schedule_refresh:
             _running.add(key)
             threading.Thread(
                 target=_refresh,

@@ -125,6 +125,15 @@ def _existing_ancestor(path: Path) -> Path | None:
     return None
 
 
+def disk_space_floor_bytes(total_bytes: int) -> int:
+    """The free-space floor of a volume of ``total_bytes``: ``max(5 GiB, 5 %)``.
+
+    The single definition shared by the launch refusal and the doctor storage
+    row (NF-2026-03279).
+    """
+    return max(DISK_SPACE_FLOOR_BYTES, math.ceil(total_bytes * DISK_SPACE_FLOOR_FRACTION))
+
+
 def disk_space_refusal(repo: Path) -> str | None:
     """``disk_space_low:...`` when the worktree volume is nearly full, else ``None``.
 
@@ -147,7 +156,7 @@ def disk_space_refusal(repo: Path) -> str | None:
         usage = shutil.disk_usage(probe)
     except OSError:
         return None
-    floor = max(DISK_SPACE_FLOOR_BYTES, math.ceil(usage.total * DISK_SPACE_FLOOR_FRACTION))
+    floor = disk_space_floor_bytes(usage.total)
     if usage.free < floor:
         return f"{DISK_SPACE_LOW}:free_bytes={usage.free},floor_bytes={floor}"
     return None
@@ -212,6 +221,28 @@ def _finalizer_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _start_disk_space_cleanup(repo: Path) -> str:
+    """Start the ordinary repository cleanup once, in the background (NF-2026-03279).
+
+    Returns the ``cleanup=...`` marker the refusal carries.  It reuses
+    ``storage_retention``'s own coalescing lane (one sweep per repository, held
+    under its cross-process lock), never a second remover: while a sweep is
+    running no new hint is scheduled, so a burst of refused launches starts
+    exactly one cleanup.  The call only schedules a daemon thread and never
+    raises, so it cannot block or break the launch answer.
+    """
+    try:
+        from . import storage_retention
+
+        if storage_retention.repository_cleanup_status(repo).get("running"):
+            return "cleanup=already_running"
+        if storage_retention.schedule_repository_cleanup(repo):
+            return "cleanup=started"
+        return "cleanup=already_running"
+    except Exception as exc:  # noqa: BLE001 -- a failed hint must not change the refusal
+        return f"cleanup=not_started:{type(exc).__name__}"
+
+
 def refuse_unwinnable_launch(
     repo: Path,
     card: Mapping[str, Any],
@@ -220,8 +251,13 @@ def refuse_unwinnable_launch(
     """Raise ``reject(<finalizer code>)`` before any claim, workspace or provider.
 
     ``reject`` is the launcher's refusal type, passed in so this module never
-    imports ``process_launcher``.
+    imports ``process_launcher``.  A ``disk_space_low`` refusal also starts the
+    repository cleanup and names that in its text, so the launcher's recorded
+    launch blocker (the manager-visible surface) says free bytes, the floor and
+    what is being done about it (NF-2026-03279).
     """
     reason = launch_refusal(repo, card)
     if reason is not None:
+        if reason.startswith(f"{DISK_SPACE_LOW}:"):
+            reason = f"{reason},{_start_disk_space_cleanup(repo)}"
         raise reject(reason)

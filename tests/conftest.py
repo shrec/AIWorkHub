@@ -269,6 +269,26 @@ def disk_floor_stub_control():
 
 
 @pytest.fixture(autouse=True)
+def hermetic_disk_floor_cleanup(monkeypatch):
+    """NF-2026-03279: a ``disk_space_low`` refusal starts a real repository cleanup.
+
+    No test may start a janitor sweep over its tmp tree as a side effect, so the
+    starter is stubbed for every test; the real one stays reachable as
+    ``__wrapped__`` for tests/test_disk_space_floor_visible_nf03279.py.
+    """
+
+    from aiworkhub import launch_preflight
+
+    real = launch_preflight._start_disk_space_cleanup
+
+    def _cleanup_not_started(repo):
+        return "cleanup=started"
+
+    _cleanup_not_started.__wrapped__ = real  # type: ignore[attr-defined]
+    monkeypatch.setattr(launch_preflight, "_start_disk_space_cleanup", _cleanup_not_started)
+
+
+@pytest.fixture(autouse=True)
 def pinned_toolchain_authority_secret(monkeypatch):
     """A contained validation lane cannot create the on-disk authority key, so pin it."""
 

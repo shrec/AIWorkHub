@@ -117,7 +117,16 @@ def test_default_server_process_shape_is_unchanged() -> None:
 def test_default_diagnose_reply_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor, "task_db_holders", lambda: {})
     reply = doctor.diagnose({"probe": lambda: {"ok": True}}, timeout_seconds=5.0)
-    assert set(reply) == {"schema_id", "verdict", "problems", "probes", "task_db_holders"}
+    # NF-2026-03279 deliberately adds the stored-snapshot ``storage`` row.
+    assert set(reply) == {
+        "schema_id",
+        "verdict",
+        "problems",
+        "probes",
+        "task_db_holders",
+        "storage",
+    }
+    assert "server_process" not in reply
 
 
 def test_census_shape_and_five_mb_bytes_in_largest_objects() -> None:
