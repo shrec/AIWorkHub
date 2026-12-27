@@ -787,8 +787,7 @@ def _git_environment() -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.upper().startswith("GIT_") or key.upper() == "GIT_CEILING_DIRECTORIES"
     }
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
     # NF-2026-01794: Windows git defaults to ``core.longpaths=false`` and the
     # nested union validation sandbox pushes worktree paths past MAX_PATH
     # ("Filename too long"). The scrub above already dropped any inherited
@@ -796,7 +795,8 @@ def _git_environment() -> dict[str, str]:
     env["GIT_CONFIG_COUNT"] = "1"
     env["GIT_CONFIG_KEY_0"] = "core.longpaths"
     env["GIT_CONFIG_VALUE_0"] = "true"
-    return env
+    from .workspace_prepare import validation_git_env  # NF-2026-03280: staged objects
+    return {**env, **validation_git_env()}
 
 
 def _run(
@@ -4020,10 +4020,11 @@ def _rmtree_workspace_owned(root: Path) -> None:
     if root.is_symlink() or not root.is_dir():
         raise WorkspaceError("workspace_cleanup_root_invalid")
     from .dependency_trees import unlink as unlink_dependency_trees
-
+    from .workspace_prepare import remove_validation_objects  # NF-2026-03280
     # NF-2026-03088: recorded dependency links go first, one by one; one that
     # cannot be removed refuses the deletion, so the canonical tree is never reached.
     unlink_dependency_trees(root, error=WorkspaceError)
+    remove_validation_objects(root, error=WorkspaceError)  # recorded objects, then the rmtree
 
     def repair_and_retry(function: Any, target: str, _exc: BaseException) -> None:
         _repair_removal_permissions(target)
@@ -4537,16 +4538,16 @@ def create_combined_validation_workspace(
                 "combined_tree_candidate_not_materialized:" + ",".join(missing[:20])
             )
         from .dependency_trees import card_commands
-        # NF-2026-02410 hook + NF-2026-02448 index parity, one shared step.
-        combined, prepared = prepare_validation_tree(
-            combined, candidate, prefix="combined_tree_",
-            commands=card_commands(card),  # NF-2026-03088 link guard
-        )
-        from .workspace_prepare import commit_validation_tree  # NF-2026-02501
-        # NF-2026-02501: one throwaway detached commit; scope still diffs vs base_oid.
-        commit_validation_tree(  # NF-2026-02708: canonical-untracked stays out of index/HEAD
-            combined, sorted(set(canonical_tracked) | set(candidate)), prefix="combined_tree_"
-        )
+        from .workspace_prepare import ValidationObjectWindow, commit_validation_tree
+        with ValidationObjectWindow(combined):  # NF-2026-03280: sync + commit, one object dir
+            combined, prepared = prepare_validation_tree(  # NF-2026-02410/02448 hook + index
+                combined, candidate, prefix="combined_tree_",
+                commands=card_commands(card),  # NF-2026-03088 link guard
+            )
+            # NF-2026-02501: one throwaway detached commit; scope still diffs vs base_oid.
+            commit_validation_tree(  # NF-2026-02708: canonical-untracked stays out of HEAD
+                combined, sorted(set(canonical_tracked) | set(candidate)), prefix="combined_tree_"
+            )
         return combined, {
             "schema_id": "aiworkhub.combined_tree.v1",
             "candidate_paths": candidate,

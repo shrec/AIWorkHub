@@ -270,6 +270,8 @@ def _fake_tree(tmp_path: Path, monkeypatch, fake: _FakeGit) -> SimpleNamespace:
     # gone.txt is the overlaid deletion: absent on disk, still in the index.
     monkeypatch.setattr(ww, "_run", fake.run)
     monkeypatch.setattr(ww, "_isolated_worktree_base_oid", fake.head)
+    # NF-2026-03280: no real repository here, so name the canonical store directly.
+    monkeypatch.setattr(wsp, "canonical_objects_dir", lambda _repo: tmp_path / "objects")
     return SimpleNamespace(repo=tmp_path / "repo", path=root, base_oid=BASE_OID)
 
 

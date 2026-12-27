@@ -33,12 +33,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from . import platform_io
@@ -358,6 +363,215 @@ _VALIDATION_TREE_COMMIT_CONFIG = (
     "-c", f"core.hooksPath={os.devnull}",
 )
 
+# NF-2026-03280: validation-tree objects leave the canonical object store with the tree.
+# Mechanism chosen: STAGE, ADOPT, RECORD, DELETE.  Git has no per-worktree object store
+# and ``_git_environment`` scrubs every GIT_* variable, so GIT_OBJECT_DIRECTORY cannot
+# reach later git calls in the tree (status, diff, ``git show HEAD:F`` in tests) and a
+# commit left only in a private directory would be a bad object there.  So the add and
+# commit run with GIT_OBJECT_DIRECTORY (a directory beside ``worktree/``) plus
+# GIT_ALTERNATE_OBJECT_DIRECTORIES (the canonical store), set only through
+# ``validation_git_env`` which ``_git_environment`` merges -- the one place that builds
+# the environment of these git calls.  Git then writes exactly the objects canonical
+# lacks.  Those files are hard-linked into the canonical store (no overwrite) and
+# recorded, with size and mtime, in a manifest beside the tree.  ``_rmtree_workspace_owned``
+# calls ``remove_validation_objects`` before it deletes the tree directory: it deletes
+# exactly the recorded files and the manifest last, so an interrupted removal is
+# finished by the next ordinary cleanup of the tree directory.  An object that anything
+# else wrote meanwhile (canonical accept commit of the same blob) is freshened by git,
+# so its mtime no longer matches the record and it is kept, never deleted from under it.
+VALIDATION_OBJECTS_MANIFEST = "validation-objects.json"
+_STAGING_NAME = "validation-objects"
+_MANIFEST_SCHEMA_ID = "aiworkhub.validation_objects.v1"
+_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+_OBJECT_ENTRY = re.compile(
+    r"(?:[0-9a-f]{2}/[0-9a-f]{38,62}|pack/pack-[0-9a-f]{40,64}\.[a-z]{1,12})"
+)
+_OBJECT_ENV: ContextVar[Mapping[str, str]] = ContextVar(
+    "aiworkhub_validation_tree_object_env", default=MappingProxyType({})
+)
+
+
+def validation_git_env() -> dict[str, str]:
+    """Extra git environment of the call in progress; empty outside the tree commit."""
+    return dict(_OBJECT_ENV.get())
+
+
+def canonical_objects_dir(repo: str | os.PathLike[str]) -> Path:
+    """The canonical repository's shared object store (no git process)."""
+    from . import worker_workspace as ww
+
+    return ww._common_git_dir(Path(repo)) / "objects"
+
+
+def _fresh_staging_dir(tree_parent: Path) -> Path:
+    staging = tree_parent / _STAGING_NAME
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    return staging
+
+
+class ValidationObjectWindow:
+    """Every object-writing git call of one validation tree writes into its own directory.
+
+    Entering sets ``GIT_OBJECT_DIRECTORY`` (the staging directory beside the tree) plus
+    ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` (the canonical store) for the git calls made in
+    the block, through ``validation_git_env``; leaving restores the scrubbed
+    environment.  ``__enter__`` returns ``(canonical, staging)``.  Blocks nest: an
+    inner one reuses the outer one's staging directory, so the intent-to-add empty blob
+    that the index sync writes (``git add -N``) is staged with the commit's objects
+    instead of leaking into the canonical store.  Adopting the staged objects is the
+    caller's explicit last step (``_adopt_staged_objects``), after the last write.
+    """
+
+    def __init__(self, tree: Any) -> None:
+        self._tree = tree
+        self._token: Any = None
+
+    def __enter__(self) -> tuple[Path, Path]:
+        held = _OBJECT_ENV.get()
+        if held:  # nested: the outermost window owns the staging directory
+            return (
+                Path(held["GIT_ALTERNATE_OBJECT_DIRECTORIES"]),
+                Path(held["GIT_OBJECT_DIRECTORY"]),
+            )
+        canonical = canonical_objects_dir(self._tree.repo)
+        staging = _fresh_staging_dir(Path(self._tree.path).parent)
+        self._token = _OBJECT_ENV.set({
+            "GIT_OBJECT_DIRECTORY": str(staging),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(canonical),
+        })
+        return canonical, staging
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._token is not None:
+            _OBJECT_ENV.reset(self._token)
+            self._token = None
+
+
+def _staged_entries(staging: Path) -> list[tuple[str, int, int]]:
+    """``(relative, size, mtime_ns)`` of every finished object file under ``staging``."""
+    found: list[tuple[str, int, int]] = []
+    for fanout in sorted(os.listdir(staging)):
+        directory = staging / fanout
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        for name in sorted(os.listdir(directory)):
+            relative = f"{fanout}/{name}"
+            path = directory / name
+            if _OBJECT_ENTRY.fullmatch(relative) and path.is_file() and not path.is_symlink():
+                info = path.lstat()
+                found.append((relative, info.st_size, info.st_mtime_ns))
+    return found
+
+
+def _adopt_staged_objects(
+    tree_parent: Path, staging: Path, canonical: Path, *, prefix: str,
+    failure: Callable[[str], Exception],
+) -> None:
+    """Record, then hard-link, the new objects into the canonical store."""
+    entries = _staged_entries(staging)
+    if not entries:
+        return
+    manifest = tree_parent / VALIDATION_OBJECTS_MANIFEST
+    document = {
+        "schema_id": _MANIFEST_SCHEMA_ID, "objects_dir": str(canonical),
+        # Packs (blobs over core.bigFileThreshold) are never deleted: git freshens only the
+        # .pack of a shared one, so its .idx would go and make the pack unreadable.
+        "entries": [list(entry) for entry in entries if not entry[0].startswith("pack/")],
+    }
+    try:
+        # Recorded first: a crash between link and record would leak, never corrupt.
+        scratch = manifest.with_name(manifest.name + ".tmp")
+        scratch.write_text(json.dumps(document), encoding="utf-8")
+        os.replace(scratch, manifest)
+        for relative, _size, _mtime in entries:
+            destination = canonical / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source = staging / relative
+            try:
+                os.link(source, destination)
+            except FileExistsError:
+                continue  # not new: someone else's object, never ours to delete
+            except OSError:  # another volume, or a filesystem without hard links
+                # A plain copy has its own mtime, so it never matches the record: it stays
+                # until ``git gc`` collects it, as every validation object did before.
+                part = destination.with_name(f"tmp_obj_{destination.name}")
+                shutil.copyfile(source, part)
+                os.replace(part, destination)
+    except OSError as exc:
+        raise failure(f"{prefix}validation_objects_failed:adopt:{type(exc).__name__}") from exc
+    shutil.rmtree(staging, ignore_errors=True)  # leftovers go with the tree directory
+
+
+def remove_validation_objects(
+    tree_root: Path, *, error: Callable[[str], Exception]
+) -> None:
+    """Delete exactly the objects recorded for the tree at ``tree_root``, then the record.
+
+    Absent manifest: nothing to do.  An unreadable or malformed manifest refuses
+    (``error``) rather than guessing.  A file that is gone, or whose size or mtime no
+    longer matches the record (rewritten or freshened by another writer), is kept.
+    """
+    manifest = tree_root / VALIDATION_OBJECTS_MANIFEST
+    if not manifest.is_file():
+        return
+    from . import worker_workspace as ww
+
+    try:
+        if manifest.stat().st_size > _MAX_MANIFEST_BYTES:
+            raise ValueError("too_large")
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        objects = Path(document["objects_dir"])
+        entries = [(str(a), int(b), int(c)) for a, b, c in document["entries"]]
+        if document["schema_id"] != _MANIFEST_SCHEMA_ID or not objects.is_absolute():
+            raise ValueError("schema")
+        if any(_OBJECT_ENTRY.fullmatch(relative) is None for relative, _s, _m in entries):
+            raise ValueError("entry")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise error(f"validation_objects_manifest_invalid:{type(exc).__name__}") from exc
+    for relative, size, mtime_ns in entries:
+        target = objects / relative
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (size, mtime_ns):
+            continue
+        # Taken aside before the delete: a freshen that came after the check above shows in
+        # the moved file, and a git that needs the object later writes it again.
+        aside = target.with_name(f"tmp_obj_{target.name}")  # ``git prune`` drops a leftover
+        try:
+            os.replace(target, aside)
+            if aside.lstat().st_mtime_ns != mtime_ns and not target.exists():
+                os.replace(aside, target)
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise error(
+                f"validation_objects_remove_failed:{relative}:{type(exc).__name__}"
+            ) from exc
+        target = aside
+        try:
+            target.unlink()
+        except PermissionError:
+            ww._repair_removal_permissions(str(target))  # read-only object file (Windows)
+            try:
+                target.unlink(missing_ok=True)
+            except PermissionError as exc:
+                # The adopted object is a hard link (st_nlink == 2), so the permission
+                # repair above rightly leaves its mode alone; git writes object files
+                # read-only, which Windows refuses to unlink.  Clear the attribute and
+                # delete instead; if that fails too the manifest stays and refuses.
+                if not ww._windows_delete_ignoring_readonly(str(target)):
+                    raise error(
+                        f"validation_objects_remove_failed:{relative}:{type(exc).__name__}"
+                    ) from exc
+        except FileNotFoundError:
+            continue
+    manifest.unlink(missing_ok=True)
+
 
 def commit_validation_tree(
     tree: Any,
@@ -384,31 +598,36 @@ def commit_validation_tree(
     if not tree.base_oid or head != tree.base_oid:
         raise failure(f"{prefix}validation_commit_refused:head_not_base:{head}")
     paths = sorted({ww._relative_repo_path(value) for value in overlaid_paths})
-    # Overlaid deletions leave the index here (``git add -A`` cannot name them).
-    ww.sync_candidate_index(tree, paths, prefix=prefix, failure=failure)
-    present = [relative for relative in paths if os.path.lexists(root / relative)]
+    # NF-2026-03280: the caller may already hold the window (the intent-to-add empty blob
+    # of its index sync is then staged too); otherwise this commit opens its own.
+    with ValidationObjectWindow(tree) as (canonical, staging):
+        # Overlaid deletions leave the index here (``git add -A`` cannot name them).
+        ww.sync_candidate_index(tree, paths, prefix=prefix, failure=failure)
+        present = [relative for relative in paths if os.path.lexists(root / relative)]
 
-    def _git(argv: list[str], step: str, input_text: str | None = None) -> str:
-        return ww._validation_tree_git(
-            root, argv, step, phase="validation_tree_commit",
-            label=f"{prefix}validation_commit_failed", failure=failure,
-            input_text=input_text,
-        )
+        def _git(argv: list[str], step: str, input_text: str | None = None) -> str:
+            return ww._validation_tree_git(
+                root, argv, step, phase="validation_tree_commit",
+                label=f"{prefix}validation_commit_failed", failure=failure,
+                input_text=input_text,
+            )
 
-    if present:
-        # -f (NF-2026-02605): the overlay list is hub-authoritative, so ignore
-        # rules (e.g. a candidate .gitignore over canonical untracked files) must
-        # not drop a path from it -- same reason sync_candidate_index uses add -N -f.
+        if present:
+            # -f (NF-2026-02605): the overlay list is hub-authoritative, so ignore
+            # rules (e.g. a candidate .gitignore over canonical untracked files) must
+            # not drop a path from it -- same reason sync_candidate_index uses add -N -f.
+            _git(
+                ["git", "--literal-pathspecs", "add", "-A", "-f",
+                 "--pathspec-from-file=-", "--pathspec-file-nul"],
+                "add", input_text="\x00".join(present) + "\x00",
+            )
         _git(
-            ["git", "--literal-pathspecs", "add", "-A", "-f",
-             "--pathspec-from-file=-", "--pathspec-file-nul"],
-            "add", input_text="\x00".join(present) + "\x00",
+            ["git", *_VALIDATION_TREE_COMMIT_CONFIG, "commit", "--no-verify", "--allow-empty",
+             "-q", "-m", VALIDATION_TREE_COMMIT_MESSAGE],
+            "commit",
         )
-    _git(
-        ["git", *_VALIDATION_TREE_COMMIT_CONFIG, "commit", "--no-verify", "--allow-empty",
-         "-q", "-m", VALIDATION_TREE_COMMIT_MESSAGE],
-        "commit",
-    )
+    # NF-2026-03280: the tree's own later git calls need the new objects in the shared store.
+    _adopt_staged_objects(root.parent, staging, canonical, prefix=prefix, failure=failure)
     try:
         committed = ww._isolated_worktree_base_oid(tree.repo, root)
     except ww.WorkspaceError as exc:
