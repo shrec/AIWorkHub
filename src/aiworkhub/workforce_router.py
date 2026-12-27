@@ -230,6 +230,10 @@ class OutcomeEvidence:
     economic_accepted_outcomes: int = 0
     economic_cost_coverage: float | None = None
     sample_count: int = 0
+    # Optional basis labels for a cost rate / token estimate resolved from
+    # something other than the route's own measurement (None keeps today's).
+    cost_source: str | None = None
+    tokens_source: str | None = None
 
     def normalized(self) -> tuple[dict[str, float | None], dict[str, str]]:
         # Minimum-evidence gate.  Outcome rates and latencies are statistics over
@@ -300,6 +304,13 @@ class OutcomeEvidence:
                 sources[key] = "insufficient_samples"
             else:
                 sources[key] = "conservative_prior"
+        # A caller that resolved the cost or token estimate from another
+        # basis than the route's own measurement names that basis here; without
+        # it the labels are exactly the ones above.
+        if self.cost_source and self.cost_usd_per_1k_tokens is not None:
+            sources["cost_usd_per_1k_tokens"] = self.cost_source
+        if self.tokens_source and self.estimated_tokens is not None:
+            sources["estimated_tokens"] = self.tokens_source
         if self.cost_usd_per_1k_tokens is None:
             sources["cost_usd_per_1k_tokens"] = "unknown"
         return values, sources
@@ -679,7 +690,7 @@ def rank_workforce(
                 "availability/credentials/quota",
                 "capability/tool/context/risk/quality compatibility",
                 "cheapest estimated cost",
-                "unknown cost after observed cost; never fabricate a dollar prior",
+                "a missing cost is estimated from the published price ratio and labelled; a route with neither sorts last",
                 "higher effective accepted/review-ready outcome",
                 "lower validation failure",
                 "lower latency",

@@ -2564,6 +2564,163 @@ def _rate_basis(
     }
 
 
+def _usage_row_cost_known(item: Mapping[str, Any]) -> bool:
+    declared = item.get("cost_known")
+    if declared is not None:
+        return declared is True
+    return float(item.get("cost_usd") or 0.0) > 0.0
+
+
+def _usage_totals(attempts: int, rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Token and cost numbers of one row set, computed like the overall ones."""
+    tokens = sum(int(item.get("total_tokens") or 0) for item in rows)
+    known = [item for item in rows if _usage_row_cost_known(item)]
+    known_tokens = sum(int(item.get("total_tokens") or 0) for item in known)
+    cost = sum(float(item.get("cost_usd") or 0.0) for item in known)
+    return {
+        "attempts": attempts,
+        "total_tokens": tokens,
+        "estimated_tokens_per_attempt": (
+            round(tokens / attempts) if tokens and attempts else None
+        ),
+        "cost_usd_per_1k_tokens": (
+            round(cost * 1000.0 / known_tokens, 6) if cost and known_tokens else None
+        ),
+    }
+
+
+def _usage_by_work(
+    matched: list[Mapping[str, Any]],
+    usage_source: list[Mapping[str, Any]],
+    card_by_task: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Split one route's attempts and usage into review runs and other work.
+
+    A row is a review when the canonical card of its task is a review card
+    (``cost_ledger._task_family``); a row with no card is work.
+    """
+
+    def partition(item: Mapping[str, Any]) -> str:
+        card = card_by_task.get(str(item.get("task_id") or ""))
+        is_review = isinstance(card, Mapping) and cost_ledger._task_family(card) == "review"
+        return "review" if is_review else "work"
+
+    return {
+        name: _usage_totals(
+            sum(1 for item in matched if partition(item) == name),
+            [item for item in usage_source if partition(item) == name],
+        )
+        for name in ("review", "work")
+    }
+
+
+def _cost_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value >= 0.0 else None
+
+
+def _route_cost_stats(route: Mapping[str, Any], partition: str) -> dict[str, Any]:
+    """One route's own-partition and overall cost numbers plus published price.
+
+    A row carrying no ``usage_by_work`` (a caller-built catalog) has only its
+    overall numbers, which then stand for its partition too (``legacy``).
+    """
+    outcomes = route.get("outcomes") if isinstance(route, Mapping) else None
+    outcomes = outcomes if isinstance(outcomes, Mapping) else {}
+    overall = {
+        "attempts": int(_cost_number(outcomes.get("attempt_count")) or 0),
+        "tokens": _cost_number(outcomes.get("estimated_tokens_per_attempt")),
+        "rate": _cost_number(outcomes.get("cost_usd_per_1k_tokens")),
+    }
+    by_work = outcomes.get("usage_by_work")
+    legacy = not isinstance(by_work, Mapping)
+    if legacy:
+        own = overall
+    else:
+        part = by_work.get(partition)
+        part = part if isinstance(part, Mapping) else {}
+        own = {
+            "attempts": int(_cost_number(part.get("attempts")) or 0),
+            "tokens": _cost_number(part.get("estimated_tokens_per_attempt")),
+            "rate": _cost_number(part.get("cost_usd_per_1k_tokens")),
+        }
+    price = cost_ledger.published_input_price(str(route.get("model") or ""))
+    return {
+        "own": own,
+        "overall": overall,
+        "legacy": legacy,
+        "price": price if price is not None and price > 0.0 else None,
+        "order": (str(route.get("model") or ""), str(route.get("worker_id") or "")),
+        "pooled": not route.get("duplicate_route_of"),
+    }
+
+
+def _resolve_route_costs(
+    routes: list[Mapping[str, Any]], partition: str
+) -> list[dict[str, Any]]:
+    """Cost rate and token estimate of every route for one kind of work.
+
+    Pure over the route list; the answer is aligned with ``routes``.  Tokens per
+    attempt: the route's own partition value once it has MIN_OUTCOME_SAMPLES
+    attempts there, else the median of the routes that do, else None (the
+    router's prior, the same for every route).  Rate, first that applies:
+    own partition (observed); the published price ratio against the priced
+    reference route (published_price_ratio); own overall rate
+    (observed_other_work); own published price / 1000 when no priced route is
+    measured at all (published_price); else None (unknown, sorts behind).
+    """
+    stats = [_route_cost_stats(route, partition) for route in routes]
+    pool = [item for item in stats if item["pooled"]]
+    minimum = workforce_router.MIN_OUTCOME_SAMPLES
+
+    def reference(basis: str) -> tuple[float, float] | None:
+        candidates = [
+            item for item in pool
+            if item["price"] is not None
+            and (item[basis]["rate"] or 0.0) > 0.0
+        ]
+        if not candidates:
+            return None
+        best = min(candidates, key=lambda item: (-item[basis]["attempts"], item["order"]))
+        return best[basis]["rate"], best["price"]
+
+    # The partition's own reference first; only when no priced route has a
+    # rate there does the priced route with the most attempts overall stand in.
+    ref = reference("own") or reference("overall")
+    qualified = [
+        item["own"]["tokens"] for item in pool
+        if item["own"]["attempts"] >= minimum and item["own"]["tokens"]
+    ]
+    resolved: list[dict[str, Any]] = []
+    for item in stats:
+        own, price = item["own"], item["price"]
+        if own["rate"] is not None:
+            rate, rate_source = own["rate"], "observed"
+        elif price is not None and ref is not None:
+            rate, rate_source = ref[0] * price / ref[1], "published_price_ratio"
+        elif item["overall"]["rate"] is not None:
+            rate, rate_source = item["overall"]["rate"], "observed_other_work"
+        elif price is not None:
+            rate, rate_source = price / 1000.0, "published_price"
+        else:
+            rate, rate_source = None, "unknown"
+        own_tokens = own["tokens"]
+        if own_tokens and (own["attempts"] >= minimum or item["legacy"]):
+            tokens, tokens_source = own_tokens, "observed"
+        elif qualified:
+            tokens, tokens_source = median(qualified), "partition_median"
+        else:
+            tokens, tokens_source = None, "conservative_prior"
+        resolved.append({
+            "rate": rate,
+            "rate_source": rate_source,
+            "tokens": int(round(tokens)) if tokens is not None else None,
+            "tokens_source": tokens_source,
+        })
+    return resolved
+
+
 def build_catalog(
     repo_root: Path | str,
     *,
@@ -2698,11 +2855,7 @@ def build_catalog(
         retries = max(0, attempts - len(process_cards))
         usage_source = matched_usage or matched
         tokens = sum(int(item.get("total_tokens") or 0) for item in usage_source)
-        def cost_known(item: Mapping[str, Any]) -> bool:
-            declared = item.get("cost_known")
-            if declared is not None:
-                return declared is True
-            return float(item.get("cost_usd") or 0.0) > 0.0
+        cost_known = _usage_row_cost_known
 
         known_cost_rows = [item for item in usage_source if cost_known(item)]
         known_cost_tokens = sum(
@@ -3062,6 +3215,7 @@ def build_catalog(
                     round(cost * 1000.0 / known_cost_tokens, 6)
                     if cost and known_cost_tokens else None
                 ),
+                "usage_by_work": _usage_by_work(matched, usage_source, card_by_task),
                 "evidence_source": "observed" if sample_count else "conservative_prior",
             },
             "cost_per_accepted_outcome": dict(model_economics),
@@ -3266,12 +3420,17 @@ def rank_task(
     # rules out (native toolchain/shell on vscode_lm) is dropped BEFORE
     # ranking, so scores and tie-breaks of the remaining routes are untouched.
     routes = resolve_duplicate_routes(snapshot.get("workers") or [])
+    # NF-2026-03236: cost is compared on the same kind of work: a review is
+    # priced from review runs, everything else from implementation runs.
+    route_costs = _resolve_route_costs(
+        routes, "review" if requested_family == "review" else "work"
+    )
     winner_keys = {
         (str(row.get("worker_id") or ""), route_identity(row)[1], str(row.get("model") or ""))
         for row in routes
         if not row.get("duplicate_route_of")
     }
-    for item in routes:
+    for route_index, item in enumerate(routes):
         eligibility = route_eligibility(
             item,
             card=card,
@@ -3372,8 +3531,10 @@ def rank_task(
             validation_failure_rate=class_outcomes.get("validation_failure_rate"),
             p50_latency_seconds=outcomes.get("p50_latency_seconds"),
             p95_latency_seconds=outcomes.get("p95_latency_seconds"),
-            cost_usd_per_1k_tokens=outcomes.get("cost_usd_per_1k_tokens"),
-            estimated_tokens=outcomes.get("estimated_tokens_per_attempt"),
+            cost_usd_per_1k_tokens=route_costs[route_index]["rate"],
+            estimated_tokens=route_costs[route_index]["tokens"],
+            cost_source=route_costs[route_index]["rate_source"],
+            tokens_source=route_costs[route_index]["tokens_source"],
             tool_discipline_score=outcomes.get("tool_discipline_score"),
             cost_per_accepted_outcome_usd=economics.get("cost_per_accepted_outcome_usd"),
             economic_evidence_state=str(economics.get("state") or "UNMEASURED"),

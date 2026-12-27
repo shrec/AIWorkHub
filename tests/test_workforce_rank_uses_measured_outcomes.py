@@ -110,8 +110,10 @@ def test_ranked_candidate_scores_on_measured_partition_not_prior(tmp_path: Path)
 
     decision = workforce_catalog.rank_task(root, _code_task(), catalog={"workers": workers})
 
-    # Selection is the same tie-break winner it is today (opus < sonnet).
-    assert decision["selected_worker_id"] == "claude-opus-5"
+    # Nothing is measured on cost, so the lowest published price selects
+    # (NF-2026-03236) instead of the lexical tie-break (opus < sonnet); the
+    # measured acceptance rate still never decides it.
+    assert decision["selected_worker_id"] == "claude-sonnet-5"
 
     opus = _candidate(decision, "claude-opus-5")
     assert opus["score_components"]["accepted_rate"] == 0.677419

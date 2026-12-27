@@ -1684,6 +1684,33 @@ def _claude_code_model_rates(model: str) -> dict[str, float] | None:
     return _CLAUDE_CODE_MODEL_RATES_USD_PER_MTOK.get(_normalize_claude_code_model_id(model))
 
 
+_PUBLISHED_PRICE_FAMILIES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable")
+
+
+def published_input_price(model: str) -> float | None:
+    """Published input price (USD per million tokens) of one model, or None.
+
+    An exact listed id answers with its own row; a bare family alias
+    (``opus``, ``claude-sonnet`` ...) answers with the newest row of that
+    family, the last one in table order.  Any other id, including another
+    provider's model, is unpriced: this reads the one rate table above and
+    never invents a price.
+    """
+    rates = _claude_code_model_rates(model)
+    if rates is not None:
+        return rates["input"]
+    alias = str(model or "").strip().lower()
+    alias = alias.removeprefix("claude-")
+    if alias not in _PUBLISHED_PRICE_FAMILIES:
+        return None
+    newest = [
+        row
+        for key, row in _CLAUDE_CODE_MODEL_RATES_USD_PER_MTOK.items()
+        if key.startswith(f"claude-{alias}-")
+    ]
+    return newest[-1]["input"] if newest else None
+
+
 def _claude_code_token_count(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
