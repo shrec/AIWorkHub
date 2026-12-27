@@ -10182,7 +10182,7 @@ class WorkerSemanticEditSession:
 
     Keeps a delivered-range registry keyed ``(path, current_sha256)`` ->
     ``(start_line, end_line, delivered_by)``, fed by ``prepare`` and by the
-    body/file Source Graph replies served through the same server
+    body/file/lines Source Graph replies served through the same server
     (worker_validation-5).  A prepare whose range (or a containing range) was
     already delivered for the same file sha returns the hash-only receipt --
     which is all ``apply`` needs, since apply re-verifies both preimage hashes
@@ -10239,16 +10239,21 @@ class WorkerSemanticEditSession:
         """Register the hash-bound ranges a Source Graph reply already delivered.
 
         Only complete, fresh symbol bodies (``matches[*].source`` with a
-        ``fresh`` per-file freshness) and untruncated whole-file previews
-        count; a paged (base64) reply or a fitted/truncated string is not a
-        delivery.  Returns the number of ranges registered.
+        ``fresh`` per-file freshness), untruncated file previews (a windowed
+        preview counts for the window it starts at, ``source_preview_line_start``
+        through its last line; a whole-file preview for lines 1..N) and a lean
+        ``mode=lines`` reply whose ``source_hash``, relative ``file_path`` and
+        text line count agree with its range count; a paged (base64) reply or
+        a fitted/truncated string is not a delivery.  Returns the number of
+        ranges registered.
         """
 
         if not isinstance(result, Mapping) or result.get("ok") is not True:
             return 0
         payload = _source_graph_payload(result)
         if payload is None:
-            return 0
+            # A lean mode=lines reply has no ``content``: recognise it by keys.
+            return self._note_lines_reply(result)
         delivered_by = "source_graph:" + str(
             result.get("receipt_id") or str(result.get("content_sha256") or "")[:12]
         )
@@ -10298,12 +10303,57 @@ class WorkerSemanticEditSession:
                 )
             except semantic_edit.SemanticEditError:
                 continue
-            line_count = len(preview.splitlines())
+            line_count = len(semantic_edit._split_lines(preview))
             if not sha or line_count < 1:
                 continue
-            self._note_delivery(path, sha, 1, line_count, delivered_by)
+            # A windowed preview carries source_preview_line_start; only a
+            # whole-file preview omits the key and begins at line 1.
+            first = context.get("source_preview_line_start")
+            start = (
+                first if isinstance(first, int) and not isinstance(first, bool)
+                and first >= 1 else 1
+            )
+            self._note_delivery(path, sha, start, start + line_count - 1, delivered_by)
             registered += 1
         return registered
+
+    def _note_lines_reply(self, result: Mapping[str, Any]) -> int:
+        """Register the range a lean ``mode=lines`` reply delivered, or 0.
+
+        A lines reply has no ``content``, receipt_id or content_sha256; it is
+        recognised by its keys and bound to ``(file_path, source_hash)``.  An
+        absolute or escaping path, a non-int range, or a ``text`` whose line
+        count differs from ``line_end - line_start + 1`` records nothing.
+        """
+
+        text = result.get("text")
+        sha = result.get("source_hash")
+        start_line = result.get("line_start")
+        end_line = result.get("line_end")
+        if (
+            not isinstance(text, str) or not text
+            or not isinstance(sha, str) or not sha
+            or "total_lines" not in result
+            or any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in (start_line, end_line)
+            )
+            or start_line < 1 or end_line < start_line
+        ):
+            return 0
+        try:
+            path = semantic_edit.normalize_relative_path(result.get("file_path"))
+        except (semantic_edit.SemanticEditError, TypeError, ValueError):
+            return 0
+        # Each served line is "N:text" joined by "\n", so a short or trimmed
+        # text was not fully delivered.
+        if text.count("\n") + 1 != end_line - start_line + 1:
+            return 0
+        self._note_delivery(
+            path, sha, start_line, end_line,
+            f"source_graph:lines:{start_line}-{end_line}",
+        )
+        return 1
 
     def prepare(
         self,
@@ -13110,8 +13160,8 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
             bundle_type=bundle_type, workflow_stage=workflow_stage,
             files_only=files_only,
         )
-        # A body/file reply served here is a delivery: a later prepare of the
-        # same hash-bound range comes back hash-only.
+        # A body/file/lines reply served here is a delivery: a later prepare of
+        # the same hash-bound range comes back hash-only.
         semantic_edits.note_source_graph_delivery(result)
         return result
 

@@ -697,3 +697,135 @@ def test_the_applier_has_no_line_splitter_of_its_own() -> None:
         getattr(semantic_edit_applier, "_split_lines", semantic_edit._split_lines)
         is semantic_edit._split_lines
     )
+
+
+def _long_delivery_session(
+    tmp_path: Path, total: int = 300,
+) -> tuple[worker_tools.WorkerSemanticEditSession, str, list[str]]:
+    session, target = _delivery_session(tmp_path)
+    lines = [f"line {number}" for number in range(1, total + 1)]
+    target.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return session, hashlib.sha256(target.read_bytes()).hexdigest(), lines
+
+
+def _preview_reply(sha: str, text: str, **extra: object) -> dict[str, object]:
+    context = {
+        "file_path": "src/module.py",
+        "file": {"file_path": "src/module.py", "source_hash": sha},
+        "source_preview": text,
+        "source_preview_truncated": False,
+        **extra,
+    }
+    return {
+        "ok": True,
+        "receipt_id": "win123",
+        "content": json.dumps({"mode": "file", "contexts": [context]}),
+    }
+
+
+def test_a_windowed_file_preview_is_recorded_at_its_own_line_start(
+    tmp_path: Path,
+) -> None:
+    session, sha, lines = _long_delivery_session(tmp_path)
+    window = "\n".join(lines[199:260])  # lines 200..260
+    assert session.note_source_graph_delivery(
+        _preview_reply(sha, window, source_preview_line_start=200),
+    ) == 1
+
+    # The top of the file was never delivered, so its fragment still comes.
+    top = session.prepare(file_path="src/module.py", start_line=1, end_line=61)
+    assert top["fragment"].startswith("line 1\n")
+    assert "fragment_omitted" not in top
+
+    inside = session.prepare(file_path="src/module.py", start_line=210, end_line=220)
+    assert "fragment" not in inside
+    assert inside["fragment_omitted"] is True
+    assert inside["delivered_by"] == "source_graph:win123"
+
+    edge = session.prepare(file_path="src/module.py", start_line=199, end_line=260)
+    assert "fragment" in edge
+
+
+def test_a_whole_file_preview_still_starts_at_line_one(tmp_path: Path) -> None:
+    session, sha, lines = _long_delivery_session(tmp_path, total=40)
+    assert session.note_source_graph_delivery(
+        _preview_reply(sha, "\n".join(lines)),
+    ) == 1
+    whole = session.prepare(file_path="src/module.py", start_line=1, end_line=40)
+    assert whole["fragment_omitted"] is True
+    # A bool or sub-1 start is not a window start: it falls back to line 1.
+    other, other_sha, other_lines = _long_delivery_session(tmp_path / "second", total=10)
+    assert other.note_source_graph_delivery(
+        _preview_reply(other_sha, "\n".join(other_lines), source_preview_line_start=True),
+    ) == 1
+    assert other.prepare(
+        file_path="src/module.py", start_line=1, end_line=10,
+    )["fragment_omitted"] is True
+
+
+def _lines_reply(sha: str, first: int, last: int, **override: object) -> dict[str, object]:
+    reply: dict[str, object] = {
+        "ok": True,
+        "file_path": "src/module.py",
+        "line_start": first,
+        "line_end": last,
+        "total_lines": 300,
+        "source_hash": sha,
+        "text": "\n".join(f"{number}:line {number}" for number in range(first, last + 1)),
+    }
+    reply.update(override)
+    return reply
+
+
+def test_a_lines_reply_counts_as_a_delivery_for_its_range(tmp_path: Path) -> None:
+    session, sha, _lines = _long_delivery_session(tmp_path)
+    assert session.note_source_graph_delivery(_lines_reply(sha, 120, 149, capped=True)) == 1
+
+    inside = session.prepare(file_path="src/module.py", start_line=125, end_line=130)
+    assert "fragment" not in inside
+    assert inside["fragment_omitted"] is True
+    assert inside["delivered_by"] == "source_graph:lines:120-149"
+
+    outside = session.prepare(file_path="src/module.py", start_line=100, end_line=110)
+    assert outside["fragment"].startswith("line 100\n")
+
+
+def test_an_unusable_lines_reply_records_no_delivery_and_raises_nothing(
+    tmp_path: Path,
+) -> None:
+    cases = {
+        "stale_hash": lambda sha: _lines_reply("0" * 64, 120, 149),
+        "short_text": lambda sha: _lines_reply(
+            sha, 120, 149, text="\n".join(f"{n}:line {n}" for n in range(120, 148)),
+        ),
+        "absolute_posix": lambda sha: _lines_reply(sha, 120, 149, file_path="/src/module.py"),
+        "absolute_windows": lambda sha: _lines_reply(
+            sha, 120, 149, file_path="C:\\repo\\src\\module.py",
+        ),
+        "bool_range": lambda sha: _lines_reply(sha, 120, 149, line_start=True),
+    }
+    for name, build in cases.items():
+        session, sha, _lines = _long_delivery_session(tmp_path / name)
+        session.note_source_graph_delivery(build(sha))
+        prepared = session.prepare(file_path="src/module.py", start_line=120, end_line=149)
+        assert "fragment" in prepared, name
+        assert "fragment_omitted" not in prepared, name
+
+
+def test_a_form_feed_inside_a_window_does_not_stretch_the_delivered_range(
+    tmp_path: Path,
+) -> None:
+    # Only "\n" ends a line for the preview and for prepare; str.splitlines()
+    # also breaks on "\f" and would claim one line more than was served.
+    session, target = _delivery_session(tmp_path)
+    lines = [f"line {number}" for number in range(1, 31)]
+    lines[10] = "line\f11"
+    target.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    sha = hashlib.sha256(target.read_bytes()).hexdigest()
+    assert session.note_source_graph_delivery(
+        _preview_reply(sha, "\n".join(lines[9:20]), source_preview_line_start=10),
+    ) == 1
+    inside = session.prepare(file_path="src/module.py", start_line=10, end_line=20)
+    assert inside["fragment_omitted"] is True
+    beyond = session.prepare(file_path="src/module.py", start_line=20, end_line=21)
+    assert "fragment" in beyond
