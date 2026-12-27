@@ -211,9 +211,11 @@ def test_synthetic_repo_shape(synthetic_repo):
 def test_resolution_is_bounded_and_equals_former_implementation(synthetic_repo):
     conn = sg.connect(sg.resolve_db_path(synthetic_repo))
     try:
-        started = time.monotonic()
+        started = time.process_time()
         resolved = sg._resolve_cpp_cross_file_edges(conn)
-        elapsed = time.monotonic() - started
+        # CPU time, not wall clock: the bound is on the work, and a busy host
+        # made the same work read 22.8 s on the wall against 15 s.
+        elapsed = time.process_time() - started
         current = _snapshot(conn)
         heartbeat = sg.cross_file_resolution_heartbeat()
 
