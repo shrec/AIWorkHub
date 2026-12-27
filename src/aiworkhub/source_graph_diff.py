@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import functools
 import hashlib
 import json
 import os
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 from . import parallelism, source_graph, source_graph_ast, worker_workspace
@@ -290,7 +291,7 @@ def _standing(root: Path, request_id: str) -> RequestStanding:
 
 def _diff_accepted(
     root: Path, request_id: str, accepted: AcceptedRequest, *,
-    base_oid: str | None, byte_budget: int, cursor: str | None,
+    base_oid: str | None, byte_budget: int, cursor: str | None, query: str = "",
 ) -> dict[str, Any]:
     """``git diff base_oid..accept_commit`` over the promoted paths."""
     if base_oid and base_oid != accepted.base_oid:
@@ -301,7 +302,7 @@ def _diff_accepted(
     old = _base_blobs(root, accepted.base_oid, relatives)
     new = _base_blobs(root, accepted.accept_commit, relatives)
     return _assemble(
-        root, root, old, new, byte_budget=byte_budget, cursor=cursor,
+        root, root, old, new, byte_budget=byte_budget, cursor=cursor, query=query,
         repo_prefixes=("", ""),
         extra={
             "request_id": request_id, "base_oid": accepted.base_oid,
@@ -613,6 +614,7 @@ def _file_hunks(row: Mapping[str, Any], before: bytes | None, after: bytes | Non
     return hunks
 
 
+@functools.lru_cache(maxsize=32)  # keyed by the bytes: every page of a diff asks again
 def _entities(
     root: Path, relative: str, raw: bytes | None
 ) -> tuple[dict[str, tuple[str, str, str]], str | None]:
@@ -835,15 +837,41 @@ def _repo_path(prefix: str, relative: str) -> str:
     return f"{prefix}/{relative}" if prefix not in ("", ".") else relative
 
 
+def _path_filter(
+    files: list[dict[str, Any]], query: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The changed files ``query`` names, and the reply's record of that filter.
+
+    A name is a repository path, a folder, or the tail of a path (``core.py``);
+    several are separated by spaces or commas.  A query that names no changed file
+    filters nothing when it is a plain word (``hunks``) and keeps no file when it
+    is a path, so a path outside the change never answers with the whole change.
+    """
+    query = query.replace("\\", "/")
+    names = [
+        PurePosixPath(part).as_posix() for part in (query, *query.replace(",", " ").split())
+    ]
+    kept = [
+        row for row in files if any(
+            f"{row[side]}/".startswith(f"{name}/") or row[side].endswith(f"/{name}")
+            for side in ("path", "old_path") for name in names
+        )
+    ]
+    if not kept and "/" not in query:
+        return files, {}
+    return kept, {"path_filter": {"query": query, "files": len(kept), "of": len(files)}}
+
+
 def _assemble(
     root_old: Path, root_new: Path, old: Mapping[str, Blob], new: Mapping[str, Blob],
     *, byte_budget: int, cursor: str | None, repo_prefixes: tuple[str, str],
-    extra: Mapping[str, Any],
+    extra: Mapping[str, Any], query: str = "",
 ) -> dict[str, Any]:
     raw_old, raw_new = old, new
     old = {relative: _normalize(raw) for relative, raw in raw_old.items()}
     new = {relative: _normalize(raw) for relative, raw in raw_new.items()}
-    files = _classify(old, new, raw_old, raw_new)
+    # After the classification, so a rename keeps both of its sides.
+    files, shown = _path_filter(_classify(old, new, raw_old, raw_new), query)
     hunks: list[dict[str, Any]] = []
     symbols: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -874,11 +902,22 @@ def _assemble(
     fingerprint = _fingerprint(files, hunks)
     inventory = {"files": files, "symbols": symbols, "skipped": skipped}
     return _paginate(
-        hunks, inventory, {"schema_id": SCHEMA_ID, **extra}, byte_budget, cursor, fingerprint
+        hunks, inventory, {"schema_id": SCHEMA_ID, **extra, **shown}, byte_budget, cursor,
+        fingerprint,
     )
 
 
 # ---- public entry points -------------------------------------------------------
+
+
+def _launch_record(root: Path, path: Path, request_id: str) -> Mapping[str, Any] | None:
+    """The request's recorded workspace; None, and seeded files show too, when it is gone."""
+    from . import tree_baseline_projection as records
+
+    return records._on_disk_workspace(
+        {"request_id": request_id, "path": str(path)},
+        records.request_metadata_path(records.default_process_dir(root), request_id),
+    )
 
 
 def diff_registered_worktree(
@@ -890,11 +929,14 @@ def diff_registered_worktree(
     byte_budget: int = DEFAULT_BYTE_BUDGET,
     cursor: str | None = None,
     max_workers: int | None = None,
+    query: str = "",
 ) -> dict[str, Any]:
     """Diff a registered worker worktree against its recorded ``base_oid``.
 
     ``workspace_metadata`` is the coordinator's ``WorkerWorkspace`` record; its
     ``workspace_baseline`` is what lets ``changed_paths`` drop seeded noise.
+    Omitted, the request's own launch record is read.  A ``query`` naming changed
+    files or folders limits the diff to them (:func:`_path_filter`).
     """
     try:
         root, path, head = registered_worktree(repo, request_id)
@@ -905,8 +947,10 @@ def diff_registered_worktree(
             raise
         return _diff_accepted(
             _verified_repo(repo), request_id, gone.standing.accepted,
-            base_oid=base_oid, byte_budget=byte_budget, cursor=cursor,
+            base_oid=base_oid, byte_budget=byte_budget, cursor=cursor, query=query,
         )
+    if workspace_metadata is None:
+        workspace_metadata = _launch_record(root, path, request_id)
     if workspace_metadata is not None:
         workspace = worker_workspace.WorkerWorkspace.from_metadata(dict(workspace_metadata))
         if (
@@ -934,7 +978,7 @@ def diff_registered_worktree(
     old = _base_blobs(path, recorded, relatives)
     new = _map_files(_read_one, path, relatives, max_workers)
     return _assemble(
-        path, path, old, new, byte_budget=byte_budget, cursor=cursor,
+        path, path, old, new, byte_budget=byte_budget, cursor=cursor, query=query,
         repo_prefixes=("", ""), extra={"request_id": request_id, "base_oid": recorded},
     )
 

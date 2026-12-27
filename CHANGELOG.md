@@ -52,6 +52,7 @@ noted by package/extension version and release tag.
 
 ### Fixed
 
+- A candidate's diff shows only what the candidate changed. Files that were already edited in the project when the worker started are no longer listed as its work: on a measured card 6 files instead of 14 and half the hunks. A file or folder named in the query limits the diff to it, and the next pages of a diff no longer parse every file again (0.6 s instead of 7 s) (NF-2026-03237)
 - Finished cards older than the kept process history are archived again: they were refused forever because their process record was already deleted (NF-2026-03234)
 - The bootstrap reply no longer says that the callback watcher command cannot be imported when it can (NF-2026-03235)
 - An index that an earlier version wrote keeps answering after an update until it is rebuilt: every search was refused although the health check and the doctor said that all is well. The rebuild is requested by itself, a later version takes the writer over from an earlier one, and the doctor and the error text name the revision and the way out (NF-2026-03232)

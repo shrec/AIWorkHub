@@ -6773,9 +6773,10 @@ def _source_graph_diff_query(
 
     A manager names the worktree by ``target`` (its request id); a worker may
     read only its own (``ctx.request_id``), so a target naming another request
-    is refused. ``cursor`` -- or a ``query`` that is itself a diff cursor --
-    resumes the hunk page; ``source_graph_diff`` binds it to the diff
-    fingerprint. A ``SourceGraphDiffError`` is a structured refusal.
+    is refused. A ``query`` naming changed files or folders limits the reply to
+    them. ``cursor`` -- or a ``query`` that is itself a diff cursor -- resumes
+    the hunk page; ``source_graph_diff`` binds it to the diff fingerprint. A
+    ``SourceGraphDiffError`` is a structured refusal.
     """
     from . import source_graph_diff
 
@@ -6800,7 +6801,9 @@ def _source_graph_diff_query(
                 requested_target=wanted,
                 valid_next_call="Omit target: a worker diffs only its own worktree.",
             )
-    if cursor is None and query.startswith(f"{source_graph_diff._CURSOR_PREFIX}:"):
+    if cursor is None and query.startswith((
+        f"{source_graph_diff._CURSOR_PREFIX}:", f"{source_graph_diff._INVENTORY_CURSOR_PREFIX}:",
+    )):
         cursor = query
     if cursor is not None:
         cursor = _bounded_query(cursor, max_bytes=SOURCE_GRAPH_DIFF_CURSOR_MAX_BYTES)
@@ -6809,13 +6812,17 @@ def _source_graph_diff_query(
     try:
         payload = source_graph_diff.diff_registered_worktree(
             ctx.authority_repo, request_id,
-            byte_budget=budget * SOURCE_GRAPH_DIFF_BYTES_PER_BUDGET, cursor=cursor,
+            byte_budget=budget * SOURCE_GRAPH_DIFF_BYTES_PER_BUDGET, cursor=cursor, query=query,
         )
     except source_graph_diff.SourceGraphDiffError as exc:
+        # The fingerprint a cursor carries covers the files the first query named.
+        hint = {
+            "valid_next_call": "Send the first page's query again with its cursor, or no cursor."
+        } if str(exc) == "cursor_stale" else {}
         return _violation(
             ctx, tool, f"source_graph_diff_refused:{exc}"[:160],
             error="source_graph_diff_refused", diff_reason=str(exc)[:160],
-            request_id=request_id,
+            request_id=request_id, **hint,
         )
     except OSError as exc:
         return _violation(

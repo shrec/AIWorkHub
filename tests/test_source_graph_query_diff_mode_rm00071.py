@@ -192,6 +192,45 @@ def test_manager_diff_unknown_request_and_bad_cursor_are_structured_errors(manag
     assert missing["ok"] is False and missing["reason"] == "diff_request_id_required"
 
 
+def test_the_manager_reads_one_file_and_pages_it_with_the_same_query(manager: Path) -> None:
+    worktree = manager / ".aiworkhub/runtime/worktrees" / REQUEST_ID / "worktree"
+    _write(worktree / "src/pkg/big.py", BIG_AFTER)
+
+    def ask(query: str, cursor: str | None = None) -> dict:
+        return manager_ai_tools.source_graph_query(
+            mode="diff", query=query, target=REQUEST_ID, budget=8, cursor=cursor,
+        )
+
+    page = first = ask("src/pkg/big.py")
+    seen = ""
+    while True:
+        assert page["ok"] is True, page
+        assert {row["path"] for row in page["content"]["hunks"]} <= {"src/pkg/big.py"}
+        seen += "".join(row["text"] for row in page["content"]["hunks"])
+        if page["next_cursor"] is None:
+            break
+        page = ask("src/pkg/big.py", page["next_cursor"])
+    assert "generated_0" in seen and "generated_119" in seen
+
+    # The same cursor under another query covers other files: refused, with the way on.
+    assert first["next_cursor"]
+    other = ask("hunks", first["next_cursor"])
+    assert other["ok"] is False and other["diff_reason"] == "cursor_stale"
+    assert "query again with its cursor" in other["valid_next_call"]
+
+
+def test_an_inventory_cursor_sent_as_the_query_resumes(manager: Path) -> None:
+    first = manager_ai_tools.source_graph_query(
+        mode="diff", query="diff", target=REQUEST_ID, budget=8,
+    )
+    cursor = f"{source_graph_diff._INVENTORY_CURSOR_PREFIX}:1:0:{first['content']['fingerprint']}"
+    resumed = manager_ai_tools.source_graph_query(
+        mode="diff", query=cursor, target=REQUEST_ID, budget=8,
+    )
+    assert resumed["ok"] is True
+    assert resumed["content"]["files"] == first["content"]["files"][1:]
+
+
 def test_worker_diff_reads_only_its_own_worktree(repo: Path) -> None:
     ctx = _worker_ctx(repo)
     own = w.source_graph_query(ctx, mode="diff", query="diff")
