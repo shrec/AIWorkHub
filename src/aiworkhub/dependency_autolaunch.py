@@ -348,6 +348,7 @@ class _TaskRow:
     card: dict[str, Any]
     updated_at: str = ""
     claimed_at: str = ""
+    created_at: str = ""
 
 
 def _now() -> str:
@@ -480,13 +481,15 @@ def _task_row(row: sqlite3.Row) -> _TaskRow:
         updated_at=str(row["updated_at"] or ""),
         # Not every caller's SELECT carries the claim instant (NF-2026-03249).
         claimed_at=str(row["claimed_at"] or "") if "claimed_at" in row.keys() else "",
+        created_at=str(row["created_at"] or "") if "created_at" in row.keys() else "",
     )
 
 
 def _read_rows(conn: sqlite3.Connection) -> dict[str, _TaskRow]:
     rows: dict[str, _TaskRow] = {}
     for row in conn.execute(
-        "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at, claimed_at "
+        "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at, claimed_at, "
+        "created_at "
         "FROM tasks WHERE COALESCE(archived_at, '') = ''"
     ):
         task = _task_row(row)
@@ -868,6 +871,27 @@ def _hold_for(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
         "card_updated_at": str(row["card_updated_at"]),
         "next_attempt_at": str(row["next_attempt_at"]),
     }
+
+
+def _launch_serialized_behind(result: Mapping[str, Any]) -> list[str]:
+    """NF-2026-03277: blocker ids a launch answer serialized the card behind.
+
+    A ``serialized_behind`` answer is the launcher parking the card behind
+    cards that still write its files -- waiting, not a failed attempt.  Empty
+    for every other answer, so a real denial keeps its backoff.
+    """
+    ids = result.get("serialized_behind")
+    if isinstance(ids, (list, tuple)):
+        named = [str(dep) for dep in ids if str(dep).strip()]
+        if named:
+            return list(dict.fromkeys(named))
+    reason = str(result.get("blocked_reason") or "")
+    prefix = "serialized_behind:"
+    if reason.startswith(prefix):
+        return list(
+            dict.fromkeys(dep.strip() for dep in reason[len(prefix):].split(",") if dep.strip())
+        )
+    return []
 
 
 def _record_denial(
@@ -1663,7 +1687,9 @@ def reconcile(
         return archived_cards[task_id]
 
     launched_count = 0
-    for child in sorted(rows.values(), key=lambda r: r.task_id):
+    # NF-2026-03277: oldest card first (creation time, task_id as tie-break), so
+    # a younger card with an earlier name never takes shared files from it.
+    for child in sorted(rows.values(), key=lambda r: (r.created_at, r.task_id)):
         deps = _depends_on(child.card)
         # NF-2026-03033: a card whose last serialization blocker was released
         # has no deps left but is still this loop's to launch -- a denied
@@ -1846,6 +1872,23 @@ def reconcile(
             outcome["launched"].append({"task_id": child.task_id, "runner": child.runner, "topic": child.topic})
         else:
             denial = str(result.get("stderr") or result.get("error") or "")
+            serialized_ids = _launch_serialized_behind(result)
+            if serialized_ids:
+                # NF-2026-03277: waiting behind a blocker is not a failed
+                # attempt: no denial row, any older hold is cleared, and the
+                # new depends_on ids carry the card through the waiting branch.
+                with _write_connection(db) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    _clear_hold(conn, child.task_id)
+                    conn.commit()
+                outcome["delayed"].append(
+                    {
+                        "task_id": child.task_id,
+                        "reason": "waiting_dependencies",
+                        "dependencies": serialized_ids,
+                    }
+                )
+                continue
             with _write_connection(db) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 hold_state = _record_denial(conn, child, denial)
