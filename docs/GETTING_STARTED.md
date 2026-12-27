@@ -128,6 +128,14 @@ names (`allowed_writes`, `read_first`, an input a validation row names, an
 Do not exclude a folder the build does read: the build row then fails in the
 card tree because the files are missing.
 
+A git-ignored file that a failed validation row names (`cannot open
+data/lex.jsonl`) and that the canonical repository has but the tree lacks is
+found and remembered automatically: it is copied into the tree, the row repeats
+once and the file is carried from the start by later trees (the record shows
+`validation_inputs_hydrated`). Tracked, secret and private files are never
+copied this way. Naming such files in `include` makes this permanent and
+shared.
+
 ### Toolchain registry
 
 Validation commands run inside the worker sandbox, which only reaches

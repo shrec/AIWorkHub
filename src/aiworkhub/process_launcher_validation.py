@@ -16,7 +16,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import quality_evidence, terminal_failure_classification, validation_runner
+from . import (
+    quality_evidence,
+    terminal_failure_classification,
+    validation_inputs,
+    validation_runner,
+)
 from . import finalize_retry_dispatch as _finalize_dispatch
 from .promotion_conflict_detail import PROMOTION_CONFLICT_PREFIXES
 from . import toolchain_authority as _toolchain_authority
@@ -704,25 +709,44 @@ def _stamp_signatures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _union2_worktree_exists(root: Path, recorded: str) -> bool:
     """Map a union2_*/worktree/<tail> sibling checkout path onto ``root``."""
-    parts = PureWindowsPath(recorded).parts
-    for index in range(len(parts) - 1):
-        if (
-            parts[index].lower().startswith("union2_")
-            and parts[index + 1].lower() == "worktree"
-        ):
-            rest = parts[index + 2 :]
-            if not rest or any(
-                part == ".." or PureWindowsPath(part).drive or PureWindowsPath(part).root
-                for part in rest
-            ):
-                return False
-            candidate = root.joinpath(*rest)
+    rest = validation_inputs.union2_worktree_tail(recorded)
+    if rest is None:
+        return False
+    candidate = root.joinpath(*rest)
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return False
+    return candidate.exists()
+
+
+def _hydrate_ignored_inputs(
+    repo: str | os.PathLike[str], tree: Path, rows: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """NF-2026-03289: copy the gitignored canonical files failed rows name into ``tree``.
+
+    The files come from the canonical repository, never from the candidate, and
+    are remembered so later trees carry them from the start.  Any error keeps
+    the first rows: nothing stays copied and ``[]`` is returned.
+    """
+    copied: list[str] = []
+    try:
+        paths = validation_inputs.missing_ignored_inputs(repo, tree, rows)
+        for relative in paths:
+            _worker_workspace._overlay_regular_path(Path(repo), tree, relative)
+            copied.append(relative)
+    except Exception:  # noqa: BLE001 - the first rows stand
+        for relative in copied:
             try:
-                candidate.relative_to(root)
-            except ValueError:
-                return False
-            return candidate.exists()
-    return False
+                (tree / relative).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return []
+    try:
+        validation_inputs.remember_inputs(repo, copied)
+    except Exception:  # noqa: BLE001 - the learned file is a cache; the rerun still goes
+        pass
+    return copied
 
 
 def _workspace_path_exists(workspace: WorkerWorkspace, recorded: str) -> bool:
@@ -1475,28 +1499,59 @@ def run_full_snapshot_validations(
         # expanded to full once and the same run repeats; the note joins the record.
         tree_notes: dict[str, Any] = {}
 
+        # NF-2026-03289: gitignored canonical files a failed row named, copied in
+        # once; a non-empty list also keeps this run's rows out of the row store.
+        hydrated: list[str] = []
+
         def run_all() -> list[dict[str, Any]]:
             from . import worker_materialize, worker_workspace as _ww
 
             snapshot_path = getattr(snapshot, "path", None)
-            rows: list[dict[str, Any]] = worker_materialize.rerun_full_on_missing_input(
-                Path(snapshot_path) if snapshot_path is not None else None,
-                workspace.repo,
-                lambda: run_declared_validations(
+
+            def attempt() -> list[dict[str, Any]]:
+                return run_declared_validations(
                     snapshot,
                     authority,
                     route_metadata,
                     run_validations=run_validations,
                     route_resolver=route_resolver,
                     baseline_comparer=baseline_comparer,
-                ),
-                run=_ww._run,
-                timeout=_ww.WORKTREE_CREATE_TIMEOUT_SECONDS,
-                failure=lambda detail: WorkspaceError(
-                    "full_snapshot_tree_full_expansion_failed:" + detail[-300:]
-                ),
-                record=tree_notes,
-            )
+                )
+
+            failure: Exception | None = None
+            rows: list[dict[str, Any]] = []
+            try:
+                rows = worker_materialize.rerun_full_on_missing_input(
+                    Path(snapshot_path) if snapshot_path is not None else None,
+                    workspace.repo,
+                    attempt,
+                    run=_ww._run,
+                    timeout=_ww.WORKTREE_CREATE_TIMEOUT_SECONDS,
+                    failure=lambda detail: WorkspaceError(
+                        "full_snapshot_tree_full_expansion_failed:" + detail[-300:]
+                    ),
+                    record=tree_notes,
+                )
+            except Exception as exc:  # noqa: BLE001 - re-raised below unless hydrated
+                failure = exc
+            if snapshot_path is not None and not hydrated:
+                first_rows: Any = rows if failure is None else getattr(failure, "results", None)
+                copied = (
+                    []
+                    if isinstance(failure, ValidationEnvironmentBlocked)
+                    else _hydrate_ignored_inputs(
+                        workspace.repo,
+                        Path(snapshot_path),
+                        first_rows if isinstance(first_rows, (list, tuple)) else [],
+                    )
+                )
+                if copied:
+                    hydrated.extend(copied)
+                    tree_notes["validation_inputs_hydrated"] = list(copied)
+                    # The one repeat: its rows, pass or fail, are the outcome.
+                    return attempt()
+            if failure is not None:
+                raise failure
             return rows
 
         # NF-2026-03187: the accept's signed row store; an unknown input or a
@@ -1516,6 +1571,7 @@ def run_full_snapshot_validations(
                 route_resolver=route_resolver,
             ),
             run_all,
+            hydrated,
         )
         commands_ms = int((time.monotonic() - commands_started) * 1000)
         all_passed = not any(validation_runner._is_failing_row(row) for row in validations)
@@ -1933,6 +1989,7 @@ def _run_declared_incrementally(
     commands: list[str],
     inputs: Mapping[str, Any] | None,
     run_declared: Callable[[], list[dict[str, Any]]],
+    hydrated: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Run only the declared commands without a reusable passing row (NF-2026-01043).
 
@@ -1986,7 +2043,7 @@ def _run_declared_incrementally(
         )
         if merged is not None:
             exc.results = merged
-            if not isinstance(exc, ValidationEnvironmentBlocked):
+            if not isinstance(exc, ValidationEnvironmentBlocked) and not hydrated:
                 _store_accept_reuse_rows(location, digests, merged)
             raise
         if not reused:
@@ -2006,7 +2063,8 @@ def _run_declared_incrementally(
         merged = _merge_accept_rows(commands, list(range(len(commands))), {}, executed)
         if merged is None:
             return [dict(row) for row in executed]
-    _store_accept_reuse_rows(location, digests, merged)
+    if not hydrated:  # NF-2026-03289: the tree identity lacked the hydrated file
+        _store_accept_reuse_rows(location, digests, merged)
     return merged
 
 
