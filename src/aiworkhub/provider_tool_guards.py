@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -306,6 +307,40 @@ def claude_tree_deny(*, read_only: bool, hook_installed: bool) -> tuple[str, ...
     return tuple(item for item in role if item not in CLAUDE_RAW_DISCOVERY_DENIES)
 
 
+# NF-2026-03225: the compaction window a repository gets when nobody chose one.
+CLAUDE_AUTO_COMPACT_WINDOW = 280000
+MANAGED_GUARDS_MARKER_REL = Path(".aiworkhub/runtime/managed_guards.json")
+_COMPACTION_ENV_CHOICES = ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+
+
+def _compaction_chosen(settings: Any) -> bool:
+    """Whether a settings payload already carries a compaction choice, in any of its four forms."""
+
+    if not isinstance(settings, dict):
+        return False
+    if "autoCompactWindow" in settings:
+        return True
+    model_settings = settings.get("modelSettings")
+    if isinstance(model_settings, dict) and any(
+        isinstance(entry, dict) and "autoCompactWindow" in entry for entry in model_settings.values()
+    ):
+        return True
+    env = settings.get("env")
+    return isinstance(env, dict) and any(name in env for name in _COMPACTION_ENV_CHOICES)
+
+
+def _user_claude_settings() -> dict[str, Any]:
+    """The user-level settings file; missing or malformed means nothing is set."""
+
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    try:
+        base = Path(config_dir) if config_dir else Path.home() / ".claude"
+        data = json.loads((base / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _merge_claude_settings(
     path: Path, *, read_only: bool = False, hook_installed: bool | None = None
 ) -> tuple[dict[str, Any], bool]:
@@ -368,6 +403,11 @@ def _merge_claude_settings(
             merged.append(item)
     changed = changed or merged != deny
     permissions["deny"] = merged
+    # NF-2026-03225: a compaction window only where nobody chose one. Project
+    # settings beat user settings, so the user's own file is read too.
+    if not _compaction_chosen(payload) and not _compaction_chosen(_user_claude_settings()):
+        payload["autoCompactWindow"] = CLAUDE_AUTO_COMPACT_WINDOW
+        changed = True
     return payload, changed
 
 
@@ -483,7 +523,73 @@ def apply_workspace_guards(workspace_root: Path, *, read_only: bool) -> dict[str
     }
 
 
+def _version_tuple(value: Any) -> tuple[int, ...] | None:
+    """``"1.2.3"`` as ``(1, 2, 3)``; anything that is not dotted integers is ``None``."""
+
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(".")
+    if not all(part.isascii() and part.isdecimal() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _marker_version(marker: Path) -> tuple[int, ...] | None:
+    """The version the marker names; an unreadable marker or version is ``None`` (older)."""
+
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _version_tuple(data.get("version")) if isinstance(data, dict) else None
+
+
+def refresh_repository_guards(root: Path | str) -> dict[str, Any]:
+    """Bring an already-initialized repository's managed Claude files up to this package.
+
+    Runs :func:`apply_repository_guards` only when the installed managed files
+    are older than this package (NF-2026-03225), and says what it did. It never
+    installs into a repository that has no hook copy, never touches the
+    AIWorkHub source tree and never overwrites what a newer runtime wrote.
+    """
+
+    base = Path(root).resolve()
+    if instructions.aiworkhub_source_repo(base):
+        return {"state": "skipped", "reason": "source_repository"}
+    hook = base / CLAUDE_TOOL_GUARD_HOOK_REL
+    if not hook.is_file():
+        return {"state": "skipped", "reason": "not_installed"}
+    try:
+        from ._version import __version__ as package_version  # the server_version source
+    except Exception:  # noqa: BLE001 -- an unknown package version refreshes nothing
+        return {"state": "skipped", "reason": "version_unknown"}
+    mine = _version_tuple(package_version)
+    if mine is None:
+        return {"state": "skipped", "reason": "version_unknown"}
+    marker = base / MANAGED_GUARDS_MARKER_REL
+    installed = _marker_version(marker)
+    if installed is not None and installed > mine:
+        return {"state": "skipped", "reason": "newer_runtime"}
+    if installed == mine and claude_tool_guard_installed(base):
+        return {"state": "current"}
+    try:
+        applied = apply_repository_guards(base)
+    except ProviderGuardError as exc:
+        # No marker: the next bootstrap tries again.
+        return {"state": "failed", "reason": str(exc)[:200]}
+    try:
+        record = {
+            "version": str(package_version),
+            "hook_sha256": hashlib.sha256(hook.read_bytes()).hexdigest(),
+        }
+        _atomic_write(marker, json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        pass  # runtime folder not writable: the refresh happened, the next bootstrap repeats the check
+    return {"state": "refreshed", "changed": list(applied["changed"])}
+
+
 __all__ = [
+    "CLAUDE_AUTO_COMPACT_WINDOW",
     "CLAUDE_SETTINGS_REL",
     "CLAUDE_TOOL_GUARD_COMMAND",
     "CLAUDE_TOOL_GUARD_HOOK_REL",
@@ -493,10 +599,12 @@ __all__ = [
     "CLAUDE_TOOL_GUARD_REMINDER_COMMAND",
     "CLAUDE_TOOL_GUARD_STOP_COMMAND",
     "CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND",
+    "MANAGED_GUARDS_MARKER_REL",
     "ProviderGuardError",
     "apply_repository_guards",
     "apply_workspace_guards",
     "claude_settings_deny",
     "claude_tool_guard_matcher",
     "claude_tree_deny",
+    "refresh_repository_guards",
 ]

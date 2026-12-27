@@ -3661,6 +3661,17 @@ def manager_bootstrap(
             )
         except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
             reply["recipe_seed"] = {"state": "skipped", "reason": f"schedule_failed:{type(exc).__name__}"}
+        # NF-2026-03225: keep the managed Claude hook and settings of an initialized
+        # repository current; a few small file operations, so in place (no thread).
+        # Route-gate calls never refresh, and an uninitialized repository is untouched.
+        try:
+            from . import provider_tool_guards  # local import: cycle-safe
+            reply["guard_refresh"] = (
+                provider_tool_guards.refresh_repository_guards(root) if reply["storage_ready"]
+                else {"state": "skipped", "reason": "storage_not_ready"}
+            )
+        except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
+            reply["guard_refresh"] = {"state": "skipped", "reason": f"refresh_failed:{type(exc).__name__}"}
         # NF-2026-02902: the truth gate checks reported state against the canonical
         # store on its own worker thread; the reply carries only the last cached summary.
         try:
