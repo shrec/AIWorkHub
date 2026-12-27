@@ -9387,6 +9387,55 @@ def _head_holds_committed_drift(
     )
 
 
+# NF-2026-03250: a file a candidate CREATED under a glob of its seeded
+# allowed_writes is never in ``parent_baseline``.  The one rule: such a path
+# counts as recorded absent (the map's own ``None``) only when git proved,
+# before the write lease, that ``base_oid`` holds nothing at it.  The proof
+# rides the committed-drift mapping under a key no real base_oid can equal.
+_ABSENT_AT_BASE = "absent_at_base"
+_ABSENT_AT_BASE_KEY_PREFIX = "absent_at_base:"
+
+
+def _absent_at_base_key(base_oid: str, path: str) -> tuple[str, str]:
+    return (_ABSENT_AT_BASE_KEY_PREFIX + base_oid, path)
+
+
+def _is_new_glob_path(path: str, parent_baseline: Mapping[str, Any], seeded: object) -> bool:
+    """``path`` is missing from the baseline map yet inside the seeded allowed_writes."""
+    return (
+        path not in parent_baseline
+        and isinstance(seeded, list)
+        and _candidate_path_in_scope(path, seeded)
+    )
+
+
+def _absent_at_base_oid(repo: Path, base_oid: str, path: str) -> bool:
+    """Git proved ``base_oid`` holds nothing at ``path``; an unreadable base is False."""
+    from . import worker_workspace as _ww
+
+    try:
+        listing = _committed_drift_git(
+            repo, "ls-tree", "-z", "--name-only", f"{base_oid}^{{commit}}", "--", path
+        )
+    except (_ww.WorkspaceError, _ww.GitCommandTimeout, OSError, ValueError):
+        return False
+    return listing.returncode == 0 and not listing.stdout
+
+
+def _new_glob_path_absent_at_base(
+    proof: Mapping[tuple[str, str], str],
+    base_oid: str,
+    path: str,
+    parent_baseline: Mapping[str, Any],
+    seeded: object,
+) -> bool:
+    """A missing baseline entry that is a proven new file under a seeded glob."""
+    return (
+        _is_new_glob_path(path, parent_baseline, seeded)
+        and proof.get(_absent_at_base_key(base_oid, path)) == _ABSENT_AT_BASE
+    )
+
+
 def _pre_lease_committed_drift_proof(
     root: str | Path, db_path: Path, task_id: str, *, status: str | None = "blocked"
 ) -> dict[tuple[str, str], str]:
@@ -9440,6 +9489,11 @@ def _pre_lease_committed_drift_proof(
             for path in dict.fromkeys(
                 p for p in changed_paths if _candidate_path_in_scope(p, allowed_writes)
             ):
+                # NF-2026-03250: a file the candidate created under a seeded glob.
+                if _is_new_glob_path(
+                    path, parent_baseline, workspace.get("allowed_writes")
+                ) and _absent_at_base_oid(repo, base_oid, path):
+                    proof[_absent_at_base_key(base_oid, path)] = _ABSENT_AT_BASE
                 try:
                     recorded_hash = _recorded_baseline_hash(parent_baseline.get(path))
                     canonical_hash = _canonical_baseline_hash(repo, path)
@@ -9820,7 +9874,17 @@ def retained_terminal_rework_predecessor(
         not isinstance(parent_baseline, dict)
         or not isinstance(base_oid, str)
         or not base_oid
-        or set(changed_paths) - set(parent_baseline)
+        or any(
+            path not in parent_baseline
+            and not _new_glob_path_absent_at_base(
+                committed_drift_proof,
+                base_oid,
+                path,
+                parent_baseline,
+                workspace.get("allowed_writes"),
+            )
+            for path in changed_paths
+        )
     ):
         return None, "retained_terminal_candidate_baseline_invalid"
     try:
