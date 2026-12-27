@@ -2255,6 +2255,70 @@ def _plan_stackdump_candidates(
     return candidates, False
 
 
+DAILY_PASS_INTERVAL = timedelta(hours=24)
+DAILY_PASS_STAMP_DIR = Path(".aiworkhub/runtime/storage")
+STACKDUMP_PASS_NAME = "stackdumps"
+_DAILY_PASS_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _daily_stamp_path(root: Path | str, name: str) -> Path | None:
+    """Stamp path for pass ``name`` inside ``root``'s storage, or ``None`` if unsafe."""
+    if not _DAILY_PASS_NAME_RE.fullmatch(name):
+        return None
+    try:
+        base = Path(root) / DAILY_PASS_STAMP_DIR
+        # A directory symlink that leads out of the repository is refused.
+        if not base.resolve(strict=False).is_relative_to(Path(root).resolve(strict=False)):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return base / f"last-{name}.stamp"
+
+
+def daily_pass_due(root: Path | str, name: str) -> bool:
+    """True when pass ``name`` has not completed within ``DAILY_PASS_INTERVAL``.
+
+    Fails closed: a missing, unreadable, non-regular or future-dated stamp
+    means the pass is due.  The stamp's mtime is the last completed pass.
+    """
+    path = _daily_stamp_path(root, name)
+    if path is None:
+        return True
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return True
+        now = now_utc().timestamp()
+        mtime = float(info.st_mtime)
+    except (OSError, OverflowError, ValueError):
+        return True
+    return mtime > now or now - mtime > DAILY_PASS_INTERVAL.total_seconds()
+
+
+def mark_daily_pass(root: Path | str, name: str) -> None:
+    """Record that pass ``name`` just completed; never raises, never leaves ``root``."""
+    path = _daily_stamp_path(root, name)
+    if path is None:
+        return
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        os.close(handle)
+        # Replacing (never writing through) the stamp refreshes its mtime and
+        # cannot follow a symlink planted at the stamp path.
+        os.replace(tmp_name, path)
+        tmp_name = ""
+    except OSError:
+        pass  # the pass simply stays due next time
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def _enforce_stackdump_retention(root: Path) -> dict[str, Any]:
     """Delete untracked ``*.stackdump`` files older than ``logs_days`` under ``root``.
 
@@ -2361,7 +2425,21 @@ def enforce(repo_root: Path | str) -> dict[str, Any]:
         # non-terminal run is never touched.
         process_bounds = enforce_process_log_bounds(root, confirm=True)
         spill = output_spill_store.prune_expired(root, max_age_days=_logs_days(root))
-        stackdumps = _enforce_stackdump_retention(root)
+        # The repository-wide walk runs at most once per 24 hours (NF-2026-03282);
+        # the stamp is shared by every process through the repository storage.
+        if daily_pass_due(root, STACKDUMP_PASS_NAME):
+            stackdumps = _enforce_stackdump_retention(root)
+            # Only a complete pass is stamped: a capped pass or an unresolved
+            # workspace root leaves the pass due so the next enforce() walks again.
+            if not stackdumps.get("capped") and (
+                WORKSPACE_ROOT_UNRESOLVED_REASON not in (stackdumps.get("errors") or [])
+            ):
+                mark_daily_pass(root, STACKDUMP_PASS_NAME)
+        else:
+            stackdumps = {
+                "deleted": 0, "bytes_freed": 0, "kept_tracked": 0, "capped": False,
+                "errors": [], "skipped": "ran_within_24h",
+            }
         _append_audit(root, {
             "schema_id": AUDIT_SCHEMA_ID,
             "timestamp": now_utc().isoformat(),
