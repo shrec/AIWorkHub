@@ -200,6 +200,51 @@ def immutable_input_violations(
     return found
 
 
+def _dependency_declared_writes(dependency_ids: Any, connect: Any) -> list[str]:
+    """required_outputs and allowed_writes of the live ``depends_on`` cards (NF-2026-03252).
+
+    ``dependency_ids`` is the normalized ``depends_on`` list and ``connect`` the
+    task-store connection factory creation itself uses to validate it (passed in
+    because ``create_task`` re-binds its ``core`` collaborators per call).  An
+    unknown, archived or unreadable dependency contributes nothing, so a path
+    only it could create stays refused as missing.
+    """
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    from . import task_store as _task_store
+
+    if not dependency_ids:
+        return []
+    declared: list[str] = []
+    try:
+        conn = connect()
+    except _task_store.TaskStoreError:
+        return []
+    try:
+        for dependency_id in dependency_ids:
+            row = conn.execute(
+                "SELECT card_json, archived_at FROM tasks WHERE task_id=?", (dependency_id,)
+            ).fetchone()
+            if row is None or str(row["archived_at"] or "").strip():
+                continue
+            try:
+                dependency_card = _json.loads(row["card_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(dependency_card, dict):
+                continue
+            for key in ("required_outputs", "allowed_writes"):
+                values = dependency_card.get(key)
+                if isinstance(values, list):
+                    declared.extend(item for item in values if isinstance(item, str))
+    except _sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return declared
+
+
 def create_task(
     task_id: str,
     title: str,
@@ -610,11 +655,24 @@ def create_task(
     # advisory ``contract_warnings`` below this is a refusal: nothing a sibling
     # card produces later makes a path the manager listed as *existing* readable.
     # A path this card's own allowed_writes covers is exempt: the card creates it.
+    # NF-2026-03252: so is a path a depends_on card's required_outputs or
+    # allowed_writes covers; that card is accepted before this one launches.
     from . import toolchain_authority as _read_first_authority
 
     missing_read_first = _read_first_authority.read_first_missing_entries(
         repo_root(), read_first2, writes2
     )
+    if missing_read_first and depends_on:
+        # Only a card that would be refused reads the task store here.
+        try:
+            dependency_ids = task_plan.normalize_depends_on(depends_on)
+        except task_plan.TaskPlanError:
+            dependency_ids = []  # the depends_on refusal is reported further on
+        dependency_writes = _dependency_declared_writes(dependency_ids, _canonical_connect)
+        if dependency_writes:
+            missing_read_first = _read_first_authority.read_first_missing_entries(
+                repo_root(), read_first2, writes2, dependency_writes
+            )
     if missing_read_first:
         return {
             **_lifecycle_error(f"read_first_path_missing:{missing_read_first[0][:240]}", 2),
@@ -1119,6 +1177,14 @@ def create_task(
     except Exception:  # noqa: BLE001 - an unreadable repository never invents a warning
         _missing_inputs = ()
     contract_warnings = [f"{reason}:{token}" for token, reason in _missing_inputs]
+    # NF-2026-03252: a materialize glob that seeds nothing is named here, in the
+    # reply that carries contract_warnings. Advisory: a dependency may create it.
+    from .worker_materialize import materialize_unseeded_entries
+
+    try:
+        materialize_unseeded_found = materialize_unseeded_entries(repo_root(), materialize2)
+    except Exception:  # noqa: BLE001 - an unreadable repository never invents a warning
+        materialize_unseeded_found = []
     # NF-2026-02764: a forbidden glob is a read-deny for the worker as well, so
     # it over a declared input leaves the worker unable to read what it needs.
     from . import task_forbidden_overlap
@@ -1735,6 +1801,9 @@ def create_task(
             "declare depends_on if a sibling card produces it, or correct the "
             "path -- the launcher refuses this contract"
         )
+    if materialize_unseeded_found:
+        # NF-2026-03252: advisory, additive; a dependency may create the files.
+        result["materialize_unseeded"] = materialize_unseeded_found
     if applied_contract_patch is not None:
         result["applied_contract_patch"] = applied_contract_patch
     runner_route_warnings = _task_create_warnings.dedupe_runner_route_warnings(

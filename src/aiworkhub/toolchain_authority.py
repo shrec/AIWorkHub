@@ -293,7 +293,10 @@ def card_contract_missing_inputs(
 
 
 def read_first_missing_entries(
-    repo: Path, entries: Iterable[Any], allowed_writes: Iterable[Any] = ()
+    repo: Path,
+    entries: Iterable[Any],
+    allowed_writes: Iterable[Any] = (),
+    dependency_writes: Iterable[Any] = (),
 ) -> tuple[str, ...]:
     """The ``read_first`` entries whose path does not exist in ``repo`` (NF-2026-02999).
 
@@ -308,12 +311,20 @@ def read_first_missing_entries(
     test paths). Coverage is the worker scope gate's own matcher
     (``worker_workspace._matches``: exact or segment-wise glob), imported rather
     than restated.
+    ``dependency_writes`` (NF-2026-03252) are the required_outputs and
+    allowed_writes of the cards named in the card's ``depends_on``: a path one
+    of them covers is created before this card launches, so it is not missing
+    either.  The same matcher decides; any other absent path stays missing.
     Returns the offending entries as declared, in order, deduplicated.
     """
     from . import worker_workspace
     from .reject_review_amendments import READ_FIRST_ENTRY
 
-    writes = [str(item) for item in allowed_writes if isinstance(item, str) and item.strip()]
+    writes = [
+        str(item)
+        for item in (*allowed_writes, *dependency_writes)
+        if isinstance(item, str) and item.strip()
+    ]
 
     def _written_by_card(rel: str) -> bool:
         if not writes or not rel:

@@ -948,7 +948,59 @@ def card_materialize_globs(card: Mapping[str, Any]) -> list[str]:
     return list(validate_card_checkout(card.get("materialize"), card.get("checkout"))[0])
 
 
-def materialize_overlay_seedable(source_root: Path, relative: str) -> bool:
+_GLOB_CHARS = "*?["
+MATERIALIZE_UNSEEDED_MAX = 20  # NF-2026-03252: entries named in one creation reply
+MATERIALIZE_UNSEEDED_TEXT_MAX = 240
+_UNSEEDED_TRACKED_PROBE_MAX = 200  # matched paths handed to one ``git ls-files``
+
+
+def materialize_scratch_prefix(glob: str) -> str | None:
+    """The ``.scratch/<dir>`` prefix a card glob explicitly names, else ``None``.
+
+    NF-2026-03252: a path under ``.scratch/`` is seedable only when the card's
+    OWN materialize glob starts with the literal component ``.scratch`` followed
+    by at least one more literal (non-glob) component.  ``**``, ``**/*.txt``,
+    ``.scratch/**`` and ``.scratch/*/x`` name no scratch directory, so they never
+    seed one; a ``..`` anywhere in the glob disqualifies it.
+    """
+    parts = glob.replace("\\", "/").split("/")
+    while parts and parts[0] == ".":
+        parts.pop(0)
+    if len(parts) < 2 or parts[0].casefold() != ".scratch" or ".." in parts:
+        return None
+    second = parts[1]
+    if not second or second == "." or any(ch in second for ch in _GLOB_CHARS):
+        return None
+    return f".scratch/{second}"
+
+
+def materialize_expansion_glob(source_root: Path, glob: str) -> str:
+    """The glob handed to the expander: a literal directory seeds its whole tree."""
+    if not any(ch in glob for ch in _GLOB_CHARS) and (source_root / glob).is_dir():
+        return f"{glob}/**"
+    return glob
+
+
+def materialize_scratch_owned_rows(source_root: Path, globs: Sequence[str]) -> frozenset[str]:
+    """Expanded paths produced by a card glob that explicitly names ``.scratch/<dir>``.
+
+    Each qualifying glob expands on its own, so the walk starts at its literal
+    ``.scratch/<dir>`` prefix and never covers the whole repository.
+    """
+    from . import worker_workspace as _ww  # function-local: no import cycle
+
+    rows: set[str] = set()
+    for glob in globs:
+        if materialize_scratch_prefix(glob) is not None:
+            rows.update(
+                _ww._expand_declared(source_root, [materialize_expansion_glob(source_root, glob)])
+            )
+    return frozenset(rows)
+
+
+def materialize_overlay_seedable(
+    source_root: Path, relative: str, *, scratch_rows: frozenset[str] = frozenset()
+) -> bool:
     """Whether one expanded materialize path may be seeded from the live tree.
 
     Refuses bulk/secret trees (dependency/cache dirs, virtualenvs, runtime
@@ -958,15 +1010,22 @@ def materialize_overlay_seedable(source_root: Path, relative: str) -> bool:
     The denylist compares case-folded names, so ``.ENV`` or ``Node_Modules``
     on a case-insensitive filesystem is refused too.  An unreadable path fails
     closed with ``WorkspaceError``, never skipped.
+
+    ``scratch_rows`` (NF-2026-03252, from ``materialize_scratch_owned_rows``)
+    lifts the ``.scratch`` refusal for the first component of exactly those
+    paths; every other denylisted name stays refused at every depth, also
+    inside ``.scratch``.
     """
     from . import worker_workspace as _ww  # function-local: no import cycle
 
     parts = PurePosixPath(relative.replace("\\", "/")).parts
     folded = [part.casefold() for part in parts]
+    scratch_ok = bool(folded) and folded[0] == ".scratch" and "/".join(parts) in scratch_rows
     if not folded or any(
         part in _ww._NPM_SUPPORT_EXCLUDED_DIRS
-        or part in (".venv", "venv", ".aiworkhub", ".scratch")
-        for part in folded
+        or part in (".venv", "venv", ".aiworkhub")
+        or (part == ".scratch" and not (scratch_ok and index == 0))
+        for index, part in enumerate(folded)
     ):
         return False
     if any(part == ".env" or part.startswith(".env.") for part in folded):
@@ -984,3 +1043,61 @@ def materialize_overlay_seedable(source_root: Path, relative: str) -> bool:
         return resolved.is_relative_to(root) and resolved == root.joinpath(*parts)
     except OSError as exc:
         raise _ww.WorkspaceError(f"materialize_seed_unreadable:{relative}") from exc
+
+
+def _any_tracked(source_root: Path, rows: Sequence[str]) -> bool:
+    """True when git tracks at least one of ``rows``; unknown tracking is False."""
+    import subprocess  # function-local: only the creation advisory spawns git
+
+    try:
+        done = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--", *[f":(literal){row}" for row in rows]],
+            cwd=source_root,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool(done.stdout)
+
+
+def materialize_unseeded_entries(source_root: Path, globs: Sequence[str]) -> list[str]:
+    """Card-creation advisory: the globs that will seed nothing (NF-2026-03252).
+
+    One ``<reason>:<glob>`` entry per glob, ``reason`` being ``nothing_matched``
+    (no file or link on disk) or ``denied_path`` (matches exist, none seedable
+    and none tracked, so neither the overlay nor the sparse checkout delivers
+    one).  Advisory only: a dependency may create the files.  Bounded to
+    ``MATERIALIZE_UNSEEDED_MAX`` entries of ``MATERIALIZE_UNSEEDED_TEXT_MAX``
+    characters; each glob expands alone through the launch expander, so a
+    literal prefix is never a whole-repository walk.  A glob that cannot be
+    expanded is skipped, never invented into a warning.
+    """
+    from . import worker_workspace as _ww  # function-local: no import cycle
+
+    entries: list[str] = []
+    for glob in globs:
+        if len(entries) >= MATERIALIZE_UNSEEDED_MAX:
+            break
+        try:
+            rows = [
+                row
+                for row in _ww._expand_declared(
+                    source_root, [materialize_expansion_glob(source_root, glob)]
+                )
+                if os.path.lexists(source_root / row)
+            ]
+            reason = "nothing_matched"
+            if rows:
+                scratch = frozenset(rows) if materialize_scratch_prefix(glob) else frozenset()
+                if any(
+                    materialize_overlay_seedable(source_root, row, scratch_rows=scratch)
+                    for row in rows
+                ) or _any_tracked(source_root, rows[:_UNSEEDED_TRACKED_PROBE_MAX]):
+                    continue
+                reason = "denied_path"
+        except (_ww.WorkspaceError, OSError, ValueError):
+            continue
+        entries.append(f"{reason}:{glob}"[:MATERIALIZE_UNSEEDED_TEXT_MAX])
+    return entries

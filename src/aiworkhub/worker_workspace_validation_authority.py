@@ -319,21 +319,22 @@ def _declared_workspace_seed_closure(
     # checkout's job.
     from .worker_materialize import (
         card_materialize_globs,
+        materialize_expansion_glob,
         materialize_overlay_seedable,
+        materialize_scratch_owned_rows,
     )
 
+    # NF-2026-03252: ``.scratch`` seeds only for a card glob that itself names
+    # ``.scratch/<dir>``; every other denylisted name stays refused.
+    materialize_globs = card_materialize_globs(card)
+    scratch_rows = materialize_scratch_owned_rows(source_root, materialize_globs)
     materialize_seeded = [
         relative
         for relative in _expand_declared(
             source_root,
-            [
-                f"{glob}/**"
-                if not any(ch in glob for ch in "*?[") and (source_root / glob).is_dir()
-                else glob
-                for glob in card_materialize_globs(card)
-            ],
+            [materialize_expansion_glob(source_root, glob) for glob in materialize_globs],
         )
-        if materialize_overlay_seedable(source_root, relative)
+        if materialize_overlay_seedable(source_root, relative, scratch_rows=scratch_rows)
     ]
     declared += repo_validation_input_paths(source_root) if __package__ else []
     # NF-2026-02769: an allowed_writes GLOB is a write capability, not an
