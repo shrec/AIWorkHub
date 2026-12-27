@@ -112,7 +112,14 @@ def auth_relaunch_requeue_refusal(
         card = read_card(reviewer_task_id)
     except read_errors:
         return ""
-    if not isinstance(card, Mapping) or ineligible(card):
+    if not isinstance(card, Mapping):
+        return ""
+    why = ineligible(card)
+    if why.startswith(INFRA_RELAUNCH_BOUND_REFUSALS):
+        # NF-2026-03256: an infrastructure failure past its relaunch bound is
+        # refused by name; the review then ends as it did before the relaunch.
+        return (INFRA_RELAUNCH_REFUSED_PREFIX + why)[:DETAIL_LIMIT]
+    if why:
         return ""
     reply = requeue(reviewer_task_id)
     if reply.get("ok") is True:
@@ -122,6 +129,77 @@ def auth_relaunch_requeue_refusal(
 
 REVIEWER_AUTH_RELAUNCH_ALLOWED_REASON = "card_scoped_reviewer_auth_relaunch_allowed"
 
+# NF-2026-03256: a reviewer START that failed for an infrastructure reason
+# (no provider process existed) says nothing about the reviewer or the
+# candidate, so the same card is relaunched under its own id -- through the
+# one path the auth relaunch already uses -- at most INFRA_RELAUNCH_MAX times.
+# The count is read from the durable ``retry_terminal`` events whose reason
+# carries ``REVIEWER_INFRA_RELAUNCH_REASON_PREFIX``, never from memory.
+REVIEWER_AUTH_RELAUNCH_REASON_PREFIX = "reviewer_auth_relaunch:"
+REVIEWER_INFRA_RELAUNCH_REASON_PREFIX = "reviewer_infra_relaunch:"
+INFRA_RELAUNCH_MAX = 2
+INFRA_RELAUNCH_EXHAUSTED = "reviewer_infra_relaunch_exhausted"
+INFRA_RELAUNCH_COUNT_UNAVAILABLE = "reviewer_infra_relaunch_count_unavailable"
+INFRA_RELAUNCH_BOUND_REFUSALS = (
+    INFRA_RELAUNCH_EXHAUSTED, INFRA_RELAUNCH_COUNT_UNAVAILABLE,
+)
+INFRA_RELAUNCH_REFUSED_PREFIX = "quality_review_infra_relaunch_refused:"
+# The reviewer-launch codes of ``dependency_autolaunch.TRANSIENT_DENIAL_REASONS``
+# (the one retryable-launch vocabulary) that name the Source Graph authority
+# the launcher verifies before any provider exists.  Selected from that set by
+# family, never retyped here.
+_INFRA_LAUNCH_CODE_FAMILY = "quality_review_source_graph_"
+
+
+def reviewer_infra_launch_codes() -> frozenset[str]:
+    """The transient infrastructure launch-failure codes a reviewer relaunch accepts.
+
+    ``dependency_autolaunch`` is imported lazily: it is the owner of the set and
+    this module is loaded by ``core`` at import time.
+    """
+
+    from .dependency_autolaunch import TRANSIENT_DENIAL_REASONS
+
+    return frozenset(
+        code for code in TRANSIENT_DENIAL_REASONS
+        if code.startswith(_INFRA_LAUNCH_CODE_FAMILY)
+    )
+
+
+def launch_reason_code(reason: Any) -> str:
+    """The code of a launch-failure reason: the text before its first ``:``."""
+
+    return str(reason or "").strip().split(":", 1)[0].strip()
+
+
+def infra_relaunch_count(task_id: str) -> int:
+    """How many infrastructure relaunches the durable history records for ``task_id``.
+
+    An unreadable store raises: the caller refuses rather than permits.
+    """
+
+    from . import core
+
+    return sum(
+        1
+        for payload in core.retry_terminal_event_payloads(task_id)
+        if str(payload.get("reason") or "").startswith(
+            REVIEWER_INFRA_RELAUNCH_REASON_PREFIX
+        )
+    )
+
+
+def infra_relaunch_bound_refusal(task_id: str) -> str:
+    """The named refusal once ``task_id`` used its relaunches, else ``""``."""
+
+    try:
+        used = infra_relaunch_count(task_id)
+    except Exception:  # noqa: BLE001 -- an unreadable history refuses, never permits
+        return INFRA_RELAUNCH_COUNT_UNAVAILABLE
+    if used >= INFRA_RELAUNCH_MAX:
+        return f"{INFRA_RELAUNCH_EXHAUSTED}:{used}"
+    return ""
+
 
 def reviewer_auth_relaunch_refusal(card: Mapping[str, Any]) -> str:
     """Why this card may NOT be relaunched under its own id, else ``""``.
@@ -129,6 +207,8 @@ def reviewer_auth_relaunch_refusal(card: Mapping[str, Any]) -> str:
     NF-2026-02622: the one blocked lifecycle a reviewer relaunch accepts is a
     ``quality_review`` card that ended ``launch_failed`` with a reason from
     ``claude_auth.TYPED_AUTH_FAILURE_REASONS`` (the single auth vocabulary).
+    NF-2026-03256: or with a code from :func:`reviewer_infra_launch_codes`,
+    bounded by :func:`infra_relaunch_bound_refusal`.
     Every other blocked card keeps its refusal, and each refusal is named.
     ``core`` is imported lazily: it imports this module at load time.
     """
@@ -146,15 +226,29 @@ def reviewer_auth_relaunch_refusal(card: Mapping[str, Any]) -> str:
         return f"reviewer_auth_relaunch_not_launch_failed:{substatus[:60]}"
     reason = str(card.get("blocker_reason") or card.get("launch_error") or "").strip()
     if reason not in claude_auth.TYPED_AUTH_FAILURE_REASONS:
-        return "reviewer_auth_relaunch_not_auth_classified"
+        if launch_reason_code(reason) not in reviewer_infra_launch_codes():
+            return "reviewer_auth_relaunch_not_auth_classified"
+        bound = infra_relaunch_bound_refusal(str(card.get("task_id") or ""))
+        if bound:
+            return bound
     claimed_by = str(card.get("claimed_by") or "")
     if claimed_by and claimed_by != str(card.get("runner") or ""):
         return "reviewer_auth_relaunch_claimed_by_other_runner"
     return ""
 
 
+def reviewer_infra_relaunch_allowed(card: Mapping[str, Any]) -> bool:
+    """Whether ``card`` ended on an infrastructure launch code the predicate relaunches."""
+
+    reason = str(card.get("blocker_reason") or card.get("launch_error") or "")
+    return (
+        launch_reason_code(reason) in reviewer_infra_launch_codes()
+        and not reviewer_auth_relaunch_refusal(card)
+    )
+
+
 def relaunch_auth_failed_reviewer_card(task_id: str) -> dict[str, Any]:
-    """Requeue an auth-failed reviewer card under the SAME task id.
+    """Requeue an auth- or infrastructure-failed reviewer card under the SAME task id.
 
     The canonical claim compare-and-swap only takes a ``pending`` card, so the
     one eligible blocked episode is first returned to ``pending`` through
@@ -162,7 +256,7 @@ def relaunch_auth_failed_reviewer_card(task_id: str) -> dict[str, Any]:
     Anything the predicate refuses is returned with its named reason.
     """
 
-    from . import core
+    from . import claude_auth, core
 
     card, error = core._live_card(task_id)
     if error:
@@ -187,11 +281,16 @@ def relaunch_auth_failed_reviewer_card(task_id: str) -> dict[str, Any]:
     # reason names the same field the predicate classified (blocker_reason,
     # else launch_error), never a missing one.
     auth_reason = str(card.get("blocker_reason") or card.get("launch_error") or "").strip()
+    prefix = (
+        REVIEWER_AUTH_RELAUNCH_REASON_PREFIX
+        if auth_reason in claude_auth.TYPED_AUTH_FAILURE_REASONS
+        else REVIEWER_INFRA_RELAUNCH_REASON_PREFIX
+    )
     return core.retry_terminal_task(
         task_id,
         request_id,
         "launch_failed",
-        reason=f"reviewer_auth_relaunch:{auth_reason}"[:500],
+        reason=f"{prefix}{auth_reason}"[:500],
         topic="quality_review",
     )
 

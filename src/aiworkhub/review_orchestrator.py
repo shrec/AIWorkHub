@@ -6344,6 +6344,8 @@ class ReviewOrchestrator:
             return None
         if not self._attempt_route_binding_matches(status, attempt):
             raise RuntimeError(_TERMINAL_ROUTE_BINDING_INVALID)
+        if self._rearm_infra_failed_attempt(action, attempt, status):
+            return None  # NF-2026-03256: re-armed; the next pass relaunches this card
         dispatch = reviewer_recovery_dispatch(
             status, attempts_made=int(attempt["attempt_index"]),
         )
@@ -7128,6 +7130,64 @@ class ReviewOrchestrator:
         except sqlite3.Error:
             return  # The retry is what matters; it reaches this path again.
 
+    def _rearm_infra_failed_attempt(
+        self,
+        action: review_lifecycle.ReviewAction,
+        attempt: Mapping[str, Any],
+        status: Mapping[str, Any],
+    ) -> bool:
+        """NF-2026-03256: re-arm a bound attempt whose START failed for infrastructure.
+
+        A reviewer that ended ``launch_failed`` on a transient infrastructure
+        code (``reviewer_launch_refusal.reviewer_infra_launch_codes``) never
+        started a provider, so it says nothing about the route or the candidate.
+        While the card's durable relaunch bound allows it, the attempt goes back
+        to ``planned`` with no request, and the next pass launches the SAME
+        reviewer card id again: ``launch_quality_reviewer`` meets the collision
+        and requeues it through ``auth_relaunch_requeue_refusal`` (the one
+        requeue).  Launch-class denials keep their failover, a cancelled or
+        already-submitted reviewer is barred, and a reviewer that ran is never
+        re-armed; each of those, and an exhausted bound, retire as before.
+        """
+        card = status.get("task_card")
+        if not isinstance(card, Mapping):
+            return False
+        state = str(status.get("state") or "").strip().lower()
+        if state in {"", "blocked"}:
+            state = str(
+                card.get("terminal_substatus") or card.get("worker_status") or state
+            ).strip().lower()
+        task_id = str(attempt["reviewer_task_id"])
+        request_id = str(attempt.get("reviewer_request_id") or "")
+        if (
+            state != "launch_failed"
+            or not request_id
+            or _reviewer_route_retry_barred(state, card)
+            or _reviewer_failure_class(status, card)
+            == reviewer_launch_refusal.LAUNCH_FAILURE_CLASS
+            or not reviewer_launch_refusal.reviewer_infra_relaunch_allowed(
+                {**card, "task_id": task_id}
+            )
+        ):
+            return False
+        try:
+            with closing(_side_table_connection(self.db_path)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(ROUTE_ATTEMPT_TABLE)
+                rearmed = conn.execute(
+                    "UPDATE review_orchestrator_route_attempts "
+                    "SET state='planned',reviewer_request_id='' "
+                    "WHERE chain_id=? AND lens=? AND attempt_index=? "
+                    "AND state='launched' AND reviewer_request_id=?",
+                    (
+                        int(action.chain_id), action.lens,
+                        int(attempt["attempt_index"]), request_id,
+                    ),
+                ).rowcount
+            return rearmed == 1
+        except Exception:  # noqa: BLE001 -- an unwritable re-arm retires as before
+            return False
+
     def _retire_route_attempt(
         self,
         action: review_lifecycle.ReviewAction,
@@ -7389,6 +7449,8 @@ class ReviewOrchestrator:
                 # reconciliation: two copies of an identity rule are two rules.
                 if not self._attempt_route_binding_matches(status, attempt):
                     raise RuntimeError(_TERMINAL_ROUTE_BINDING_INVALID)
+                if self._rearm_infra_failed_attempt(action, attempt, status):
+                    return None  # NF-2026-03256: the next pass relaunches this card
                 # Same typed gate as the launch path. A reviewer that RAN and
                 # died is the more expensive half of the measured waste: before
                 # this, EVERY terminal reviewer state bought a second reviewer

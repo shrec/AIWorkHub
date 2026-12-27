@@ -7218,13 +7218,13 @@ def _automatic_retry_provenance(provenance: Mapping[str, Any] | None) -> dict[st
     return recorded
 
 
-def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
-    """How many durable ``retry_terminal`` events ``actor`` wrote for ``task_id`` at or after ``since``.
+def retry_terminal_event_payloads(task_id: str, *, since: str = "") -> list[dict[str, Any]]:
+    """The decoded payloads of ``task_id``'s durable ``retry_terminal`` events, oldest first.
 
-    Read from the append-only ``task_events`` history, never process memory, so
-    a reconciler restart cannot reset an unattended retry budget.  An unreadable
-    store raises ``task_store.TaskStoreError``: the caller treats that as an
-    exhausted budget rather than as permission.
+    ``since`` keeps only events written at or after that timestamp.  Read from
+    the append-only ``task_events`` history, never process memory, so a restart
+    cannot reset any retry budget counted from it.  An unreadable store raises
+    ``task_store.TaskStoreError``; a payload that is not a JSON object is skipped.
     """
 
     _readiness, db_path = task_store._require_ready(repo_root())
@@ -7237,22 +7237,40 @@ def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
         ).fetchall()
     finally:
         conn.close()
-    count = 0
+    payloads: list[dict[str, Any]] = []
     for row in rows:
         try:
             payload = json.loads(row["payload_json"] or "{}")
         except (TypeError, json.JSONDecodeError):
             continue
-        if isinstance(payload, dict) and payload.get("automatic") is True and payload.get("actor") == actor:
-            count += 1
-    return count
+        if isinstance(payload, dict):
+            payloads.append(payload)
+    return payloads
+
+
+def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
+    """How many durable ``retry_terminal`` events ``actor`` wrote for ``task_id`` at or after ``since``.
+
+    Counted from :func:`retry_terminal_event_payloads`.  An unreadable store
+    raises ``task_store.TaskStoreError``: the caller treats that as an
+    exhausted budget rather than as permission.
+    """
+
+    return sum(
+        1
+        for payload in retry_terminal_event_payloads(task_id, since=since)
+        if payload.get("automatic") is True and payload.get("actor") == actor
+    )
 
 
 # NF-2026-03002: two internal owners requeue a reviewer card themselves and are
 # exempt: ``launch_quality_reviewer`` after an auth failure (it relaunches with the
 # binding) and the reservation reaper (the review chain relaunches the card).
+# NF-2026-03256: the same launcher requeue also serves an infrastructure start failure.
 _REVIEWER_INTERNAL_RETRY_REASON_PREFIXES = (
-    "reviewer_auth_relaunch:", "reservation_expired", "reservation_process_false", "preparation_heartbeat_stalled:"
+    _rlr.REVIEWER_AUTH_RELAUNCH_REASON_PREFIX,
+    _rlr.REVIEWER_INFRA_RELAUNCH_REASON_PREFIX,
+    "reservation_expired", "reservation_process_false", "preparation_heartbeat_stalled:",
 )
 
 
