@@ -3274,6 +3274,8 @@ def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
     (source=retained_worktree, ready=false): its path, base_oid, changed paths and
     the first diff page; continue with Source Graph mode=diff target=<request_id>.
     Nothing retained is refused as candidate_tree_not_retained.
+    host_run_note (Windows only) appears when the tree holds a sandbox-built
+    program that runs with low rights on the host, and says how to run it.
 
     Args:
         request_id: Id of the worker request whose candidate tree to report.

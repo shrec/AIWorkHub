@@ -5296,6 +5296,105 @@ RETAINED_TREE_SOURCE = "retained_worktree"
 TREE_NOT_RETAINED = "candidate_tree_not_retained"
 TREE_DIFF_REFUSED = "candidate_tree_diff_refused"
 
+# NF-2026-03276: a program built in the Windows worker sandbox carries the Low
+# mandatory integrity label and so runs with low rights when the manager starts
+# it on the host. The label stays (it limits an unreviewed program); the view
+# only says how to get out of it.
+HOST_RUN_NOTE = (
+    "built in the sandbox, runs with low rights on the host; "
+    "copy the program to a new file under .scratch and run the copy"
+)
+_LOW_INTEGRITY_RID = 0x1000  # S-1-16-4096
+_PROGRAM_SCAN_CAP = 64  # .exe candidates looked at; the diff page is bounded already
+
+
+def _is_windows() -> bool:
+    from .platform_io import is_windows
+
+    return is_windows()
+
+
+def _read_integrity_rid(path: str) -> int | None:
+    """Mandatory integrity RID of one file (the SACL label ACE); None when unreadable.
+
+    No other helper in the repository reads integrity labels, so this is the
+    one reader: ctypes only (no dependency), READ_CONTROL access, one call.
+    """
+    try:
+        import ctypes
+
+        advapi32 = ctypes.WinDLL("advapi32")  # type: ignore[attr-defined]
+        kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+        pointer = ctypes.c_void_p
+        advapi32.GetNamedSecurityInfoW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32, pointer, pointer, pointer,
+            ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+        ]
+        advapi32.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+        kernel32.LocalFree.argtypes = [pointer]
+        kernel32.LocalFree.restype = pointer
+        sacl, descriptor = pointer(), pointer()
+        # SE_FILE_OBJECT = 1, LABEL_SECURITY_INFORMATION = 0x10
+        status = advapi32.GetNamedSecurityInfoW(
+            path, 1, 0x10, None, None, None, ctypes.byref(sacl), ctypes.byref(descriptor)
+        )
+        if status or not descriptor.value:
+            return None
+        try:
+            if not sacl.value:
+                return None
+            head = ctypes.string_at(sacl.value, 8)
+            size = int.from_bytes(head[2:4], "little")
+            count = int.from_bytes(head[4:6], "little")
+            acl = ctypes.string_at(sacl.value, size)
+            offset = 8
+            for _ in range(min(count, 64)):
+                if offset + 4 > len(acl):
+                    return None
+                ace_type, ace_size = acl[offset], int.from_bytes(acl[offset + 2:offset + 4], "little")
+                if ace_size < 4:
+                    return None
+                if ace_type == 0x11:  # SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                    sid = offset + 8  # header 4 + mask 4
+                    subs = acl[sid + 1] if sid + 2 <= len(acl) else 0
+                    end = sid + 8 + 4 * subs
+                    if subs < 1 or end > len(acl):
+                        return None
+                    return int.from_bytes(acl[end - 4:end], "little")
+                offset += ace_size
+            return None
+        finally:
+            kernel32.LocalFree(descriptor)
+    except Exception:  # noqa: BLE001 - an unreadable label says nothing (no note).
+        return None
+
+
+def _tree_holds_low_label_program(worktree: Path, files: list[Any]) -> bool:
+    """True when one of the tree's new ``.exe`` files carries the Low label (Windows only)."""
+    if not _is_windows():
+        return False
+    seen = 0
+    for row in files:
+        if not isinstance(row, Mapping) or row.get("status") != "added":
+            continue
+        relative = str(row.get("path") or "")
+        if not relative.lower().endswith(".exe") or Path(relative).is_absolute():
+            continue
+        seen += 1
+        if seen > _PROGRAM_SCAN_CAP:
+            return False
+        candidate = worktree / relative
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+        except OSError:
+            continue
+        # The label is read once, on the first program found (all were built in
+        # the same sandbox); an unreadable label says nothing.
+        rid = _read_integrity_rid(str(candidate))
+        return rid is not None and rid <= _LOW_INTEGRITY_RID
+    return False
+
 
 def manager_candidate_tree_view(
     repo_root: str | os.PathLike[str], request_id: str, *, terminal_substatus: str = ""
@@ -5341,7 +5440,7 @@ def manager_candidate_tree_view(
     files = [row for row in page.get("files") or [] if isinstance(row, Mapping)]
     totals = page.get("inventory_total")
     total_files = totals.get("files") if isinstance(totals, Mapping) else None
-    return {
+    retained: dict[str, Any] = {
         **base,
         "ok": True,
         "state": RETAINED_TREE_SOURCE,
@@ -5359,3 +5458,7 @@ def manager_candidate_tree_view(
         "diff_fingerprint": page.get("fingerprint"),
         "continue_with": f"aiworkhub_source_graph mode=diff target={request_id} cursor=<next_cursor>",
     }
+    # NF-2026-03276: the key exists only when a labelled program is found.
+    if _tree_holds_low_label_program(worktree, files):
+        retained["host_run_note"] = HOST_RUN_NOTE
+    return retained
