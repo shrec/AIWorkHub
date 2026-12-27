@@ -4,10 +4,11 @@
 builds one union attempt; :func:`restart_on_head_move` brackets every attempt
 with canonical ``HEAD``. The attempt's worktree must be detached at the
 ``HEAD`` resolved before the attempt started (checked right after
-``create_workspace``), and canonical ``HEAD`` must still be that commit --
-with no promotion in flight -- when the attempt is handed back. A moved
-``HEAD`` discards the attempt (its worktree is removed) and restarts, at most
-``COMBINED_TREE_HEAD_ATTEMPTS`` times; then it raises
+``create_workspace``), and when the attempt is handed back no promotion may be
+in flight and the tree must hold one commit: canonical ``HEAD`` is still that
+commit, or it moved over paths the tree holds unmixed (:func:`holds_one_commit`).
+Otherwise the attempt is discarded (its worktree is removed) and restarted, at
+most ``COMBINED_TREE_HEAD_ATTEMPTS`` times; then it raises
 ``combined_tree_head_moved:attempts=3`` and leaves no union worktree behind.
 
 The module lives outside ``worker_workspace`` (module-size ratchet) and is
@@ -16,6 +17,7 @@ imported there lazily, so the direct-script seed import closure is unchanged.
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
@@ -138,6 +140,53 @@ def candidate_file_state(repo: Path, candidate: Iterable[str]) -> dict[str, str 
     return state
 
 
+def holds_one_commit(repo: Path, tree: Path, before: str, now: str) -> bool:
+    """True when ``tree`` holds every path that moved from ``before`` to ``now`` at one commit.
+
+    Another accept usually commits files this build never read live, so the tree
+    is still exactly ``before`` (or, when it overlaid that accept's uncommitted
+    files, exactly ``now``): throwing it away cost a second and third full build
+    and then the accept. It is as good as a tree whose ``HEAD`` moved right after
+    it was handed back, which the accept re-checks under the promotion lock. A
+    path left out by the sparse checkout is in neither state; a git failure or a
+    path that is no plain file proves nothing and restarts.
+    """
+
+    if before == now:
+        return True
+    from . import worker_workspace as ws
+    from .process_launcher_validation import committed_delta_paths
+
+    moved = committed_delta_paths(repo, before, now)
+    if moved is None:
+        return False
+
+    def git(*argv: str, input_text: str | None = None) -> str:
+        done = ws._run(["git", *argv], cwd=tree, input_text=input_text)
+        if done.returncode != 0:
+            raise ValueError(argv[0])
+        return str(done.stdout)
+
+    try:
+        present = sorted(path for path in moved if os.path.lexists(tree / path))
+        oids = git(
+            "hash-object", "--stdin-paths", input_text="".join(f"{path}\n" for path in present)
+        ).split() if present else []
+        held = dict(zip(present, oids, strict=True))
+        sparse = {
+            row[2:] for row in git("ls-files", "-t", "-z").split("\0") if row.startswith("S ")
+        }
+        checked = moved - (sparse - held.keys())
+        for commit in (before, now):
+            rows = (row.partition("\t") for row in git("ls-tree", "-r", "-z", commit).split("\0") if row)
+            blobs = {path: meta.split()[2] for meta, _tab, path in rows}
+            if all(held.get(path) == blobs.get(path) for path in checked):
+                return True
+    except (OSError, ValueError, ws.GitCommandTimeout):
+        pass
+    return False
+
+
 def restart_on_head_move(
     source_workspace: WorkerWorkspace,
     card: Mapping[str, Any],
@@ -147,9 +196,10 @@ def restart_on_head_move(
 
     Each attempt resolves ``head_before`` first, so the canonical delta it
     overlays is measured against that commit; the attempt itself requires its
-    worktree's ``base_oid`` to be ``head_before``. It is handed back only if
-    canonical ``HEAD`` is still ``head_before`` with no promotion in flight;
-    otherwise its worktree is cleaned up and the next attempt starts. Every
+    worktree's ``base_oid`` to be ``head_before``. It is handed back only if no
+    promotion is in flight and canonical ``HEAD`` is still ``head_before`` or
+    moved without tearing the tree (:func:`holds_one_commit`); otherwise its
+    worktree is cleaned up and the next attempt starts. Every
     other ``WorkspaceError`` propagates unchanged (after the same cleanup).
     """
 
@@ -177,7 +227,7 @@ def restart_on_head_move(
             raise
         try:
             if (
-                canonical_head(repo) == head_before
+                holds_one_commit(repo, combined.path, head_before, canonical_head(repo))
                 and candidate_file_state(repo, candidate) == files_before
             ):
                 try:

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub import quality_evidence, worker_workspace
+from aiworkhub import gate_tree_commit, quality_evidence, worker_workspace
 from aiworkhub.worker_workspace import (
     WorkspaceError,
     cleanup_workspace,
@@ -323,33 +323,47 @@ def _commit_c2_files(repo: Path) -> str:
     return _commit_all(repo, "C2")
 
 
+def _commit_torn_on_overlay(
+    monkeypatch: pytest.MonkeyPatch, repo: Path, commits: list[int], *, every_call: bool,
+) -> None:
+    """Tear each attempt: it copied one uncommitted file, and a commit adds that one and another."""
+
+    real_overlay = worker_workspace._overlay_regular_path
+    _write(repo, "c2_api.txt", "API = 2\n")  # untracked canonical delta, read live
+
+    def _overlay_then_commit(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        if relative == "feature.txt" or (commits and not every_call):
+            return
+        commits.append(1)
+        _write(repo, f"c2_use_api{len(commits)}.txt", "uses API = 2\n")
+        _commit_all(repo, f"moved {len(commits)}")
+        if every_call:
+            _write(repo, "c2_api.txt", f"API = {len(commits) + 2}\n")
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_commit)
+
+
 @requires_git
 def test_combined_tree_restarts_from_the_moved_canonical_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """New test 4a: a commit during materialization rebuilds the union at C2."""
+    """New test 4a: a commit that tears the materialization rebuilds the union at C2."""
 
     repo, _root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
-    real_overlay = worker_workspace._overlay_regular_path
-    c2_holder: list[str] = []
-
-    def _overlay_then_commit(source: Path, target: Path, relative: str) -> None:
-        real_overlay(source, target, relative)
-        if not c2_holder:
-            c2_holder.append(_commit_c2_files(repo))
-
-    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_commit)
+    builds = _count_union_builds(monkeypatch)
+    _commit_torn_on_overlay(monkeypatch, repo, [], every_call=False)
     try:
         combined, evidence = create_combined_validation_workspace(
             candidate, card, ["feature.txt"],
         )
         try:
-            assert c2_holder
-            assert combined.base_oid == c2_holder[0]
+            assert len(builds) == 2
+            assert combined.base_oid == _git(repo, "rev-parse", "HEAD")
             assert (combined.path / "c2_api.txt").read_text(encoding="utf-8") == (
                 "API = 2\n"
             )
-            assert (combined.path / "c2_use_api.txt").read_text(encoding="utf-8") == (
+            assert (combined.path / "c2_use_api1.txt").read_text(encoding="utf-8") == (
                 "uses API = 2\n"
             )
             assert (combined.path / "feature.txt").read_text(encoding="utf-8") == "new\n"
@@ -361,21 +375,71 @@ def test_combined_tree_restarts_from_the_moved_canonical_head(
 
 
 @requires_git
-def test_combined_tree_gives_up_when_head_moves_on_every_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("overlaid", [False, True])
+def test_combined_tree_is_kept_when_the_moved_head_did_not_tear_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlaid: bool,
 ) -> None:
-    """New test 4b: three moved attempts raise and leave no union worktree."""
+    """Another accept's commit costs no rebuild: the tree is all C1, or all C2 when it copied C2's files."""
 
-    repo, worktree_root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    repo, _root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    c1 = _git(repo, "rev-parse", "HEAD")
+    builds = _count_union_builds(monkeypatch)
     real_overlay = worker_workspace._overlay_regular_path
-    commits: list[int] = []
+    if overlaid:  # promoted, not yet committed: the build reads both files live
+        _write(repo, "c2_api.txt", "API = 2\n")
+        _write(repo, "c2_use_api.txt", "uses API = 2\n")
 
     def _overlay_then_commit(source: Path, target: Path, relative: str) -> None:
         real_overlay(source, target, relative)
-        commits.append(1)
-        _git(repo, "commit", "-q", "--allow-empty", "-m", f"moved {len(commits)}")
+        if relative == "feature.txt":  # the last file of the build
+            _commit_c2_files(repo)
 
     monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_commit)
+    try:
+        combined, _evidence = create_combined_validation_workspace(candidate, card, ["feature.txt"])
+        try:
+            assert _git(repo, "rev-parse", "HEAD") != c1
+            assert len(builds) == 1
+            assert combined.base_oid == c1
+            for name in ("c2_api.txt", "c2_use_api.txt"):
+                assert (combined.path / name).exists() is overlaid
+        finally:
+            cleanup_workspace(combined.repo, combined.path, combined.home)
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+def test_a_failing_git_probe_never_proves_an_untorn_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write(repo, "base.txt", "base\n")
+    c1 = _commit_all(repo, "C1")
+    c2 = _commit_c2_files(repo)
+    assert gate_tree_commit.holds_one_commit(repo, repo, c1, c2)
+    assert not gate_tree_commit.holds_one_commit(repo, repo, c1, "0" * 40)
+    real = worker_workspace._run
+    for failing in ("hash-object", "ls-files", "ls-tree"):
+        monkeypatch.setattr(
+            worker_workspace, "_run",
+            lambda argv, _step=failing, **kw: (
+                subprocess.CompletedProcess(argv, 128, "", "") if _step in argv else real(argv, **kw)
+            ),
+        )
+        assert not gate_tree_commit.holds_one_commit(repo, repo, c1, c2), failing
+
+
+@requires_git
+def test_combined_tree_gives_up_when_head_moves_on_every_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New test 4b: three torn attempts raise and leave no union worktree."""
+
+    repo, worktree_root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    commits: list[int] = []
+    _commit_torn_on_overlay(monkeypatch, repo, commits, every_call=True)
     try:
         with pytest.raises(WorkspaceError, match="combined_tree_head_moved:attempts=3"):
             create_combined_validation_workspace(candidate, card, ["feature.txt"])
