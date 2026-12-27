@@ -21,6 +21,7 @@ from . import finalize_retry_dispatch as _finalize_dispatch
 from .promotion_conflict_detail import PROMOTION_CONFLICT_PREFIXES
 from . import toolchain_authority as _toolchain_authority
 from . import worker_workspace as _worker_workspace
+from .validation_compiler_cache import candidate_entries
 from .worker_workspace import (
     ValidationEnvironmentBlocked,
     ValidationRunError,
@@ -877,9 +878,10 @@ def run_declared_validations(
             return
 
     try:
-        results = run_validations(
-            workspace, commands, **route, **({"on_row": on_row} if sink is not None else {})
-        )
+        with candidate_entries(route_metadata.get("request_id")):  # NF-2026-02097
+            results = run_validations(
+                workspace, commands, **route, **({"on_row": on_row} if sink is not None else {})
+            )
     except ValidationRunError as exc:
         rows = _stamp_signatures(with_roles(exc.results))
         if isinstance(exc, ValidationEnvironmentBlocked):

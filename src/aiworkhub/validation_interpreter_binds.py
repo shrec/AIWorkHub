@@ -221,8 +221,13 @@ def validation_tree_binds(
 ) -> list[str]:
     """``sandbox_argv``'s one call for every adapter: dependency trees, then registered toolchains.
 
-    ``tree`` (the worktree) and ``home`` are what the sandbox can write.
+    ``tree`` (the worktree) and ``home`` are what the sandbox can write.  The shared
+    compiler cache is last, read-only (NF-2026-02097).
     """
+    from .validation_compiler_cache import read_root
+
     dependency = dependency_tree_binds(repo, tree, prior_binds)
     writable = [tree, *([home] if home is not None else [])]
-    return [*dependency, *registered_toolchain_binds(writable, [*prior_binds, *dependency])]
+    binds = [*dependency, *registered_toolchain_binds(writable, [*prior_binds, *dependency])]
+    _roots, seen_dirs = _prior_identity([*prior_binds, *binds])
+    return [*binds, *_identity_ro_binds(map(Path, read_root(repo)), seen_dirs)]

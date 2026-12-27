@@ -186,6 +186,55 @@ validation row therefore gets `CMAKE_BUILD_PARALLEL_LEVEL`, in every sandbox:
 MinGW Make's job server works inside an AppContainer: 48 C++ files took 92 s at
 the old width of one and 19 s at eight.
 
+## Compiler cache
+
+Every validation run starts from a fresh worktree, so a native project is
+compiled again at finalization, after each rework and at accept. With a
+registered [ccache](https://ccache.dev) the later runs take the objects of the
+earlier ones (NF-2026-02097). On a hosted C++ project with 540 compilations the
+build took 106 s cold and 50 s from the cache of another worktree.
+
+ccache is not shipped with AIWorkHub. Register it once: in the repository's
+`.aiworkhub/config/toolchains.json`, or for every repository on the machine in
+`~/.config/aiworkhub/toolchains.json` (see [Getting started](GETTING_STARTED.md)):
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "ccache": {
+      "executables": ["ccache"],
+      "roots": ["D:/tools/ccache"],
+      "path_prepend": ["D:/tools/ccache"],
+      "env": {}
+    }
+  }
+}
+```
+
+- Rows need no change: CMake reads `CMAKE_C_COMPILER_LAUNCHER` and
+  `CMAKE_CXX_COMPILER_LAUNCHER` from the environment when it configures.
+- A row that ran compilations reports `compiler_cache: {hits, misses}`. A
+  `cmake --build` row without a cache reports
+  `{status: off, reason: ccache_not_registered}`.
+- A command never writes a shared store. It reads the accepted entries and
+  writes to its own scratch. What a sealed candidate compiled is kept for that
+  request only, and its accept makes the entries readable for every later run.
+  An unreviewed candidate therefore cannot plant an object in another card's
+  build.
+- The accepted store is `.aiworkhub/runtime/compiler-cache/accepted`, trimmed to
+  5 GB at an accept. Entries of a candidate that no accept took are deleted
+  after seven days. The directory can be deleted at any time.
+- `CCACHE_BASEDIR` makes the paths of the worktree relative, so two worktrees
+  share entries. `__FILE__` is then relative too: a test that finds its data
+  through `__FILE__` should use a path from the build system instead.
+- A row that sets a `CCACHE_*` variable or a compiler launcher itself is left
+  alone. To switch the cache off for one repository, register `ccache` there
+  with `"env": {"CCACHE_DISABLE": "1"}`.
+- Only a registered ccache works in an AppContainer, which may not start
+  programs from other directories. sccache is not supported: its server outlives
+  the run.
+
 ## LLVM compilers inside the sandbox
 
 An LLVM driver (`clang`, `clang++`, or llvm-mingw's `gcc.exe`/`g++.exe`

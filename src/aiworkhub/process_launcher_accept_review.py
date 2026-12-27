@@ -8478,6 +8478,9 @@ def accept_review(
                 else {}
             ),
         }
+        from .validation_compiler_cache import accept_candidate_entries
+
+        accept_candidate_entries(self.repo, request_id)  # NF-2026-02097: warm builds, best effort
         try:
             with accept_phase("workspace_cleanup"):
                 cleanup_workspace(workspace.repo, workspace.path, workspace.home)

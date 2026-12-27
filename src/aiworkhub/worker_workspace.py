@@ -11805,6 +11805,7 @@ def _run_appcontainer_validation(
     effective_argv = list(argv)
     request_root = _appcontainer_request_root(workspace)
     from .windows_build_env import appcontainer_node_lane, path_first, request_owned_path
+    from .validation_compiler_cache import read_root
     from .windows_build_env import node_package_scope_marker
     # NF-2026-03087: node/npm/npx run a LOCAL-pipe node copy (granted below), own isolation kept.
     # A node the request itself can write is never copied or probed on the host.
@@ -11843,7 +11844,8 @@ def _run_appcontainer_validation(
         # NF-2026-01337: every command, python scripts included -- a downstream
         # validation script spawns cmake from one, so gating on argv[0] never fires.
         env = {**env, **build_tool_env(env, appcontainer=True)}
-    rows = launch_row_toolchains(executable, env)  # NF-2026-03105: head first, the rest fill gaps
+    rows = launch_row_toolchains(  # NF-2026-03105: head first, the rest fill gaps
+        executable, env, registry_root=workspace_registry(workspace))
     env = rows.env
     # NF-2026-03066: an LLVM compiler the container cannot start that only CMake's
     # default PATH lookup reaches leaves PATH, so CMake finds the next compiler.
@@ -11900,6 +11902,7 @@ def _run_appcontainer_validation(
         # NF-2026-03064: the host-written ninja copy dir, shared by rows, like the mirror.
         *([ContainerGrant(ninja_dir, "read_execute", persistent=True)] if ninja_dir else []),
         *([ContainerGrant(node_dir, "read_execute", persistent=True)] if node_dir else []),
+        *(ContainerGrant(root, "read_execute", persistent=True) for root in read_root(workspace.repo)),
         # NF-2026-03088: the canonical node_modules/vendor the tree links to, never the link.
         *dependency_appcontainer_grants(workspace.repo, workspace.path, ContainerGrant),
     ]
@@ -12154,6 +12157,7 @@ def run_validations(
     # ``cleanup_workspace`` still disposes any such root with the workspace.
     tmp_env_value = scratch_env_value
     batch_short_tmp: Path | None = None
+    from .validation_compiler_cache import keep_candidate_entries
     try:
         bounded_timeout, row_limits = bind_row_limits(workspace.repo, timeout_seconds)
         # NF-2026-01775: one short private TMPDIR for the whole batch, minted
@@ -12165,6 +12169,7 @@ def run_validations(
             tmp_env_value = str(batch_short_tmp)
         from . import metadata_broker_status, toolchain_authority as _ta, validation_row_env
         from . import validation_runner
+        from .validation_compiler_cache import compiler_cache_env, row_evidence  # NF-2026-02097
         from .validation_failure_markers import row_failure_excerpt  # NF-2026-03209
         version_probes = _ta.ExecutableProbeCache()  # one --version probe per path per run
         changed_delta: list[tuple[str, ...] | None] = []  # NF-2026-03208: one git ask per run
@@ -12378,11 +12383,9 @@ def run_validations(
             # request-scoped scratch.  Harmless for every command.
             env["RUFF_CACHE_DIR"] = scratch_env_value
             from .sandbox_cpu_budget import build_parallel_env
-            from .validation_compiler_cache import compiler_cache_env  # NF-2026-02097
             env |= build_parallel_env(tokens, env)
             env |= compiler_cache_env(
-                workspace.repo, selected_backend, getattr(workspace, "base_oid", None),
-                workspace.path, env)
+                workspace, selected_backend, scratch_dir, scratch_env_value, env)
             # NF-2026-03208: tell the row which files differ from the base commit
             # (git cannot read this worktree from inside the sandbox).  One git
             # question per run_validations call, asked on the first row that gets
@@ -12690,6 +12693,7 @@ def run_validations(
                 results.append(launch_record)
                 continue
             finally:
+                base_record |= row_evidence(tokens, scratch_dir, env)
                 if broker_write_fd is not None:
                     os.close(broker_write_fd)
                     env.pop(_METADATA_BROKER_EVIDENCE_ENV, None)
@@ -12810,6 +12814,7 @@ def run_validations(
         clear_row_limits()  # NF-2026-02486: this thread's bound stall/backstop limits
         if batch_short_tmp is not None:
             shutil.rmtree(batch_short_tmp, ignore_errors=True)
+        keep_candidate_entries(workspace.repo, scratch_dir)  # sealed candidate runs only
         cleanup_validation_exec_scratch(scratch_dir)
 
 
