@@ -1216,7 +1216,7 @@ def finalization_git_timeout_seconds() -> float:
 def _worktree_manifest_paths(root: Path) -> list[tuple[str, Path]]:
     """List every mechanically relevant worktree file without following links."""
     rows: list[tuple[str, Path]] = []
-    stack = [root]
+    stack, prefix = [root], len(os.path.join(root, ""))
     while stack:
         directory = stack.pop()
         try:
@@ -1225,7 +1225,7 @@ def _worktree_manifest_paths(root: Path) -> list[tuple[str, Path]]:
             raise WorkspaceError(f"workspace_manifest_scan_failed:{directory}:{exc}") from exc
         for entry in entries:
             path = Path(entry.path)
-            relative = path.relative_to(root).as_posix()
+            relative = entry.path[prefix:].replace(os.sep, "/")
             # A linked worktree's .git pointer is Git-owned administrative
             # metadata, not candidate content and never an allowed output.
             if relative == ".git":
@@ -1325,9 +1325,9 @@ def _python_candidate_authority_rows(
     # not; they have no retained candidate delta to authorize.
     if workspace.tree_baseline is None:
         return []
-    current = _worktree_manifest(workspace.path)
+    inherited = set(workspace.inherited_rework_paths)  # below: only .py rows matter, so hash the recorded ones and list the rest
+    current = _worktree_manifest(workspace.path, hashed={p: None for p in (*workspace.tree_baseline, *inherited) if p.endswith(".py")})
     rows: list[dict[str, str]] = []
-    inherited = set(workspace.inherited_rework_paths)
     for relative in sorted(set(workspace.tree_baseline) | set(current) | inherited):
         if not relative.endswith(".py"):
             continue
