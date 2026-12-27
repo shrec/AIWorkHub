@@ -264,6 +264,13 @@ function effortSpan(row) {
 }
 
 for (const surface of SURFACES) {
+  if (surface.script.includes("TASK_ROW_SUBSTATE_BEGIN")) {
+    test(`${surface.name}: a click anywhere in a row can select its task`, () => {
+      const [row] = renderRows(surface.script, [{ ...BASE_TASK }]);
+      assert.strictEqual(row.dataset.taskId, BASE_TASK.task_id);
+    });
+  }
+
   test(`${surface.name}: header lists Effort right after Model`, () => {
     assert.deepStrictEqual(columnLabels(surface.html), COLUMNS);
   });

@@ -1684,6 +1684,8 @@ function renderTaskTable() {
   for (const task of tasks) {
     const row = document.createElement("tr");
     const taskId = String(task.task_id);
+    // The whole row opens Details, so the whole row must select the task.
+    row.dataset.taskId = taskId;
     if (taskId === state.selectedTaskId) {
       row.classList.add("is-selected");
     }
