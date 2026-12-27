@@ -476,7 +476,7 @@ def test_the_tracked_settings_are_a_fixed_point_of_the_merge() -> None:
     assert _commands(settings) == MANAGED_COMMANDS
     assert settings["hooks"]["PreToolUse"][0]["matcher"] == GUARD_MATCHER
     assert settings["hooks"]["SessionStart"][0]["matcher"] == "compact"
-    assert settings["env"]
+    assert settings["autoCompactWindow"] == provider_tool_guards.CLAUDE_AUTO_COMPACT_WINDOW
     # The tracked tree carries the byte hook, so the path-blind six are gone
     # and built-in Grep/Glob are judged by path instead (NF-2026-02669).
     deny = settings["permissions"]["deny"]
