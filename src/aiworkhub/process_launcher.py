@@ -59,7 +59,7 @@ from . import process_launcher_ext15
 from . import process_launcher_ext16
 from . import process_launcher_ext17
 from . import process_launcher_ext18
-from . import process_launcher_ext19, process_launcher_ext21
+from . import process_launcher_ext19, process_launcher_ext21, process_launcher_ext22
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -3938,10 +3938,15 @@ class ProcessManager:
         fd = os.open(lock_path, flags, 0o600)
         chmod_fd(fd, 0o600)
         with os.fdopen(fd, "a+", encoding="utf-8") as fh:
-            lock_fd(fh.fileno(), blocking=blocking)
+            try:
+                lock_fd(fh.fileno(), blocking=blocking)
+            except TimeoutError as exc:
+                raise process_launcher_ext22.request_lock_timeout(exc, lock_path) from exc
+            record_lock_holder(lock_path, caller_function="_request_lock")
             try:
                 yield
             finally:
+                clear_lock_holder(lock_path)
                 unlock_fd(fh.fileno())
 
     @contextmanager

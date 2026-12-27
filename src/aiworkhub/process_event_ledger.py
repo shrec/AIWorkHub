@@ -25,7 +25,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .platform_io import atomic_replace, chmod_fd, lock_fd, unlock_fd
+from .platform_io import (
+    AdvisoryLockTimeout,
+    atomic_replace,
+    chmod_fd,
+    clear_lock_holder,
+    describe_lock_holder,
+    lock_fd,
+    record_lock_holder,
+    unlock_fd,
+)
 
 
 ACTIVE_LEDGER_MAX_BYTES = 48 * 1024 * 1024
@@ -117,6 +126,16 @@ def ledger_paths(path: Path) -> list[Path]:
 
 @contextmanager
 def _append_lock(path: Path) -> Iterator[None]:
+    """Single-writer lock of one ledger file.
+
+    NF-2026-03265: a timed-out wait names this lock and the recorded holder.
+    A holder sidecar costs a write and an unlink, and this lock is taken for
+    every event, so a plain append records nothing and leaves no sidecar
+    behind; only the long holder (``enforce_archive_retention``, the archive
+    merge/compaction) records itself, and a timeout otherwise reports
+    ``holder=unknown``.
+    """
+
     lock_path = Path(f"{path}.append.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     flags = os.O_APPEND | os.O_CREAT | os.O_RDWR
@@ -125,7 +144,14 @@ def _append_lock(path: Path) -> Iterator[None]:
     fd = os.open(lock_path, flags, 0o600)
     chmod_fd(fd, 0o600)
     with os.fdopen(fd, "a+", encoding="utf-8") as handle:
-        lock_fd(handle.fileno(), blocking=True)
+        try:
+            lock_fd(handle.fileno(), blocking=True)
+        except TimeoutError as exc:
+            raise AdvisoryLockTimeout(
+                f"process_event_append_lock {lock_path.name}: {exc} "
+                f"{describe_lock_holder(lock_path)}",
+                errno=getattr(exc, "errno", None),
+            ) from exc
         try:
             yield
         finally:
@@ -1591,6 +1617,10 @@ def enforce_archive_retention(
     if not any(item != path for item in ledger_paths(path)):
         return False
     with _append_lock(path):
+        # NF-2026-03265: the merge/compaction is a long holder, so it alone
+        # records itself; a waiter's timeout then names it.
+        holder_lock = Path(f"{path}.append.lock")
+        record_lock_holder(holder_lock, caller_function="enforce_archive_retention")
         try:
             return _apply_archive_retention(
                 path,
@@ -1602,6 +1632,8 @@ def enforce_archive_retention(
         except (OSError, ValueError, RecursionError):
             _count_retention("failed")
             return False
+        finally:
+            clear_lock_holder(holder_lock)
 
 
 def _ordered_chain(order: Mapping[str, list[str]], group: Sequence[Path]) -> bool:

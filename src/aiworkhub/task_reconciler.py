@@ -64,6 +64,7 @@ from . import stale_recovery
 from . import task_store
 from ._version import __version__ as SERVER_VERSION
 from .platform_io import (
+    AdvisoryLockTimeout,
     DIRECTORY_DESCRIPTOR_BACKEND_NONE,
     chmod_fd,
     close_directory_descriptor,
@@ -89,6 +90,8 @@ MIN_SCAN_INTERVAL_SECONDS = 5.0
 # release and review recovery. 120 s bounds that stall; the pass defers between
 # tasks and the next scan resumes it, so nothing recorded is lost.
 SDLC_SYNC_PASS_BUDGET_S = 120.0
+# NF-2026-03265: bound of the reason text a deferred reconcile phase reports.
+RECONCILE_DEFERRED_MAX_CHARS = 300
 MAX_SCAN_INTERVAL_SECONDS = 3600.0
 SCAN_INTERVAL_ENV = "AIWORKHUB_RECONCILER_SCAN_INTERVAL_SECONDS"
 # Repository-local, non-durable runtime tree (never the historical
@@ -586,8 +589,18 @@ def run_scan(
         finally:
             phase_ms[name] = int((time.monotonic() - began) * 1000)
 
+    # NF-2026-03265: only a busy advisory lock defers this phase; the scan keeps
+    # an empty result with the keys its callers read and runs every later phase.
+    # Any other exception still fails the scan as before.
+    reconcile_deferred = ""
     with _phase("reconcile"):
-        result = mgr.reconcile(include_gc=include_gc)
+        try:
+            result = mgr.reconcile(include_gc=include_gc)
+        except AdvisoryLockTimeout as exc:
+            result = {"ok": True, "finalized": 0, "watched": 0, "gc_cleaned": 0}
+            reconcile_deferred = (
+                f"reconcile deferred, lock busy: {type(exc).__name__}: {exc}"
+            )[:RECONCILE_DEFERRED_MAX_CHARS]
     # NF-2026-03205: renew the host Claude login before it lapses while this
     # repository runs a Claude worker.  Bounded and never raising; outside the
     # timed phases because an idle hub spends no I/O on it.
@@ -687,6 +700,7 @@ def run_scan(
         "task_hygiene": task_hygiene,
         "review_chain_audit": review_chain_audit,
         **result,
+        "reconcile_deferred": reconcile_deferred,
         "review_recovery": review_recovery,
         "wave_goal_bindings": wave_goal_bindings,
         "wave_completion": wave_completion,
@@ -2261,10 +2275,24 @@ class ReconcilerService:
                 "scan_duration_seconds": scan_duration,
                 "phase_rss_peak_bytes": memory["phase_rss_peak_bytes"],
             })
+            # NF-2026-03265: a busy lock in the reconcile phase is a deferral,
+            # not an error. The streak counts consecutive deferred scans and
+            # a successful reconcile resets it; a failed scan reached no
+            # verdict on the lock, so it leaves both as they stood.
+            prior_streak = previous.get("reconcile_deferred_streak")
+            prior_streak = prior_streak if type(prior_streak) is int and prior_streak > 0 else 0
+            deferred = str(result.get("reconcile_deferred") or "")[:RECONCILE_DEFERRED_MAX_CHARS]
+            if error:
+                deferred = str(previous.get("reconcile_deferred") or "")[:RECONCILE_DEFERRED_MAX_CHARS]
+                deferred_streak = prior_streak
+            else:
+                deferred_streak = prior_streak + 1 if deferred else 0
             completed = {
                 "scan_finished_epoch": time.time(),
                 "scan_duration_seconds": scan_duration,
                 "last_error": error,
+                "reconcile_deferred": deferred,
+                "reconcile_deferred_streak": deferred_streak,
                 "finalized": result.get("finalized", 0),
                 "watched": result.get("watched", 0),
                 "gc_included": include_gc,
