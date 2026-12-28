@@ -10190,6 +10190,7 @@ class ProcessManager:
                 refusal_kind=str(sealed_map.get("refusal_kind") or ""),
             )
             failure_class = str(terminal_disposition["failure_class"])
+            failure_class_fields = {"failure_class": failure_class, "failure_class_evidence": str(terminal_disposition["evidence"])}
             provider_error_fields = terminal_failure_classification.provider_error_record(
                 state=terminal_state, sealed_failure=provider_sealed_failure, **terminal_log_paths
             )
@@ -10415,10 +10416,7 @@ class ProcessManager:
                             # and an operator can finally tell "the provider
                             # hiccuped" from "this work is wrong" on the card
                             # itself instead of from a bare exit code.
-                            "failure_class": failure_class,
-                            "failure_class_evidence": str(
-                                terminal_disposition["evidence"]
-                            ),
+                            **failure_class_fields,
                             # The sealed, provider-owned error object, when one
                             # was read at the boundary.  It is what
                             # ``workforce_catalog._route_failure_kind`` trusts,
@@ -10426,11 +10424,8 @@ class ProcessManager:
                             # circuit be computed from the 90-day event log
                             # instead of the short-horizon process ledger.
                             **(
-                                {"provider_error": provider_sealed_failure["provider_error"]}
-                                if isinstance(provider_sealed_failure, dict)
-                                and isinstance(
-                                    provider_sealed_failure.get("provider_error"), dict
-                                )
+                                {"provider_error": sealed_map["provider_error"]}
+                                if isinstance(sealed_map.get("provider_error"), dict)
                                 else provider_error_fields
                             ),
                             "error": _settle_terminal_failure_authority()["diagnostic"],
@@ -10439,9 +10434,7 @@ class ProcessManager:
                             "liveness_lost": liveness_lost,
                             "stall_detected": False,
                             "stall_idle_seconds": stall_idle_seconds,
-                            "stall_last_meaningful_phase": supervisor_status.get(
-                                "last_meaningful_phase"
-                            ),
+                            "stall_last_meaningful_phase": supervisor_status.get("last_meaningful_phase"),
                             "stall_last_meaningful_progress_epoch": supervisor_status.get(
                                 "last_meaningful_progress_epoch"
                             ),
@@ -11333,11 +11326,8 @@ class ProcessManager:
                 **final_terminal_failure_authority, **cancel_fields,
                 # The class and the constant that named it: a transient retry records
                 # no terminal evidence, and the logs go with the worktree.
-                **({
-                    **provider_error_fields,
-                    "failure_class": failure_class,
-                    "failure_class_evidence": str(terminal_disposition["evidence"]),
-                } if terminal_state in {"launch_failed", "worker_failed"} else {}),
+                **({**provider_error_fields, **failure_class_fields}
+                   if terminal_state in {"launch_failed", "worker_failed"} else {}),
                 **(
                     {
                         "terminal_reason": {"code": "sandbox_spawn_failed"},
