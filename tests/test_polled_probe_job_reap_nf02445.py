@@ -223,6 +223,22 @@ def test_real_grandchild_does_not_pin_the_cwd(tmp_path: Path, ending: str) -> No
         child.cancel()
 
 
+def test_a_spawn_sweeps_only_its_own_stale_outputs(tmp_path: Path) -> None:
+    old = time.time() - repo_policy._PROBE_OUTPUT_STALE_SECONDS - 60
+    stale, foreign, fresh = (tmp_path / name for name in ("swp-a.out", "other-a.out", "swp-b.out"))
+    for path in (stale, foreign, fresh):
+        path.write_bytes(b"x")
+    for path in (stale, foreign):
+        os.utime(path, (old, old))
+    child = repo_policy._PolledChild(tmp_path)
+    try:
+        assert child._spawn([sys.executable, "-c", ""], 60.0, prefix="swp-", suffixes=(".out",)) is None
+        assert not stale.exists()
+        assert foreign.exists() and fresh.exists()
+    finally:
+        child.cancel()
+
+
 # NF-2026-02447: both ``opencode models`` spawn sites run from the resolved
 # directory of the executable, never from the caller's working directory.
 

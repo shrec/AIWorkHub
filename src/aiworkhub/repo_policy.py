@@ -1681,6 +1681,8 @@ def _seed_opencode_models_from_disk(key: tuple[Any, ...]) -> bool:
 _POLLED_PROBE_THREAD_CLASS: Any = None
 _OPENCODE_PROBE_RUNTIME_PARTS: tuple[str, ...] = ("opencode_models_probe",)
 _OPENCODE_PROBE_KILL_TIMEOUT_SECONDS = 0.5
+# Far past every polled child's deadline: a file this old belongs to no running one.
+_PROBE_OUTPUT_STALE_SECONDS = 24 * 3600.0
 
 
 def enable_polled_opencode_probe(thread_class: Any) -> None:
@@ -1753,6 +1755,18 @@ def _remove_probe_outputs(paths: Any, wait: float = 0.0) -> None:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
+
+
+def _sweep_stale_probe_outputs(runtime_dir: Path, prefix: str) -> None:
+    """Remove outputs an earlier child held past the bounded wait of its own removal."""
+
+    cutoff = time.time() - _PROBE_OUTPUT_STALE_SECONDS
+    for path in runtime_dir.glob(f"{prefix}*"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def _open_probe_job(process: Any) -> tuple[tuple[Any, Any] | None, str | None]:
@@ -1836,6 +1850,7 @@ class _PolledChild:
         reason: str | None = None
         try:
             self._runtime_dir.mkdir(parents=True, exist_ok=True)
+            _sweep_stale_probe_outputs(self._runtime_dir, prefix)
             for suffix in suffixes:
                 descriptor, name = tempfile.mkstemp(
                     prefix=prefix, suffix=suffix, dir=self._runtime_dir

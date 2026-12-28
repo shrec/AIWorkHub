@@ -52,6 +52,7 @@
 - An accept no longer runs all checks a second time because an unrelated uncommitted file appeared in the project meanwhile. In a hosted project that happened in 10 of 60 accepts and cost 8 to 20 minutes each time (NF-2026-03291)
 - The accept's limited set of neighbour tests starts with the tests that name a changed function. The set was filled in alphabetical order, and one accept had left out all 11 test files that its change broke (NF-2026-03292)
 - Finished worktrees are renamed aside at once and deleted in the background: deleting them was about 150 seconds of every accept on a slow disk (NF-2026-03290)
+- A provider check of the dashboard on Windows no longer leaves its small output files behind: the next check removes what the previous one could not delete in time
 - Before each validation command only the Python files of the tree are checked against the repository, not every file
 - The storage cleanup reads the card table in 3 s of processor time instead of 17, after every task event
 - An input that a failed validation run names and that git ignores is copied into the validation tree from then on, by itself or from the `include` list in `.aiworkhub/validation_inputs.json` (NF-2026-03289)

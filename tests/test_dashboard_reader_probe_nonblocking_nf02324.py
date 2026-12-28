@@ -76,6 +76,8 @@ def reader_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(module, "threading", module.threading)
     monkeypatch.setattr(dashboard, "_snapshot_read_worker_limit", dashboard._snapshot_read_worker_limit)
     monkeypatch.setattr(repo_policy, "_POLLED_PROBE_THREAD_CLASS", None)
+    # A loaded host closes a killed child's file handles later than the product's bound.
+    monkeypatch.setattr(repo_policy, "_OPENCODE_PROBE_KILL_TIMEOUT_SECONDS", 10.0)
     monkeypatch.setattr(repo_policy, "_OPENCODE_LAST_GOOD_MODELS", {})
     monkeypatch.setattr(repo_policy, "_OPENCODE_LAST_PROBE", {})
     monkeypatch.setattr(opencode_auth, "owner_custom_provider_models", lambda: [OWNER_MODEL])
