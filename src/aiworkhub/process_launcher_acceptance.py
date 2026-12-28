@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
@@ -606,6 +607,117 @@ def verify_hand_promotion(
     }, ""
 
 
+# NF-2026-03285: a promotion_conflict card finishes through ``hand_promotion`` only
+# when its candidate landed and its declared commands pass on HEAD.
+HAND_PROMOTION_CANDIDATE_PATH_NOT_LANDED = "hand_promotion_candidate_path_not_landed"
+HAND_PROMOTION_VALIDATION_FAILED = "hand_promotion_validation_failed"
+HAND_PROMOTION_VALIDATION_UNAVAILABLE = "hand_promotion_validation_unavailable"
+HAND_PROMOTION_REVIEW_BASIS = "manager_hand_merge"
+HAND_PROMOTION_VALIDATION_TAIL_CHARS = 1000
+HAND_PROMOTION_VALIDATION_ROWS_MAX = 50
+
+
+def hand_promotion_coverage_refusal(
+    repo: Path, evidence: dict[str, Any], verified: dict[str, Any]
+) -> str:
+    """The refusal naming a candidate path the manager's merge never landed, or ``""``.
+
+    Every path in the sealed ``changed_path_hashes`` must be changed by the hand
+    commit or already hold the candidate's sealed bytes (``None`` = absent) at
+    ``HEAD``. An unreadable ``HEAD`` or unsafe path refuses; nothing is assumed landed.
+    """
+    from . import sdlc_attribution as attribution
+
+    stored = evidence.get("changed_path_hashes")
+    if not isinstance(stored, dict) or not stored:
+        return "evidence_changed_hashes_missing"
+    rc, out = attribution.git_run(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head = out.decode("ascii", "replace").strip() if rc == 0 else ""
+    if not attribution.safe_git_oid(head):
+        return HAND_PROMOTION_HEAD_UNREADABLE
+    in_commit = set(verified.get("commit_paths") or ())
+    for relative in sorted(str(path) for path in stored):
+        if relative in in_commit:
+            continue
+        not_landed = f"{HAND_PROMOTION_CANDIDATE_PATH_NOT_LANDED}:{relative}"[:300]
+        if not attribution.safe_repo_relative_path(relative):
+            return not_landed
+        if attribution.commit_path_sha256(repo, head, relative) != stored.get(relative):
+            return not_landed
+    return ""
+
+
+def _hand_promotion_validation_refusal(exc: Exception) -> dict[str, Any]:
+    """``hand_promotion_validation_failed:<command>`` with the red row's output tail."""
+    rows = [dict(row) for row in getattr(exc, "results", None) or () if isinstance(row, dict)]
+    red = next((row for row in rows if row.get("returncode") not in (0, None)), None)
+    command = str((red or {}).get("command") or str(exc) or "unknown")[:300]
+    tail = (
+        str((red or {}).get("stdout_tail") or "") + str((red or {}).get("stderr_tail") or "")
+    )[-HAND_PROMOTION_VALIDATION_TAIL_CHARS:]
+    return {
+        "error": f"{HAND_PROMOTION_VALIDATION_FAILED}:{command}",
+        "validation_output_tail": tail,
+        "validation": rows[:HAND_PROMOTION_VALIDATION_ROWS_MAX],
+    }
+
+
+def hand_promotion_validation_proof(
+    repo: Path,
+    *,
+    request_id: str,
+    card: dict[str, Any],
+    latest: dict[str, Any],
+    seams: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str]:
+    """Run the card's declared commands on a detached worktree of ``HEAD``.
+
+    ``(rows, None, cleanup_error)`` when every command is green (no declared
+    command passes, vacuously); ``([], refusal, cleanup_error)`` when one is red or
+    the proof tree cannot be built or run -- never a pass. HEAD already contains
+    the change, so there is no baseline comparison. The worktree is removed on
+    every exit (``seams.cleanup_workspace``).
+    """
+    from . import worker_materialize, worker_workspace
+    from .process_launcher_validation import declared_validation_commands
+
+    def unavailable(detail: str) -> dict[str, Any]:
+        return {"error": f"{HAND_PROMOTION_VALIDATION_UNAVAILABLE}:{detail}"[:500]}
+
+    try:
+        commands = declared_validation_commands(card)
+    except WorkspaceError as exc:
+        return [], unavailable(str(exc)), ""
+    if not commands:
+        return [], None, ""
+    # The combined-tree id shape, so retention recognises (and sweeps) a leftover.
+    digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
+    proof_request_id = f"union2_{digest}_{uuid.uuid4().hex[:16]}"
+    workspace = None
+    refusal: dict[str, Any] | None = None
+    rows: list[dict[str, Any]] = []
+    try:
+        workspace = worker_workspace.create_workspace(repo, proof_request_id, card, "validation")
+        worker_materialize.expand_full_tree(
+            workspace.path, card, repo,
+            run=worker_workspace._run,
+            timeout=worker_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS,
+            failure=lambda detail: WorkspaceError("hand_promotion_full_tree_failed:" + detail),
+        )
+        rows = [dict(row) for row in seams.run_declared_validations(workspace, card, latest)]
+    except worker_workspace.ValidationRunError as exc:
+        refusal = _hand_promotion_validation_refusal(exc)
+    except (WorkspaceError, OSError, ValueError, TypeError) as exc:
+        refusal = unavailable(f"{type(exc).__name__}:{exc}")
+    cleanup_error = ""
+    if workspace is not None:
+        try:
+            seams.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+        except (WorkspaceError, OSError) as exc:
+            cleanup_error = (str(exc)[:500] or type(exc).__name__)
+    return ([] if refusal else rows), refusal, cleanup_error
+
+
 def accept_hand_promotion(
     manager: Any,
     *,
@@ -648,11 +760,37 @@ def accept_hand_promotion(
     )
     if verified is None:
         return refuse(error)
+    # NF-2026-03285: the one predicate (``task_engine``) that admits a
+    # promotion_conflict card -- whose declared validations never ran.
+    terminal_review = card.get("terminal_review")
+    conflict = task_engine.hand_promotion_admits_substatus(
+        terminal_review.get("substatus") if isinstance(terminal_review, dict) else "",
+        hand_promotion,
+    )
+    if conflict:
+        # Condition 1: the hand commit (or HEAD already) holds every candidate path.
+        not_landed = hand_promotion_coverage_refusal(manager.repo, evidence, verified)
+        if not_landed:
+            return refuse(not_landed)
     # The SAME reviewer/risk decision the writable accept makes for this
     # request, judged on the verified commit; a refusal leaves everything as is.
     gate_refusal = seams.review_gate(verified=verified)
     if gate_refusal is not None:
         return gate_refusal
+    proof: dict[str, Any] = {}
+    if conflict:
+        # Condition 2: the card's declared commands, run on a detached HEAD tree.
+        proof_rows, proof_refusal, proof_cleanup_error = hand_promotion_validation_proof(
+            manager.repo, request_id=request_id, card=card, latest=latest, seams=seams
+        )
+        if proof_refusal:
+            return {**refuse(proof_refusal["error"]), **proof_refusal}
+        # Condition 3: no reviewer can be bound here; the basis is the manager's merge.
+        proof = {
+            "review_basis": HAND_PROMOTION_REVIEW_BASIS,
+            "validation": proof_rows,
+            **({"validation_workspace_cleanup_error": proof_cleanup_error} if proof_cleanup_error else {}),
+        }
     record = {
         "commit_sha": verified["commit_sha"],
         "reason": str(hand_promotion.get("reason") or "").strip(),
@@ -694,6 +832,7 @@ def accept_hand_promotion(
             "promoted_paths": verified["commit_paths"],
             "hand_promotion": record,
             "attempt_artifact_manifest": manifest,
+            **proof,  # NF-2026-03285: review_basis + validation rows, promotion_conflict only
         },
         accepted_outcome_receipt=receipt,
     )

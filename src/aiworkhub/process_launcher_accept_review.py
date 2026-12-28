@@ -3692,6 +3692,7 @@ def fold_accept_blockers(
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Any] | None = None,
     debt_lifts_low: bool = False,
+    hand_promotion: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Every acceptance blocker decidable from persisted evidence alone.
 
@@ -3729,8 +3730,15 @@ def fold_accept_blockers(
     # NF-2026-01845: only a VALIDATED correction whose origin is the
     # validation_failed substatus itself admits that substatus. NF-2026-01160:
     # through the ONE predicate accept_preview and accept_review both fold.
-    if str(terminal_substatus) != "review_ready" and not (
-        validation_failed_correction_admitted(terminal_substatus, manager_correction)
+    # NF-2026-03285: a hand_promotion admits exactly promotion_conflict, through
+    # the ONE predicate ``task_engine.accept_review`` and ``accept_review`` share.
+    from .task_engine import hand_promotion_admits_substatus
+
+    hand_admitted = hand_promotion_admits_substatus(terminal_substatus, hand_promotion)
+    if (
+        str(terminal_substatus) != "review_ready"
+        and not validation_failed_correction_admitted(terminal_substatus, manager_correction)
+        and not hand_admitted
     ):
         blockers.append(
             _blocker("terminal_substatus_not_review_ready", str(terminal_substatus))
@@ -3781,7 +3789,10 @@ def fold_accept_blockers(
         ),
         "",
     )
-    if lens_census_complete:
+    # NF-2026-03285: no reviewer can be bound to a promotion_conflict candidate,
+    # so a hand_promotion's missing lens is not a blocker (``review_basis`` is
+    # recorded as manager_hand_merge); tier confirmation is judged below.
+    if lens_census_complete and not hand_admitted:
         for lens in required:
             if lens in usable_lenses:
                 continue
@@ -5172,6 +5183,7 @@ def _hand_promotion_review_gate(
     confirm_high_risk: bool,
     confirm_destructive_change: bool,
     hand_finding_ids: Sequence[str] = (),
+    hand_promotion: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """NF-2026-02524: the reviewer/risk decision ``accept_review`` makes, for a hand commit.
 
@@ -5311,11 +5323,22 @@ def _hand_promotion_review_gate(
         **({"finding_dispositions": dispositions} if dispositions else {}),
         # NF-2026-03275: the named findings enter the fold's own lift, not a second rule.
         **({"manager_correction": hand_correction} if hand_correction else {}),
+        # NF-2026-03285: admits promotion_conflict only; ``None`` for a review_ready card.
+        hand_promotion=hand_promotion,
     )
     blockers = [
         *fold["blockers"],
         *accept_gate_blockers(self.repo, task_id=task_id, request_id=request_id, card=card),
     ]
+    # NF-2026-03285: with the missing-lens blocker waived (no reviewer can be bound to
+    # a promotion_conflict), the critical tier must still be refused explicitly --
+    # ``confirm_high_risk`` never clears it. High keeps its explicit_human_approval fold.
+    from .task_engine import hand_promotion_admits_substatus
+
+    if hand_promotion_admits_substatus(
+        terminal_review.get("substatus"), hand_promotion
+    ) and str(risk_profile.get("effective_tier") or "") == "critical":
+        blockers.append(_blocker("hand_promotion_critical_tier_refused", "critical"))
     if not blockers:
         return None
     return refuse(
@@ -5836,7 +5859,24 @@ def accept_review(
         # pre-check on the RAW payload. The decision is
         # ``validation_failed_correction_admitted`` on the VALIDATED record,
         # inside the fold accept_preview returns too (``accept_fold`` below).
-        if str(terminal_review.get("substatus") or "") != "review_ready" and not correction_offered:
+        # NF-2026-03285: a hand_promotion admits exactly promotion_conflict, through
+        # the ONE predicate (``task_engine.hand_promotion_admits_substatus``) the
+        # reviewer fold and ``task_engine.accept_review`` also use.
+        # A local import: ``task_engine`` here is the re-bound seam name, which a
+        # test may replace wholesale; the predicate has exactly one definition.
+        from .task_engine import (
+            HAND_PROMOTION_CONFLICT_SUBSTATUS,
+            hand_promotion_admits_substatus,
+        )
+
+        hand_conflict_admitted = hand_promotion_admits_substatus(
+            terminal_review.get("substatus"), hand_promotion
+        )
+        if (
+            str(terminal_review.get("substatus") or "") != "review_ready"
+            and not correction_offered
+            and not hand_conflict_admitted
+        ):
             # NF-2026-02634: the refusal names the card's status, substatus and
             # claim_epoch (one definition, ``accept_job.card_state``).
             from . import accept_job
@@ -5852,6 +5892,13 @@ def accept_review(
                 "card_state": accept_job.card_state(card),
                 "request_id": request_id,
                 "task_id": task_id,
+                # NF-2026-03285: only a promotion_conflict card has a way forward.
+                **(
+                    {"next": "aiworkhub_agent_accept_review with hand_promotion={commit_sha, reason}"}
+                    if str(terminal_review.get("substatus") or "")
+                    == HAND_PROMOTION_CONFLICT_SUBSTATUS
+                    else {}
+                ),
             }
         deterministic = card.get("deterministic_verification") or {}
         if deterministic:
@@ -5879,6 +5926,7 @@ def accept_review(
             deterministic.get("applicable")
             and not deterministic.get("pass")
             and not correction_offered
+            and not hand_conflict_admitted  # NF-2026-03285: same predicate as above
         ):
             return {
                 "ok": False,
@@ -5973,12 +6021,34 @@ def accept_review(
                     "request_id": request_id,
                     "task_id": task_id,
                 }
+            hand_evidence = evidence
+            if hand_conflict_admitted:
+                # NF-2026-03285: a promotion_conflict card seals no attempt-artifact
+                # manifest; like validation_failed it lives only on the finalization
+                # event and is verified from disk here, never taken on trust.
+                try:
+                    conflict_manifest, _unused_record = validation_failed_source_evidence(
+                        events, evidence
+                    )
+                    hand_evidence = {
+                        **evidence,
+                        "attempt_artifact_manifest": self._verify_attempt_artifact_receipt(
+                            request_id, conflict_manifest
+                        ),
+                    }
+                except WorkspaceError as exc:
+                    return {
+                        "ok": False,
+                        "error": f"hand_promotion_attempt_artifact_unverified:{exc}"[:500],
+                        "request_id": request_id,
+                        "task_id": task_id,
+                    }
             return accept_hand_promotion(
                 self,
                 request_id=request_id,
                 task_id=task_id,
                 card=card,
-                evidence=evidence,
+                evidence=hand_evidence,
                 latest=latest,
                 runner=runner,
                 topic=topic,
@@ -5992,6 +6062,7 @@ def accept_review(
                     assert_gc_safe_workspace_shape=assert_gc_safe_workspace_shape,
                     utcnow=_utcnow,
                     enter_promotion_lock=_enter_promotion_lock,
+                    run_declared_validations=_run_declared_validations,
                     review_gate=partial(
                         _hand_promotion_review_gate,
                         self,
@@ -6007,6 +6078,7 @@ def accept_review(
                         confirm_high_risk=confirm_high_risk,
                         confirm_destructive_change=confirm_destructive_change,
                         hand_finding_ids=tuple(hand_promotion.get("finding_ids") or ()),
+                        hand_promotion=hand_promotion,
                     ),
                 ),
             )

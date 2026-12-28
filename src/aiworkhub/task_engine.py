@@ -1325,6 +1325,26 @@ def _correction_accepted_from_validation_failed(card: dict[str, Any], receipt: A
     )
 
 
+HAND_PROMOTION_CONFLICT_SUBSTATUS = "promotion_conflict"
+
+
+def hand_promotion_admits_substatus(terminal_substatus: Any, hand_promotion: Any) -> bool:
+    """THE predicate that lets a ``hand_promotion`` admit a non-review_ready card.
+
+    NF-2026-03285: exactly ``promotion_conflict`` -- a candidate the finalizer
+    could not merge, so its declared validations never ran -- and only when a
+    hand-promotion payload (the accept's validated payload, or the receipt's own
+    ``hand_promotion`` object) is present. One definition for the accept's
+    substatus and deterministic-verification refusals, the reviewer fold and
+    ``accept_review`` below; every other substatus stays refused.
+    """
+    return (
+        str(terminal_substatus or "") == HAND_PROMOTION_CONFLICT_SUBSTATUS
+        and isinstance(hand_promotion, dict)
+        and bool(hand_promotion)
+    )
+
+
 def _receipt_sealed_card(
     card: dict[str, Any], receipt: Any, attempt_artifact_manifest: Any
 ) -> dict[str, Any]:
@@ -1337,7 +1357,12 @@ def _receipt_sealed_card(
     ``accept_evidence`` -- still hash-bound by ``attempt_artifact_manifest_id``.
     Every other card is returned unchanged; the stored card is never mutated.
     """
-    if not _correction_accepted_from_validation_failed(card, receipt):
+    terminal_now = card.get("terminal_review")
+    hand_admitted = hand_promotion_admits_substatus(
+        str(terminal_now.get("substatus") or "") if isinstance(terminal_now, dict) else "",
+        receipt.get("hand_promotion") if isinstance(receipt, dict) else None,
+    )  # NF-2026-03285: a hand-promoted promotion_conflict seals no manifest either
+    if not _correction_accepted_from_validation_failed(card, receipt) and not hand_admitted:
         return card
     terminal_review = card["terminal_review"]
     evidence = terminal_review.get("evidence")
@@ -1508,7 +1533,18 @@ def accept_review(
         from_validation_failed = _correction_accepted_from_validation_failed(
             card, accepted_outcome_receipt
         )
-        if terminal_substatus != "review_ready" and not from_validation_failed:
+        # NF-2026-03285: the receipt's own ``hand_promotion`` admits a
+        # promotion_conflict candidate, through the one shared predicate.
+        if (
+            terminal_substatus != "review_ready"
+            and not from_validation_failed
+            and not hand_promotion_admits_substatus(
+                terminal_substatus,
+                accepted_outcome_receipt.get("hand_promotion")
+                if isinstance(accepted_outcome_receipt, dict)
+                else None,
+            )
+        ):
             conn.rollback()
             return {
                 "ok": False, "returncode": 1, "command": command, "stdout": "",
