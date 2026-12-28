@@ -214,6 +214,7 @@ def test_the_recorder_drops_what_a_test_does_under_an_in_repository_basetemp(
     assert sorted(payload["tests"]) == [PLAIN, TMP]
     row = payload["tests"][TMP]
     assert row["reads"] == ["src/app/table.txt"]
-    # A script outside the repository can import any of it: the child is not narrowed.
-    assert row["children"] == [tis.WHOLE_REPOSITORY]
+    # The child script imports only the standard library, so it reaches no repository file
+    # (NF-2026-03192); its own path under the basetemp is not recorded either.
+    assert row["children"] == []
     assert row["incomplete"] is False
