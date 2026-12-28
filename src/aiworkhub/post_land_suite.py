@@ -55,6 +55,12 @@ LAST_FILE = "last.json"
 PREVIOUS_FILE = "previous.json"
 LOG_DIR = "logs"
 STEP_NAME = "run"
+# A host job gives its steps no path to this package: the step brings its own (NF-2026-03305).
+_PACKAGE_PARENT = Path(__file__).resolve().parents[1]
+_STEP_CODE = (
+    "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module('aiworkhub.post_land_suite', run_name='__main__', alter_sys=True)"
+)
 READ_RETRIES = 5
 
 DEFAULT_SETTLE_SECONDS = 300
@@ -497,7 +503,7 @@ def _maybe_start(root: Path, config: Mapping[str, Any], now: float) -> dict[str,
         "started_epoch": now, "attempts": 1, "job_id": None,
         "commands": config["commands"], "chunk_files": config["chunk_files"],
         "resources": _job_resources(config["commands"]),
-        "step_argv": [sys.executable, "-m", "aiworkhub.post_land_suite", "run",
+        "step_argv": [sys.executable, "-P", "-c", _STEP_CODE, str(_PACKAGE_PARENT), "run",
                       "--repo", str(root), "--state", str(run_path)],
     }
     for stale in (PROGRESS_FILE, PROGRESS_LINES_FILE):
@@ -615,6 +621,21 @@ def _name_guilty(root: Path, previous: Any, record: dict[str, Any]) -> None:
 # --- command line (the host job's step) ------------------------------------------
 
 
+def _leave_server_environment() -> None:
+    """Drop what the MCP server was started with, so the project's tests run as in a terminal.
+
+    ``AIWORKHUB_REPO_ROOT`` and its siblings made hundreds of tests fail that are green for
+    the owner (NF-2026-03305). This process exists only for the run, so its own environment
+    is the one place that reaches the chunks and the bisect alike.
+    """
+    for name in [n for n in os.environ if n.upper().startswith("AIWORKHUB_")]:
+        del os.environ[name]
+    kept = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and Path(p) != _PACKAGE_PARENT]
+    os.environ.pop("PYTHONPATH", None)
+    if kept:
+        os.environ["PYTHONPATH"] = os.pathsep.join(kept)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="aiworkhub.post_land_suite")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -622,6 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner.add_argument("--repo", required=True)
     runner.add_argument("--state", required=True)
     args = parser.parse_args(argv)
+    _leave_server_environment()
     try:
         progress = run(args.repo, args.state, on_new_failures=_name_guilty)
     except Exception as exc:  # noqa: BLE001 -- a non-zero exit is the host job's failure signal

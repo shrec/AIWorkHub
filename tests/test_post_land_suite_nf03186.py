@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -204,7 +206,7 @@ def test_a_valid_config_loads_with_the_host_job_argv_check(bare):
 
 def test_the_step_argv_is_accepted_by_the_host_job_spec_parser_without_git(bare):
     state = _run_path(bare.repo)
-    argv = [sys.executable, "-m", "aiworkhub.post_land_suite", "run", "--repo", str(bare.repo), "--state", str(state)]
+    argv = [sys.executable, "-P", "-c", pls._STEP_CODE, "x", "run", "--repo", str(bare.repo), "--state", str(state)]
     spec = host_job.parse_spec([{"name": pls.STEP_NAME, "argv": argv}], repo_root=bare.repo)
     assert spec["steps"][0]["argv"] == argv
 
@@ -273,7 +275,7 @@ def test_an_idle_repository_starts_one_job_on_head(env):
     (start,) = env.jobs.starts
     assert start["commit"] == head
     (step,) = start["steps"]
-    assert step["argv"][1:4] == ["-m", "aiworkhub.post_land_suite", "run"]
+    assert step["argv"][4:6] == [str(Path(pls.__file__).resolve().parents[1]), "run"]
     run_rec = json.loads(_run_path(env.repo).read_text(encoding="utf-8"))
     assert run_rec["commit"] == head
     assert run_rec["tree_id"] == _git(env.repo, "rev-parse", "HEAD^{tree}")
@@ -286,6 +288,37 @@ def test_the_step_argv_is_accepted_by_the_host_job_spec_parser(env):
     run_rec = json.loads(_run_path(env.repo).read_text(encoding="utf-8"))
     spec = host_job.parse_spec([pls._step(run_rec)], repo_root=env.repo)
     assert spec["steps"][0]["argv"] == run_rec["step_argv"]
+
+
+def test_the_step_finds_the_package_without_an_installed_one(env):
+    """NF-2026-03305: in a hosted project no interpreter has the hub's package installed."""
+    env.configure()
+    pls.tick(env.repo)
+    argv = json.loads(_run_path(env.repo).read_text(encoding="utf-8"))["step_argv"]
+    bare_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    done = subprocess.run(  # -S: no site-packages, so no editable install either
+        [argv[0], "-S", *argv[1:]], cwd=env.repo, env=bare_env, capture_output=True, text=True
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    assert json.loads(done.stdout) == {"status": "yielded"}  # the real idleness check, no task store
+
+
+def test_the_suite_does_not_see_the_environment_of_the_mcp_server(bare, monkeypatch):
+    """NF-2026-03305: the server's repository binding made hundreds of green tests fail."""
+    own = str(Path(pls.__file__).resolve().parents[1])
+    code = (
+        "import os; print([n for n in os.environ if n.upper().startswith('AIWORKHUB_')],"
+        " os.environ.get('PYTHONPATH')); raise SystemExit(7)"
+    )
+    state = _hand_run(bare, [{"name": "whole", "argv": [sys.executable, "-c", code]}])
+    monkeypatch.setattr(pls, "busy", lambda _root: False)
+    monkeypatch.chdir(bare.repo)
+    server = {"AIWORKHUB_REPO_ROOT": "x", "AIWORKHUB_MCP_STDIO_BACKEND": "stdlib",
+              "PYTHONPATH": os.pathsep.join([own, "kept"])}
+    with mock.patch.dict(os.environ, server):
+        assert pls.main(["run", "--repo", str(bare.repo), "--state", str(state)]) == 0
+    log = pls.run_dir(bare.repo) / pls.LOG_DIR / "whole-0.log"
+    assert log.read_text(encoding="utf-8").strip() == "[] kept"
 
 
 def test_a_busy_repository_starts_nothing(env):
