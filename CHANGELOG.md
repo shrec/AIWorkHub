@@ -14,6 +14,8 @@ noted by package/extension version and release tag.
 - **A merge conflict returns to its worker by itself.** When two cards change the same lines, the second one goes back with the conflicting files named and continues from there. Before, it waited for the manager.
 - **A paid review is not lost over one small remark.** A low finding without a usable location stays in the review as a note.
 - **A card that could not start is refused when you create it.** On Windows the files of a card's read folders are copied for the worker, and a folder that was too large stopped the card only at launch, without a reason. Now the creation refuses it and names the largest file. The limit grew from 32 to 256 MiB.
+- **Work done before a lost provider connection is kept.** When the connection to the model drops, the next worker continues from the files of the interrupted run. One new file next to them, or a commit on main, could throw all of it away.
+- **A worker no longer pays for an advisor that is not stronger than itself.** An Opus worker had an Opus advisor; in one large project that was about 18 % of the cost of its attempts, with no better result.
 - **A wrong folder in a card's write list is noticed.** When a listed file does not exist but the repository has a file of the same name elsewhere, the reply shows where it is. Before, the worker ran and could only stop.
 - **The idle-time test suite works in every project.** It starts without AIWorkHub in the project's own Python, and the tests run as they do in your terminal. In 0.13.60 the server's settings could turn green tests red.
 
@@ -27,8 +29,15 @@ noted by package/extension version and release tag.
 - On Windows the read folders of a card may hold up to 256 MiB together, was 32 MiB. Copying, comparing and deleting took 0.6 s for 32 MiB and 2.6 s for 256 MiB on a slow disk (NF-2026-03302)
 - The release cut of this repository creates the tag only after CI is green on the pushed commit. A stopped cut undoes its own version bump, and the next run repeats only what is not proven yet (NF-2026-03193, NF-2026-03197, NF-2026-03300, NF-2026-03301)
 
+- A worker gets the configured advisor only when the advisor is a stronger model than the worker. The `opus` setting still gives Sonnet and Haiku workers an Opus advisor
+- The stored record of an attempt no longer contains the list of every file in the worktree, which took several megabytes per attempt in a large project. The list stays in the request's own file (NF-2026-03316)
+
 ### Fixed
 
+- An interrupted attempt is carried into its retry when the worker had created a new file under a `**` pattern, or when main got a commit to a changed file. The whole attempt used to be dropped (NF-2026-03315)
+- The process event of a failed worker records the failure class and what decided it, so a retried attempt can be explained afterwards (NF-2026-03315)
+- A retained successful attempt can be recovered for rework again. The check compared two different forms of the same worktree record and refused every real one (NF-2026-03316)
+- A launch that fails reports its own error when the clean-up after it is refused too. Before, only the clean-up was named (NF-2026-03177)
 - `cmake --preset` no longer fails in the coordinator's check with "Unable to (re)create the private pkgRedirects directory" on a card that was launched before the update or was returned for rework. Such a card still held built programs that an earlier version had copied into its worktree. The card's own build rewrote them, they counted as its changes, and the build folder lost its write permission. Keep `.aiworkhub/runtime/validation_inputs_learned.json`: it is how these programs are recognised (NF-2026-03306)
 - A read folder that the launch would refuse is refused when the card is created. The refusal names the largest file and says what to do (NF-2026-03302)
 - A worker process that exits while the running ones are counted leaves the table in the same pass. It could stay listed until the next call
