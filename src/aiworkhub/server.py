@@ -9740,6 +9740,8 @@ def _validation_failed_review_state(card: Any) -> dict[str, Any]:
 
 def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[str, Any]:
     """One request's review packet: the body of a single ``aiworkhub_review_packet`` call."""
+    from . import auto_accept_lane  # local: only a packet call needs the lane
+
     manager = process_launcher.default_manager()
     resolved_task_id = str(task_id or "")
     task_id_source = "caller" if resolved_task_id else ""
@@ -9776,6 +9778,8 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
         accept_preview=preview if isinstance(preview, dict) else None,
         max_bytes=max_bytes,
         **({"reviewer_reports": reports} if reports else {}),
+        # NF-2026-03200: the lane's own reader; nothing for a card never returned.
+        **auto_accept_lane.returned_test_packet_facts(manager, resolved_task_id),
     )
     if isinstance(packet, dict):
         packet["task_id_source"] = task_id_source or "unresolved"

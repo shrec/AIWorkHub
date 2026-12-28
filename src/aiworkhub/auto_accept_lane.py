@@ -45,7 +45,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
-from . import auto_accept_earned_autonomy, host_validation_stage, recent_accept_clobber
+from . import (
+    auto_accept_earned_autonomy,
+    host_validation_stage,
+    recent_accept_clobber,
+    returned_test_guard,
+)
 from .work_threads import on_exit
 
 ACTOR = "auto_accept_lane"
@@ -100,6 +105,9 @@ REASON_EARNED_AUTONOMY_DEMOTED = "earned_autonomy_demoted"
 # NF-2026-02682: the candidate edited a test validation_auto_rework amended into
 # the card (NF-2026-01157: the worker could have weakened it): manager review.
 REASON_AUTO_SCOPE_TEST_EDITED = "auto_scope_test_edited"
+# NF-2026-03200: the candidate changed or removed an assertion of a test that
+# returned this card, or that could not be decided: manager review.
+REASON_RETURNED_TEST_CHANGED = "returned_test_assertion_changed"
 # NF-2026-02752: the candidate undoes lines a recent accept introduced, or the
 # clobber check could not be decided: manager review. Owned by recent_accept_clobber.
 REASON_RECENT_ACCEPT_CLOBBER = recent_accept_clobber.FINDING_KIND
@@ -121,12 +129,15 @@ ELIGIBILITY_REASONS = (
     REASON_RISK_TIER,
     REASON_EARNED_AUTONOMY_DEMOTED,
     REASON_AUTO_SCOPE_TEST_EDITED,
+    REASON_RETURNED_TEST_CHANGED,
     REASON_RECENT_ACCEPT_CLOBBER,
     REASON_CLOBBER_CHECK_UNAVAILABLE,
 )
 # Packet keys build_review_packet adds from the card's amendment history.
 PACKET_AUTO_SCOPE_TESTS = "auto_scope_amended_tests"
 PACKET_AUTO_SCOPE_UNAVAILABLE = "auto_scope_amended_tests_unavailable"
+# The returned-test guard section (returned_test_guard); set only for a returned card.
+PACKET_RETURNED_TEST_GUARD = returned_test_guard.PACKET_KEY
 # The class verdict (auto_accept_earned_autonomy.packet_verdict); absent means today's rule.
 PACKET_EARNED_AUTONOMY = "earned_autonomy"
 # The accept preview's clobber section (recent_accept_clobber.packet_section).
@@ -305,6 +316,27 @@ def _auto_scope_edit(packet: Mapping[str, Any]) -> str:
     return ""
 
 
+def _returned_test_edit(packet: Mapping[str, Any]) -> str:
+    """The detail for REASON_RETURNED_TEST_CHANGED, ``""`` when it does not apply.
+
+    ``build_review_packet`` sets the section only for a card that was returned
+    (a never-returned card costs nothing); every state but ``clear`` refuses, so
+    an unreadable history, workspace or test file is never read as clean.
+    """
+    if PACKET_RETURNED_TEST_GUARD not in packet:
+        return ""
+    section = packet.get(PACKET_RETURNED_TEST_GUARD)
+    if not isinstance(section, Mapping):
+        return "unavailable:malformed"
+    state = section.get("state")
+    if state == returned_test_guard.STATE_CLEAR:
+        return ""
+    if state == returned_test_guard.STATE_CHANGED:
+        ids = {str(row.get("test_id") or "") for row in _rows(section.get("findings"))}
+        return ",".join(sorted(ids - {""})) or "changed"
+    return f"unavailable:{section.get('reason') or 'unknown'}"
+
+
 def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     """``(eligible, reasons)`` over one review packet; no I/O, no clock.
 
@@ -387,6 +419,9 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     edited = _auto_scope_edit(packet)
     if edited:
         reasons.append(f"{REASON_AUTO_SCOPE_TEST_EDITED}:{edited}")
+    weakened = _returned_test_edit(packet)
+    if weakened:
+        reasons.append(f"{REASON_RETURNED_TEST_CHANGED}:{weakened}")
 
     tier = _decided_tier(packet)
     # NF-2026-02751: the class verdict narrows low/medium and (opt-in) widens high.
@@ -498,17 +533,22 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
         if isinstance(reviewer_ids, list) and reviewer_ids
         else []
     )
+    # NF-2026-03200: read before the packet is built so the manager's packet carries
+    # the same section; a card never returned reads nothing.
+    returned = returned_test_packet_facts(manager, task_id)
     packet = completion_inbox.review_packet(
         request_id,
         task_id=task_id,
         accept_preview=preview,
         max_bytes=PACKET_MAX_BYTES,
         **({"reviewer_reports": reports} if reports else {}),
+        **returned,
     )
     if isinstance(packet, dict) and isinstance(reviewer_ids, list) and reviewer_ids and not reports:
         packet["reviewer_reports_unavailable"] = True
     if isinstance(packet, dict):
         packet.update(auto_scope_packet_facts(manager, task_id))
+        packet.update(returned)
         # NF-2026-02752: carry the preview's clobber section so eligibility stays pure.
         clobber_section = recent_accept_clobber.packet_section(preview)
         if clobber_section is not None:
@@ -546,6 +586,29 @@ def auto_scope_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
         # the edited-test comparison would be vacuous, so it is unknown, not clean.
         return {PACKET_AUTO_SCOPE_UNAVAILABLE: True}
     return {PACKET_AUTO_SCOPE_TESTS: paths}
+
+
+def returned_test_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
+    """The returned-test guard section for this card (NF-2026-03200).
+
+    ``{}`` for a card that was never returned: nothing is read for it. Read
+    here, so :func:`eligibility` stays free of I/O. An unreadable card yields
+    ``{}`` too, because :func:`auto_scope_packet_facts` already records it as
+    unavailable and refuses; every other unknown is an ``unavailable`` section.
+    The key is the one ``completion_inbox.review_packet`` takes as a keyword.
+    """
+    from . import task_store
+
+    try:
+        card = task_store.get_task(manager.repo, task_id)
+    except Exception:  # noqa: BLE001 -- refused through the auto-scope fact
+        return {}
+    if not isinstance(card, Mapping):
+        return {}
+    section = returned_test_guard.returned_test_section(
+        manager.repo, {**card, "task_id": task_id}
+    )
+    return {} if section is None else {PACKET_RETURNED_TEST_GUARD: section}
 
 
 def _accept_scope(task_id: str) -> Any:

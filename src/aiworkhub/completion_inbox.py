@@ -2335,6 +2335,35 @@ def _packet_worker_result(request_id: str, task_id: str) -> dict[str, Any]:
     return section
 
 
+# NF-2026-03200: a test that returned this card had assertions changed or removed
+# by the candidate. Built by the auto-accept lane (it reads git and the worktree,
+# which this module never does) and shown only when there is something to read.
+_PACKET_RETURNED_TEST_ROWS = 10
+_PACKET_RETURNED_TEST_FIELDS = ("test_id", "change", "base_line", "candidate_line")
+
+
+def _packet_returned_test_guard(section: Any) -> dict[str, Any] | None:
+    """The bounded ``returned_test_guard`` section; ``None`` unless changed/unavailable."""
+    from aiworkhub import returned_test_guard
+
+    if not isinstance(section, dict) or section.get("state") not in (
+        returned_test_guard.STATE_CHANGED,
+        returned_test_guard.STATE_UNAVAILABLE,
+    ):
+        return None
+    rows = [
+        {key: _packet_text(row.get(key), 200) for key in _PACKET_RETURNED_TEST_FIELDS}
+        for row in _packet_rows(section.get("findings"))
+    ][:_PACKET_RETURNED_TEST_ROWS]
+    count = section.get("finding_count")
+    return {
+        "state": _packet_text(section.get("state"), 20),
+        "finding_count": count if task_store.is_bool_safe_int(count) else len(rows),
+        "findings": rows,
+        "reason": _packet_text(section.get("reason"), 200),
+    }
+
+
 def review_packet(
     request_id: str,
     *,
@@ -2344,6 +2373,7 @@ def review_packet(
     accept_preview: dict[str, Any] | None = None,
     reviewer_reports: Any = None,
     max_bytes: int = REVIEW_PACKET_MAX_BYTES,
+    returned_test_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One bounded review packet for a ``review_ready`` request, from the card.
 
@@ -2387,6 +2417,11 @@ def review_packet(
     steering = _packet_steering_section(request_id)
     if steering is not None:
         packet["steering"] = steering
+    # NF-2026-03200: present only when a returned test's assertions changed (or could
+    # not be compared); never in _PACKET_DROP_ORDER, so evidence drops first.
+    returned_section = _packet_returned_test_guard(returned_test_guard)
+    if returned_section is not None:
+        packet["returned_test_guard"] = returned_section
     # NF-2026-01200: a candidate that changed nothing (a read-only run) gives the
     # manager no diff to judge, so the worker's own result is the reason. Only
     # when changed_path_count is 0; a candidate with changes is byte-identical.
