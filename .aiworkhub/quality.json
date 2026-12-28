@@ -73,6 +73,22 @@
       ]
     },
     {
+      "id": "wall-clock-bounds",
+      "kind": "lint",
+      "command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "tests/test_wall_clock_bounds_nf02548.py::test_every_raw_wall_clock_bound_is_marked_or_legacy"
+      ],
+      "paths": [
+        "tests/*.py"
+      ]
+    },
+    {
       "id": "extension-regression",
       "kind": "test",
       "command": [
