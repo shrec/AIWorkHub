@@ -7078,7 +7078,17 @@ def source_graph_query(
         # NF-2026-02509: ``lines`` is the lean reply of the ranged ``file``
         # read, so it runs the file branch unchanged (freshness, READ gate,
         # candidate overlay) and only the reply envelope differs.
-        from . import source_graph as _source_graph_mod
+        from . import source_graph as _source_graph_mod, source_graph_lines_batch as _lines_batch
+
+        if cursor is None and continuation_cursor is None and _lines_batch.is_batch(query, target):
+            # NF-2026-03269: a list is one single-range read per entry (a cursor is refused below).
+            return _lines_batch.serve(
+                query, target, cap=_source_graph_output_cap("lines"),
+                read=lambda path, window: source_graph_query(
+                    ctx, mode="lines", query=window, target=path, budget=budget,
+                    workflow_stage=workflow_stage, compact_replay=compact_replay),
+                refuse=lambda reason, **fields: _violation(ctx, tool, reason, **fields),
+            )
 
         if not isinstance(target, str) or not target.strip():
             return _violation(
@@ -10263,6 +10273,9 @@ class WorkerSemanticEditSession:
         payload = _source_graph_payload(result)
         if payload is None:
             # A lean mode=lines reply has no ``content``: recognise it by keys.
+            parts = result.get("parts")  # NF-2026-03269: a batch registers each served part
+            if isinstance(parts, list):
+                return sum(self._note_lines_reply(p) for p in parts if isinstance(p, Mapping))
             return self._note_lines_reply(result)
         delivered_by = "source_graph:" + str(
             result.get("receipt_id") or str(result.get("content_sha256") or "")[:12]
@@ -13389,7 +13402,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         workflow_stage: WorkflowStage = "unspecified",
         files_only: bool = False,
     ) -> dict[str, Any]:
-        """Bounded Source Graph discovery for this task; bodygrep is literal unless the query starts with re: (e.g. re:a|b); bodygrep files_only=true returns {file, matches} rows without line text."""
+        """Bounded Source Graph discovery for this task; bodygrep is literal unless the query starts with re: (e.g. re:a|b); bodygrep files_only=true returns {file, matches} rows without line text. In lines mode the query may list up to 8 comma-separated entries ('10-40,120-160' with target, 'a.py:10-40,b.py:5-9' without): reply {ok, parts, not_served}."""
         # NF-2026-02012: a wall-clock deadline at the tool boundary, so a
         # blocked engine returns a typed source_graph_timeout instead of
         # silencing the worker until the client aborts.
