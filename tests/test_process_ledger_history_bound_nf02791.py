@@ -12,6 +12,8 @@ pass over the converged set rewrites nothing and keeps its checkpoints valid.
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -416,3 +418,24 @@ def test_fold_merge_never_grows_past_merge_bytes(tmp_path: Path) -> None:
     assert ledger.ledger_retention_stats()["folded"]
     assert _archive_bytes(path) > ACTIVE  # the folded history is still over the bound
     assert max(item.stat().st_size for item in _archives(path)) <= ACTIVE
+
+
+def test_a_wall_clock_that_steps_back_keeps_the_archives_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ticks = iter(range(10_000))
+
+    class Backwards(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 12, 28, tzinfo=tz) - timedelta(seconds=next(ticks))
+
+    path = tmp_path / "process_events.jsonl"
+    monkeypatch.setattr(ledger, "datetime", Backwards)
+    _build(path, budget=UNBOUNDED)
+    archives = _archives(path)
+    assert len(archives) > 3
+    assert ledger.latest_event(path, "done-05", replace=True)["state"] == "finished"
+    rows = [line for item in archives for line in item.read_bytes().splitlines()]
+    stamps = [json.loads(line)["timestamp"] for line in rows]
+    assert stamps == sorted(stamps)

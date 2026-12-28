@@ -21,7 +21,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field as _dataclass_field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -159,7 +159,15 @@ def _append_lock(path: Path) -> Iterator[None]:
 
 
 def _rotate(path: Path) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    moment = datetime.now(timezone.utc)
+    # Readers order archives by name: a wall clock that stepped back (NTP, a
+    # resumed VM) must not file these newest rows before an older archive.
+    rotated = (_archive_rotated_at(item.name) for item in path.parent.glob(_archive_pattern(path)))
+    newest = max((at for at in rotated if at is not None), default=None)
+    if newest is not None:
+        after = datetime.fromtimestamp(newest, timezone.utc) + timedelta(microseconds=1)
+        moment = max(moment, after)
+    stamp = moment.strftime("%Y%m%dT%H%M%S.%fZ")
     archive = path.with_name(
         f"{path.stem}.{stamp}.{os.getpid()}.{uuid.uuid4().hex[:8]}{path.suffix}"
     )
