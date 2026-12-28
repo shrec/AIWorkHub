@@ -325,3 +325,48 @@ def receipt_reuse(
             return {key: value for key, value in reuse.items() if key != DECISION_KEY}
         return reuse
     return {**reuse, DECISION_KEY: {**decision, "request_id": request_id}}
+
+
+def union_run_reuse(
+    reuse: Mapping[str, Any] | None,
+    *,
+    repo: Path | str,
+    drift: Iterable[str] | None,
+    touched: bool,
+    request_id: str,
+    base: Any,
+    canonical_head: Any,
+) -> Mapping[str, Any] | None:
+    """NF-2026-03291: ``reuse`` carrying a ``reuse_receipt`` decision when only unrelated files moved.
+
+    The union run of this very accept executed the declared commands on the corrected
+    candidate bytes; the second declared run may reuse it when canonical moved only
+    outside the validation neighbourhood and every contract tier rule's inputs.
+    ``drift`` is the pin-to-live canonical drift (``None`` is unknown) and ``touched``
+    the neighbourhood verdict on it. The digest check in
+    ``process_launcher_validation._receipt_decision_covers`` stays the authority on the
+    closure content. Any other case, and any exception, returns ``reuse`` unchanged.
+    """
+
+    try:
+        if (
+            not isinstance(reuse, Mapping)
+            or reuse.get("reused_from") != _validation.ACCEPT_UNION_REUSE_SOURCE
+            or drift is None
+            or touched is not False
+            or not isinstance(canonical_head, str)
+            or not _validation._OID.fullmatch(canonical_head)
+            # Every drifted path counts as added: the fail-closed superset.
+            or _neighbours.contract_tier_drift(drift, drift, repo_root=repo)
+        ):
+            return reuse
+        decision = {
+            "mode": MODE_REUSE_RECEIPT,
+            "tests": [],
+            "base": base,
+            "head": canonical_head,
+            "request_id": request_id,
+        }
+        return {**reuse, DECISION_KEY: decision}
+    except Exception:  # noqa: BLE001 -- an unknown or raising table is the second run
+        return reuse

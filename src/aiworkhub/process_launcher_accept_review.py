@@ -7967,8 +7967,39 @@ def accept_review(
             quality_gate["destructive_change_confirmed"] = bool(
                 confirm_destructive_change and destructive_blockers
             )
+            def _neighbourhood_touched(canonical_drift):
+                return _validation_neighbourhood_touched(
+                    canonical_drift,
+                    changed=changed,
+                    neighbour_tests=neighbour_selection.tests,
+                    immutable_inputs=declared_immutable_inputs,
+                    declared_commands=_declared_validation_commands(card),
+                )
+
             # The union run above (when there was one) is the same-identity
             # evidence for this tree; the finalizer receipt is the fallback.
+            # NF-2026-03291: canonical moving only outside the validation
+            # neighbourhood since the pin (an unrelated uncommitted file) leaves it
+            # standing; the lock check below stays the final authority.
+            if union_validation_reuse is not None:
+                from . import accept_revalidation
+
+                unlocked_drift = _canonical_drift_paths(
+                    self.repo, pinned_head=pinned_head, pinned_delta=pinned_delta
+                )
+                union_validation_reuse = accept_revalidation.union_run_reuse(
+                    union_validation_reuse,
+                    repo=self.repo,
+                    drift=unlocked_drift,
+                    touched=(
+                        True
+                        if unlocked_drift is None
+                        else _neighbourhood_touched(unlocked_drift)
+                    ),
+                    request_id=request_id,
+                    base=getattr(workspace, "base_oid", None),
+                    canonical_head=_canonical_head_oid(self.repo),
+                )
             validation_reuse = union_validation_reuse or validation_reuse
             in_flight.advance("revalidating")
             # NF-2026-02409: the declared validation runs inside this workspace,
@@ -8056,13 +8087,7 @@ def accept_review(
             if (
                 inputs_moved
                 or canonical_drift is None
-                or _validation_neighbourhood_touched(
-                    canonical_drift,
-                    changed=changed,
-                    neighbour_tests=neighbour_selection.tests,
-                    immutable_inputs=declared_immutable_inputs,
-                    declared_commands=_declared_validation_commands(card),
-                )
+                or _neighbourhood_touched(canonical_drift)
             ):
                 # Today's serial behaviour, confined to this rare case: the moved
                 # canonical tree is validated again while the lock keeps it still.
