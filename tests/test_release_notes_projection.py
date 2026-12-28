@@ -135,6 +135,31 @@ def test_projection_inserts_a_missing_readme_section_and_replaces_a_stale_extens
     assert release_metadata.project_notes(root, VERSION)["differs"] == []
 
 
+@pytest.mark.parametrize("renamed", ["1.2.5", "1.2.4-rc.1"])
+def test_a_version_renamed_before_release_leaves_no_section_behind(
+    tmp_path: Path, renamed: str
+) -> None:
+    leftover = f"## {renamed} — 2026-02-02\n\n- projected under the old name\n\n"
+    root = _repo(
+        tmp_path,
+        extension_changelog=OLD_EXTENSION_CHANGELOG.replace("## ", f"{leftover}## ", 1),
+    )
+
+    release_metadata.project_notes(root, VERSION, write=True)
+
+    assert _snapshot(root)[EXTENSION_CHANGELOG] == _expected(PROJECTED_EXTENSION_CHANGELOG, "\n")
+
+
+def test_an_older_extension_section_that_only_that_document_has_is_kept(tmp_path: Path) -> None:
+    older = "\n## 1.0.0 — 2025-01-01\n\n- only here\n"
+    root = _repo(tmp_path, extension_changelog=OLD_EXTENSION_CHANGELOG + older)
+
+    release_metadata.project_notes(root, VERSION, write=True)
+
+    after = _snapshot(root)[EXTENSION_CHANGELOG]
+    assert after == _expected(PROJECTED_EXTENSION_CHANGELOG + older, "\n")
+
+
 def test_without_write_nothing_is_written_and_the_differing_documents_are_named(
     tmp_path: Path,
 ) -> None:

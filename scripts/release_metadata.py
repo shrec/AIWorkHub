@@ -770,6 +770,23 @@ def _replace_extension_section(text: str, section: str, prefix: str) -> str:
     return "\n".join(lines)
 
 
+def _drop_unreleased_extension_sections(text: str, known: set[str], previous: str) -> str:
+    """Drop the sections above ``previous`` whose version CHANGELOG.md does not have.
+
+    A version renamed before its release leaves the section projected for its old name.
+    """
+    lines = text.split("\n")
+    starts = [index for index, line in enumerate(lines) if line.startswith("## ")]
+    kept = lines[: starts[0]] if starts else lines
+    for index, start in enumerate(starts):
+        version = lines[start][3:].partition(" ")[0]
+        if version == previous:
+            return "\n".join([*kept, *lines[start:]])
+        if version in known:
+            kept.extend(lines[start : starts[index + 1] if index + 1 < len(starts) else None])
+    return text
+
+
 def project_notes(root: Path, version: str, *, write: bool = False) -> dict[str, object]:
     """Fill the extension CHANGELOG and both READMEs from the CHANGELOG.md section of ``version``.
 
@@ -786,12 +803,19 @@ def project_notes(root: Path, version: str, *, write: bool = False) -> dict[str,
     readme_section = "\n".join(
         [readme_heading, "", f"Highlights since {previous}:", "", *bullets, ""]
     )
+    changelog = _lf_text("CHANGELOG.md", _read_document(root, "CHANGELOG.md"))
+    known = {
+        named.group(1)
+        for named in map(CHANGELOG_RELEASE_HEADING.match, changelog.split("\n"))
+        if named is not None
+    }
     originals = {relative: _read_document(root, relative) for relative in PROJECTED_DOCUMENTS}
     updated: dict[str, str] = {}
     for relative, original in originals.items():
         text = _lf_text(relative, original)
         if relative == EXTENSION_CHANGELOG:
             text = _replace_extension_section(text, extension_section, extension_prefix)
+            text = _drop_unreleased_extension_sections(text, known, previous)
         else:
             try:
                 text = _replace_whats_new(text, readme_section)
