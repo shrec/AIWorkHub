@@ -5008,12 +5008,14 @@ class ProcessManager:
         slot.  Reporting callers omit it and take the plain read.
         """
 
-        dead = [rid for rid, live in list(self._live.items()) if live.process.poll() is not None]
-        for rid in dead:
-            self._live.pop(rid, None)
-        active = {
-            rid for rid, live in list(self._live.items()) if live.process.poll() is None
-        }
+        active: set[str] = set()
+        for rid, live in list(self._live.items()):
+            # One poll decides both: a process that exits between two polls is
+            # neither active nor left behind in the live table.
+            if live.process.poll() is None:
+                active.add(rid)
+            else:
+                self._live.pop(rid, None)
         if latest is None:
             latest = self._latest_by_request()
         for request_id, event in latest.items():

@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -573,3 +574,21 @@ def test_process_manager_counts_an_exited_supervisor_with_a_held_handle_as_gone(
         assert request_id not in manager._live
     finally:
         _release_child(child)
+
+
+def test_a_process_that_exits_between_two_polls_leaves_the_live_table(tmp_path: Path) -> None:
+    """The exit is seen by one poll, so the table never keeps a request it stopped counting."""
+
+    class ExitsAfterFirstPoll:
+        polls = 0
+
+        def poll(self) -> int | None:
+            self.polls += 1
+            return None if self.polls == 1 else 0
+
+    manager = _manager(tmp_path)
+    manager._live["c" * 32] = SimpleNamespace(process=ExitsAfterFirstPoll())
+
+    for _ in range(2):
+        assert manager._active_request_ids(latest={}) == set(manager._live)
+    assert not manager._live
