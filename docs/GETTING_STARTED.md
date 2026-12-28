@@ -133,8 +133,10 @@ data/lex.jsonl`) and that the canonical repository has but the tree lacks is
 found and remembered automatically: it is copied into the tree, the row repeats
 once and the file is carried from the start by later trees (the record shows
 `validation_inputs_hydrated`). Tracked, secret and private files are never
-copied this way. Naming such files in `include` makes this permanent and
-shared.
+copied this way, and neither is a file in a build directory (a CMake build
+tree, a tagged cache, `bin`, `build`, `debug`, `obj`, `out`, `release`,
+`target`): the build writes it. Naming such files in `include` makes this
+permanent and shared.
 
 ### Toolchain registry
 

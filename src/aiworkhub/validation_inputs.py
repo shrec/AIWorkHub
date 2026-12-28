@@ -32,6 +32,8 @@ _LEARNED_LOCK = Lock()
 _QUOTED_RE = re.compile(r"""(["'])([^"'\r\n]{1,1024}?)\1""")
 _BARE_RE = re.compile(r"""[^\s"'<>|*?,;()\[\]{}=]+""")
 _LINE_SUFFIX_RE = re.compile(r"(?::\d+)+:?$")
+# A gitignored file below one of these is a build output, never an input to carry.
+_BUILD_OUTPUT_DIR_NAMES = frozenset({"bin", "build", "debug", "obj", "out", "release", "target"})
 
 
 def repo_validation_input_paths(source_root: Path) -> list[str]:
@@ -243,12 +245,31 @@ def _git_ignored(repo: Path, relatives: list[str]) -> set[str]:
     return {entry for entry in str(result.stdout or "").split("\0") if entry}
 
 
+def _in_build_output(repo: Path, relative: str) -> bool:
+    """Whether ``relative`` lies in a directory a build writes.
+
+    A built file is an output: every card's build rewrites it, so a seeded copy
+    turns into candidate delta and the build directory loses its sandbox grant.
+    A directory strictly below ``repo`` counts by its name or by the marker a
+    build system leaves in it (a CMake build tree, a ``CACHEDIR.TAG``).
+    """
+    from . import cachedir_tag, worker_workspace_appcontainer_cmake as _cmake
+
+    directories = relative.split("/")[:-1]
+    if not _BUILD_OUTPUT_DIR_NAMES.isdisjoint(part.casefold() for part in directories):
+        return True
+    return cachedir_tag.in_tagged_cache_dir(repo, relative, {}) or any(
+        _cmake._is_cmake_build_tree(repo.joinpath(*directories[: depth + 1]))
+        for depth in range(len(directories))
+    )
+
+
 def _hydratable_size(repo: Path, relative: str) -> int | None:
     """Size of a repo file the tree may be given, or ``None`` when it may not."""
     from . import worker_materialize, worker_workspace as _ww
 
     try:
-        if _ww._is_private_repository_path(relative):
+        if _ww._is_private_repository_path(relative) or _in_build_output(repo, relative):
             return None
         if not worker_materialize.materialize_overlay_seedable(repo, relative):
             return None

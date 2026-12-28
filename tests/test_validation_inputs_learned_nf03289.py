@@ -125,6 +125,31 @@ def test_symlink_is_refused(trees) -> None:
     assert _names(repo, tree, "cannot open data/link.jsonl") == []
 
 
+@pytest.mark.parametrize(
+    ("built", "marker", "text"),
+    [
+        ("out/build/default/app.exe", None, ""),
+        ("Build/app.exe", None, ""),
+        ("svc/bin/Debug/net8.0/svc.dll", None, ""),
+        ("cmake-dev/app.exe", "cmake-dev/CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n"),
+        ("cmake-dev/sub/app.exe", "cmake-dev/CTestTestfile.cmake", "subdirs(sub)\n"),
+        ("cargo-dev/app.exe", "cargo-dev/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+    ],
+)
+def test_a_build_output_is_never_an_input(trees, built, marker, text) -> None:
+    """A learned program is rebuilt by every card and then costs the build tree its grant."""
+    repo, tree = trees
+    (repo / ".gitignore").write_text(f"{built}\n.aiworkhub/runtime/\n", encoding="utf-8")
+    (repo / built).parent.mkdir(parents=True)
+    (repo / built).write_bytes(b"MZ")
+    if marker is not None:
+        (repo / marker).write_text(text, encoding="utf-8")
+    assert _names(repo, tree, f"Could not find executable {tree / built}") == []
+    baseline = validation_inputs.repo_validation_input_paths(repo)
+    validation_inputs.remember_inputs(repo, [built])  # learned by an earlier version
+    assert validation_inputs.repo_validation_input_paths(repo) == baseline
+
+
 def test_caps_return_nothing(trees, monkeypatch) -> None:
     repo, tree = trees
     text = "cannot open data/lex.jsonl and data/other.jsonl"
