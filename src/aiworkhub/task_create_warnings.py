@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Collection
 
 _REPORTED_LOCK = threading.Lock()
@@ -106,3 +106,44 @@ def objective_network_advisory_fields(objective: object, acceptance: object) -> 
     """``{"advisories": [...]}`` when a row exists, else ``{}`` so a clean plan has no key."""
     rows = objective_network_advisories(objective, acceptance)
     return {"advisories": rows} if rows else {}
+
+
+# NF-2026-03303: a name tracked in more places than this is a common one
+# (``__init__.py``, ``README.md``) and says nothing about a wrong directory.
+ALLOWED_WRITES_ELSEWHERE_MAX = 3
+
+
+def allowed_writes_elsewhere(
+    repo_root: Path, allowed_writes: Collection[str]
+) -> list[dict[str, object]]:
+    """Absent ``allowed_writes`` files whose exact name git tracks elsewhere.
+
+    ``[{"path", "exists_at"}]``.  A wrong directory costs a worker run: the real
+    file is outside its scope, so it can only stop.  Git is asked only when a
+    declared file is absent.
+    """
+    absent: dict[str, str] = {}
+    for path in allowed_writes:
+        if any(char in path for char in "*?["):
+            continue
+        try:
+            if (repo_root / path).exists():
+                continue
+        except OSError:
+            continue
+        absent[path] = PurePosixPath(path).name
+    if not absent:
+        return []
+    from .toolchain_authority import repository_tracked_paths
+
+    names = set(absent.values())
+    places: dict[str, list[str]] = {}
+    for tracked in sorted(repository_tracked_paths(repo_root)):
+        name = tracked.rpartition("/")[2]
+        if name in names:
+            places.setdefault(name, []).append(tracked)
+    return [
+        {"path": path, "exists_at": places[name]}
+        for path, name in absent.items()
+        if 0 < len(places.get(name, ())) <= ALLOWED_WRITES_ELSEWHERE_MAX
+    ]

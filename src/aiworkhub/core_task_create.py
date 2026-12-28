@@ -638,6 +638,8 @@ def create_task(
         # core's startup dependency surface.
         from .linux_read_roots import read_surface_fields, validate_read_surface
         read_roots2, deny_read2 = validate_read_surface(read_roots, deny_read, repo_root())
+        from .card_read_roots import refuse_unseedable_read_roots
+        refuse_unseedable_read_roots(read_roots2, repo_root=repo_root())
         from .worker_materialize import card_checkout_fields, validate_card_checkout
         materialize2, checkout2 = validate_card_checkout(materialize, checkout)
         from .host_validation_stage import HOST_FIELDS, card_host_fields  # NF-2026-02240, opt-in
@@ -1185,6 +1187,9 @@ def create_task(
         materialize_unseeded_found = materialize_unseeded_entries(repo_root(), materialize2)
     except Exception:  # noqa: BLE001 - an unreadable repository never invents a warning
         materialize_unseeded_found = []
+    allowed_writes_elsewhere_found = _task_create_warnings.allowed_writes_elsewhere(
+        repo_root(), writes2
+    )
     # NF-2026-02764: a forbidden glob is a read-deny for the worker as well, so
     # it over a declared input leaves the worker unable to read what it needs.
     from . import task_forbidden_overlap
@@ -1800,6 +1805,12 @@ def create_task(
             "allowed_writes/required_outputs if the worker must create it, "
             "declare depends_on if a sibling card produces it, or correct the "
             "path -- the launcher refuses this contract"
+        )
+    if allowed_writes_elsewhere_found:  # NF-2026-03303: advisory, a new file is normal
+        result["allowed_writes_elsewhere"] = allowed_writes_elsewhere_found
+        result["allowed_writes_hint"] = (
+            "these allowed_writes files do not exist, but git tracks the same file name "
+            "at exists_at; correct the directory unless the card creates a new file"
         )
     if materialize_unseeded_found:
         # NF-2026-03252: advisory, additive; a dependency may create the files.

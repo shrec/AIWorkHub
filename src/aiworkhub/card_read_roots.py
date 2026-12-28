@@ -199,7 +199,9 @@ def read_root_grants(
 SEEDED_READ_ROOT_BACKEND = "windows_appcontainer"
 READ_ROOT_SEED_KEY = "_read_root_seed_inputs"
 MAX_SEEDED_READ_ROOT_FILES = 512
-MAX_SEEDED_READ_ROOT_BYTES = 32 * 1024 * 1024
+# NF-2026-03302: staging, seeding, diffing and deleting took 0.6 s for 32 MiB and
+# 2.6 s for 256 MiB on a slow disk, so the cap bounds disk space, not time.
+MAX_SEEDED_READ_ROOT_BYTES = 256 * 1024 * 1024
 READ_ROOT_SEED_REFUSAL = "read_roots_windows_unreadable"
 READ_ROOT_STAGE_DIR = ".scratch/read_roots"
 _GLOB_CHARACTERS = frozenset("*?[")
@@ -393,6 +395,7 @@ def read_root_seed_paths(
     seeded: set[str] = set()
     copies: list[tuple[str, str, int]] = []
     total_bytes = 0
+    largest = (0, "", "")
     for index, root in enumerate(roots):
         directory, outside = _seed_directory(
             index, root, repo_real=repo_real, repo_key=repo_key, request_id=request_id
@@ -413,8 +416,13 @@ def read_root_seed_paths(
                     raise _seed_refused("file_limit", f"{len(seeded)}>{max_files}")
                 size = os.stat(path).st_size
                 total_bytes += size
+                largest = max(largest, (size, path, root))
                 if total_bytes > max_bytes:
-                    raise _seed_refused("byte_limit", f"{total_bytes}>{max_bytes}")
+                    size, path, root = largest
+                    name = os.path.relpath(path, os.path.dirname(root)).replace(os.sep, "/")
+                    raise _seed_refused(
+                        "byte_limit", f"{total_bytes}>{max_bytes}:largest_file={size}:{name}"
+                    )
                 if outside:
                     copies.append((path, relative, size))
         except OSError as exc:
@@ -423,6 +431,35 @@ def read_root_seed_paths(
         assert request_id is not None  # _seed_directory refused an outside root without it
         _stage_copies(repo_root, request_id, copies)
     return sorted(seeded)
+
+
+READ_ROOTS_HINT = (
+    "on Windows every file below a read root is copied into the worker's worktree; "
+    f"name a folder of at most {MAX_SEEDED_READ_ROOT_BYTES >> 20} MiB and "
+    f"{MAX_SEEDED_READ_ROOT_FILES} files that holds only what the worker itself reads, "
+    "or leave the root out when only the manager uses it"
+)
+
+
+def refuse_unseedable_read_roots(
+    roots: Sequence[str],
+    *,
+    repo_root: str | os.PathLike[str],
+    windows: bool = os.name == "nt",
+) -> None:
+    """The launch's own seed check, run when the card is created (NF-2026-03302).
+
+    Copies nothing.  A no-op off Windows, where a read root is granted in place.
+    Raises the launch's ``read_roots_windows_unreadable`` refusal, plus a
+    ``fields`` mapping that the create reply carries.
+    """
+    if not windows:
+        return
+    try:
+        read_root_seed_paths(roots, repo_root=repo_root, request_id="create", stage=False)
+    except ValueError as exc:
+        exc.fields = {"read_roots_hint": READ_ROOTS_HINT}  # type: ignore[attr-defined]
+        raise
 
 
 def read_root_seed_note(
