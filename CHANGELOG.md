@@ -66,6 +66,7 @@ noted by package/extension version and release tag.
 - A worker creates a file in one edit call and changes several places of a file in one call (NF-2026-03272)
 - Source Graph `mode=lines` reads several places in one call (NF-2026-03269) and works on a file the worker has edited or created (NF-2026-03267)
 - A hand promotion can confirm a finding that its commit already fixed (NF-2026-03275)
+- A hand promotion finishes a card that ended in a merge conflict, after its commands pass on the merged commit. The card could only be archived as not done, and the cards that depend on it stayed blocked (NF-2026-03285)
 - The candidate tree view names the programs that run with low rights on the host (NF-2026-03276)
 - Source Graph no longer leaves build files of a stopped refresh behind, and a complete answer no longer says it was truncated (NF-2026-03246)
 - When a declared duplicate count grows, the message names the new pair first
