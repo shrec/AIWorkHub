@@ -6,7 +6,7 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.61] - 2026-12-28
+## [0.13.61] - 2026-12-29
 
 ### Highlights
 
@@ -24,6 +24,7 @@ noted by package/extension version and release tag.
 
 - The reply of a card creation names each `allowed_writes` file that does not exist while git tracks the same file name in up to three other places (`allowed_writes_elsewhere`). It is a hint, not a refusal, because a card may create a new file (NF-2026-03303)
 - When a worker's validation run skips tests because of its sandbox, AIWorkHub runs these tests on the host and gives the result to the same worker. It does this at most three times per attempt. The result is a hint: the check after the worker stops still decides (NF-2026-03312)
+- `aiworkhub_worker_exit_preflight` also runs the `lint` and `typecheck` checks that the repository declares in `.aiworkhub/quality.json`, when they apply to the changed files. A type error is found while the worker can still fix it; before, the card came back after the worker had stopped. An unchanged candidate is not checked twice, and a tool that cannot run is reported, not counted as an error (NF-2026-03311)
 
 ### Changed
 
