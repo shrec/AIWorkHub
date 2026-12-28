@@ -11329,7 +11329,13 @@ class ProcessManager:
                 "stall_supervisor_pid": supervisor_pid,
                 "stall_supervisor_pid_start_ticks": supervisor_ticks,
                 **final_terminal_failure_authority, **cancel_fields,
-                **(provider_error_fields if terminal_state in {"launch_failed", "worker_failed"} else {}),
+                # The class and the constant that named it: a transient retry records
+                # no terminal evidence, and the logs go with the worktree.
+                **({
+                    **provider_error_fields,
+                    "failure_class": failure_class,
+                    "failure_class_evidence": str(terminal_disposition["evidence"]),
+                } if terminal_state in {"launch_failed", "worker_failed"} else {}),
                 **(
                     {
                         "terminal_reason": {"code": "sandbox_spawn_failed"},

@@ -9481,9 +9481,6 @@ def _pre_lease_committed_drift_proof(
     once per base), the path changed since, and HEAD holds the canonical bytes.
     The lease compares its re-measured hash to this and refuses an absent path.
     """
-    from . import worker_workspace as _ww
-
-    proof: dict[tuple[str, str], str] = {}
     try:
         conn = _connect(db_path, readonly=True)
         try:
@@ -9494,18 +9491,36 @@ def _pre_lease_committed_drift_proof(
         finally:
             conn.close()
         if row is None or (status is not None and canonical_status(dict(row)) != status):
-            return proof
+            return {}
         card = json.loads(str(row["card_json"] or "{}"))
-        repo = Path(root).resolve(strict=True)
     except (sqlite3.Error, OSError, RuntimeError, ValueError):
-        return proof
-    allowed_writes = card.get("allowed_writes") if isinstance(card, dict) else None
+        return {}
+    if not isinstance(card, dict):
+        return {}
+    return _committed_drift_proof(
+        root,
+        card.get("allowed_writes"),
+        (card.get("terminal_failure"), card.get("terminal_review")),
+    )
+
+
+def _committed_drift_proof(
+    root: str | Path, allowed_writes: object, terminal_records: Sequence[object]
+) -> dict[tuple[str, str], str]:
+    """``_pre_lease_committed_drift_proof`` over records the caller holds.
+
+    A transient retry's card carries no terminal record yet, so its carry must
+    prove the record it derived, never the (empty) one on the card.
+    """
+    from . import worker_workspace as _ww
+
+    proof: dict[tuple[str, str], str] = {}
     if not isinstance(allowed_writes, list):
         return proof
     descends_from: dict[str, bool] = {}
     try:
-        for event_name in ("terminal_failure", "terminal_review"):
-            event = card.get(event_name)
+        repo = Path(root).resolve(strict=True)
+        for event in terminal_records:
             evidence = event.get("evidence") if isinstance(event, dict) else None
             workspace = evidence.get("workspace") if isinstance(evidence, dict) else None
             changed_paths = evidence.get("changed_paths") if isinstance(evidence, dict) else None
@@ -9547,6 +9562,7 @@ def _pre_lease_committed_drift_proof(
         _ww.WorkspaceError,
         _ww.GitCommandTimeout,
         OSError,
+        RuntimeError,
         ValueError,
         KeyError,
         TypeError,
@@ -10162,7 +10178,6 @@ def _in_scope_terminal_record(
 
 def _attempt_rework_carry(
     root: str | Path,
-    db_path: Path,
     task_id: str,
     card: Mapping[str, Any],
     terminal_record: Mapping[str, Any],
@@ -10203,8 +10218,8 @@ def _attempt_rework_carry(
             terminal_event="terminal_failure",
             terminal_review=terminal_record,
             terminal_runner=terminal_runner,
-            committed_drift_proof=_pre_lease_committed_drift_proof(
-                root, db_path, task_id
+            committed_drift_proof=_committed_drift_proof(
+                root, allowed_writes, (terminal_record,)
             ),
         )
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
@@ -10257,7 +10272,7 @@ def terminal_retry_rework_carry(
             "predecessor_carry": "retained_terminal_candidate_event_mismatch"
         }
     predecessor, receipt = _attempt_rework_carry(
-        root, db_path, task_id, card, payload, str(row["runner"] or "")
+        root, task_id, card, payload, str(row["runner"] or "")
     )
     if predecessor is not None:
         # NF-2026-02723: the failed attempt resolved its conflicted paths to
@@ -10571,7 +10586,7 @@ def _transient_retry_rework_carry(
         "evidence": {**evidence, "request_id": request_id, "changed_paths": changed},
     }
     return _attempt_rework_carry(
-        root, db_path, task_id, card, record, str(row["runner"] or "")
+        root, task_id, card, record, str(row["runner"] or "")
     )
 
 

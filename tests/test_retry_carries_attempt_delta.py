@@ -376,6 +376,46 @@ def test_transient_retry_records_and_drops_out_of_scope_change(repo: Path) -> No
         _cleanup(repo, successor, workspace)
 
 
+def test_transient_retry_carries_new_file_under_glob_and_committed_drift(repo: Path) -> None:
+    """A processing card holds no terminal record, so the carry proves its own.
+
+    Reading the proof off the card dropped the whole attempt whenever it had
+    created one file under a glob, or main had committed to a changed path.
+    """
+    allowed, created = ["out/**"], "out/sub/created.txt"
+    # The drift proof compares the filtered HEAD bytes with the working file.
+    assert _git(repo, "config", "core.autocrlf", "false").returncode == 0
+    _insert_processing(repo)
+    _write_card(repo, {**_card(repo), "allowed_writes": allowed})
+    workspace = worker_workspace.create_workspace(
+        repo, REQUEST_ID, {"allowed_writes": allowed}, "validation"
+    )
+    successor = None
+    try:
+        (workspace.path / IN_SCOPE).write_bytes(b"result-v1\nattempt line\n")
+        (workspace.path / created).parent.mkdir()
+        (workspace.path / created).write_bytes(CANDIDATE)
+        _record_launch(repo, workspace)
+        (repo / IN_SCOPE).write_bytes(b"main line\nresult-v1\n")
+        assert _git(repo, "commit", "-qam", "main moved").returncode == 0
+
+        _retry_transient(repo)
+
+        card = _card(repo)
+        assert card["transient_retry"]["predecessor_carry"] == "carried"
+        assert card["transient_retry"]["carried_paths"] == [IN_SCOPE, created]
+        successor = worker_workspace.create_workspace(
+            repo,
+            SUCCESSOR_REQUEST_ID,
+            {"allowed_writes": allowed, "rework_predecessor": card["rework_predecessor"]},
+            "validation",
+        )
+        assert (successor.path / created).read_bytes() == CANDIDATE
+        assert b"attempt line" in (successor.path / IN_SCOPE).read_bytes()
+    finally:
+        _cleanup(repo, successor, workspace)
+
+
 def test_transient_retry_without_changes_retries_exactly_as_before(repo: Path) -> None:
     workspace = _attempt(repo, files={})
     try:

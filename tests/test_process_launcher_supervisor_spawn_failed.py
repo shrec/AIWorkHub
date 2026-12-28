@@ -83,26 +83,18 @@ def _spawn_failed_manager_and_metadata(
     return manager, metadata_path, status_path
 
 
-def test_real_finalizer_propagates_spawn_failed_supervisor_cause(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    """NF-2026-01136: a supervisor.json recording ``state=spawn_failed`` with a
-    non-empty error must reach the terminal process event as a
-    ``sandbox_spawn_failed`` terminal_reason carrying that exact bounded cause,
-    not ``terminal_reason_missing``.
-    """
-    task_id = "NF_2026_01136_SPAWN_FAILED"
-    request_id = "cc" * 16
-    manager, metadata_path, status_path = _spawn_failed_manager_and_metadata(
-        tmp_path,
-        task_id=task_id,
-        request_id=request_id,
-        supervisor_status={"state": "spawn_failed", "error": _SUPERVISOR_ERROR},
-    )
+def _finalize(
+    monkeypatch: pytest.MonkeyPatch,
+    manager: ProcessManager,
+    metadata_path: Path,
+    status_path: Path,
+) -> dict[str, object]:
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    request_id = metadata["request_id"]
     manager._append_event(  # noqa: SLF001 - exact finalizer-lineage regression
         {
             "request_id": request_id,
-            "task_id": task_id,
+            "task_id": metadata["task_id"],
             "runner": "worker",
             "topic": "nf-2026-01136",
             "adapter_id": "claude_cli",
@@ -141,7 +133,26 @@ def test_real_finalizer_propagates_spawn_failed_supervisor_cause(
         lambda self, *_a, **_k: None,
     )
 
-    event = manager._finalize_isolated_request(request_id)  # noqa: SLF001
+    return manager._finalize_isolated_request(request_id)  # noqa: SLF001
+
+
+def test_real_finalizer_propagates_spawn_failed_supervisor_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """NF-2026-01136: a supervisor.json recording ``state=spawn_failed`` with a
+    non-empty error must reach the terminal process event as a
+    ``sandbox_spawn_failed`` terminal_reason carrying that exact bounded cause,
+    not ``terminal_reason_missing``.
+    """
+    task_id = "NF_2026_01136_SPAWN_FAILED"
+    request_id = "cc" * 16
+    manager, metadata_path, status_path = _spawn_failed_manager_and_metadata(
+        tmp_path,
+        task_id=task_id,
+        request_id=request_id,
+        supervisor_status={"state": "spawn_failed", "error": _SUPERVISOR_ERROR},
+    )
+    event = _finalize(monkeypatch, manager, metadata_path, status_path)
 
     assert event["state"] == "worker_failed"
     assert event["error"] == _SUPERVISOR_ERROR
@@ -152,6 +163,34 @@ def test_real_finalizer_propagates_spawn_failed_supervisor_cause(
 
     category = terminal_failure_classification.disposition_for_reason(terminal_reason["code"])
     assert category != terminal_failure_classification.FAILURE_CLASS_UNKNOWN
+
+
+def test_process_event_names_the_failure_class_and_what_decided_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A transient retry records no terminal evidence and its logs go with the
+    worktree, so the process event itself must say why it was transient."""
+    request_id = "ee" * 16
+    manager, metadata_path, status_path = _spawn_failed_manager_and_metadata(
+        tmp_path,
+        task_id="TRANSIENT_CLASS_RECORDED",
+        request_id=request_id,
+        supervisor_status={"state": "exited", "exit_code": 1},
+    )
+    (manager.process_dir / f"{request_id}.stdout.log").write_text(
+        json.dumps({
+            "type": "result", "is_error": True, "terminal_reason": "api_error",
+            "result": "API Error: Unable to connect to API (ENOTFOUND)",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    _finalize(monkeypatch, manager, metadata_path, status_path)
+
+    persisted = json.loads(manager.process_log_path.read_text("utf-8").splitlines()[-1])
+    assert persisted["state"] == "worker_failed"
+    assert persisted["failure_class"] == terminal_failure_classification.FAILURE_CLASS_TRANSIENT
+    assert "provider_unreachable" in persisted["failure_class_evidence"]
 
 
 def test_canonical_terminal_reason_builds_sandbox_spawn_failed_from_supervisor_status(
