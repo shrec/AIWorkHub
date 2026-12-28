@@ -48,6 +48,7 @@ from aiworkhub import (
 from aiworkhub import process_launcher_accepted_row_restore as accepted_row_restore
 from aiworkhub.sdlc_attribution import _digest
 from aiworkhub.sqlite_readonly import connect_readonly
+from .platform_io import atomic_replace
 
 SCHEMA_ID = "reviewer_eval.report.v1"
 CACHE_SCHEMA_ID = "reviewer_eval.case_cache.v1"
@@ -506,7 +507,7 @@ class _CaseCache:
         partial = self.directory / f"{key}.json.partial"
         try:
             partial.write_text(json.dumps(entry, sort_keys=True, separators=(",", ":")), encoding="utf-8")
-            os.replace(partial, final)
+            atomic_replace(partial, final)
             self.writes += 1
         except OSError:
             self.write_errors += 1

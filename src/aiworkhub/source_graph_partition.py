@@ -72,6 +72,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from . import source_graph as sg
 from . import sqlite_readonly
+from .platform_io import atomic_replace
 
 COMPOSED_VIEW_META_KEY = "composed_view"
 COMPOSED_VIEW_SCHEMA_ID = "aiworkhub.source_graph.composed_view.v1"
@@ -517,7 +518,7 @@ def _link_base_pin(
         # Absent (a squatter removed concurrently) or squatted by another
         # identity: atomically install the verified inode under the name.
         try:
-            os.replace(private, pin_path)
+            atomic_replace(private, pin_path)
         except OSError as exc:
             raise PartitionBasePinError(
                 f"composed_base_pin_failed:{_errno_name(exc)}"
@@ -596,7 +597,7 @@ def publish_partition(temporary: Path, final: Path) -> None:
     while True:
         attempts += 1
         try:
-            os.replace(temporary, final)
+            atomic_replace(temporary, final)
             return
         except PermissionError as exc:
             elapsed = time.monotonic() - started
@@ -674,7 +675,7 @@ def _copy_base_pin(source: Path, pin_dir: Path) -> tuple[Path, dict[str, int]]:
             raise PartitionBasePinError(
                 f"composed_base_pin_raced:{final_path.name}"
             )
-        os.replace(tmp_path, final_path)
+        atomic_replace(tmp_path, final_path)
         replaced = True
         confirmed = os.stat(final_path, follow_symlinks=False)
         if (

@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .platform_io import atomic_replace
+
 
 TASK_ID = "CODEX_GPT55_AIWORKHUB_FRESH_TASKDB_CUTOVER_B832_V1"
 HUB = ".aiworkhub"
@@ -221,7 +223,7 @@ def sqlite_online_backup(source: Path, destination: Path) -> None:
             src.backup(dst, pages=128)
             dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             dst.commit()
-        os.replace(tmp_name, destination)
+        atomic_replace(tmp_name, destination)
     finally:
         try:
             os.unlink(tmp_name)
@@ -386,7 +388,7 @@ def _create_fresh_empty_db(destination: Path) -> None:
         counts = empty_counts(tmp)
         if qc != "ok" or any(counts.values()):
             raise FreshTaskStoreError(f"fresh_db_not_empty:quick_check={qc}:counts={counts}")
-        os.replace(tmp, destination)
+        atomic_replace(tmp, destination)
     finally:
         try:
             tmp.unlink()
@@ -426,7 +428,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
     finally:
         try:
             os.unlink(tmp_name)

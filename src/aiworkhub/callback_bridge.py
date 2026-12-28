@@ -73,7 +73,7 @@ from .app_server_mux import (
     describe_sideband_owner_freshness,
     find_owning_sideband_instances,
 )
-from .platform_io import background_process_launch_kwargs
+from .platform_io import atomic_replace, background_process_launch_kwargs
 from .route_identity import CoordinatorRouteKey, fail_on_incomplete_coordinator_route
 
 CALLBACK_ELIGIBLE_STATES: frozenset[str] = frozenset({
@@ -1826,7 +1826,7 @@ class CallbackBridge:
         tmp = self._state_path.with_suffix(self._state_path.suffix + f".{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp, self._state_path)
+        atomic_replace(tmp, self._state_path)
 
     # --- health ---
     def health(self) -> dict[str, Any]:

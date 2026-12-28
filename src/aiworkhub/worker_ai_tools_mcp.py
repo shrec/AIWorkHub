@@ -118,9 +118,9 @@ from typing import Any, Literal, Mapping, NamedTuple, Sequence
 try:
     # make_request_dir's owner is platform_io (NF-2026-02876): the minimal copied
     # worker package ships it, and this module imports no process_launcher*.
-    from .platform_io import chmod_fd, detach_inheritable_stdin, make_request_dir
+    from .platform_io import atomic_replace, chmod_fd, detach_inheritable_stdin, make_request_dir
 except ImportError:  # minimal copied worker package / direct-script mode
-    from platform_io import chmod_fd, detach_inheritable_stdin, make_request_dir  # type: ignore[no-redef]
+    from platform_io import atomic_replace, chmod_fd, detach_inheritable_stdin, make_request_dir  # type: ignore[no-redef]
 
 from .repository_state import RepositoryStateError
 from . import output_spill_store
@@ -1921,7 +1921,7 @@ def _rework_source_graph_binding(ctx: WorkerToolContext) -> AuthorityBinding | N
                 except _source_graph_partition.PartitionError as exc:
                     raise WorkerToolError(str(exc)) from exc
                 _write_rework_overlay_snapshot_digest(temporary, snapshot_digest)
-                os.replace(temporary, db_path)
+                atomic_replace(temporary, db_path)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -4371,7 +4371,7 @@ def materialize_rework_overlay_sealed_files(
                 tmp = held.parent / f".{held.name}.{secrets.token_hex(8)}.tmp"
                 try:
                     tmp.write_bytes(content)
-                    os.replace(tmp, held)
+                    atomic_replace(tmp, held)
                 finally:
                     tmp.unlink(missing_ok=True)
         except semantic_edit.SemanticEditError as exc:

@@ -45,7 +45,7 @@ from typing import Any, Callable, Mapping
 # down with it - the one process whose job is to stop workers being orphaned.
 # Mirror the supervisor's own pattern rather than assuming package context.
 try:
-    from .platform_io import is_macos, is_windows, process_is_alive
+    from .platform_io import atomic_replace, is_macos, is_windows, process_is_alive
     from .windows_file_structures import (
         FILETIME,
         FILE_BASIC_INFO,
@@ -54,6 +54,7 @@ try:
     )
 except ImportError:  # direct-script entrypoint (see worker_supervisor)
     from platform_io import (  # type: ignore[no-redef]
+        atomic_replace,
         is_macos,
         is_windows,
         process_is_alive,
@@ -675,7 +676,7 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_replace(temp, path)
         try:
             os.chmod(path, 0o600)
         except OSError:

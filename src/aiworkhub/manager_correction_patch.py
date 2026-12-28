@@ -45,6 +45,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Mapping, MutableMapping, NamedTuple, Sequence
 
+from .platform_io import atomic_replace
+
 __all__ = [
     "CREATED_PATHS_KEY",
     "DELETED_PATHS_KEY",
@@ -1317,10 +1319,10 @@ def open_workspace(frame: SealedFrame, request_id: str) -> dict[str, Any]:
         scratch = parent / f".{_BASELINE_NAME}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             scratch.write_bytes(json.dumps(record, sort_keys=True).encode("utf-8"))
-            os.replace(scratch, baseline)
+            atomic_replace(scratch, baseline)
         finally:
             scratch.unlink(missing_ok=True)
-        os.replace(stage, tree)
+        atomic_replace(stage, tree)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return {
@@ -1477,7 +1479,7 @@ def _stored_patch_fields(
     scratch = parent / f".{digest}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         scratch.write_bytes(patch.encode("utf-8"))
-        os.replace(scratch, target)
+        atomic_replace(scratch, target)
     finally:
         scratch.unlink(missing_ok=True)
     patch_path = (CORRECTIONS_RELATIVE / request_id / target.name).as_posix()

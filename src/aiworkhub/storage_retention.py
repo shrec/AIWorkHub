@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from . import parallelism, repo_policy, task_store, worktree_storage
-from .platform_io import AdvisoryLockTimeout, lock_fd, unlock_fd
+from .platform_io import AdvisoryLockTimeout, atomic_replace, lock_fd, unlock_fd
 from .tool_guard_hook import SCRATCH_DIR
 from .worker_workspace import (
     REWORK_DELTA_BLOB_DIRNAME,
@@ -1614,7 +1614,7 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_replace(temp, path)
         os.chmod(path, 0o600)
     finally:
         temp.unlink(missing_ok=True)
@@ -1933,7 +1933,7 @@ def quarantine(
             item["state"] = "skipped_git_state_changed"
             _atomic_json(manifest_path, manifest)
             continue
-        os.replace(source, destination)
+        atomic_replace(source, destination)
         item["state"] = "quarantined"
         moved += 1
         moved_bytes += int(item["size_bytes"])
@@ -2221,7 +2221,7 @@ def restore(
             item["state"] = "restore_conflict"
             _atomic_json(manifest_path, manifest)
             continue
-        os.replace(source, destination)
+        atomic_replace(source, destination)
         restored += 1
         checkout = destination / "worktree"
         if not checkout.is_dir() or checkout.is_symlink():

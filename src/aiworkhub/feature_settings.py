@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .platform_io import atomic_replace
+
 
 SCHEMA_ID = "aiworkhub.feature_settings.v1"
 SETTINGS_RELATIVE_PATH = Path(".aiworkhub/config/features.json")
@@ -163,7 +165,7 @@ def update(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        atomic_replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return _public_payload(

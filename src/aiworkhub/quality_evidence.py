@@ -5973,7 +5973,7 @@ def _store_declared_check_reuse(
     try:
         directory.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(temporary, directory / f"{key}.json")
+        platform_io.atomic_replace(temporary, directory / f"{key}.json")
     except OSError:
         _count_declared_check_reuse("store_failed")
         _unlink_reuse_entry(temporary)

@@ -74,7 +74,7 @@ from typing import Any, NamedTuple
 import pytest
 
 from . import test_impact_select as _select
-from .platform_io import is_windows, lock_fd, lock_file_open_flags, unlock_fd
+from .platform_io import atomic_replace, is_windows, lock_fd, lock_file_open_flags, unlock_fd
 
 SHARD_SCHEMA_ID = "aiworkhub.test_impact.shard.v3"
 TOOL_NAME = "aiworkhub.test_impact_recorder"
@@ -455,7 +455,7 @@ def _write_json(path: Path, payload: Any) -> None:
     staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         staged.write_bytes(_encode(payload))
-        os.replace(staged, path)
+        atomic_replace(staged, path)
     except BaseException:
         staged.unlink(missing_ok=True)  # the previous file is untouched
         raise

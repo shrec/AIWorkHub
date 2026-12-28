@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from . import compact_rehydrate, needfix_store, task_store
+from .platform_io import atomic_replace
 from .sqlite_readonly import connect_readonly
 from .tool_guard_hook import TASK_QUEUE_DB_PARTS
 
@@ -442,7 +443,7 @@ def _write_cache(root: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_name(f"{CACHE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     finally:
         try:
             tmp.unlink()

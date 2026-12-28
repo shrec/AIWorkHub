@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agent_tool_instructions as instructions
+from .platform_io import atomic_replace
 from .runtime_adapters import (
     CLAUDE_RAW_DISCOVERY_DENIES,
     CLAUDE_RAW_DISCOVERY_TOOL_DENIES,
@@ -176,7 +177,7 @@ def _atomic_write(path: Path, data: bytes | str) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(temporary, path)
+        atomic_replace(temporary, path)
     finally:
         try:
             os.unlink(temporary)

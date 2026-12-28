@@ -37,6 +37,7 @@ from . import (
 )
 from .platform_io import (
     AdvisoryLockTimeout,
+    atomic_replace,
     lock_fd,
     posix_path_modes_supported,
     unlock_fd,
@@ -759,7 +760,7 @@ def _atomic_write(path: Path, value: Mapping[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
         if posix_path_modes_supported() and path.stat().st_mode & 0o777 != 0o600:
             os.chmod(path, 0o600)
     finally:

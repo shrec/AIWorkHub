@@ -209,7 +209,7 @@ def _record_holder(db_path: str | Path, operation: str | None = None) -> None:
         if operation:
             payload["operation"] = str(operation)
         tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, target)
+        platform_io.atomic_replace(tmp, target)
     except OSError:
         try:
             tmp.unlink()

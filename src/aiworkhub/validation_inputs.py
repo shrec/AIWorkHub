@@ -16,6 +16,8 @@ from pathlib import Path, PureWindowsPath
 from threading import Lock
 from typing import Any
 
+from .platform_io import atomic_replace
+
 SCHEMA_ID = "aiworkhub.validation_inputs.v1"
 CONFIG_RELATIVE_PATH = ".aiworkhub/validation_inputs.json"
 _MAX_CONFIG_BYTES = 1 << 20
@@ -409,7 +411,7 @@ def remember_inputs(
             staging.write_text(
                 json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
-            os.replace(staging, target)
+            atomic_replace(staging, target)
         finally:
             staging.unlink(missing_ok=True)
 

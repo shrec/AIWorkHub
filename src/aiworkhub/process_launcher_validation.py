@@ -23,6 +23,7 @@ from . import (
     validation_runner,
 )
 from . import finalize_retry_dispatch as _finalize_dispatch
+from .platform_io import atomic_replace
 from .promotion_conflict_detail import PROMOTION_CONFLICT_PREFIXES
 from . import toolchain_authority as _toolchain_authority
 from . import worker_workspace as _worker_workspace
@@ -1950,7 +1951,7 @@ def _store_accept_reuse_rows(
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             _write_private(temporary, blob, exclusive=True)
-            os.replace(temporary, path)
+            atomic_replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
     except (OSError, TypeError, ValueError):

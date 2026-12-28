@@ -60,6 +60,7 @@ from typing import Any, Mapping, Sequence
 # that use them, keeping ``import aiworkhub.server`` within its NF-2026-01988
 # module budget.
 from . import skill_registry
+from .platform_io import atomic_replace
 
 __all__ = [
     "AUDITED_CUSTOM_ESCAPE",
@@ -924,7 +925,7 @@ def record_contract_patch(repo_root: Any, patch: Mapping[str, Any]) -> str:
         json.dumps(dict(patch), sort_keys=True, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    temporary.replace(target)
+    atomic_replace(temporary, target)
     return digest
 
 

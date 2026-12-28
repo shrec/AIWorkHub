@@ -411,7 +411,7 @@ def _write_atomic(path: Path, data: bytes, *, owner_only: bool = False) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        platform_io.atomic_replace(temp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp)

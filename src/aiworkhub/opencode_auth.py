@@ -28,6 +28,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from . import sqlite_readonly
 from .platform_io import (
+    atomic_replace,
     chmod_fd,
     chmod_path,
     posix_path_modes_supported,
@@ -294,7 +295,7 @@ def _write_atomic(directory: Path, destination: Path, raw: bytes) -> None:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, destination)
+            atomic_replace(temporary, destination)
             chmod_path(destination, 0o600)
         except OSError:
             raise OpenCodeAuthDestinationError(

@@ -59,6 +59,7 @@ from . import callback_store
 from . import review_wait_escalation
 from . import tool_guard_hook
 # The single cross-platform pid-identity primitive (pid reuse fencing).
+from .platform_io import atomic_replace
 from .runtime_temp import process_start_ticks
 
 SCHEMA_ID = "aiworkhub.manager_mailbox.v1"
@@ -140,7 +141,7 @@ def write_opencode_route_descriptor(
     scratch = directory / f"{pid}.json.{os.getpid()}.tmp"
     try:
         scratch.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(scratch, target)
+        atomic_replace(scratch, target)
     finally:
         try:
             scratch.unlink()

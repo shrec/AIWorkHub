@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from . import sqlite_readonly
+from .platform_io import atomic_replace
 
 SCHEMA_ID = "aiworkhub.shared_store_guard.v1"
 
@@ -361,7 +362,7 @@ def snapshot(
         }
         partial = directory / f"{SENTINEL_NAME}.tmp"
         partial.write_text(json.dumps(sentinel, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(partial, directory / SENTINEL_NAME)
+        atomic_replace(partial, directory / SENTINEL_NAME)
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)  # only the directory this call just made
         raise

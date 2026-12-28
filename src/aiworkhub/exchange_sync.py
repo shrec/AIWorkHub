@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import exchange_client, manager_route_probe
+from .platform_io import atomic_replace
 
 __all__ = [
     "EXCHANGE_SYNC_POLL_SECONDS",
@@ -119,7 +120,7 @@ class _Lease:
         temporary = self._path.with_name(f"{LEASE_NAME}.{self._token}.tmp")
         try:
             temporary.write_text(json.dumps(self._record()), encoding="utf-8")
-            os.replace(temporary, self._path)
+            atomic_replace(temporary, self._path)
         except OSError:
             self._unlink(temporary)  # still the holder; the next cycle renews again
 
@@ -150,7 +151,7 @@ class _Lease:
             return False
         aside = self._path.with_name(f"{LEASE_NAME}.{self._token}.stale")
         try:
-            os.replace(self._path, aside)
+            atomic_replace(self._path, aside)
         except OSError:
             return False
         self._unlink(aside)

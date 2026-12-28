@@ -341,7 +341,7 @@ def _write_receipt(
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(temporary, path)
+        platform_io.atomic_replace(temporary, path)
     finally:
         with contextlib.suppress(OSError):
             temporary.unlink()

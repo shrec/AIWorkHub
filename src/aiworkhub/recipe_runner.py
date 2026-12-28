@@ -1236,7 +1236,7 @@ def _write_status(path: Path, record: Mapping[str, Any]) -> None:
     )
     for attempt in range(_STATUS_READ_RETRIES):
         try:
-            os.replace(temporary, path)
+            platform_io.atomic_replace(temporary, path)
             return
         except PermissionError:
             if attempt == _STATUS_READ_RETRIES - 1:

@@ -278,7 +278,7 @@ def _write_destination(
                 os.fsync(handle.fileno())
             if os.name == "posix":
                 os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, dest)
+            platform_io.atomic_replace(tmp_name, dest)
         finally:
             if os.path.exists(tmp_name):
                 try:

@@ -462,7 +462,7 @@ def _quarantine(path: Path, hub_id: str, reason: str, home: Path | None) -> dict
     if target.exists():
         target = target_dir / f"{path.stem}.{time.time_ns()}{path.suffix}"
     _write_reason(target, source_box=path.parent.name, reason=reason)
-    os.replace(path, target)
+    platform_io.atomic_replace(path, target)
     return {"file": target.name, "reason": reason}
 
 
@@ -876,7 +876,7 @@ def archive(
         if target.exists():
             return {"ok": False, "error": "already_archived", "message_id": message_id}
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.replace(source, target)
+        platform_io.atomic_replace(source, target)
     except HubMailError as exc:
         return {"ok": False, "error": str(exc)}
     except OSError as exc:

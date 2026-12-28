@@ -33,6 +33,7 @@ from .runtime_adapters import (  # the ONE editor model vocabulary declaration
 )
 from .source_graph import SOURCE_GRAPH_MODES
 from .platform_io import (
+    atomic_replace,
     chmod_fd,
     chmod_path,
     posix_path_modes_supported,
@@ -472,7 +473,7 @@ def _atomic_json_once(
         # the bug in the original implementation.
         os.close(fd)
         fd = -1
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
         # Re-open the final path by descriptor (never by re-stat-ing the
         # path) for handle-bound verification, eliminating a path-based
         # chmod TOCTOU window after replacement. O_NOFOLLOW fails closed on

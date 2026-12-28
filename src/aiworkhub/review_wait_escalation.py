@@ -34,6 +34,7 @@ from . import callback_store
 from . import task_store
 # The one spelling of the reviewer-card prefix.
 from .manager_callback_wait import _QUALITY_REVIEW_TASK_PREFIX as QUALITY_REVIEW_PREFIX
+from .platform_io import atomic_replace
 
 SCHEMA_ID = "aiworkhub.review_wait_escalation.v1"
 THRESHOLD_ENV = "AIWORKHUB_REVIEW_WAIT_ESCALATION_MINUTES"
@@ -197,7 +198,7 @@ def _write_records(path: Path, records: list[dict[str, Any]]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump({"schema_id": SCHEMA_ID, "records": records}, handle, sort_keys=True)
-        os.replace(name, path)
+        atomic_replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 

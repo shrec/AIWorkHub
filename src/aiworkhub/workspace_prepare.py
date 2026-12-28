@@ -259,7 +259,7 @@ def _write_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(receipt, handle, sort_keys=True)
-        os.replace(temp, path)
+        platform_io.atomic_replace(temp, path)
     except OSError:
         try:
             os.unlink(temp)
@@ -484,7 +484,7 @@ def _adopt_staged_objects(
         # Recorded first: a crash between link and record would leak, never corrupt.
         scratch = manifest.with_name(manifest.name + ".tmp")
         scratch.write_text(json.dumps(document), encoding="utf-8")
-        os.replace(scratch, manifest)
+        platform_io.atomic_replace(scratch, manifest)
         for relative, _size, _mtime in entries:
             destination = canonical / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -498,7 +498,7 @@ def _adopt_staged_objects(
                 # until ``git gc`` collects it, as every validation object did before.
                 part = destination.with_name(f"tmp_obj_{destination.name}")
                 shutil.copyfile(source, part)
-                os.replace(part, destination)
+                platform_io.atomic_replace(part, destination)
     except OSError as exc:
         raise failure(f"{prefix}validation_objects_failed:adopt:{type(exc).__name__}") from exc
     shutil.rmtree(staging, ignore_errors=True)  # leftovers go with the tree directory
@@ -542,9 +542,9 @@ def remove_validation_objects(
         # the moved file, and a git that needs the object later writes it again.
         aside = target.with_name(f"tmp_obj_{target.name}")  # ``git prune`` drops a leftover
         try:
-            os.replace(target, aside)
+            platform_io.atomic_replace(target, aside)
             if aside.lstat().st_mtime_ns != mtime_ns and not target.exists():
-                os.replace(aside, target)
+                platform_io.atomic_replace(aside, target)
                 continue
         except FileNotFoundError:
             continue

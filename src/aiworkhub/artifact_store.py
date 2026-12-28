@@ -240,7 +240,7 @@ def put(
                 if _blob_fault(root, digest):  # absent, or damaged: replace it
                     blob.parent.mkdir(parents=True, exist_ok=True)
                     _remove(blob)
-                    os.replace(temporary, blob)
+                    platform_io.atomic_replace(temporary, blob)
                 if relative is not None:
                     entries = _check_entries({**load_manifest(root), relative: digest})
                     repository_state._atomic_write_json(
@@ -430,7 +430,7 @@ def _mount_one(blob: Path, tree: Path, mount_path: str, digest: str) -> str:
                 shutil.copyfile(blob, temporary)
                 if _digest(temporary) != digest:
                     raise ArtifactStoreError(f"artifact_digest_mismatch:{mount_path}:{digest}")
-                os.replace(temporary, target)
+                platform_io.atomic_replace(temporary, target)
             finally:
                 _remove(temporary)
             method = "copy"

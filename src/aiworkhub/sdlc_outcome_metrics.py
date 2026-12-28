@@ -21,6 +21,7 @@ from typing import Any, NamedTuple
 from . import needfix_store, process_event_ledger, runtime_adapters, task_store, vscode_lm_worker
 from . import provider_usage, sdlc_phase_timeline
 from .auto_accept_lane import EVENT_AUTO_ACCEPTED, EVENT_DECLINED
+from .platform_io import atomic_replace
 from .sqlite_readonly import connect_readonly
 
 SCHEMA_ID = "aiworkhub.sdlc_outcome_metrics.v1"
@@ -1849,7 +1850,7 @@ def _save_segment_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -
                              separators=(",", ":"))
         path.parent.mkdir(parents=True, exist_ok=True)
         temp.write_text(payload, encoding="utf-8")
-        os.replace(temp, path)
+        atomic_replace(temp, path)
     except (OSError, ValueError):
         try:
             temp.unlink()

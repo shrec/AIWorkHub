@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .platform_io import is_windows
+from .platform_io import atomic_replace, is_windows
 
 RECORD_NAME = ".aiworkhub-dependency-links.json"
 RECORD_SCHEMA_ID = "aiworkhub.dependency_links.v1"
@@ -182,7 +182,7 @@ def _write_record(path: Path, payload: Mapping[str, Any]) -> None:
     scratch.unlink(missing_ok=True)  # the home is writable: never write through a planted link
     with open(scratch, "x", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, indent=2, sort_keys=True))
-    os.replace(scratch, path)
+    atomic_replace(scratch, path)
 
 
 # ------------------------------------------------------------ command guard

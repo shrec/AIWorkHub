@@ -26,6 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import semantic_edit, semantic_edit_applier
+from .platform_io import atomic_replace
 
 CONFIG_INVALID_REASON = "manager_semantic_edit_config_invalid"
 # Bound on the whole refusal reason, so a loader that echoes input cannot
@@ -132,7 +133,7 @@ def restore_preimage(root: Path, relative: str, preimage: bytes) -> None:
             handle.write(preimage)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, target)
+        atomic_replace(temp, target)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp)

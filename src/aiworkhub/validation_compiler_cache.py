@@ -42,7 +42,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from .platform_io import is_windows
+from .platform_io import atomic_replace, is_windows
 
 #: In-repo cache root, relative to the canonical repository (owner rule:
 #: nothing outside the repo; ``.aiworkhub/runtime`` is already gitignored).
@@ -261,7 +261,7 @@ def keep_candidate_entries(repo_root: Path, scratch_dir: Path) -> None:
                 kept.parent.mkdir(exist_ok=True)
                 partial = kept.with_name(f"{digest}.partial")
                 shutil.copyfile(entry.path, partial, follow_symlinks=False)
-                os.replace(partial, kept)
+                atomic_replace(partial, kept)
     except OSError:
         return
 
@@ -279,7 +279,7 @@ def accept_candidate_entries(repo_root: Path, request_id: str) -> None:
                 shared = accepted / shard / digest
                 if not shared.exists():
                     shared.parent.mkdir(exist_ok=True)
-                    os.replace(entry.path, shared)
+                    atomic_replace(entry.path, shared)
             shutil.rmtree(candidate, ignore_errors=True)
             _trim(accepted)
         _drop_stale_candidates(repo_root)

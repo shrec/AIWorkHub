@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .platform_io import atomic_replace
 from .repository_state import HUB_DIRNAME, RepositoryStateError
 from .storage_registry import (
     StorageRegistryError,
@@ -67,7 +68,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
         tmp_name = ""
     finally:
         if tmp_name:
@@ -212,7 +213,7 @@ def migrate_legacy_db(
         tmp_path.unlink(missing_ok=True)
         status = "verified_dry_run" if parity_ok else "parity_failed"
     else:
-        os.replace(tmp_path, canonical_path)
+        atomic_replace(tmp_path, canonical_path)
         status = "migrated_and_verified"
 
     return MigrationReport(

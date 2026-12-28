@@ -66,6 +66,7 @@ from ._version import __version__ as SERVER_VERSION
 from .platform_io import (
     AdvisoryLockTimeout,
     DIRECTORY_DESCRIPTOR_BACKEND_NONE,
+    atomic_replace,
     chmod_fd,
     close_directory_descriptor,
     directory_descriptor_backend,
@@ -413,7 +414,7 @@ def write_status(repo: Path | str, payload: dict[str, Any]) -> None:
             os.write(fd, json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         finally:
             os.close(fd)
-        os.replace(tmp, target)
+        atomic_replace(tmp, target)
         tmp = None
     except OSError:
         # A reconciler that cannot write its own heartbeat must still

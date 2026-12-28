@@ -725,7 +725,7 @@ def _publish_lease_holder(lock_path: Path) -> str:
     }
     try:
         tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path)
+        platform_io.atomic_replace(tmp, path)
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
@@ -912,7 +912,7 @@ def _write_integrity_state(db_path: Path, payload: dict[str, Any]) -> None:
     scratch = state_path.with_name(f".{state_path.name}.{secrets.token_hex(8)}")
     try:
         scratch.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(scratch, state_path)
+        platform_io.atomic_replace(scratch, state_path)
     except OSError:
         # Reporting must never be the reason a repair or a build fails: the
         # typed error still carries the same findings to the caller.
@@ -1782,7 +1782,7 @@ def update_language_policy(
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        platform_io.atomic_replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return source_graph_policy_view(root)

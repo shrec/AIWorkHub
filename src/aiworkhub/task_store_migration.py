@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .platform_io import atomic_replace
 from .repository_state import inspect_repository
 
 
@@ -171,7 +172,7 @@ def sqlite_online_backup(
         finally:
             dst.close()
             src.close()
-        os.replace(tmp_name, destination_db)
+        atomic_replace(tmp_name, destination_db)
         tmp_name = ""
     finally:
         if fd >= 0:
@@ -415,12 +416,12 @@ def cutover_shadow(
         _checkpoint_wal(paths.canonical_db)
         rollback_path = _next_rollback_path(paths.rollback_db)
         sqlite_online_backup(paths.canonical_db, rollback_path)
-    os.replace(paths.shadow_db, paths.canonical_db)
+    atomic_replace(paths.shadow_db, paths.canonical_db)
     _remove_wal_sidecars(paths.canonical_db)
     post = compare_parity(paths.source_db, paths.canonical_db, repo_id=paths.repo_id)
     if not post["ok"]:
         if rollback_path is not None and rollback_path.exists():
-            os.replace(rollback_path, paths.canonical_db)
+            atomic_replace(rollback_path, paths.canonical_db)
         raise ParityMismatchError("post_cutover_parity_failed_rollback_restored")
     return {
         "action": "cutover_complete",

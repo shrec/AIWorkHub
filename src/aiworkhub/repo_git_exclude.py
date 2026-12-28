@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .platform_io import atomic_replace
+
 BLOCK_BEGIN = "# >>> aiworkhub host-local (managed)"
 BLOCK_END = "# <<< aiworkhub"
 
@@ -139,7 +141,7 @@ def ensure_host_local_excludes(repo_root: Path | str) -> dict[str, Any]:
         try:
             with tmp.open("w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
                 fh.write(merged)
-            os.replace(tmp, exclude)
+            atomic_replace(tmp, exclude)
         finally:
             if tmp.exists():
                 tmp.unlink()

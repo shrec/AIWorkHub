@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import agent_tool_instructions, cost_ledger
+from .platform_io import atomic_replace
 
 
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
@@ -1065,7 +1066,7 @@ def coverage_import_apply(repo_root: Path | str, *, artifact_path: str) -> dict[
     payload = {**preview, "status": "available", "imported_at_epoch": int(time.time())}
     temp = target.with_suffix(f".tmp-{os.getpid()}")
     temp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temp, target)
+    atomic_replace(temp, target)
     return {**payload, "stored_path": target.relative_to(root).as_posix()}
 
 

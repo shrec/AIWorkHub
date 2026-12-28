@@ -52,6 +52,7 @@ from typing import Any, Callable, Mapping, Sequence
 from aiworkhub import quality_reviewer, reviewer_eval, reviewer_seeded_defects, task_store
 from aiworkhub.sdlc_attribution import _digest
 from aiworkhub.system_reviewer_identity import QUALITY_REVIEW_TOPIC
+from .platform_io import atomic_replace
 
 SCHEMA_ID = "reviewer_eval_replay.report.v1"
 PLAN_SCHEMA_ID = "reviewer_eval_replay.plan.v1"
@@ -185,7 +186,7 @@ def _save_run(workspace: Workspace, state: Mapping[str, Any]) -> None:
     partial = final.with_name(final.name + ".partial")
     try:
         partial.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")), encoding="utf-8")
-        os.replace(partial, final)
+        atomic_replace(partial, final)
     except OSError as exc:
         raise ReplayError("run_state_unwritable", f"{state['run_id']}:{type(exc).__name__}") from exc
 

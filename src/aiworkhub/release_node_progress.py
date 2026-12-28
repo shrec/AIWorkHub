@@ -52,6 +52,8 @@ from typing import Any, Mapping, Sequence
 
 import pytest
 
+from .platform_io import atomic_replace
+
 SCHEMA_ID = "aiworkhub.release_node_progress.v1"
 # The option naming the record. scripts/release_cut.py builds it into every suite run as
 # NODE_PROGRESS_OPTION, whose identity with this one
@@ -245,7 +247,7 @@ def write_header(path: Path, inputs: Mapping[str, Any], digest: str) -> None:
     partial = path.with_name(f"{path.name}.partial")
     try:
         partial.write_bytes(line)
-        os.replace(partial, path)
+        atomic_replace(partial, path)
     except OSError:
         with contextlib.suppress(OSError):
             partial.unlink(missing_ok=True)

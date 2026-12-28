@@ -40,6 +40,7 @@ from . import (
     worker_workspace,
     workspace_hygiene,
 )
+from .platform_io import atomic_replace
 
 try:
     from . import deepseek_credentials, glm_credentials, vscode_lm_bridge
@@ -1590,7 +1591,7 @@ def _persist_opencode_disk_record(key: Any, value: Any) -> None:
         )
         with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
         tmp_name = None
         _count_opencode_disk_record("written")
     except (OSError, TypeError, ValueError):

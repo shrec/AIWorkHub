@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .platform_io import is_windows
+from .platform_io import atomic_replace, is_windows
 
 _SPILL_SUBDIR = Path(".aiworkhub") / "spill"
 _LOCATOR_PREFIX = "aiworkhub-spill-sha256:"
@@ -213,7 +213,7 @@ def spill_text(text: str, *, repo: Path | str) -> SpillReceipt:
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
+            atomic_replace(tmp_path, target)
             tmp_path = None
             _fsync_dir(root)
     except OutputSpillError:

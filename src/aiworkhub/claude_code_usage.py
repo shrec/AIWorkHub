@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from .platform_io import atomic_replace
+
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]")
 _MAX_SESSIONS_RETURNED = 10
@@ -571,7 +573,7 @@ def _store_persistent_cache(cache_path: Path, entries: dict[str, _CacheEntry]) -
         )
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(document, stream, separators=(",", ":"), sort_keys=True)
-        os.replace(temp_name, cache_path)
+        atomic_replace(temp_name, cache_path)
     except OSError:
         if temp_name:
             try:

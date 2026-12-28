@@ -61,7 +61,7 @@ from .storage_registry import (
     resolve_database_path,
 )
 from .provider_tool_guards import ProviderGuardError, apply_repository_guards
-from .platform_io import is_windows, process_is_alive
+from .platform_io import atomic_replace, is_windows, process_is_alive
 from .promotion_write import PromotionWriteError, run_promotion_write_retrying
 from . import db_writer
 from . import review_lifecycle, task_fsm
@@ -963,7 +963,7 @@ def _atomic_init_schema(path: Path) -> None:
             raise TaskStoreError(f"fresh_schema_init_failed:quick_check={qc}")
         if key is not None:
             _capture_schema_template("task_queue", key, tmp)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     finally:
         try:
             tmp.unlink()
@@ -987,7 +987,7 @@ def _sqlite_backup(source: Path, destination: Path) -> None:
     finally:
         dst.close()
         src.close()
-    os.replace(tmp, destination)
+    atomic_replace(tmp, destination)
 
 
 def _initialize_auxiliary_schema(db_id: str, path: Path) -> None:

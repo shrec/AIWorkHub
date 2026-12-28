@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 from . import semantic_edit
-from .platform_io import chmod_fd, posix_path_modes_supported
+from .platform_io import atomic_replace, chmod_fd, posix_path_modes_supported
 
 
 def replace_prepared_range(
@@ -202,7 +202,7 @@ def _install_payload(
             os.close(fd)
         metrics["original_mode"] = original_mode
         if replace_keeps_mode:
-            os.replace(temp_path, file_path)
+            atomic_replace(temp_path, file_path)
             metrics["mode_write_path"] = "replace"
         else:
             # Installing the temp would change the mode: rewrite the

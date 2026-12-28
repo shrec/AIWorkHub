@@ -207,7 +207,7 @@ def _persist(repo_root: Path, measured: dict[str, Any]) -> None:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        platform_io.atomic_replace(temp, path)
         os.chmod(path, 0o600)
         temp = None
     except (OSError, TypeError, ValueError, OverflowError):

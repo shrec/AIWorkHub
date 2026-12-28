@@ -492,6 +492,8 @@ def _persist_runtime_failure(path: str, http_status: int, session_hash: str) -> 
 def _write_owner_only_state(state_path: Path, payload: dict[str, Any]) -> None:
     """Atomically replace one small owner-only JSON state file; OSError is absorbed."""
 
+    from .platform_io import atomic_replace  # lazy: stdlib-only at import time
+
     temporary = state_path.with_name(
         f".{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     )
@@ -506,7 +508,7 @@ def _write_owner_only_state(state_path: Path, payload: dict[str, Any]) -> None:
             json.dump(payload, stream, sort_keys=True, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, state_path)
+        atomic_replace(temporary, state_path)
         try:
             state_path.chmod(0o600)
         except OSError:

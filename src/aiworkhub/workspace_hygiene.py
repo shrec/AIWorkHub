@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import repository_state, runtime_temp
+from .platform_io import atomic_replace
 
 try:  # pragma: no cover - platform branch
     import fcntl
@@ -119,7 +120,7 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 

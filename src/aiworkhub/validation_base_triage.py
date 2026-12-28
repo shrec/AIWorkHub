@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 from . import validation_failed_packet
+from .platform_io import atomic_replace
 from .worker_workspace import ValidationRunError, WorkspaceError
 
 SCHEMA_ID = "aiworkhub.validation_base_triage.v1"
@@ -173,7 +174,7 @@ def _cache_write(
     scratch = directory / f".{key}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         scratch.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(scratch, final)
+        atomic_replace(scratch, final)
     finally:
         if scratch.exists():
             try:

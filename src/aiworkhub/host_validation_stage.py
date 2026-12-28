@@ -2352,7 +2352,7 @@ def join_and_reseal(
         resealed = reseal(joined, GENERATED_JOINED_EVENT)
         for _relative, staging, target in staged:
             previous = target.read_bytes() if target.is_file() else None
-            os.replace(staging, target)
+            platform_io.atomic_replace(staging, target)
             replaced.append((target, previous))
     except BaseException:
         for target, previous in reversed(replaced):
@@ -3123,7 +3123,7 @@ def _archive_superseded_result(directory: Path) -> Path | None:
         target = directory / f"result.superseded.{uuid.uuid4().hex[:12]}.json"
         if not target.exists():
             break
-    os.replace(result, target)
+    platform_io.atomic_replace(result, target)
     return target
 
 

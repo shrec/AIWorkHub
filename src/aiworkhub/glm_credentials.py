@@ -20,7 +20,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import runtime_adapters
-from .platform_io import chmod_fd, chmod_path, stat_owned_by_current_user
+from .platform_io import atomic_replace, chmod_fd, chmod_path, stat_owned_by_current_user
 
 
 ADAPTER_ID = "glm_copilot_cli"
@@ -238,7 +238,7 @@ def bootstrap_credential(
             os.fsync(fh.fileno())
         os.close(fd)
         fd = -1
-        os.replace(tmp, target)
+        atomic_replace(tmp, target)
         chmod_path(target, 0o600)
     finally:
         if fd >= 0:

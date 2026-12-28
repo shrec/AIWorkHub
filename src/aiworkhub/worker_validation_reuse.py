@@ -27,6 +27,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .platform_io import atomic_replace
 from .process_launcher_validation import (
     WORKER_VALIDATION_RUN_REUSE_SOURCE,
     accept_validation_reuse_record_path,
@@ -104,7 +105,7 @@ def write_record(
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(_canonical(sign_record(record, key)))
-        os.replace(temporary, target)
+        atomic_replace(temporary, target)
     except OSError:
         try:
             temporary.unlink()

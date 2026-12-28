@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .platform_io import atomic_replace
 from .recipes import _common, posix_replay
 
 SCHEMA_ID = "aiworkhub.posix_card_replay.v1"
@@ -127,7 +128,7 @@ def _write_record(request: ReplayRequest, outcome: Mapping[str, Any]) -> Path:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     finally:
         if tmp.exists():
             tmp.unlink()

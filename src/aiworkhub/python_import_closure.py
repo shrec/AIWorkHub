@@ -16,6 +16,7 @@ from typing import Any
 
 from . import worker_workspace as _worker_workspace
 from .closure_probe_scope import CLOSURE_PROBE_SCOPE
+from .platform_io import atomic_replace
 from .worker_workspace import (
     WorkspaceError,
     _relative_repo_path,
@@ -214,7 +215,7 @@ class _ImportRecordStore:
         )
         try:
             temp.write_bytes(encoded)
-            os.replace(temp, self._path)
+            atomic_replace(temp, self._path)
         except OSError:
             try:
                 temp.unlink()

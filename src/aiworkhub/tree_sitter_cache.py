@@ -175,7 +175,7 @@ def _replace_library(source: Path, target: Path, info: os.stat_result) -> None:
     try:
         shutil.copyfile(source, temporary)
         os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
-        os.replace(temporary, target)
+        _platform_io.atomic_replace(temporary, target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise

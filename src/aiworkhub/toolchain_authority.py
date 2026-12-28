@@ -1677,7 +1677,7 @@ class ToolchainAuthority:
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, target)
+                platform_io.atomic_replace(temporary, target)
             finally:
                 try:
                     os.unlink(temporary)

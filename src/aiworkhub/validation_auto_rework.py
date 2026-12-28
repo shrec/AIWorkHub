@@ -83,6 +83,7 @@ from . import (
     validation_failure_markers,
     validation_replay_policy,
 )
+from .platform_io import atomic_replace
 from .process_launcher_validation import is_operational_validation_failure
 
 SCHEMA_ID = "aiworkhub.validation_auto_rework.v1"
@@ -2075,7 +2076,7 @@ def _write_marker_atomic(path: Path, payload: Mapping[str, Any], prefix: str) ->
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)

@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from . import semantic_edit
-from .platform_io import current_user_uid
+from .platform_io import atomic_replace, current_user_uid
 from .vscode_lm_activity import ActivityCaptureError, ActivityReader
 from .runtime_adapters import (
     EDITOR_REQUESTED_MODEL_RE,
@@ -612,7 +612,7 @@ def _write_atomic(workspace: Path, relative: str, content: str) -> None:
                 raise RuntimeError(
                     f"bridge_output_chmod_failed:{relative}"
                 ) from exc
-        os.replace(tmp_name, target)
+        atomic_replace(tmp_name, target)
     finally:
         if fd >= 0:
             os.close(fd)

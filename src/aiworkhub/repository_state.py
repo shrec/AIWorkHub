@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .platform_io import atomic_replace
+
 
 HUB_DIRNAME = ".aiworkhub"
 PROJECT_MANIFEST_REL = Path(HUB_DIRNAME) / "project.json"
@@ -496,7 +498,7 @@ def _atomic_write_text(path: Path, data: str) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
         tmp_name = ""
     finally:
         if fd >= 0:

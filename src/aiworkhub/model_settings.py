@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from aiworkhub.platform_io import AdvisoryLockTimeout, lock_fd, unlock_fd
+from aiworkhub.platform_io import AdvisoryLockTimeout, atomic_replace, lock_fd, unlock_fd
 
 SCHEMA_ID = "aiworkhub.model_settings.v1"
 SETTINGS_RELATIVE_PATH = Path(".aiworkhub/config/models.json")
@@ -470,7 +470,7 @@ def update(
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            atomic_replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
         return _public_payload(

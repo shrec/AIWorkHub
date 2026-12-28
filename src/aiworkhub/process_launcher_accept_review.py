@@ -47,7 +47,7 @@ from .quality_evidence import (
     receipt_candidate_key as _receipt_candidate_key,
     store_other_candidate_report_digests as _store_other_candidate_report_digests,
 )
-from .platform_io import lock_fd, process_is_alive, unlock_fd
+from .platform_io import atomic_replace, lock_fd, process_is_alive, unlock_fd
 from .process_identity import (
     PidIdentityVerdict,
     _pid_identity_evidence,
@@ -4290,7 +4290,7 @@ def _rewrite_accept_marker(path: Path, data: bytes, payload: Mapping[str, Any]) 
     """Replace this accept's own marker with ``payload``: the bytes now on disk.
 
     NF-2026-02263. Like a release, only bytes this accept wrote are replaced,
-    under the directory lock, and atomically (stage, then ``os.replace``) so a
+    under the directory lock, and atomically (stage, then replace) so a
     lock-free reader never sees a half-written marker. A failure is recorded,
     not raised: the previous phase then stays visible, older but still true
     about its holder.
@@ -4304,7 +4304,7 @@ def _rewrite_accept_marker(path: Path, data: bytes, payload: Mapping[str, Any]) 
                 if path.read_bytes() != data:
                     return data
                 staged.write_bytes(new)
-                _retry_sharing_violation(lambda: os.replace(staged, path))
+                atomic_replace(staged, path)
                 replaced = True
             finally:
                 with contextlib.suppress(OSError):

@@ -36,6 +36,7 @@ from . import (
     task_fsm,
     task_store,
 )
+from .platform_io import atomic_replace
 
 
 SCHEMA_ID = "aiworkhub.terminal_log_retention.v1"
@@ -951,7 +952,7 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_replace(temp, path)
         os.chmod(path, 0o600)
     finally:
         temp.unlink(missing_ok=True)
@@ -1104,7 +1105,7 @@ def quarantine(repo_root: Path | str, *, preview_digest: str, confirm: bool) -> 
             continue
         for expected in item["files"]:
             source = process_root / expected["name"]
-            os.replace(source, destination_root / expected["name"])
+            atomic_replace(source, destination_root / expected["name"])
             moved_files += 1
             moved_bytes += int(expected["size_bytes"])
         item["state"] = "quarantined"
@@ -1130,7 +1131,7 @@ def quarantine(repo_root: Path | str, *, preview_digest: str, confirm: bool) -> 
         ):
             legacy["state"] = "skipped_identity_changed"
         else:
-            os.replace(source, destination)
+            atomic_replace(source, destination)
             legacy["state"] = "quarantined"
             moved_files += int(legacy["file_count"])
             moved_bytes += int(legacy["size_bytes"])
@@ -1309,7 +1310,7 @@ def restore(repo_root: Path | str, *, batch_id: str, confirm: bool) -> dict[str,
         for entry in expected:
             source = source_root / str(entry["name"])
             if source.is_file() and not source.is_symlink():
-                os.replace(source, process_root / source.name)
+                atomic_replace(source, process_root / source.name)
                 restored += 1
         item["state"] = "restored"
         _atomic_json(manifest_path, manifest)
@@ -1318,7 +1319,7 @@ def restore(repo_root: Path | str, *, batch_id: str, confirm: bool) -> dict[str,
         source = batch / "legacy-logs"
         destination = root / "logs"
         if source.is_dir() and not source.is_symlink() and not destination.exists():
-            os.replace(source, destination)
+            atomic_replace(source, destination)
             legacy["state"] = "restored"
             restored += int(legacy.get("file_count") or 0)
         else:
@@ -1649,7 +1650,7 @@ def _stage_reconcile_batch(
             item["state"] = "skipped_source_gone"
             continue
         destination = batch / str(item["subdir"])
-        os.replace(src, destination)
+        atomic_replace(src, destination)
         moved_bytes = _dir_total_bytes(destination)
         reconciled_bytes += moved_bytes
         moved += 1
@@ -1832,7 +1833,7 @@ def _tail_cap_file(path: Path, size: int) -> int:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_replace(temp, path)
         os.chmod(path, 0o600)
     finally:
         temp.unlink(missing_ok=True)
@@ -2307,7 +2308,7 @@ def mark_daily_pass(root: Path | str, name: str) -> None:
         os.close(handle)
         # Replacing (never writing through) the stamp refreshes its mtime and
         # cannot follow a symlink planted at the stamp path.
-        os.replace(tmp_name, path)
+        atomic_replace(tmp_name, path)
         tmp_name = ""
     except OSError:
         pass  # the pass simply stays due next time

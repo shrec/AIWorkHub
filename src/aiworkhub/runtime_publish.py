@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import runtime_generation
+from .platform_io import atomic_replace
 
 RECEIPT_SCHEMA_ID = "aiworkhub.runtime_publish_receipt.v1"
 PACKAGE_NAME = "aiworkhub"
@@ -408,7 +409,7 @@ def _replace_current(runtime_root: Path, expected_raw: bytes, record: dict[str, 
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, target)
+        atomic_replace(temp, target)
     finally:
         try:
             temp.unlink()

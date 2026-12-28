@@ -37,6 +37,7 @@ from . import storage_registry
 from . import workforce_catalog
 from . import workforce_router
 from . import worker_ai_tools_mcp as worker_tools
+from .platform_io import atomic_replace
 
 
 def _manager_context(
@@ -474,10 +475,10 @@ def _build_candidate_overlay(
                 json.dumps(list(report.failed_files), ensure_ascii=True, sort_keys=True),
                 encoding="utf-8",
             )
-            os.replace(partial_tmp, partial_path)
+            atomic_replace(partial_tmp, partial_path)
         else:
             partial_path.unlink(missing_ok=True)
-        os.replace(temporary, db_path)
+        atomic_replace(temporary, db_path)
     except (
         source_graph_partition.PartitionError,
         source_graph.SourceGraphError,
@@ -1551,7 +1552,7 @@ def _save_mining_state(repo: Path, kinds: dict[str, Any]) -> None:
     temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         temp.write_bytes(payload)
-        os.replace(temp, path)
+        atomic_replace(temp, path)
     finally:
         try:
             temp.unlink()
