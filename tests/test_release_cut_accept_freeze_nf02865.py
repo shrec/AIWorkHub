@@ -66,6 +66,8 @@ class _Git:
         self.calls.append(list(argv))
         if list(argv[1:]) == list(release_cut.HEAD_COMMIT_ARGS):
             return release_cut.Completed(self.head_exit, f"{self.head}\n", "")
+        if list(argv[1:2]) == ["rev-parse"] and str(argv[-1]).startswith("refs/tags/"):
+            return release_cut.Completed(1, "", "")  # NF-2026-03197: no tag names a commit yet
         return release_cut.Completed(0, "", "")
 
     @property
@@ -103,6 +105,17 @@ def test_tag_step_refuses_when_an_accept_moved_head() -> None:
     assert "release_cut_in_progress" in text
     assert RELEASE in text and MOVED in text
     assert not runner.tagged
+
+
+def test_push_step_refuses_when_an_accept_moved_head() -> None:
+    # NF-2026-03197: main is pushed before the tag, so the push asks the same question.
+    runner = _Git(MOVED)
+    cut = _cut(runner, RELEASE)
+    cut.options = release_cut.Options(version="9.9.0", push=True)
+    with pytest.raises(release_cut.StepFailed, match="release_cut_in_progress") as refusal:
+        cut._step_push()
+    assert MOVED in str(refusal.value) and "main not pushed" in str(refusal.value)
+    assert not any(call[1:2] == ["push"] for call in runner.calls)
 
 
 def test_tag_step_refuses_without_a_recorded_release_commit() -> None:

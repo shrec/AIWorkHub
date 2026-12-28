@@ -117,40 +117,93 @@ def test_record_repeat_with_same_sha_is_a_noop(repo: Path) -> None:
     assert len(rr.load_ledger(ledger)) == 1
 
 
-def test_record_different_sha_for_same_version_is_refused(repo: Path) -> None:
+def _confirm_argv(ledger: Path, repo_dir: Path) -> list[str]:
+    return [
+        "confirm",
+        "--version",
+        "1.2.3",
+        "--server-version",
+        "1.2.3",
+        "--ledger",
+        str(ledger),
+        "--repo-root",
+        str(repo_dir),
+    ]
+
+
+def test_record_different_sha_for_same_version_supersedes_an_unpublished_build(
+    repo: Path,
+) -> None:
+    # NF-2026-03197: no tag and no installed line name 1.2.3 yet (a cut whose CI
+    # went red), so the rebuild appends a line naming the one it replaces.
     ledger = _ledger(repo)
     first = _make_vsix(repo / "dist" / "first.vsix", b"first-bytes")
-    rr.main(
-        [
-            "record",
-            "--version",
-            "1.2.3",
-            "--vsix",
-            str(first),
-            "--ledger",
-            str(ledger),
-            "--repo-root",
-            str(repo),
-        ]
-    )
-
+    assert rr.main(_record_argv(first, ledger, repo)) == 0
     second = _make_vsix(repo / "dist" / "second.vsix", b"second-bytes")
-    exit_code = rr.main(
-        [
-            "record",
-            "--version",
-            "1.2.3",
-            "--vsix",
-            str(second),
-            "--ledger",
-            str(ledger),
-            "--repo-root",
-            str(repo),
-        ]
-    )
 
-    assert exit_code == 2
+    assert rr.main(_record_argv(second, ledger, repo)) == 0
+
+    replaced, standing = rr.load_ledger(ledger)
+    assert "supersedes" not in replaced
+    assert standing["vsix_sha256"] == rr.sha256_file(second)
+    assert standing["supersedes"] == {
+        "release_commit": replaced["release_commit"],
+        "vsix_sha256": rr.sha256_file(first),
+        "built_at": replaced["built_at"],
+    }
+    # The readers take the newest line: the confirmation binds the rebuild.
+    assert rr.main(_confirm_argv(ledger, repo)) == 0
+    assert rr.latest_confirmed(ledger) == standing
+
+
+def test_record_same_bytes_of_a_fix_commit_supersede_the_build(repo: Path) -> None:
+    ledger = _ledger(repo)
+    vsix = _make_vsix(repo / "dist" / "aiworkhub-1.2.3.vsix")
+    assert rr.main(_record_argv(vsix, ledger, repo)) == 0
+    red = _git(repo, "rev-parse", "HEAD")
+    (repo / "fix.txt").write_text("fix\n", encoding="utf-8")
+    _git(repo, "add", "fix.txt")
+    _git(repo, "commit", "-m", "fix main")
+    fixed = _git(repo, "rev-parse", "HEAD")
+
+    assert rr.main(_record_argv(vsix, ledger, repo)) == 0
+    assert rr.main(_record_argv(vsix, ledger, repo)) == 0
+
+    replaced, standing = rr.load_ledger(ledger)
+    assert (replaced["release_commit"], standing["release_commit"]) == (red, fixed)
+    assert standing["supersedes"]["release_commit"] == red
+
+
+def test_record_refuses_to_rebuild_a_tagged_version(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = _ledger(repo)
+    first = _make_vsix(repo / "dist" / "first.vsix", b"first-bytes")
+    assert rr.main(_record_argv(first, ledger, repo)) == 0
+    _git(repo, "tag", "v1.2.3")
+    second = _make_vsix(repo / "dist" / "second.vsix", b"second-bytes")
+    capsys.readouterr()
+
+    assert rr.main(_record_argv(second, ledger, repo)) == 2
+
     assert len(rr.load_ledger(ledger)) == 1
+    assert "a tagged version is never rebuilt" in capsys.readouterr().err
+
+
+def test_record_refuses_to_rebuild_an_installed_version(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = _ledger(repo)
+    first = _make_vsix(repo / "dist" / "first.vsix", b"first-bytes")
+    assert rr.main(_record_argv(first, ledger, repo)) == 0
+    assert rr.main(_confirm_argv(ledger, repo)) == 0
+    second = _make_vsix(repo / "dist" / "second.vsix", b"second-bytes")
+    capsys.readouterr()
+
+    assert rr.main(_record_argv(second, ledger, repo)) == 2
+
+    assert [entry["kind"] for entry in rr.load_ledger(ledger)] == ["built", "installed"]
+    assert "a published version is never rebuilt" in capsys.readouterr().err
 
 
 def test_record_refuses_on_version_mismatch(

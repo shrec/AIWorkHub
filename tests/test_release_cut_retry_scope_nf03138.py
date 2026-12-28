@@ -351,7 +351,7 @@ def test_a_missing_clone_still_fails_the_preflight_before_the_bump(
     assert not {"first_contact", "pytest", "git commit"} & set(runner.labels)
 
 
-def test_a_regressing_replay_restores_the_pre_commit_state_and_keeps_both_verdicts(
+def test_a_regressing_replay_keeps_the_release_commit_and_both_verdicts(
     tmp_path: Path,
 ) -> None:
     root = base._with_baselines(base._repo(tmp_path), "py-x")
@@ -369,7 +369,8 @@ def test_a_regressing_replay_restores_the_pre_commit_state_and_keeps_both_verdic
     assert not {"receipt record", "git tag", "git push"} & set(runner.labels)
     recovery = summary["recovery"]
     assert f"release commit {base.RELEASE_SHA}" in recovery
-    assert "git reset HEAD~1 && git checkout -- " in recovery
+    # NF-2026-03197: the rerun keeps HEAD as the release commit of VERSION, so nothing is reset.
+    assert "nothing to restore" in recovery and "git reset" not in recovery
     record = root / ".scratch" / "release" / base.VERSION / base.release_cut.RESUME_RECORD
     steps = json.loads(record.read_text(encoding="utf-8"))["steps"]
     assert {"host_tests", "wsl_tests"} <= set(steps)

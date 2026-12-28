@@ -89,6 +89,7 @@ STEP_ORDER = [
     "worktree",
     "branch",
     "tag_free",
+    "gh",  # NF-2026-03197: with --push, gh is logged in before any suite runs
     "wsl",
     "first_contact",
     "store_snapshot",
@@ -101,10 +102,12 @@ STEP_ORDER = [
     "wsl_tests",
     "first_contact_replay",
     "receipt",
-    "tag",
     "store_check",
-    "push",
+    "push",  # NF-2026-03197: main alone; the tag waits for its green CI
     "ci-watch",
+    "tag",
+    "push-tag",
+    "release-watch",
 ]
 PREFLIGHT = STEP_ORDER[: STEP_ORDER.index("bump")]
 CUT = STEP_ORDER[len(PREFLIGHT) :]
@@ -115,21 +118,29 @@ NO_LIST_STEP = "private_names"
 NO_BASELINE_STEP = "first_contact"
 NO_BASELINE_REPLAY_STEP = "first_contact_replay"  # NF-2026-03138
 SKIPPED_IN_A_FIXTURE = (NO_LIST_STEP, NO_BASELINE_STEP, NO_BASELINE_REPLAY_STEP)
+# NF-2026-03197: the steps only --push runs; without it each one is a named skip.
+PUSH_ONLY = ("gh", "push", "ci-watch", "push-tag", "release-watch")
 
 
-def _passed(steps: Sequence[str]) -> dict[str, str]:
-    """The status of each of ``steps`` in a cut that passed them all."""
-
-    return {name: "skipped" if name in SKIPPED_IN_A_FIXTURE else "ok" for name in steps}
+def _skipped(push: bool) -> tuple[str, ...]:
+    return SKIPPED_IN_A_FIXTURE if push else (*SKIPPED_IN_A_FIXTURE, *PUSH_ONLY)
 
 
-def _completed(steps: Sequence[str]) -> list[str]:
-    return [name for name in steps if name not in SKIPPED_IN_A_FIXTURE]
+def _passed(steps: Sequence[str], *, push: bool = True) -> dict[str, str]:
+    """The status of each of ``steps`` in a cut that passed them all, with --push or not."""
+
+    return {name: "skipped" if name in _skipped(push) else "ok" for name in steps}
+
+
+def _completed(steps: Sequence[str], *, push: bool = True) -> list[str]:
+    return [name for name in steps if name not in _skipped(push)]
 # Every command of a full cut, in order (see ``label``).
 FULL_CUT = [
     "git status",
     "git symbolic-ref",
     "git rev-parse",
+    "git ls-remote",  # tag_free: no tag VERSION on origin either (NF-2026-03197)
+    "gh auth status",  # gh: with --push the tag waits for the CI gh reads (NF-2026-03197)
     "wsl python3",
     "wsl wslpath",  # the preflight's own translation of the scratch directory
     "git describe",  # private_names: the tag the key-shape scan starts from (NF-2026-03158)
@@ -152,16 +163,25 @@ FULL_CUT = [
     "wsl pytest",
     "wsl rm",
     "receipt record",
-    "git rev-parse HEAD",  # the tag step's check (NF-2026-02865)
+    "git rev-parse HEAD",  # push: main still names the release commit
+    "git push",  # push: main alone; ci-watch then reads its CI through the injected collector
+    "git rev-parse HEAD",  # the tag step's check (NF-2026-02865), once that CI is green
+    "git rev-parse",  # the tag step: which commit tag VERSION names, if any (NF-2026-03197)
     "git tag",
-    "git push",
-    "gh release view",  # ci-watch: the pushed tag's Release (NF-2026-03219)
+    "git push",  # push-tag: the tag alone
+    "gh release view",  # release-watch: the pushed tag's Release (NF-2026-03219)
 ]
+# The commands of a cut without --push: no gh read, no push, no Release (NF-2026-03197).
+LOCAL_CUT = [
+    name for name in FULL_CUT if name not in ("gh auth status", "git push", "gh release view")
+]
+del LOCAL_CUT[LOCAL_CUT.index("receipt record") + 1]  # the HEAD read of the push step
 # The commands of a cut that stopped before private_names (wsl, first_contact, store_snapshot).
 READ_ONLY_BEFORE_PRIVATE_NAMES = [
     "git status",
     "git symbolic-ref",
     "git rev-parse",
+    "git ls-remote",
     "wsl python3",
     "wsl wslpath",
 ]
@@ -177,6 +197,14 @@ def _with_key_scan(labels: Sequence[str]) -> list[str]:
 
     out = list(labels)
     out.insert(out.index("git describe") + 1, "git log")
+    return out
+
+
+def _with_gh(labels: Sequence[str]) -> list[str]:
+    """``labels`` of a cut with --push that stopped in the preflight: the gh step's read."""
+
+    out = list(labels)
+    out.insert(out.index("git ls-remote") + 1, "gh auth status")
     return out
 
 
@@ -254,7 +282,7 @@ def label(argv: Sequence[str]) -> str:
         return "wsl pytest" if "pytest" in inner else f"wsl {inner[0]}"
     if argv[0] == "npm":
         return "npm package"
-    if argv[0] == "gh":  # NF-2026-03219: the ci-watch step's one read of the tag's Release
+    if argv[0] == "gh":  # the gh step's auth status, release-watch's read of the Release
         return f"gh {argv[1]} {argv[2]}"
     if argv[1:3] == ["-m", "pytest"]:
         return "pytest"
@@ -535,7 +563,7 @@ def test_an_in_process_step_failure_stops_the_cut_too(tmp_path: Path) -> None:
 
     assert code == 1 and summary["failed_step"] == "bump"
     assert "extension runtime version projection" in summary["reason"]
-    assert runner.labels == READ_ONLY
+    assert runner.labels == _with_gh(READ_ONLY)
     # The bump wrote some files before it failed, so the recovery line names them all.
     assert summary["recovery"].startswith(f"the bump may have rewritten {' '.join(BUMPED)}")
 
@@ -548,7 +576,8 @@ def test_a_failure_after_the_bump_names_what_changed_in_one_recovery_line(
     code, summary, lines, _ = _cut(root, runner=FakeRunner(root, {"pytest": failing}))
 
     assert code == 1 and summary["failed_step"] == "host_tests"
-    assert summary["completed_steps"] == _completed(STEP_ORDER[: STEP_ORDER.index("host_tests")])
+    before = STEP_ORDER[: STEP_ORDER.index("host_tests")]
+    assert summary["completed_steps"] == _completed(before, push=False)
     assert "bump" in summary["completed_steps"]
     recovery = summary["recovery"]
     assert lines[-2] == f"recovery: {recovery}"
@@ -563,21 +592,22 @@ def test_a_failure_after_the_bump_names_what_changed_in_one_recovery_line(
 
     assert code == 1 and summary["failed_step"] == "receipt"
     assert "commit" in summary["completed_steps"]
-    assert f"release commit {RELEASE_SHA} carries them" in summary["recovery"]
-    restore = f"git reset HEAD~1 && git checkout -- {' '.join(BUMPED)}"
-    assert summary["recovery"].endswith(restore)
+    # NF-2026-03197: from the release commit on nothing is restored; the rerun of the same
+    # command continues at the failed step, so the recovery line never resets that commit.
+    assert f"release commit {RELEASE_SHA} carries {VERSION}" in summary["recovery"]
+    assert "rerun the same command to continue at receipt" in summary["recovery"]
+    assert "git reset" not in summary["recovery"]
 
 
 @pytest.mark.parametrize(
     ("failing", "step", "flags"), [("git tag", "tag", ()), ("git push", "push", ("--push",))]
 )
-def test_a_failure_at_tag_or_push_names_the_release_ledger_in_the_recovery_hint(
+def test_a_failure_at_tag_or_push_is_continued_there_and_never_restores_the_release_ledger(
     tmp_path: Path, failing: str, step: str, flags: tuple[str, ...]
 ) -> None:
     root = _repo(tmp_path)
-    # The ledger already holds two earlier built lines. The second is still uncommitted, so
-    # this cut's release commit carries it; the fake receipt appends this cut's line, as
-    # release_receipt.py does.
+    # The ledger already holds two earlier built lines; the fake receipt appends this cut's
+    # line, as release_receipt.py does.
     ledger = root / ".aiworkhub" / "releases.jsonl"
     seed = b'{"kind": "built", "version": "0.12.98"}\n{"kind": "built", "version": "0.12.99"}\n'
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -600,18 +630,12 @@ def test_a_failure_at_tag_or_push_names_the_release_ledger_in_the_recovery_hint(
     assert lines[-2] == f"recovery: {recovery}"
     # The receipt appended this cut's built line after the seed the file held when it began.
     assert ledger.read_bytes().startswith(seed) and len(ledger.read_bytes()) > len(seed)
-    assert "the receipt appended a built line to .aiworkhub/releases.jsonl" in recovery
-    assert "drops only this cut's built line" in recovery
-    restore = recovery.partition("a rerun must restore them first: ")[2].split(" && ")
-    # The release commit carries the earlier cut's built line and nothing else does, so a
-    # checkout of the ledger after the reset would drop it: only the bumped files are
-    # checked out.
-    checkouts = [part for part in restore if part.startswith("git checkout")]
-    assert checkouts == [f"git checkout -- {' '.join(BUMPED)}"]
-    assert not any("releases.jsonl" in part for part in checkouts)
-    # The ledger is cut back to the size it had before the receipt step appended to it.
-    truncate = f"import os; os.truncate('.aiworkhub/releases.jsonl', {len(seed)})"
-    assert restore[-1] == f'python -c "{truncate}"'
+    # NF-2026-03197: the release commit and its built line stay; the rerun of the same
+    # command continues at the failed step, so nothing is reset, checked out or truncated.
+    assert "its built line is in .aiworkhub/releases.jsonl" in recovery
+    assert f"rerun the same command to continue at {step}" in recovery
+    for undo in ("git reset", "git checkout", "os.truncate"):
+        assert undo not in recovery
 
 
 # -- version rule -----------------------------------------------------------
@@ -1014,7 +1038,7 @@ def test_a_wsl_path_outside_mnt_fails_the_read_only_wsl_preflight_before_any_bum
     statuses = _statuses(summary)
     # wsl is no longer the last preflight step: store_snapshot follows it and so is not run.
     before_wsl = PREFLIGHT[: PREFLIGHT.index("wsl")]
-    assert [statuses[name] for name in before_wsl] == ["ok"] * len(before_wsl)
+    assert {name: statuses[name] for name in before_wsl} == _passed(before_wsl, push=False)
     after_wsl = PREFLIGHT[PREFLIGHT.index("wsl") + 1 :]
     assert {statuses[name] for name in after_wsl + CUT} == {"not_run"}
     assert summary["recovery"] is None
@@ -1557,8 +1581,10 @@ def test_git_push_runs_only_with_push_and_never_forces(tmp_path: Path) -> None:
 
     code, summary, _, runner = _cut(_repo(tmp_path / "pushed"), "--push")
     assert code == 0, summary["reason"]
+    # NF-2026-03197: main alone, then the tag alone once the CI of the release commit is green.
     assert runner.argv_of("git push") == [
-        ("git", "push", "--atomic", "origin", "refs/heads/main", f"refs/tags/{TAG}")
+        ("git", "push", "origin", "refs/heads/main"),
+        ("git", "push", "origin", f"refs/tags/{TAG}"),
     ]
     for call in runner.calls:
         assert not {"--force", "-f", "--force-with-lease", "--mirror", "--delete"} & set(call.argv)
@@ -1573,7 +1599,7 @@ def test_dry_run_prints_the_plan_and_runs_no_mutating_step(tmp_path: Path) -> No
 
     assert code == 0, summary["reason"]
     assert summary["dry_run"] is True
-    assert runner.labels == READ_ONLY
+    assert runner.labels == _with_gh(READ_ONLY)
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     assert not (root / ".scratch").exists()
     statuses = _statuses(summary)
@@ -1582,7 +1608,8 @@ def test_dry_run_prints_the_plan_and_runs_no_mutating_step(tmp_path: Path) -> No
     assert [statuses[name] for name in CUT] == ["planned"] * len(CUT)
     plan = [line for line in lines if line.startswith("plan ")]
     assert [line.split()[1].rstrip(":") for line in plan] == STEP_ORDER
-    assert any("git push --atomic origin refs/heads/main" in line for line in plan)
+    assert any("git push origin refs/heads/main" in line for line in plan)
+    assert any(f"git push origin refs/tags/{TAG}" in line for line in plan)
 
 
 def test_dry_run_still_stops_at_the_first_failing_check(tmp_path: Path) -> None:
@@ -1798,21 +1825,22 @@ def test_release_documents_and_allow_dirty_paths_may_be_dirty_but_only_the_forme
     assert release_cut.RELEASE_LEDGER not in commit  # host-local, never committed
 
 
-def test_a_committed_local_build_with_clean_release_files_stops_in_the_version_step(
+def test_a_head_that_already_carries_the_version_is_the_release_commit_of_the_cut(
     tmp_path: Path,
 ) -> None:
-    # NF-2026-02888: the projections already carry VERSION at HEAD and nothing is dirty, so
-    # the release commit would be empty; the cut used to learn that only after host_tests.
+    # NF-2026-02888 refused this state (no release commit to make) in the version step.
+    # NF-2026-03197: it is what a cut whose CI was red leaves, with or without a fix commit on
+    # top, so the cut releases HEAD as VERSION and makes no empty release commit.
     root = _repo(tmp_path, current=VERSION)
-    runner = FakeRunner(root, {"git log": Completed(0, "abc1234\n")})
 
-    code, summary, _, _ = _cut(root, runner=runner)
+    code, summary, _, runner = _cut(root)
 
-    assert code == 1 and summary["failed_step"] == "version"
-    assert "abc1234" in summary["reason"] and "revert" in summary["reason"]
-    assert runner.labels == ["git rev-parse", "git status", "git log"]
-    assert not {"pytest", "npm package", "git commit"} & set(runner.labels)
-    assert _statuses(summary)["host_tests"] == "not_run"
+    assert code == 0, summary["reason"]
+    assert "git commit" not in runner.labels and "git log" not in runner.labels
+    details = {step["name"]: step["detail"] for step in summary["steps"]}
+    assert f"HEAD already carries {VERSION} in every release file" in details["bump"]
+    assert f"HEAD {RELEASE_SHA} already carries {VERSION}" in details["commit"]
+    assert runner.argv_of("git tag") == [("git", "tag", TAG)]
 
 
 def test_a_committed_local_build_with_a_dirty_release_document_still_commits_it(
@@ -2094,9 +2122,7 @@ def test_a_fresh_map_runs_one_selection_on_host_and_wsl_with_the_ratchet(tmp_pat
     code, summary, _, _ = _cut(root, runner=runner, selector=selector)
 
     assert code == 0, summary["reason"]
-    assert runner.labels == _with_key_scan(
-        [label for label in FULL_CUT if label not in ("git push", "gh release view")]
-    )
+    assert runner.labels == _with_key_scan(LOCAL_CUT)
     assert runner.argv_of("git describe") == [DESCRIBE, DESCRIBE]  # private_names, then host_tests
     assert selector.calls == [(root, IMPACT_BASE)]
     host, wsl = _suite_targets(runner)
@@ -2860,7 +2886,7 @@ def test_a_store_replaced_by_an_older_copy_during_the_cut_is_restored_and_fails_
         # What the 2026-11-26 incident did: the live store is overwritten by an older file.
         _store(root, NEEDFIX_STORE, "needfix", ["NF-2026-00001", "NF-2026-00002"])
 
-    runner = FakeRunner(root, {"git tag": replace_with_the_committed_blob})
+    runner = FakeRunner(root, {"receipt record": replace_with_the_committed_blob})
 
     code, summary, _, _ = _cut(root, runner=runner)
 
@@ -2872,9 +2898,10 @@ def test_a_store_replaced_by_an_older_copy_during_the_cut_is_restored_and_fails_
     # The rows are back: restored through the backup API, so the cut's failure loses none.
     assert _rows(root, NEEDFIX_STORE) == 4 and _rows(root, MEMORY_STORE) == 2
     statuses = _statuses(summary)
-    assert statuses["tag"] == "ok" and statuses["push"] == "not_run"
-    # The tag exists, so the recovery line says so.
-    assert f"tag {TAG} exists" in summary["recovery"]
+    # NF-2026-03197: store_check runs before the push and the tag, so neither ran.
+    assert statuses["receipt"] == "ok" and statuses["tag"] == statuses["push"] == "not_run"
+    assert "continue at store_check" in summary["recovery"]
+    assert f"tag {TAG}" not in summary["recovery"]
 
 
 def test_a_store_that_already_lost_rows_since_the_last_snapshot_stops_the_cut_first(
@@ -3016,7 +3043,9 @@ def _expect_stopped_after_both_suites(summary: dict[str, Any], runner: FakeRunne
     assert statuses["host_tests"] == statuses["wsl_tests"] == statuses["commit"] == "ok"
     after = CUT[CUT.index("first_contact_replay") + 1 :]
     assert {statuses[name] for name in after} == {"not_run"}
-    assert "git reset HEAD~1" in summary["recovery"]
+    # NF-2026-03197: the rerun keeps HEAD as the release commit, so nothing is reset.
+    assert "nothing to restore" in summary["recovery"]
+    assert "git reset" not in summary["recovery"]
     assert not {"receipt record", "git tag", "git push"} & set(runner.labels)
     assert runner.labels.index("first_contact") > runner.labels.index("wsl pytest")
 
@@ -3054,7 +3083,7 @@ def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_
     assert runner.argv_of("first_contact") == expected
     # No --push: the cut ends before its last command. The replays run once, after both
     # suites and before the receipt (NF-2026-03138).
-    cut = FULL_CUT[:-2]  # without --push neither "git push" nor the ci-watch Release probe runs
+    cut = list(LOCAL_CUT)  # without --push: no gh read, no push, no Release probe
     at = cut.index("receipt record")
     # Each replay first reads the release tree and its corpus clone's HEAD for the verdict key
     # (NF-2026-03193), then runs the child.

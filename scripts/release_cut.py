@@ -10,9 +10,11 @@ and both READMEs name VERSION, and that prose is the one manual part. This
 script does the rest of the release procedure in order, stops at the first
 failing step with a one-line reason, and ends with one JSON summary line on
 stdout. A failure after the bump prints one recovery line before it, naming
-what the cut already changed, which a rerun must restore first. Each line is
-flushed as it is printed: with stdout redirected to a file, the file names the
-step that runs.
+what the cut already changed and what a rerun of the same command needs:
+before the release commit, a restore of what the bump rewrote; from the
+release commit on, nothing, as the rerun keeps that commit (NF-2026-03197).
+Each line is flushed as it is printed: with stdout redirected to a file, the
+file names the step that runs.
 
 Preflight, read-only (``--dry-run`` prints the plan and runs only these):
 
@@ -20,7 +22,9 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   rollover x.y.99 -> x.(y+1).0, never x.y.100; or equals it
                   while tag vVERSION is absent (a local VSIX build already
                   wrote the working version, NF-2026-02783: the bump is then
-                  a no-op)
+                  a no-op; or a cut whose CI was red left its release commit
+                  untagged, NF-2026-03197, and HEAD, that commit or a fix on
+                  top of it, becomes the release commit)
   changelog       CHANGELOG.md has a non-empty [VERSION] section and the
                   extension CHANGELOG a "## VERSION —" one
   readme          README.md and vscode-extension/README.md each carry exactly
@@ -31,7 +35,13 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   (vscode-extension/, src/aiworkhub/) is refused before any
                   step runs
   branch          HEAD is main
-  tag_free        tag vVERSION does not exist yet
+  tag_free        tag vVERSION exists neither here nor on origin (git ls-remote;
+                  an origin that cannot be read fails the step); a built line of
+                  VERSION in .aiworkhub/releases.jsonl for another commit is named
+                  as an unpublished build, which the receipt step supersedes, and
+                  an installed line of VERSION fails the step (NF-2026-03197)
+  gh              only with --push: gh auth status; gh missing or not logged in
+                  fails the step, as the tag waits for the CI gh reads
   wsl             a Windows host whose WSL interpreter (python3, or the absolute
                   POSIX path --wsl-python names) imports pytest, xdist and
                   pytest_timeout, whose wslpath -a names .scratch/release/VERSION
@@ -61,7 +71,9 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
 
 The cut:
 
-  bump            release_metadata.bump: the canonical version and projections
+  bump            release_metadata.bump: the canonical version and projections;
+                  when HEAD already carries VERSION in every release file the
+                  step says so and bumps nothing
   metadata_check  release_metadata.check --tag vVERSION
   host_tests      the suite on this host, xdist workers derived from
                   os.cpu_count() with headroom; every run here and in
@@ -124,7 +136,9 @@ The cut:
                   host suite resumed), the base tag, the count and the
                   reason. CI on push still runs the full suite.
   package         npm --prefix vscode-extension run package
-  commit          git commit "release: VERSION" of exactly the release files
+  commit          git commit "release: VERSION" of exactly the release files;
+                  when HEAD already carries VERSION in every release file, HEAD
+                  is the release commit and nothing is committed (NF-2026-03197)
   wsl_tests       a git archive of HEAD written under .scratch/release/VERSION,
                   which WSL names by its wslpath -a path and which must lie
                   under /mnt/, extracted by WSL into
@@ -153,18 +167,45 @@ The cut:
                   once, after both suites passed (NF-2026-03138), so a cut whose suite
                   fails runs none. Token-free: --with-card is never passed. A replay
                   that exits non-zero (named by its regressions or its failed steps)
-                  fails the step after the release commit: the recovery line restores
-                  it, and the resume record holds both suites' verdicts, so the rerun
-                  runs only their failed and impacted tests. No baseline files and
-                  --skip-first-contact skip it as they skip first_contact
-  receipt         scripts/release_receipt.py record
-  tag             git tag vVERSION
+                  fails the step after the release commit, which the rerun keeps as its
+                  release commit, and the resume record holds both suites' verdicts, so
+                  the rerun runs only their failed and impacted tests. No baseline files
+                  and --skip-first-contact skip it as they skip first_contact
+  receipt         scripts/release_receipt.py record; its built line names the
+                  unpublished build of VERSION it supersedes, if any
   store_check     the four tracked stores are not behind this cut's snapshot;
                   one that lost rows, or whose highest id dropped, is restored
                   from the snapshot (sqlite backup API, never git) and the cut
                   fails naming the store and its before and after counts
-  push            only with --push: main and the tag in one atomic push,
+  push            only with --push: git push origin refs/heads/main, main alone,
                   never --force
+
+The watch, the tag and its push (NF-2026-03197: only a commit whose CI is green is
+tagged, so a red CI leaves VERSION free):
+
+  ci-watch        only with --push: aiworkhub.recipes.ci_failures.collect for the
+                  pushed release commit every CI_WATCH_POLL_SECONDS for up to
+                  --ci-watch-minutes, reads only; red names workflow, job and step
+                  and fails with no tag made (fix main with ordinary commits and
+                  rerun the same command); unsettled or unreadable fails as well
+  tag             git tag vVERSION on the release commit, as before; a tag that
+                  already names that commit is kept, one on another commit fails
+                  the step, and no step moves a tag
+  push-tag        only with --push: git push origin refs/tags/vVERSION, the tag
+                  alone, never --force
+  release-watch   only with --push: gh release view vVERSION until the GitHub
+                  Release exists and is not a draft, at ci-watch's pace and bound
+
+Without --push the cut ends with the local tag and the push step prints the publish
+order: git push origin refs/heads/main, wait until the CI of the release commit is green,
+then git push origin refs/tags/vVERSION. --push with --ci-watch-minutes 0 would tag a
+commit whose CI nobody saw, so it is refused before any step runs.
+
+Continuation (NF-2026-03197): from the receipt on, .scratch/release/VERSION/
+continuation.json holds the release commit, the VSIX's sha256 and the tail steps that
+finished. A rerun of the same command continues at the first unfinished one while HEAD is
+that commit, the VSIX has that digest and tag vVERSION, if it exists, names that commit;
+anything else runs the ordinary steps.
 
 Progress records (NF-2026-01131): every suite run, on the host and in WSL,
 loads -p aiworkhub.release_node_progress, which appends each node's start and
@@ -514,7 +555,7 @@ STALE_NODE_EXITS: tuple[int, ...] = (PYTEST_USAGE_ERROR, PYTEST_NO_TESTS_COLLECT
 # How the cut reads HEAD's commit id: the release commit's (the commit step) and, for the
 # resume record entry of a cut that made none, HEAD's (ReleaseCut._head_commit).
 HEAD_COMMIT_ARGS: tuple[str, ...] = ("rev-parse", "--verify", "HEAD")
-# NF-2026-02865: the named reason of the tag step's refusal when HEAD is not the release
+# NF-2026-02865: the named reason the push and tag steps refuse with when HEAD is not the release
 # commit any more (ReleaseCut._refuse_moved_head): an accept landed during the cut.
 RELEASE_CUT_HEAD_MOVED = "release_cut_in_progress"
 # NF-2026-01131: a resume record entry is written only once a suite run ends with a verdict,
@@ -544,6 +585,7 @@ PREFLIGHT_STEPS: tuple[str, ...] = (
     "worktree",
     "branch",
     "tag_free",
+    "gh",
     "wsl",
     "first_contact",
     "store_snapshot",
@@ -558,23 +600,31 @@ CUT_STEPS: tuple[str, ...] = (
     "wsl_tests",
     "first_contact_replay",
     "receipt",
-    "tag",
     "store_check",
     "push",
 )
-# NF-2026-03219: the last step reads the CI of the pushed commit until it settles. It is not a
-# CUT_STEPS member: a failure there has pushed and tagged, so the recovery line (a restore
-# before a rerun) does not apply; a rerun resumes at this step instead (_ci_watch_resume).
+# NF-2026-03219, NF-2026-03197: the push step pushes main alone. ci-watch reads the CI of the
+# pushed commit until it settles; only a green one is tagged (tag), the tag pushed alone
+# (push-tag) and its GitHub Release awaited (release-watch). A red CI fails ci-watch before
+# any tag exists, so VERSION stays free for the rerun after a fix on main.
 CI_WATCH_STEP = "ci-watch"
-WATCH_STEPS: tuple[str, ...] = (CI_WATCH_STEP,)
+TAG_STEP = "tag"
+PUSH_TAG_STEP = "push-tag"
+RELEASE_WATCH_STEP = "release-watch"
+WATCH_STEPS: tuple[str, ...] = (CI_WATCH_STEP, TAG_STEP, PUSH_TAG_STEP, RELEASE_WATCH_STEP)
 STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS + WATCH_STEPS
-# The push step writes this record into the version's scratch directory; a rerun that finds it
-# with the tag still on its commit skips every step before ci-watch.
-CI_WATCH_RECORD = "ci_watch.json"
-CI_WATCH_SCHEMA_ID = "aiworkhub.release_cut.ci_watch.v1"
+# The steps that run only with --push; without it each one is a named skip.
+PUSH_ONLY_STEPS: tuple[str, ...] = ("gh", "push", CI_WATCH_STEP, PUSH_TAG_STEP, RELEASE_WATCH_STEP)
+# NF-2026-03197: from the receipt on the release commit exists, and a failed step is continued
+# at on a rerun of the same command (ReleaseCut._continuation) from this record in the
+# version's scratch directory: the release commit, the VSIX's digest and the tail steps done.
+TAIL_STEPS: tuple[str, ...] = STEPS[STEPS.index("receipt") :]
+CONTINUATION_RECORD = "continuation.json"
+CONTINUATION_SCHEMA_ID = "aiworkhub.release_cut.continuation.v1"
+MAX_CONTINUATION_RECORD_BYTES = 64 * 1024
 CI_WATCH_DEFAULT_MINUTES = 90.0
 CI_WATCH_POLL_SECONDS = 60.0
-# Excerpt lines the recipe reads per failed job, and one ``gh release view`` read.
+# Excerpt lines the recipe reads per failed job, and one ``gh`` read (auth status, release view).
 CI_WATCH_MAX_LINES = 60
 CI_WATCH_GH_TIMEOUT_SECONDS = 120.0
 
@@ -1248,7 +1298,8 @@ class Options:
     wsl_python: str = WSL_PYTHON
     full_suite: bool = False
     key_shapes_allowed: bool = False
-    # NF-2026-03219: how long the ci-watch step follows the pushed commit; 0 skips it.
+    # NF-2026-03219, NF-2026-03197: how long ci-watch follows the pushed commit's CI and
+    # release-watch its GitHub Release; with --push it must be above 0 (_refused_unseen_tag).
     ci_watch_minutes: float = CI_WATCH_DEFAULT_MINUTES
 
 
@@ -2087,17 +2138,25 @@ class ReleaseCut:
         # The HEAD the host_tests step started on (NF-2026-03054); None until it starts. One
         # run's value: the instance holds it, no resume record or ledger does.
         self.tested_head: str | None = None
-        # How the recovery line names the release commit once the commit step made it.
+        # How the recovery line names the release commit once the commit step made it or found
+        # it at HEAD (NF-2026-03197), or a continued rerun read it from its record.
         self.release_commit: str | None = None
-        # NF-2026-03219: the commit the push step pushed, or the one a rerun resumed at
-        # ci-watch with (_ci_watch_resume); None until then.
+        # NF-2026-03219: the commit the push step pushed, or the one a continued rerun names
+        # (_continuation); None until then.
         self.pushed_sha: str | None = None
-        # The ledger's size just before the receipt step appended its built line, which the
-        # recovery line truncates back to; None until that step starts.
-        self.ledger_bytes_before_receipt: int | None = None
+        # NF-2026-03197: the tail steps done for this release commit, by this run or by the cut
+        # a rerun continues (_continuation), and the record that holds them; whether this run
+        # holds that record on disk; the built line of VERSION for another commit the tag_free
+        # step found (an unpublished build the receipt supersedes); and whether ci-watch found
+        # the CI red.
+        self.tail_done: set[str] = set()
+        self.continuation: dict[str, Any] | None = None
+        self.continuation_stored = False
+        self.unpublished_build: dict[str, Any] | None = None
+        self.ci_red = False
         self.results: list[StepResult] = []
         # The snapshot reply of the store_snapshot step (aiworkhub.shared_store_guard), which
-        # the store_check step after the tag compares the shared stores with; None until then.
+        # the store_check step compares the shared stores with; None until then.
         self.store_snapshot: dict[str, Any] | None = None
         # What the host and the WSL suite run, and the lane that decided it; the host_tests
         # step decides once (_decide_test_lane), and until then each is everything. The two
@@ -2146,6 +2205,7 @@ class ReleaseCut:
             "worktree": self._step_worktree,
             "branch": self._step_branch,
             "tag_free": self._step_tag_free,
+            "gh": self._step_gh,
             "wsl": self._step_wsl,
             "first_contact": self._step_first_contact,
             "store_snapshot": self._step_store_snapshot,
@@ -2158,10 +2218,12 @@ class ReleaseCut:
             "wsl_tests": self._step_wsl_tests,
             "first_contact_replay": self._step_first_contact_replay,
             "receipt": self._step_receipt,
-            "tag": self._step_tag,
             "store_check": self._step_store_check,
             "push": self._step_push,
             CI_WATCH_STEP: self._step_ci_watch,
+            TAG_STEP: self._step_tag,
+            PUSH_TAG_STEP: self._step_push_tag,
+            RELEASE_WATCH_STEP: self._step_release_watch,
         }
 
     @property
@@ -2200,9 +2262,12 @@ class ReleaseCut:
         self._undo_stopped_bump()
         failed = self._refused_allow_dirty()
         if failed is None:
+            failed = self._refused_unseen_tag()
+        if failed is None:
             failed = self._run_steps()
         else:
-            # Refused before any step ran; the worktree step owns the --allow-dirty rule.
+            # Refused before any step ran: the worktree step owns the --allow-dirty rule, the
+            # gh step the rule that --push tags only a commit whose CI was read.
             not_run = f"{failed.name} failed"
             self.results = [
                 failed if name == failed.name else StepResult(name, "not_run", not_run)
@@ -2310,19 +2375,47 @@ class ReleaseCut:
             return result
         return None
 
+    def _refused_unseen_tag(self) -> StepResult | None:
+        """NF-2026-03197: --push with --ci-watch-minutes 0 is refused before any step runs.
+
+        With --push the tag is made only once ci-watch saw the CI of the release commit
+        green, and a bound of 0 minutes reads it never: the cut would tag a commit whose CI
+        nobody saw. Named as the gh step's failure, the preflight of the CI reader.
+        """
+
+        if not self.options.push or self.options.ci_watch_minutes > 0:
+            return None
+        result = StepResult(
+            "gh",
+            "failed",
+            f"--push with --ci-watch-minutes 0 would tag {self.tag} on a commit whose CI nobody "
+            f"saw; give --ci-watch-minutes a bound above 0 (default "
+            f"{CI_WATCH_DEFAULT_MINUTES:g}), or cut without --push and publish by hand",
+        )
+        self._emit("FAILED", result.name, result.detail)
+        return result
+
     def _run_steps(self) -> StepResult | None:
-        """Every step in order up to the first failure, which it returns."""
+        """Every step in order up to the first failure, which it returns.
+
+        NF-2026-03197: a rerun of the same command continues at the tail step its record
+        names (_continuation), every step before it done for that release commit. The record
+        is written before the first tail step and updated after each one; a finished cut
+        drops it.
+        """
 
         dry_run = self.options.dry_run
         failed: StepResult | None = None
-        # NF-2026-03219: a rerun of a cut that pushed resumes at ci-watch alone.
-        resumed_at = self._ci_watch_resume()
+        continue_at = self._continuation()
         for name in STEPS:
             if failed is not None:
                 self.results.append(StepResult(name, "not_run", f"{failed.name} failed"))
-            elif resumed_at is not None and name != CI_WATCH_STEP:
+            elif continue_at is not None and STEPS.index(name) < STEPS.index(continue_at):
                 done = StepResult(
-                    name, "skipped", f"done by the cut that pushed {resumed_at[:12]}; resuming at {CI_WATCH_STEP}"
+                    name,
+                    "skipped",
+                    f"done by the cut of {str(self.release_commit)[:12]}; "
+                    f"continuing at {continue_at}",
                 )
                 self.results.append(done)
                 self._emit(done.status, name, done.detail)
@@ -2333,16 +2426,22 @@ class ReleaseCut:
                     # The cut starts: its own old basetemps are renamed aside before pytest
                     # sees them, and they and earlier versions' go while its suite runs.
                     self.basetemp_prune.start()
+                if name == TAIL_STEPS[0] and continue_at is None:
+                    self._start_continuation()
                 if name in CUT_STEPS + WATCH_STEPS:
                     self._emit("run", name, self._plan(name))
                 result = self._run_step(name)
                 if result.status == "failed":
                     failed = result
+                elif name in TAIL_STEPS:
+                    self._finish_tail_step(name)
                 elif dry_run and name == "version":
                     # Every plan line is built from VERSION, the scratch path among
                     # them, so the plan waits for the version step to accept it.
                     for planned in STEPS:
                         self._emit("plan", planned, self._plan(planned))
+        if failed is None and not dry_run:
+            self._drop_continuation()
         return failed
 
     def _join_basetemp_prune(self) -> dict[str, Any]:
@@ -2416,35 +2515,55 @@ class ReleaseCut:
     def _recovery(self, failed: StepResult | None) -> str | None:
         """One line naming what a failed cut already changed; None when it changed nothing.
 
-        A hint, not a resume: a rerun starts again at the version step, which
-        refuses a VERSION that is already canonical, so it must restore first.
+        Before the release commit, what the bump rewrote is restored before a rerun. From
+        the release commit on nothing is (NF-2026-03197): the rerun of the same command
+        keeps HEAD as the release commit of VERSION, and from the receipt on it continues
+        at the failed step (_continuation). A red CI left no tag, so VERSION stays free for
+        a fix on main. Never a reset of the release commit, nor a checkout of the ledger,
+        which alone holds the earlier cuts' built lines.
         """
 
-        if failed is None or failed.name not in CUT_STEPS:
+        if failed is None or failed.name in PREFLIGHT_STEPS:
             return None
-        done = {result.name for result in self.results if result.status == "ok"}
-        files = " ".join(self._generated_files())
-        changed = [f"the bump {'rewrote' if 'bump' in done else 'may have rewritten'} {files}"]
-        restore = [f"git checkout -- {files}"]
-        if self.release_commit is not None:
-            changed.append(f"release commit {self.release_commit} carries them")
-            restore.insert(0, "git reset HEAD~1")
-        if "receipt" in done and self.ledger_bytes_before_receipt is not None:
-            # The receipt step appended its "built" line to the tracked ledger after the
-            # release commit, and that commit carries the earlier cuts' built lines, which
-            # exist nowhere else: a checkout of the ledger would drop them too. Cut the
-            # file back to its size before the append instead, which drops only this cut's.
-            size = self.ledger_bytes_before_receipt
-            truncate = f"import os; os.truncate('{RELEASE_LEDGER}', {size})"
-            changed.append(
-                f"the receipt appended a built line to {RELEASE_LEDGER} "
-                "(the truncate below drops only this cut's built line)"
+        if self.release_commit is None:
+            done = {result.name for result in self.results if result.status == "ok"}
+            files = " ".join(self._generated_files())
+            rewrote = "rewrote" if "bump" in done else "may have rewritten"
+            return (
+                f"the bump {rewrote} {files}; a rerun must restore them first: "
+                f"git checkout -- {files}"
             )
-            restore.append(f'python -c "{truncate}"')
-        if "tag" in done:
-            changed.append(f"tag {self.tag} exists")
-            restore.insert(0, f"git tag -d {self.tag}")
-        return f"{'; '.join(changed)}; a rerun must restore them first: {' && '.join(restore)}"
+        changed = [f"release commit {self.release_commit} carries {self.version}"]
+        if "receipt" in self.tail_done:
+            changed.append(f"its built line is in {RELEASE_LEDGER}")
+        if self.options.push and "push" in self.tail_done:
+            changed.append(f"{MAIN_BRANCH} is pushed to {REMOTE}")
+        if TAG_STEP in self.tail_done:
+            changed.append(f"tag {self.tag} names it")
+        if self.options.push and PUSH_TAG_STEP in self.tail_done:
+            changed.append(f"{self.tag} is pushed to {REMOTE}")
+        if self.ci_red:
+            then = (
+                f"no tag was made, so {self.version} stays free: fix {MAIN_BRANCH} with ordinary "
+                "commits, then rerun the same command"
+            )
+        elif failed.name in TAIL_STEPS and self.continuation_stored:
+            record = self._relative(self.scratch / CONTINUATION_RECORD)
+            then = (
+                f"nothing to restore: rerun the same command to continue at {failed.name} "
+                f"({record}, while HEAD is {str(self.release_commit)[:12]})"
+            )
+        elif failed.name in TAIL_STEPS:
+            then = (
+                "nothing to restore: no continuation record holds this cut, so a rerun of the "
+                "same command runs every step again"
+            )
+        else:
+            then = (
+                "nothing to restore: a rerun of the same command keeps HEAD as the release "
+                f"commit of {self.version}"
+            )
+        return f"{'; '.join(changed)}; {then}"
 
     # -- commands ----------------------------------------------------------
 
@@ -2599,17 +2718,20 @@ class ReleaseCut:
         ]
 
     def _push_args(self) -> list[str]:
-        return ["push", "--atomic", REMOTE, f"refs/heads/{MAIN_BRANCH}", f"refs/tags/{self.tag}"]
+        # NF-2026-03197: main alone; the tag waits for the CI of the pushed commit.
+        return ["push", REMOTE, f"refs/heads/{MAIN_BRANCH}"]
+
+    def _push_tag_args(self) -> list[str]:
+        # NF-2026-03197: the tag alone, pushed once the CI of the commit it names is green.
+        return ["push", REMOTE, f"refs/tags/{self.tag}"]
 
     def _plan(self, name: str) -> str:
         if self.options.skip_wsl and name in ("wsl", "wsl_tests"):
             return "skipped: --skip-wsl"
         if self.options.skip_first_contact and name in ("first_contact", "first_contact_replay"):
             return "skipped: --skip-first-contact"
-        if name in ("push", CI_WATCH_STEP) and not self.options.push:
+        if name in PUSH_ONLY_STEPS and not self.options.push:
             return "skipped: --push not given"
-        if name == CI_WATCH_STEP and self.options.ci_watch_minutes <= 0:
-            return "skipped: --ci-watch-minutes 0"
         scratch = self._relative(self.scratch)
         baseline = str(self.options.wsl_baseline) if self.options.wsl_baseline else "none"
         plans = {
@@ -2619,7 +2741,12 @@ class ReleaseCut:
             "readme": f"each README has one '## What's new in {self.version}' section",
             "worktree": "git status --porcelain=v1 -z --untracked-files=all",
             "branch": f"git symbolic-ref --quiet --short HEAD is {MAIN_BRANCH}",
-            "tag_free": f"git rev-parse --quiet --verify refs/tags/{self.tag} finds nothing",
+            "tag_free": f"git rev-parse --quiet --verify refs/tags/{self.tag} and git ls-remote "
+            f"--tags {REMOTE} refs/tags/{self.tag} find nothing; a built line of {self.version} "
+            f"in {RELEASE_LEDGER} for another commit is named an unpublished build, and an "
+            "installed line of it fails the step",
+            "gh": "gh auth status: installed and logged in, as ci-watch reads the CI of the "
+            "release commit with it before the tag is made",
             "wsl": f"wsl -e {self.options.wsl_python} -c {shlex.quote(WSL_IMPORT_PROBE)}; "
             f"wslpath -a {scratch} must lie under {WSL_MOUNT_ROOT}; baseline {baseline}",
             "first_contact": f"each {'/'.join(FIRST_CONTACT_BASELINE_PARTS)}/*.json parses and "
@@ -2668,7 +2795,6 @@ class ReleaseCut:
             f"{self.wsl_shim_dir} and {self.wsl_basetemp} removed before and after; "
             f"baseline {baseline}",
             "receipt": shlex.join(self._receipt_argv()),
-            "tag": f"git tag {self.tag}",
             "store_snapshot": "aiworkhub.shared_store_guard.snapshot copies the four tracked "
             "stores (backup API) and their sentinel to .aiworkhub/runtime/store_snapshots/; "
             "--dry-run only checks them against the newest sentinel",
@@ -2680,10 +2806,18 @@ class ReleaseCut:
             "push": shlex.join(["git", *self._push_args()]),
             CI_WATCH_STEP: "aiworkhub.recipes.ci_failures.collect for the pushed release commit "
             f"every {CI_WATCH_POLL_SECONDS:g} s for up to {self.options.ci_watch_minutes:g} min "
-            f"until its CI is settled, then gh release view {self.tag}; reads only, it never "
-            "pushes, tags, deletes or reruns anything; red names workflow, job and step, an "
-            "unsettled bound or a missing Release is not green, and gh missing or state "
-            f"unavailable is a skip; a rerun resumes here ({scratch}/{CI_WATCH_RECORD})",
+            "until its CI is settled; reads only, it never pushes, tags, deletes or reruns "
+            "anything; red names workflow, job and step, and red, an unsettled bound or a state "
+            f"that cannot be read is not green and leaves {self.tag} unmade; a rerun continues "
+            f"at a failed step from the receipt on ({scratch}/{CONTINUATION_RECORD})",
+            TAG_STEP: f"git tag {self.tag} on the release commit"
+            + (" once ci-watch saw its CI green" if self.options.push else "")
+            + "; a tag already on that commit is kept, one on another commit fails the step, "
+            "and no tag is ever moved",
+            PUSH_TAG_STEP: shlex.join(["git", *self._push_tag_args()]),
+            RELEASE_WATCH_STEP: f"gh release view {self.tag} every {CI_WATCH_POLL_SECONDS:g} s "
+            f"for up to {self.options.ci_watch_minutes:g} min until the GitHub Release exists "
+            "and is not a draft; reads only",
         }
         return plans[name]
 
@@ -2710,19 +2844,18 @@ class ReleaseCut:
         except ValueError as refusal:
             raise StepFailed(str(refusal)) from refusal
         if working:
-            self._refuse_committed_local_build()
+            # NF-2026-03197: HEAD may carry VERSION in every release file (a cut whose CI was
+            # red left its release commit): the bump and commit steps then make none.
             return f"working version already at {self.version} (local build), no tag"
         return f"{current} -> {self.version}"
 
-    def _refuse_committed_local_build(self) -> None:
-        """NF-2026-02888: a local build commit that already holds VERSION leaves no release commit.
+    def _dirty_release_files(self) -> list[str]:
+        """The release files (projections and documents) that are dirty against HEAD.
 
-        With the canonical version and projections at VERSION, the bump is a no-op; when every
-        release file (projections and documents) is also clean against HEAD, ``git commit --
-        <release files>`` has nothing to add and fails with 'nothing added to commit', which
-        the cut used to find only after host_tests and package. Refused here, naming the commit
-        to revert. Dirty projections are the worktree step's to refuse, as before, and a dirty
-        release document still gives the release commit its content.
+        NF-2026-02888 refused a VERSION already committed at HEAD with every release file
+        clean, as ``git commit -- <release files>`` would have nothing to add. NF-2026-03197:
+        that is the state a cut whose CI was red leaves, and a fix commit on top keeps it, so
+        HEAD is then the release commit and the bump and commit steps say so instead.
         """
 
         status = self._require(
@@ -2736,18 +2869,21 @@ class ReleaseCut:
             ),
             "git status",
         )
-        if dirty_paths(status.stdout):
-            return
-        logged = self._git(
-            "log", "-1", "--format=%h", "--", release_metadata.CANONICAL_VERSION_FILE
-        )
-        writer = logged.stdout.strip() if logged.returncode == 0 else ""
-        which = f"commit {writer}" if writer else "the commit that wrote it"
-        raise StepFailed(
-            f"{self.version} is already committed at HEAD and every release file is clean, so "
-            f"the release commit would be empty; revert {which} (the local build commit), "
-            "then rerun the cut"
-        )
+        return dirty_paths(status.stdout)
+
+    def _head_carries_version(self) -> bool:
+        """Whether HEAD already carries VERSION in every release file: no bump, no commit.
+
+        The canonical file and every projection name VERSION and no release file is dirty. A
+        projection at another version is never called carried: metadata_check refuses it.
+        """
+
+        if self.current != self.version:
+            return False
+        projected = release_metadata.projected_versions(self.root)
+        if any(found != self.version for found in projected.values()):
+            return False
+        return not self._dirty_release_files()
 
     def _narrative_gaps(self, *, readmes: bool) -> str:
         """Why a release document is not ready, or "" when each is, or the projection fills it.
@@ -2821,9 +2957,115 @@ class ReleaseCut:
         return f"HEAD is {MAIN_BRANCH}"
 
     def _step_tag_free(self) -> str:
+        """Tag vVERSION exists neither here nor on origin; then the ledger's word on VERSION.
+
+        NF-2026-03197: a red CI leaves no tag, so VERSION is cut again after a fix, and a tag
+        that only origin holds (pushed from another clone) is as taken as a local one.
+        """
+
         if self._tag_exists():
             raise StepFailed(f"tag {self.tag} already exists")
-        return f"tag {self.tag} is free"
+        remote = self._remote_tag()
+        if remote is not None:
+            raise StepFailed(f"tag {self.tag} already exists on {REMOTE} ({remote[:12]})")
+        return f"tag {self.tag} is free here and on {REMOTE}{self._unpublished_build_note()}"
+
+    def _remote_tag(self) -> str | None:
+        """The object id tag vVERSION has on origin, or None when origin has no such tag.
+
+        ``git ls-remote --tags origin refs/tags/vVERSION`` answers one ``ID<TAB>REF`` line per
+        ref, the peeled ``^{}`` line of an annotated tag included. A failure, an origin that
+        cannot be reached included, or a line of another shape fails the step: a tag nobody
+        could look for is never free.
+        """
+
+        ref = f"refs/tags/{self.tag}"
+        done = self._git("ls-remote", "--tags", REMOTE, ref)
+        if done.returncode != 0:
+            raise StepFailed(
+                f"git ls-remote --tags {REMOTE} {ref} failed (exit {done.returncode}): "
+                f"{_last_line(done.output)}; whether {self.tag} exists on {REMOTE} is unknown"
+            )
+        found: dict[str, str] = {}
+        for line in done.stdout.splitlines():
+            if not line.strip():
+                continue
+            object_id, _, name = line.strip().partition("\t")
+            if not _is_commit_id(object_id) or not name:
+                raise StepFailed(
+                    f"git ls-remote --tags {REMOTE} {ref} answered {_one_line(line, 120)!r}, "
+                    f"so whether {self.tag} exists on {REMOTE} is unknown"
+                )
+            found[name] = object_id
+        return found.get(f"{ref}^{{}}") or found.get(ref)
+
+    def _unpublished_build_note(self) -> str:
+        """NF-2026-03197: the ledger's word on VERSION, read before any suite runs.
+
+        A built line of VERSION for a commit other than HEAD, while no tag names VERSION, is
+        an unpublished build: named here, never refused, and superseded by the receipt step.
+        An installed line of VERSION is a published version, which the step refuses as
+        release_receipt.py record would. A ledger that cannot be read fails the step;
+        aiworkhub.sdlc_deploy_proof owns which line stands.
+        """
+
+        proof = _src_module("aiworkhub.sdlc_deploy_proof")
+        try:
+            entries = proof.load_release_ledger(self.root)
+        except proof.ReleaseLedgerError as exc:
+            raise StepFailed(
+                f"{RELEASE_LEDGER} cannot be read ({exc}), so whether {self.version} was "
+                "published is unknown"
+            ) from None
+        if proof.installed_line(entries, self.version) is not None:
+            raise StepFailed(
+                f"{RELEASE_LEDGER} holds an installed line of {self.version}: a published "
+                "version is never rebuilt"
+            )
+        built = proof.standing_built(entries, self.version)
+        if built is None:
+            return ""
+        commit = str(built.get("release_commit") or "")
+        if commit and commit == self._read_head():
+            return f"; {RELEASE_LEDGER} already holds the built line of {self.version} for HEAD"
+        self.unpublished_build = built
+        return (
+            f"; unpublished build: {RELEASE_LEDGER} holds a built line of {self.version} for "
+            f"{commit[:12] or 'no commit'} (built {built.get('built_at') or 'at an unknown time'}) "
+            "that no tag names; the receipt supersedes it"
+        )
+
+    def _step_gh(self) -> str:
+        """NF-2026-03197: with --push the tag waits for the CI that ci-watch reads through gh.
+
+        gh missing or not logged in is then no skip but this step's failure, before any suite
+        runs, as a tag made without that read would rest on a CI nobody saw.
+        """
+
+        if not self.options.push:
+            raise StepSkipped("--push not given; nothing waits for CI")
+        try:
+            done = self._run(["gh", "auth", "status"], timeout=CI_WATCH_GH_TIMEOUT_SECONDS)
+        except FileNotFoundError:
+            raise StepFailed(
+                f"gh is not installed, and with --push {self.tag} waits for the CI gh reads; "
+                "install gh and run gh auth login, or cut without --push"
+            ) from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise StepFailed(
+                f"gh auth status cannot run ({type(exc).__name__}: {_one_line(str(exc))}), and "
+                f"with --push {self.tag} waits for the CI gh reads"
+            ) from None
+        if done.returncode != 0:
+            raise StepFailed(
+                f"gh auth status exited {done.returncode} ({_last_line(done.output)}): gh is "
+                f"missing or not logged in, and with --push {self.tag} waits for the CI gh "
+                "reads; install gh and run gh auth login, or cut without --push"
+            )
+        return (
+            "gh is logged in; ci-watch reads the CI of the release commit with it before "
+            f"{self.tag} is made"
+        )
 
     def _step_wsl(self) -> str:
         if self.options.skip_wsl:
@@ -2869,6 +3111,11 @@ class ReleaseCut:
         finally:
             # NF-2026-03193: recorded even when the bump raised, so what it wrote can be undone.
             self._record_bump(written)
+        if self._head_carries_version():
+            # NF-2026-03197: the release commit of a cut whose CI was red, or a fix on top of it.
+            return (
+                f"HEAD already carries {self.version} in every release file; nothing bumped{note}"
+            )
         return (
             f"{release_metadata.CANONICAL_VERSION_FILE} and "
             f"{len(release_metadata.PROJECTION_FILES)} projections carry {self.version}{note}"
@@ -3869,10 +4116,24 @@ class ReleaseCut:
 
     def _step_commit(self) -> str:
         self._refuse_untested_head("the release commit")
-        self._require(self._git(*self._commit_args()), "git commit")
-        # Named before its sha is read, so a failure from here on still reports it.
-        self.release_commit = f"'release: {self.version}'"
-        self.release_commit = self._read_head()
+        if self._head_carries_version():
+            # NF-2026-03197: no empty release commit; HEAD, which host_tests tested, is it.
+            # Named before its sha is read, as below.
+            self.release_commit = "HEAD"
+            self.release_commit = self._read_head()
+            what = (
+                f"HEAD {self.release_commit} already carries {self.version} in every release "
+                "file; it is the release commit, nothing committed"
+            )
+        else:
+            self._require(self._git(*self._commit_args()), "git commit")
+            # Named before its sha is read, so a failure from here on still reports it.
+            self.release_commit = f"'release: {self.version}'"
+            self.release_commit = self._read_head()
+            what = (
+                f"{self.release_commit} 'release: {self.version}' of "
+                f"{len(self._release_files())} release path(s)"
+            )
         # NF-2026-02742: the map this cut's whole-suite run recorded describes the release
         # commit, which exists only now; re-verified against it, it gets recorded_head.
         stamped, why = stamp_impact_head(self.root, self.release_commit)
@@ -3881,10 +4142,7 @@ class ReleaseCut:
             note = f"; test-impact map recorded_head {stamped}"
         elif why != "not_verified":
             note = f"; test-impact map recorded_head not stamped ({why})"
-        return (
-            f"{self.release_commit} 'release: {self.version}' of "
-            f"{len(self._release_files())} release path(s){note}"
-        )
+        return f"{what}{note}"
 
     def _wsl_scratch(self) -> PurePosixPath:
         """The scratch directory as WSL names it (``wslpath -a``), refused unless under /mnt/."""
@@ -4030,21 +4288,57 @@ class ReleaseCut:
         return f"{len(failing)} WSL failure(s), each in the baseline: {summary}"
 
     def _step_receipt(self) -> str:
-        # The receipt only appends, so the recovery line can cut the ledger back to this size.
-        ledger = self.root / RELEASE_LEDGER
-        self.ledger_bytes_before_receipt = ledger.stat().st_size if ledger.is_file() else 0
         self._require(self._run(self._receipt_argv()), "release_receipt.py record")
-        return f"built receipt for {self.version} appended to {RELEASE_LEDGER}"
+        note = ""
+        if self.unpublished_build is not None:
+            # NF-2026-03197: release_receipt.py appended a built line naming the one it replaces.
+            replaced = str(self.unpublished_build.get("release_commit") or "")[:12]
+            note = f"; it supersedes the unpublished build of {replaced or 'an unknown commit'}"
+        return f"built receipt for {self.version} appended to {RELEASE_LEDGER}{note}"
 
     def _step_tag(self) -> str:
+        """Tag vVERSION on the release commit, as before; with --push only after ci-watch.
+
+        NF-2026-03197: with --push the tag waits until ci-watch saw the CI of the pushed
+        release commit green, so a red or unsettled CI leaves none. A tag that already names
+        the release commit (a rerun continuing here) is kept; one on another commit fails the
+        step, as no step moves a tag.
+        """
+
+        if self.options.push and CI_WATCH_STEP not in self.tail_done:
+            raise StepFailed(
+                f"no green CI of the release commit was seen, so {self.tag} is not created"
+            )
         self._refuse_moved_head(
             self.release_commit,
             since="the release commit",
             before="the tag",
             outcome=f"{self.tag} not created",
         )
+        target = self._tag_target()
+        if target is not None and target == self.release_commit:
+            return f"tag {self.tag} already names {target[:12]}; kept"
+        if target is not None:
+            raise StepFailed(
+                f"tag {self.tag} names {target[:12]}, not the release commit "
+                f"{str(self.release_commit)[:12]}; no step moves a tag"
+            )
         self._require(self._git("tag", self.tag), f"git tag {self.tag}")
         return f"tagged {self.tag}"
+
+    def _tag_target(self) -> str | None:
+        """The commit tag vVERSION names, None when there is no such tag; unknown fails."""
+
+        done = self._git("rev-parse", "--verify", "--quiet", f"refs/tags/{self.tag}^{{commit}}")
+        target = done.stdout.strip()
+        if done.returncode == 0 and _is_commit_id(target):
+            return target
+        if done.returncode != 1 or target:
+            raise StepFailed(
+                f"which commit tag {self.tag} names is unknown (git rev-parse exit "
+                f"{done.returncode}: {_last_line(done.output)})"
+            )
+        return None
 
     def _read_head(self) -> str:
         """The id HEAD names now; a failed read raises, never answers."""
@@ -4384,7 +4678,7 @@ class ReleaseCut:
         )
 
     def _step_store_check(self) -> str:
-        """After the commit and the tag: no shared store may be behind this cut's snapshot.
+        """After the receipt, before the push: no shared store may be behind this cut's snapshot.
 
         A store that lost rows is restored from the snapshot through the backup API,
         never by git, and the cut fails naming it with its before and after counts. A
@@ -4423,9 +4717,9 @@ class ReleaseCut:
     def _stores_after_failed_cut(self, failed: StepResult | None) -> str | None:
         """What the store check finds when the cut failed after its snapshot and before store_check.
 
-        A failure at wsl_tests, the receipt or the tag leaves store_check not run, yet the
-        stores can have gone backwards in that window (as on 2026-11-26): they are checked
-        and restored here, and the line is None when none is behind. Never raises.
+        A failure at wsl_tests, first_contact_replay or the receipt leaves store_check not
+        run, yet the stores can have gone backwards in that window (as on 2026-11-26): they
+        are checked and restored here, and the line is None when none is behind. Never raises.
         """
 
         ran = any(r.name == "store_check" and r.status != "not_run" for r in self.results)
@@ -4457,15 +4751,13 @@ class ReleaseCut:
             parts.append(text)
         return f"shared store regression: {' | '.join(parts)}"
 
-    def _step_push(self) -> str:
-        if not self.options.push:
-            raise StepSkipped(
-                f"--push not given; publish with: {shlex.join(['git', *self._push_args()])}"
-            )
-        done = self._git(*self._push_args(), timeout=LONG_GIT_TIMEOUT_SECONDS)
+    def _push_refs(self, args: Sequence[str], log_name: str) -> None:
+        """``git push`` of ``args``, never forced; a refusal fails naming the remote's lines."""
+
+        done = self._git(*args, timeout=LONG_GIT_TIMEOUT_SECONDS)
         if done.returncode != 0:
             # The remote's refusal runs over many lines; the last one names nothing.
-            log = self._write_log("push", done)
+            log = self._write_log(log_name, done)
             refusal = _push_refusal_lines(done.output)
             if refusal:
                 raise StepFailed(
@@ -4473,66 +4765,205 @@ class ReleaseCut:
                     + " | ".join(refusal)
                 )
             self._require(done, "git push")
+
+    def _step_push(self) -> str:
+        """NF-2026-03197: main alone; its tag waits until ci-watch saw its CI green."""
+
+        if not self.options.push:
+            raise StepSkipped(
+                "--push not given; publish in this order: "
+                f"{shlex.join(['git', *self._push_args()])}; wait until the CI of "
+                f"{self._release_commit_name()} is green; "
+                f"{shlex.join(['git', *self._push_tag_args()])}"
+            )
+        # The push publishes whatever main names now, so an accept that landed since the
+        # release commit is refused here, not only at the tag.
+        self._refuse_moved_head(
+            self.release_commit,
+            since="the release commit",
+            before="the push",
+            outcome=f"{MAIN_BRANCH} not pushed",
+        )
+        self._push_refs(self._push_args(), "push")
         self.pushed_sha = self.release_commit if _is_commit_id(self.release_commit) else None
-        note = self._write_ci_watch_record()
-        return f"{MAIN_BRANCH} and {self.tag} pushed to {REMOTE} together{note}"
+        return (
+            f"{MAIN_BRANCH} pushed to {REMOTE} alone; {self.tag} waits for the CI of "
+            f"{self._release_commit_name()}"
+        )
 
-    # -- ci-watch (NF-2026-03219) -------------------------------------------
+    def _release_commit_name(self) -> str:
+        """The release commit's short id, or what it is while no id is known."""
 
-    def _write_ci_watch_record(self) -> str:
-        """Record what was pushed, so a rerun resumes at ci-watch; a note when it cannot.
+        commit = self.release_commit
+        if commit is not None and _is_commit_id(commit):
+            return commit[:12]
+        return "the release commit"
 
-        The rerun of a pushed cut would otherwise start at the version step, which refuses
-        a VERSION that is already canonical. The record is read by _ci_watch_resume.
+    # -- continuation (NF-2026-03197) ----------------------------------------
+
+    def _vsix_sha256(self) -> str:
+        """The package file's sha256 as release_receipt.py digests it, its one definition."""
+
+        return str(_load_sibling("release_receipt").sha256_file(self.root / self.vsix))
+
+    def _write_continuation(self, record: Mapping[str, Any]) -> None:
+        """Replace the continuation record whole: a reader sees the old record or the new."""
+
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        path = self.scratch / CONTINUATION_RECORD
+        partial = path.with_name(f"{path.name}.partial")
+        text = json.dumps(record, sort_keys=True) + "\n"
+        partial.write_text(text, encoding="utf-8", newline="")
+        os.replace(partial, path)
+
+    def _start_continuation(self) -> None:
+        """Write the record a rerun continues from, just before the first tail step.
+
+        It names the release commit, the package file's sha256 and the store snapshot, and
+        each tail step once finished (_finish_tail_step). One that cannot be written is
+        named and the cut goes on: a rerun then runs every step again.
         """
 
-        if self.pushed_sha is None:
-            return "; no id of the release commit, so a rerun cannot resume at ci-watch"
-        record = {
-            "schema_id": CI_WATCH_SCHEMA_ID,
-            "version": self.version,
-            "tag": self.tag,
-            "sha": self.pushed_sha,
-        }
         try:
-            self.scratch.mkdir(parents=True, exist_ok=True)
-            path = self.scratch / CI_WATCH_RECORD
-            path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8", newline="")
+            if not _is_commit_id(self.release_commit):
+                raise ValueError(f"the release commit {self.release_commit!r} is no commit id")
+            taken = self.store_snapshot
+            snapshot = (
+                None
+                if taken is None
+                else {"path": str(taken["path"]), "snapshot": str(taken["snapshot"])}
+            )
+            record = {
+                "schema_id": CONTINUATION_SCHEMA_ID,
+                "version": self.version,
+                "tag": self.tag,
+                "push": self.options.push,
+                "vsix": self.vsix,
+                "release_commit": self.release_commit,
+                "vsix_sha256": self._vsix_sha256(),
+                "store_snapshot": snapshot,
+                "finished": [],
+            }
+            self._write_continuation(record)
+        except Exception as exc:  # the record only spares a rerun work; the cut goes on
+            self._continuation_unwritten(exc)
+            return
+        self.continuation = record
+        self.continuation_stored = True
+
+    def _continuation_unwritten(self, exc: BaseException) -> None:
+        """Name a record that could not be written, and leave none that could mislead."""
+
+        path = self.scratch / CONTINUATION_RECORD
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        self.continuation = None
+        self.continuation_stored = False
+        reason = _one_line(str(exc) or type(exc).__name__)
+        self._emit(
+            "note",
+            "continuation",
+            f"{self._relative(path)} not written ({reason}), so a rerun of the same command "
+            "runs every step again",
+        )
+
+    def _finish_tail_step(self, name: str) -> None:
+        """Add the finished tail step ``name`` to the record: a rerun continues after it."""
+
+        self.tail_done.add(name)
+        if self.continuation is None or not self.continuation_stored:
+            return
+        finished = [step for step in TAIL_STEPS if step in self.tail_done]
+        record = {**self.continuation, "finished": finished}
+        try:
+            self._write_continuation(record)
         except OSError as exc:
-            return f"; ci-watch resume record not written ({_one_line(str(exc) or type(exc).__name__)})"
-        return ""
+            self._continuation_unwritten(exc)
+            return
+        self.continuation = record
 
-    def _ci_watch_resume(self) -> str | None:
-        """The pushed commit this rerun resumes at ci-watch with; None runs the cut from its start.
+    def _drop_continuation(self) -> None:
+        """A finished cut leaves no record; one that cannot be removed is named."""
 
-        Only a --push run resumes, and only from a record this version's push wrote whose
-        tag still names the same commit; anything else, an unreadable record included, is
-        None and the ordinary steps decide, as before.
+        path = self.scratch / CONTINUATION_RECORD
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            reason = _one_line(str(exc) or type(exc).__name__)
+            self._emit("note", "continuation", f"{self._relative(path)} not removed ({reason})")
+        self.continuation = None
+        self.continuation_stored = False
+
+    def _continuation(self) -> str | None:
+        """The tail step a rerun of the same command continues at; None runs every step.
+
+        Read from this version's record (_start_continuation), and only while HEAD is its
+        release commit, the package file has its sha256 and the tag, when there is one, names
+        that commit. Any other state, an unreadable record included, runs the ordinary steps,
+        which decide as for any cut. A dry run never continues.
         """
 
-        if not self.options.push or self.options.dry_run:
+        if self.options.dry_run or release_metadata.VALID_VERSION.fullmatch(self.version) is None:
             return None
-        if release_metadata.VALID_VERSION.fullmatch(self.version) is None:
-            return None
+        path = self.scratch / CONTINUATION_RECORD
         try:
-            record = json.loads((self.scratch / CI_WATCH_RECORD).read_text(encoding="utf-8"))
+            if not path.is_file() or path.stat().st_size > MAX_CONTINUATION_RECORD_BYTES:
+                return None
+            record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        pending = self._pending_tail_step(record)
+        if pending is None:
+            return None
+        commit = record["release_commit"]
+        try:
+            if self._read_head() != commit or self._vsix_sha256() != record["vsix_sha256"]:
+                return None
+            if self._tag_target() not in (None, commit):
+                return None
+            taken = record["store_snapshot"]
+            if taken is not None:
+                # store_check restores from this directory: only one the guard keeps counts.
+                kept = self._guard().snapshot_root(self.root).resolve()
+                if Path(taken["path"]).resolve().parent != kept:
+                    return None
+        except Exception:  # an unknown answer never continues: the ordinary steps decide
+            return None
+        self.release_commit = commit
+        self.current = self.version
+        self.store_snapshot = record["store_snapshot"]
+        self.tail_done = set(record["finished"])
+        if self.options.push and "push" in self.tail_done:
+            self.pushed_sha = commit
+        self.continuation = record
+        self.continuation_stored = True
+        return pending
+
+    def _pending_tail_step(self, record: object) -> str | None:
+        """The first unfinished tail step of a well-formed record of this cut, else None."""
+
         if not isinstance(record, dict):
             return None
-        sha = record.get("sha")
+        finished = record.get("finished")
+        taken = record.get("store_snapshot")
+        snapshot_ok = taken is None or (
+            isinstance(taken, dict) and isinstance(taken.get("path"), str)
+        )
         if (
-            record.get("schema_id") != CI_WATCH_SCHEMA_ID
+            record.get("schema_id") != CONTINUATION_SCHEMA_ID
             or record.get("version") != self.version
             or record.get("tag") != self.tag
-            or not _is_commit_id(sha)
+            or record.get("push") is not self.options.push
+            or record.get("vsix") != self.vsix
+            or not _is_commit_id(record.get("release_commit"))
+            or not isinstance(record.get("vsix_sha256"), str)
+            or not isinstance(finished, list)
+            or len(finished) >= len(TAIL_STEPS)
+            or finished != list(TAIL_STEPS[: len(finished)])
+            or not snapshot_ok
         ):
             return None
-        done = self._git("rev-parse", "--verify", "--quiet", f"refs/tags/{self.tag}^{{commit}}")
-        if done.returncode != 0 or done.stdout.strip() != sha:
-            return None
-        self.pushed_sha = sha
-        return sha
+        return TAIL_STEPS[len(finished)]
 
     def _release_state(self) -> tuple[str, str]:
         """(state, detail) of the GitHub Release of the tag: one read of ``gh release view``."""
@@ -4555,35 +4986,49 @@ class ReleaseCut:
             return "missing", ""
         return "unavailable", f"gh release view failed: {_last_line(done.output)}"
 
-    def _step_ci_watch(self) -> str:
-        """Follow the pushed commit's CI until settled and its Release exists; read-only.
+    def _ci_watcher(self) -> ModuleType:
+        """scripts/release_ci_watch.py; one that cannot be loaded fails the step, never skips."""
 
-        Starts no push, tag, release or rerun: the recipe's reads and one ``gh release
-        view`` per green poll. Green with the Release published is ok; a red run and the
-        bound reached unsettled fail this step alone (a rerun resumes here); gh missing,
-        not logged in or the state unavailable is a named skip, and the cut is finished.
+        try:
+            return _load_sibling("release_ci_watch")
+        except (ImportError, OSError, SyntaxError) as exc:
+            raise StepFailed(
+                f"scripts/release_ci_watch.py cannot be loaded ({_one_line(str(exc))}), so "
+                "nothing is read and nothing counts as green"
+            ) from exc
+
+    def _step_ci_watch(self) -> str:
+        """Follow the CI of the pushed release commit until it settles; read-only.
+
+        NF-2026-03197: the tag waits for this step, so only green is ok. A red run, the
+        bound reached unsettled, an unavailable state or one outside the recipe's vocabulary
+        fails it, and no tag is made. Starts no push, tag, release or rerun: the recipe's
+        reads only; the GitHub Release is release-watch's.
         """
 
         if not self.options.push:
-            raise StepSkipped(f"--push not given; nothing was pushed, so no CI of {self.tag} to watch")
+            raise StepSkipped(
+                f"--push not given; nothing was pushed, so no CI of {self.tag} to watch"
+            )
         minutes = self.options.ci_watch_minutes
         if minutes <= 0:
-            raise StepSkipped("--ci-watch-minutes 0")
+            raise StepFailed(
+                f"--ci-watch-minutes {minutes:g} reads no CI, so {self.tag} is not made"
+            )
         sha = self.pushed_sha
-        if not _is_commit_id(sha):
-            raise StepFailed("no id of the pushed release commit is known, so its CI cannot be named")
-        try:
-            watcher = _load_sibling("release_ci_watch")
-        except (ImportError, OSError, SyntaxError) as exc:
-            raise StepSkipped(f"scripts/release_ci_watch.py cannot be loaded ({_one_line(str(exc))})") from exc
+        if sha is None or not _is_commit_id(sha):
+            raise StepFailed(
+                "no id of the pushed release commit is known, so its CI cannot be named"
+            )
+        watcher = self._ci_watcher()
         collector = self.host.ci_collector
         if collector is None:
             try:
                 recipe = _src_module("aiworkhub.recipes.ci_failures")
-            except Exception as exc:  # src/ missing or half-importable: a named skip, never a pass
-                raise StepSkipped(
+            except Exception as exc:  # src/ missing or half-importable: never a green CI
+                raise StepFailed(
                     "aiworkhub.recipes.ci_failures cannot be imported "
-                    f"({type(exc).__name__}: {_one_line(str(exc))})"
+                    f"({type(exc).__name__}: {_one_line(str(exc))}), so no CI is read"
                 ) from exc
 
             def collector(ref: str) -> dict[str, Any]:
@@ -4591,7 +5036,7 @@ class ReleaseCut:
 
         result = watcher.follow(
             collector,
-            self._release_state,
+            None,
             ref=sha,
             bound_seconds=minutes * 60.0,
             poll_seconds=CI_WATCH_POLL_SECONDS,
@@ -4603,30 +5048,74 @@ class ReleaseCut:
         if verdict == "green":
             runs = ", ".join(f"{run['workflow']} {run['conclusion']}" for run in result["runs"])
             return (
-                f"CI green for {short} ({runs}); GitHub Release {self.tag} published; "
-                f"{result['polls']} poll(s)"
+                f"CI green for {short} ({runs}); {result['polls']} poll(s); "
+                f"{self.tag} is made next"
             )
         if verdict == "red":
+            self.ci_red = True
             log = self._write_log(CI_WATCH_STEP, Completed(1, watcher.red_report(result)))
             raise StepFailed(
-                f"CI red for {short} ({self.tag}); whole excerpts in {log}; "
-                f"{watcher.red_headline(result)}"
+                f"CI red for {short} ({self.tag}); no tag was made, so {self.version} stays "
+                f"free; whole excerpts in {log}; {watcher.red_headline(result)}"
             )
         if verdict == "unsettled":
             raise StepFailed(
                 f"unsettled: CI of {short} ({self.tag}) is not settled after {minutes:g} min "
-                f"({result['polls']} polls; last: {result['last']}); this is not green, rerun "
-                f"the same command to resume at {CI_WATCH_STEP}"
+                f"({result['polls']} polls; last: {result['last']}); not green, so {self.tag} "
+                f"is not made; rerun the same command to continue at {CI_WATCH_STEP}"
             )
         if verdict == "unavailable":
-            raise StepSkipped(
-                f"CI state of {short} unavailable ({result['reason']}); the cut counts as "
-                "finished, check GitHub by hand"
+            raise StepFailed(
+                f"CI state of {short} unavailable ({result['reason']}); not green, so "
+                f"{self.tag} is not made"
             )
         raise StepFailed(
-            f"CI state {result['reason']} of {short} is not green, red, pending or no_runs; "
-            "never read as green"
+            f"CI state {result.get('reason')} of {short} is not green, red, pending or "
+            f"no_runs; never read as green, so {self.tag} is not made"
         )
+
+    def _step_push_tag(self) -> str:
+        """NF-2026-03197: the tag alone, once ci-watch saw the CI of the commit it names green."""
+
+        if not self.options.push:
+            raise StepSkipped(
+                f"--push not given; once the CI of {self._release_commit_name()} is green: "
+                f"{shlex.join(['git', *self._push_tag_args()])}"
+            )
+        self._push_refs(self._push_tag_args(), PUSH_TAG_STEP)
+        return f"{self.tag} pushed to {REMOTE} alone"
+
+    def _step_release_watch(self) -> str:
+        """Follow the GitHub Release of the pushed tag until it exists and is not a draft.
+
+        NF-2026-03197: what ci-watch asked for before, with its bound and polling; reads
+        only. Still missing or a draft at the bound is unsettled, an unreadable state is
+        unavailable: either fails the step, and a rerun of the same command continues here.
+        """
+
+        if not self.options.push:
+            raise StepSkipped(f"--push not given; no GitHub Release of {self.tag} to watch")
+        minutes = self.options.ci_watch_minutes
+        watcher = self._ci_watcher()
+        result = watcher.follow_release(
+            self._release_state,
+            bound_seconds=minutes * 60.0,
+            poll_seconds=CI_WATCH_POLL_SECONDS,
+            clock=self.host.clock,
+            sleep=self.host.sleep,
+            progress=lambda line: self._emit("wait", RELEASE_WATCH_STEP, line),
+        )
+        again = f"rerun the same command to continue at {RELEASE_WATCH_STEP}"
+        if result["verdict"] == "unsettled":
+            raise StepFailed(
+                f"unsettled: GitHub Release {self.tag} is not published after {minutes:g} min "
+                f"({result['polls']} polls; last: {result['last']}); {again}"
+            )
+        if result["verdict"] != watcher.RELEASE_PUBLISHED:
+            raise StepFailed(
+                f"GitHub Release {self.tag} unavailable ({result.get('reason')}); {again}"
+            )
+        return f"GitHub Release {self.tag} published; {result['polls']} poll(s)"
 
 
 def _wsl_python_option(value: str) -> str:
@@ -4676,7 +5165,9 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="print the plan and run only the read-only checks"
     )
     parser.add_argument(
-        "--push", action="store_true", help="push main and the tag together; never forced"
+        "--push",
+        action="store_true",
+        help="push main, wait until its CI is green, then tag and push the tag; never forced",
     )
     parser.add_argument("--skip-wsl", action="store_true", help="do not run the WSL suite")
     parser.add_argument(
@@ -4729,9 +5220,9 @@ def _parser() -> argparse.ArgumentParser:
         default=CI_WATCH_DEFAULT_MINUTES,
         metavar="MINUTES",
         help=(
-            "with --push: how long the last step polls the CI run of the pushed commit and "
-            f"the GitHub Release before it reports 'unsettled' (default {CI_WATCH_DEFAULT_MINUTES:g}); "
-            "0 skips the step"
+            "with --push: how long ci-watch polls the CI of the pushed release commit, and "
+            "release-watch the GitHub Release of the tag, before each reports 'unsettled' "
+            f"(default {CI_WATCH_DEFAULT_MINUTES:g}); with --push it must be above 0"
         ),
     )
     return parser

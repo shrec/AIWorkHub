@@ -1,10 +1,12 @@
-"""NF-2026-03219: scripts/release_cut.py ends with ci-watch, which follows the pushed commit.
+"""NF-2026-03219: scripts/release_cut.py's ci-watch step follows the pushed release commit.
 
 After every cut the manager polled ``gh run`` / ``gh release`` by hand until CI settled. The
-last step now polls ``aiworkhub.recipes.ci_failures.collect`` (injected here) for the pushed
-commit, then reads the tag's GitHub Release, and says green, red with the failing workflow /
-job / step, or unsettled. No test waits, sleeps or reaches the network: the collector, the
-clock and the sleep are injected, and the cuts run through tests/test_release_cut.py's runner.
+step polls ``aiworkhub.recipes.ci_failures.collect`` (injected here) for the pushed commit and
+says green, red with the failing workflow / job / step, or unsettled. NF-2026-03197: it runs
+after the push of main alone and before the tag, which only a green CI gets; release-watch
+then reads the tag's GitHub Release. No test waits, sleeps or reaches the network: the
+collector, the clock and the sleep are injected, and the cuts run through
+tests/test_release_cut.py's runner.
 """
 
 from __future__ import annotations
@@ -266,9 +268,11 @@ def _runner(root: Path, **responses: Any) -> Any:
     return base.FakeRunner(root, {key.replace("_", " "): value for key, value in responses.items()})
 
 
-def test_ci_watch_is_the_last_step_after_push_and_not_a_cut_step() -> None:
-    assert release_cut.STEPS[-2:] == ("push", STEP)
-    assert STEP not in release_cut.CUT_STEPS and release_cut.WATCH_STEPS == (STEP,)
+def test_ci_watch_follows_the_push_of_main_and_comes_before_the_tag() -> None:
+    # NF-2026-03197: push (main alone), ci-watch, tag, push-tag (the tag alone), release-watch.
+    assert release_cut.STEPS[-5:] == ("push", STEP, "tag", "push-tag", "release-watch")
+    assert STEP not in release_cut.CUT_STEPS
+    assert release_cut.WATCH_STEPS == (STEP, "tag", "push-tag", "release-watch")
 
 
 def test_without_push_the_step_does_not_run(tmp_path: Path) -> None:
@@ -292,7 +296,9 @@ def test_green_and_a_published_release_finish_the_step_ok(tmp_path: Path) -> Non
     assert summary["ok"] is True and summary["failed_step"] is None and summary["recovery"] is None
     detail = _step(summary)["detail"]
     assert _step(summary)["status"] == "ok" and STEP in summary["completed_steps"]
-    assert f"CI green for {SHORT}" in detail and f"GitHub Release {base.TAG} published" in detail
+    assert f"CI green for {SHORT}" in detail and f"{base.TAG} is made next" in detail
+    release = next(step for step in summary["steps"] if step["name"] == "release-watch")
+    assert f"GitHub Release {base.TAG} published" in release["detail"]
     assert script.refs == [SHA, SHA] and clock.sleeps == [60.0]
     assert runner.labels == base.FULL_CUT
     assert any(line.startswith("wait") and "CI pending" in line for line in lines)
@@ -304,9 +310,11 @@ def test_the_step_starts_no_push_tag_release_or_rerun_of_its_own(tmp_path: Path)
     )
 
     assert code == 0, summary["reason"]
-    after_push = runner.calls[len(base.FULL_CUT) - 1 :]
-    assert [call.argv[:3] for call in after_push] == [("gh", "release", "view")]
-    assert runner.labels.count("git push") == 1 and runner.labels.count("git tag") == 1
+    # NF-2026-03197: ci-watch reads through the collector alone, so the push of main before it
+    # and the tag step's HEAD check after it are adjacent commands.
+    push = runner.labels.index("git push")
+    assert runner.labels[push : push + 2] == ["git push", "git rev-parse HEAD"]
+    assert runner.labels.count("git push") == 2 and runner.labels.count("git tag") == 1
     for call in runner.calls:
         assert not {"create", "delete", "rerun", "edit", "upload"} & set(call.argv[:3])
     assert runner.argv_of("gh release view") == [
@@ -322,14 +330,16 @@ def test_a_red_run_fails_this_step_alone_naming_workflow_job_step_and_excerpt(tm
 
     assert code == 1 and summary["failed_step"] == STEP and summary["ok"] is False
     statuses = base._statuses(summary)
-    assert statuses["push"] == "ok" and statuses["tag"] == "ok" and statuses[STEP] == "failed"
+    # NF-2026-03197: main is pushed, but a red CI leaves no tag, so the version stays free.
+    assert statuses["push"] == "ok" and statuses[STEP] == "failed" and statuses["tag"] == "not_run"
     reason = summary["reason"]
-    assert f"CI red for {SHORT}" in reason
+    assert f"CI red for {SHORT}" in reason and f"{base.VERSION} stays free" in reason
     assert "CI / test (ubuntu) / Run Python tests" in reason
     assert reason.endswith("##[error]boom") and len(reason) <= release_cut.MAX_LINE_CHARS
-    assert summary["recovery"] is None  # nothing to restore: the release is pushed
+    assert "stays free" in summary["recovery"] and "git reset" not in summary["recovery"]
     log = root / ".scratch" / "release" / base.VERSION / f"{STEP}.log"
     assert "line 0\n" in log.read_text(encoding="utf-8")
+    assert "git tag" not in runner.labels and runner.labels.count("git push") == 1
     assert "gh release view" not in runner.labels  # a red run needs no Release
 
 
@@ -360,7 +370,9 @@ def test_green_without_a_published_release_is_unsettled(tmp_path: Path) -> None:
         runner=runner,
     )
 
-    assert code == 1 and "last: CI green, GitHub Release missing" in summary["reason"]
+    # NF-2026-03197: release-watch, after the tag and its push, waits for the Release.
+    assert code == 1 and summary["failed_step"] == "release-watch"
+    assert "last: CI green, GitHub Release missing" in summary["reason"]
     assert len(clock.sleeps) == 2
 
 
@@ -389,17 +401,17 @@ def test_a_release_that_appears_while_polling_finishes_ok(tmp_path: Path) -> Non
         Script({"unavailable": "no_github_remote", "ref": SHA}),
     ],
 )
-def test_gh_missing_or_unauthenticated_is_a_named_skip_and_the_cut_is_finished(
+def test_a_ci_state_nobody_could_read_fails_the_step_and_makes_no_tag(
     tmp_path: Path, collector: Script
 ) -> None:
-    code, summary, _, _, _ = _cut_with(base._repo(tmp_path), "--push", collector=collector)
+    code, summary, _, runner, _ = _cut_with(base._repo(tmp_path), "--push", collector=collector)
 
-    assert code == 0, summary["reason"]
-    assert summary["ok"] is True and summary["failed_step"] is None
+    # NF-2026-03197: the tag waits for a green CI, so an unreadable one is no skip.
+    assert code == 1 and summary["failed_step"] == STEP
     step = _step(summary)
     reason = collector.answers[0]["unavailable"]
-    assert step["status"] == "skipped" and f"unavailable ({reason})" in step["detail"]
-    assert STEP not in summary["completed_steps"]
+    assert step["status"] == "failed" and f"unavailable ({reason})" in step["detail"]
+    assert "git tag" not in runner.labels and runner.labels.count("git push") == 1
 
 
 @pytest.mark.parametrize(
@@ -410,18 +422,23 @@ def test_gh_missing_or_unauthenticated_is_a_named_skip_and_the_cut_is_finished(
         (base.Completed(0, "maybe\n"), "answered"),
     ],
 )
-def test_an_unreadable_release_is_a_named_skip(tmp_path: Path, response: Any, named: str) -> None:
+def test_an_unreadable_release_fails_release_watch_naming_why(
+    tmp_path: Path, response: Any, named: str
+) -> None:
     runner = _runner(tmp_path, gh_release_view=_release_answers(response))
 
     code, summary, _, _, _ = _cut_with(
         base._repo(tmp_path), "--push", collector=Script(_green()), runner=runner
     )
 
-    assert code == 0, summary["reason"]
-    assert _step(summary)["status"] == "skipped" and named in _step(summary)["detail"]
+    # NF-2026-03197: the tag is pushed by then, and a rerun of the same command continues here.
+    assert code == 1 and summary["failed_step"] == "release-watch"
+    assert named in summary["reason"] and "continue at release-watch" in summary["reason"]
 
 
-def test_a_missing_src_is_a_named_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_missing_src_fails_the_step_and_makes_no_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     original = release_cut._src_module
 
     def refused(name: str) -> Any:
@@ -431,23 +448,27 @@ def test_a_missing_src_is_a_named_skip(tmp_path: Path, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(release_cut, "_src_module", refused)
 
-    code, summary, _, _, _ = _cut_with(base._repo(tmp_path), "--push", collector=None)
+    code, summary, _, runner, _ = _cut_with(base._repo(tmp_path), "--push", collector=None)
 
-    assert code == 0, summary["reason"]
-    assert _step(summary)["status"] == "skipped"
+    # NF-2026-03197: no CI read is no green one, so no tag.
+    assert code == 1 and summary["failed_step"] == STEP
     assert "aiworkhub.recipes.ci_failures cannot be imported" in _step(summary)["detail"]
+    assert "git tag" not in runner.labels
 
 
-def test_minutes_zero_skips_the_step(tmp_path: Path) -> None:
+def test_minutes_zero_with_push_is_refused_before_any_step_runs(tmp_path: Path) -> None:
     script = Script(_green())
 
     code, summary, _, runner, _ = _cut_with(
         base._repo(tmp_path), "--push", "--ci-watch-minutes", "0", collector=script
     )
 
-    assert code == 0, summary["reason"]
-    assert _step(summary)["status"] == "skipped" and "--ci-watch-minutes 0" in _step(summary)["detail"]
-    assert script.refs == [] and "gh release view" not in runner.labels
+    # NF-2026-03197: a bound of 0 reads no CI, and with --push the tag waits for a green one.
+    assert code == 1 and summary["failed_step"] == "gh"
+    assert "--ci-watch-minutes 0" in summary["reason"]
+    assert runner.calls == [] and script.refs == []
+    statuses = base._statuses(summary)
+    assert {statuses[name] for name in release_cut.STEPS if name != "gh"} == {"not_run"}
 
 
 def test_a_dry_run_plans_the_step_and_starts_nothing(tmp_path: Path) -> None:
@@ -460,39 +481,49 @@ def test_a_dry_run_plans_the_step_and_starts_nothing(tmp_path: Path) -> None:
     assert code == 0, summary["reason"]
     assert _step(summary)["status"] == "planned" and script.refs == []
     assert "gh release view" not in runner.labels
-    plan = next(line for line in lines if line.startswith("plan") and STEP in line)
+    plan = next(line for line in lines if line.startswith(f"plan    {STEP}:"))
     assert "reads only" in plan and "up to 90 min" in plan
 
 
 @pytest.mark.parametrize("first", [_red(), _pending()], ids=["red", "unsettled"])
-def test_a_rerun_after_a_red_or_unsettled_watch_resumes_at_ci_watch(
+def test_a_rerun_after_a_red_or_unsettled_watch_continues_at_ci_watch(
     tmp_path: Path, first: dict[str, Any]
 ) -> None:
     root = base._repo(tmp_path)
-    code, summary, _, _, _ = _cut_with(
+    code, summary, _, runner, _ = _cut_with(
         root, "--push", "--ci-watch-minutes", "2", collector=Script(first)
     )
-    assert code == 1 and summary["failed_step"] == STEP
-    record = root / ".scratch" / "release" / base.VERSION / release_cut.CI_WATCH_RECORD
-    assert json.loads(record.read_text(encoding="utf-8"))["sha"] == SHA
+    assert code == 1 and summary["failed_step"] == STEP and "git tag" not in runner.labels
+    record = root / ".scratch" / "release" / base.VERSION / release_cut.CONTINUATION_RECORD
+    held = json.loads(record.read_text(encoding="utf-8"))
+    assert held["release_commit"] == SHA and held["finished"] == ["receipt", "store_check", "push"]
 
-    tag = base.Completed(0, f"{SHA}\n")
-    runner = base.FakeRunner(root, {"git rev-parse": tag})
     green = Script(_green())
-    code, summary, lines, runner, _ = _cut_with(
-        root, "--push", "--ci-watch-minutes", "2", collector=green, runner=runner
+    code, summary, _, runner, _ = _cut_with(
+        root, "--push", "--ci-watch-minutes", "2", collector=green
     )
 
     assert code == 0, summary["reason"]
     statuses = base._statuses(summary)
-    assert statuses[STEP] == "ok"
-    assert {statuses[name] for name in release_cut.STEPS if name != STEP} == {"skipped"}
-    assert f"resuming at {STEP}" in next(
+    before = release_cut.STEPS[: release_cut.STEPS.index(STEP)]
+    assert {statuses[name] for name in before} == {"skipped"}
+    assert {statuses[name] for name in release_cut.WATCH_STEPS} == {"ok"}
+    assert f"continuing at {STEP}" in next(
         step["detail"] for step in summary["steps"] if step["name"] == "push"
     )
-    # Only the tag read and the Release read: no push, tag, commit, suite or receipt again.
-    assert runner.labels == ["git rev-parse", "gh release view"]
-    assert green.refs == [SHA]
+    # NF-2026-03197: the record's checks (HEAD, the tag), then the tag, its push alone and the
+    # Release read: no push of main, commit, suite or receipt again.
+    assert runner.labels == [
+        "git rev-parse HEAD",
+        "git rev-parse",
+        "git rev-parse HEAD",
+        "git rev-parse",
+        "git tag",
+        "git push",
+        "gh release view",
+    ]
+    assert runner.argv_of("git push") == [("git", "push", "origin", f"refs/tags/{base.TAG}")]
+    assert green.refs == [SHA] and not record.exists()
 
 
 def test_a_rerun_whose_tag_moved_does_not_resume(tmp_path: Path) -> None:

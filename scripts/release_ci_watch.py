@@ -392,9 +392,10 @@ def watch(
 
 
 # -- NF-2026-03219: the ci-watch step of scripts/release_cut.py ---------------------------
-# One pushed commit followed until its CI is settled and its GitHub Release exists. The
-# state comes from the recipe ci_failures.collect (handed in as ``collect``), which owns the
-# run list; nothing here starts a process, so the step only reads and tests need no network.
+# One pushed commit followed until its CI is settled, and one pushed tag until its GitHub
+# Release exists. The state comes from the recipe ci_failures.collect (handed in as
+# ``collect``), which owns the run list, and from a Release probe (``release``); nothing here
+# starts a process, so the steps only read and tests need no network.
 
 FOLLOW_EXCERPT_CHARS = 240
 FOLLOW_NAMED_FAILURES = 3
@@ -424,7 +425,7 @@ def _followed(verdict: str, polls: int, payload: dict[str, Any], **extra: Any) -
 
 def follow(
     collect: Collect,
-    release: ReleaseProbe,
+    release: ReleaseProbe | None,
     *,
     ref: str,
     bound_seconds: float,
@@ -442,6 +443,8 @@ def follow(
     outside the recipe's vocabulary, never read as green). pending, no_runs and a green
     run whose Release is not yet published are polled again. The first poll always runs;
     the poll count is also capped by the bound, so a frozen clock cannot loop forever.
+    NF-2026-03197: with ``release`` None a green CI is green on its own -- the release cut
+    tags only then, and its release-watch step asks for the Release (follow_release).
     """
 
     deadline = clock() + bound_seconds
@@ -461,6 +464,8 @@ def follow(
         if state == "red":
             return _followed("red", polls, payload)
         if state == "green":
+            if release is None:
+                return _followed("green", polls, payload)
             released, detail = release()
             if released == RELEASE_PUBLISHED:
                 return _followed("green", polls, payload, release=released)
@@ -477,6 +482,38 @@ def follow(
         pause = min(poll_seconds, remaining)
         progress(f"{last}; poll {polls}, next in {pause:g}s")
         sleep(pause)
+
+
+def follow_release(
+    release: ReleaseProbe,
+    *,
+    bound_seconds: float,
+    poll_seconds: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    progress: Callable[[str], None],
+) -> dict[str, Any]:
+    """Poll ``release()`` until the GitHub Release of a pushed tag is published (NF-2026-03197).
+
+    The tag was pushed only once its commit's CI was green, so this is follow's own loop --
+    its bound, pace and poll cap -- fed a CI that answers green: ``verdict`` is
+    ``published``, ``unsettled`` (``last`` names the Release's state when the bound ended)
+    or ``unavailable`` (``reason``: the Release state cannot be read, never a pass).
+    """
+
+    result = follow(
+        lambda _ref: {"state": "green"},
+        release,
+        ref="",
+        bound_seconds=bound_seconds,
+        poll_seconds=poll_seconds,
+        clock=clock,
+        sleep=sleep,
+        progress=progress,
+    )
+    if result["verdict"] == "green":
+        result["verdict"] = RELEASE_PUBLISHED
+    return result
 
 
 def red_headline(result: dict[str, Any]) -> str:

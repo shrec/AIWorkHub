@@ -260,11 +260,15 @@ def _push(output: str, exit_code: int = 1) -> tuple[str, list[tuple[str, str]]]:
     fake = SimpleNamespace(
         options=SimpleNamespace(push=True),
         tag="v9.9.9",
-        _push_args=lambda: ["push", "--atomic", "origin", "refs/heads/main", "refs/tags/v9.9.9"],
+        release_commit="a" * 40,
+        _refuse_moved_head=lambda *_args, **_kwargs: None,
+        _push_args=lambda: ["push", "origin", "refs/heads/main"],
         _git=lambda *_args, **_kwargs: release_cut.Completed(exit_code, "", output),
         _write_log=write_log,
         _require=release_cut.ReleaseCut._require,
     )
+    # NF-2026-03197: the push step sends main alone through _push_refs, as push-tag the tag.
+    fake._push_refs = lambda args, name: release_cut.ReleaseCut._push_refs(fake, args, name)
     with pytest.raises(release_cut.StepFailed) as failed:
         release_cut.ReleaseCut._step_push(fake)
     return str(failed.value), logged

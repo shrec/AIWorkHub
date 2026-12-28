@@ -5,7 +5,10 @@
 ``release_commit`` it was built from, the VSIX digest, ``built_at``, the
 ``previous_vsix`` it replaces and its ``target``; and an ``installed``
 confirmation carrying ``installed_at`` and the ``server_version`` the installed
-server reported. This module is the one parser of that ledger -- the script
+server reported. The newest built line of a version is the one that stands: a
+rebuild of a version that no tag and no confirmation names yet, as after a red
+CI, appends one naming the line it replaces under ``supersedes``
+(NF-2026-03197). This module is the one parser of that ledger -- the script
 delegates here -- and the proof both late SDLC stages rest on.
 
 deploy    the target is in the repository policy's ``deploy.targets`` and a
@@ -158,22 +161,56 @@ def version_sort_key(version: str) -> tuple[int, ...]:
     return tuple(key)
 
 
+# NF-2026-03197: the key under which a built line names the built line of its version it
+# replaces (release_receipt.py record); a reader takes the newest built line either way.
+SUPERSEDES_KEY = "supersedes"
+
+
+def standing_built_lines(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The built line that stands per version -- its newest -- in first-built ledger order."""
+
+    built: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if entry.get("kind") == "built":
+            # An update keeps the version's first-built position and holds its newest line.
+            built[entry.get("version")] = entry
+    return built
+
+
+def standing_built(entries: list[dict[str, Any]], version: str) -> dict[str, Any] | None:
+    """The built line of ``version`` that stands, or None when none was built."""
+
+    return standing_built_lines(entries).get(version)
+
+
+def installed_line(entries: list[dict[str, Any]], version: str) -> dict[str, Any] | None:
+    """The first installed line of ``version``, or None.
+
+    A build of that version reached a server, so no later build may stand in for it:
+    release_receipt.py record refuses one instead of superseding.
+    """
+
+    for entry in entries:
+        if entry.get("kind") == "installed" and entry.get("version") == version:
+            return entry
+    return None
+
+
 def confirmed_releases(
     entries: list[dict[str, Any]],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """``(built, confirmation)`` per confirmed version, in first-built ledger order.
 
     A confirmation counts only when the installed server reported exactly the
-    built version; the last built line of a version is the one that stands.
+    built version; the last built line of a version is the one that stands
+    (standing_built_lines), never one it superseded.
     """
 
-    built: dict[str, dict[str, Any]] = {}
+    built = standing_built_lines(entries)
     confirmations: dict[str, dict[str, Any]] = {}
     for entry in entries:
         version = entry.get("version")
-        if entry.get("kind") == "built":
-            built[version] = entry
-        elif entry.get("kind") == "installed" and entry.get("server_version") == version:
+        if entry.get("kind") == "installed" and entry.get("server_version") == version:
             confirmations.setdefault(version, entry)
     return [
         (line, confirmations[version])
