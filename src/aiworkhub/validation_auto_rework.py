@@ -322,6 +322,22 @@ def build_reason(
     return reason_with_feedback(packet, signature, auto_return, manager_feedback)[0]
 
 
+_RETURNED_FOR_RE = re.compile(r"(?m)^- ((?:failing command: |quality gate (?:check |blocker: )).+)$")
+
+
+def returned_for(card: Mapping[str, Any]) -> list[str]:
+    """NF-2026-03299: what a waiting or running card was returned for, one bounded line each.
+
+    Read back from the lines :func:`reason_with_feedback` wrote into the stored
+    rework instruction. Empty for any other card and for a manager's own reject text.
+    """
+    feedback = card.get("review_feedback")
+    instruction = feedback.get("instruction") if isinstance(feedback, Mapping) else None
+    if not isinstance(instruction, str) or task_store.canonical_status(card) not in ("pending", "processing"):
+        return []
+    return [line[:200] for line in _RETURNED_FOR_RE.findall(instruction)[:5]]
+
+
 # NF-2026-02306: a size-ratchet / line-cap failure needs scope the card lacks; hold for the manager.
 _SCOPE_CHANGE_MARKERS: tuple[re.Pattern[str], ...] = (
     re.compile(r"module_size_ratchet|size ratchet|ratchet_exceeded", re.IGNORECASE),
@@ -1718,8 +1734,8 @@ def _environment_blocked(
     needfix_ids: list[str] = []
     errors: list[str] = []
     for entry in triage.get("commands") or []:
-        if not isinstance(entry, Mapping):
-            continue
+        if not isinstance(entry, Mapping) or entry.get("reason") == validation_base_triage.AFTER_BASE_FAILED:
+            continue  # a consequence of an earlier entry, which files the one NeedFix
         try:
             row = _file_environment_needfix(
                 task_id, request_id, triage, entry, candidates.get(str(entry.get("command") or "")) or {}
@@ -1933,13 +1949,14 @@ def _relaunch(manager: Manager, kwargs: Mapping[str, str]) -> Any:
 
 def _relaunch_summary(launch: Any, kwargs: Mapping[str, str]) -> dict[str, Any]:
     launched = isinstance(launch, Mapping)
-    error = (launch.get("error") or "") if launched else ""
+    # NF-2026-03298: the launcher names a refusal in ``blocked_reason``, not in ``error``.
+    error = (launch.get("error") or launch.get("blocked_reason") or "") if launched else ""
     return {
         "ok": bool(launched and launch.get("ok")),
         "request_id": launch.get("request_id") if launched else None,
         "adapter_id": kwargs.get("adapter_id"),
         "model": kwargs.get("model"),
-        # ``error`` only: provider/worker stderr never lands in a durable event.
+        # The reason code only: provider/worker stderr never lands in a durable event.
         "error": str(error)[:300] if launched else "launch_result_invalid",
     }
 
@@ -2206,8 +2223,7 @@ def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
     launch = _relaunch(manager, kwargs)
     summary = _relaunch_summary(launch, kwargs)
     if not summary["ok"]:
-        refused = summary["error"] or (isinstance(launch, Mapping) and str(launch.get("blocked_reason") or ""))
-        return {"state": "kept", "reason": f"launch_refused:{refused or 'unnamed'}"[:300]}
+        return {"state": "kept", "reason": f"launch_refused:{summary['error'] or 'unnamed'}"[:300]}
     path.unlink(missing_ok=True)
     drained: dict[str, Any] = {
         "schema_id": SCHEMA_ID, "reason_code": REASON_CODE, "actor": ACTOR,

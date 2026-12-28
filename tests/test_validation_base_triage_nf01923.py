@@ -505,3 +505,64 @@ def test_a_v1_cache_entry_is_a_miss_and_deleted(tmp_path) -> None:
     assert not path.exists()
 
 
+_CONFIGURE, _BUILD, _CTEST = "cmake --preset default", "cmake --build --preset default", "ctest --preset default"
+_CONFIGURE_TAIL = "CMake Error at CMakeLists.txt:9: package not found\n"
+
+
+def _chain(launcher, tmp_path, *, base_codes=(1, 1, 8), candidate_tails=None) -> dict[str, Any]:
+    """A configure/build/test chain whose configure step fails alike on both trees."""
+    commands = (_CONFIGURE, _BUILD, _CTEST)
+    codes = dict(zip(commands, base_codes, strict=True))
+    tails = {_CONFIGURE: _CONFIGURE_TAIL, _BUILD: "no build.ninja (base)\n", _CTEST: "No tests were found\n"}
+    launcher.returncode, launcher.tail = codes.get, tails.get
+    candidate = {**tails, _BUILD: "no build.ninja (candidate)\n", **(candidate_tails or {})}
+    return vbt.triage(tmp_path, card=_CARD, base_oid=_BASE_OID, adapter_id="claude_cli", commands=list(commands),
+                      candidate_rows={c: _row(c, candidate[c]) for c in commands})
+
+
+def test_later_commands_of_a_chain_follow_its_base_red_first_command(launcher, tmp_path) -> None:
+    result = _chain(launcher, tmp_path)
+    assert result["outcome"] == "base_failed"
+    assert [c["outcome"] for c in result["commands"]] == ["base_failed"] * 3
+    assert [c.get("reason") for c in result["commands"]] == [None, vbt.AFTER_BASE_FAILED, None]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "outcome"),
+    [
+        # the configure step itself failed for another reason on the candidate
+        ({"candidate_tails": {_CONFIGURE: "CMake Error at src/new.cmake:1\n"}}, "base_unrunnable"),
+        # a later command names a failing test of the candidate
+        ({"candidate_tails": {_BUILD: _pytest_tail("tests/x.py::a")}}, "base_unrunnable"),
+        # a later command passes on the base
+        ({"base_codes": (1, 0, 8)}, "base_passed"),
+    ],
+)
+def test_a_chain_with_a_candidate_failure_of_its_own_is_not_environment(kwargs, outcome, launcher, tmp_path) -> None:
+    assert _chain(launcher, tmp_path, **kwargs)["outcome"] == outcome
+
+
+def test_an_environment_chain_files_one_needfix_and_can_be_replayed(launcher, needfixes, review, tmp_path) -> None:
+    commands = (_CONFIGURE, _BUILD)
+    review["card"]["terminal_review"]["evidence"]["validation"][:] = [
+        _row(_CONFIGURE, _CONFIGURE_TAIL), _row(_BUILD, "no build.ninja (candidate)\n")]
+    launcher.tail = {_CONFIGURE: _CONFIGURE_TAIL, _BUILD: "no build.ninja (base)\n"}.get
+    manager = _Manager(tmp_path)
+    receipt = auto.after_finalize(manager, _EVENT)
+    assert receipt["state"] == "environment_blocked"
+    assert manager.rejects == [] and manager.launches == []
+    assert [call["evidence"]["command"] for call in needfixes["calls"]] == [_CONFIGURE]
+    assert receipt["failing_commands"] == list(commands)
+    assert {c["outcome"] for c in receipt["base_triage"]["commands"]} == {"base_failed"}
+
+
+def test_a_refused_relaunch_names_the_launchers_reason(launcher, needfixes, review, monkeypatch, tmp_path) -> None:
+    launcher.returncode = 0
+    monkeypatch.setattr(auto, "_wake_relaunch_failed", lambda *args: True)
+    manager = _Manager(tmp_path)
+    manager.launch = lambda **_kwargs: {"ok": False, "blocked_reason": "serialized_behind:OTHER"}
+    receipt = auto.after_finalize(manager, _EVENT)
+    assert receipt["state"] == "relaunch_failed"
+    assert receipt["relaunch"]["error"] == "serialized_behind:OTHER"
+
+

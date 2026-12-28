@@ -18,7 +18,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import mcp_summary_folds, server  # noqa: E402
+from aiworkhub import mcp_summary_folds, server, validation_auto_rework  # noqa: E402
 
 _BRIEF_MAX_BYTES = 2500
 
@@ -281,3 +281,34 @@ def test_brief_card_reports_the_substatus_a_stored_card_really_carries(monkeypat
 
     assert server.aiworkhub_agent_task_status("req-0001")["task_card"]["substatus"] == "review_ready"
     assert json.loads(server.aiworkhub_task_show("TASK_BRIEF_FIXTURE")["stdout"])["substatus"] == "review_ready"
+
+
+@pytest.mark.parametrize(("status", "shown"), [("pending", True), ("processing", True), ("finished", False)])
+def test_a_returned_card_names_its_failing_commands_in_the_brief_view(monkeypatch, status, shown) -> None:
+    packet = {
+        "failing": [
+            {"command": "cmake --build --preset default", "exit_code": 2, "tail": "la_audit.c:141: error\n"},
+            {"kind": "quality_gate", "check_id": "ruff", "command": "ruff check src", "exit_code": 1, "tail": ""},
+        ],
+        "blockers": [],
+    }
+    card = {**_realistic_card(), "status": status, "worker_status": status}
+    card["review_feedback"] = {"instruction": validation_auto_rework.build_reason(packet, "f" * 64, 1)}
+    _patch_status(monkeypatch, {**_status_result(), "task_card": card})
+    _patch_show(monkeypatch, card)
+
+    for reply in (server.aiworkhub_agent_task_status("req-0001"), server.aiworkhub_task_show("TASK_BRIEF_FIXTURE")):
+        assert reply["detail"] == "brief"
+        assert _size(reply) < _BRIEF_MAX_BYTES
+        if shown:
+            assert reply["returned_for"][0] == "failing command: cmake --build --preset default"
+            assert len(reply["returned_for"]) == 2
+        else:
+            assert "returned_for" not in reply
+
+
+def test_a_long_rework_instruction_stays_bounded_in_the_brief_view() -> None:
+    lines = "\n".join(f"- failing command: {i} {_filler(900)}" for i in range(40))
+    found = validation_auto_rework.returned_for({"status": "pending", "review_feedback": {"instruction": lines}})
+    assert len(found) == 5 and max(map(len, found)) <= 200
+    assert validation_auto_rework.returned_for({"status": "pending", "review_feedback": {"instruction": None}}) == []

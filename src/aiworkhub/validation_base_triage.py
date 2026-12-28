@@ -53,6 +53,8 @@ BASE_FAILED = "base_failed"
 BASE_PASSED = "base_passed"
 BASE_UNRUNNABLE = "base_unrunnable"
 OUTCOMES = (BASE_FAILED, BASE_PASSED, BASE_UNRUNNABLE)
+_IDENTITY_UNPARSED = "failure_identity_unparsed"  # red on both trees, but not provably the same failure
+AFTER_BASE_FAILED = "after_base_failed_command"
 CACHE_PARTS = (".aiworkhub", "runtime", "cache", "validation_base_runs")
 CACHE_TTL_SECONDS = 6 * 60 * 60
 CACHE_MAX_ENTRIES = 256
@@ -404,12 +406,28 @@ def _judge(result: dict[str, Any], candidate_row: Any) -> dict[str, Any]:
     if not base_ids and not candidate_ids and _same_failure_tail(str(result.get("base_tail") or ""), candidate_row):
         return result
     if not base_ids or not candidate_ids:
-        return {**result, "outcome": BASE_UNRUNNABLE, "reason": "failure_identity_unparsed"}
+        return {**result, "outcome": BASE_UNRUNNABLE, "reason": _IDENTITY_UNPARSED}
     new = sorted(candidate_ids - base_ids)
     if new:
         return {**result, "outcome": BASE_PASSED, "reason": "candidate_new_failures",
                 "new_failures": new[:_NEW_FAILURES_MAX]}
     return result
+
+
+def _follow_first_failure(ordered: list[dict[str, Any]], candidate_rows: Mapping[str, Any]) -> None:
+    """NF-2026-03298: what fails after a base-red first command is base-red too.
+
+    A build after a failed configure step ends with one tail on the base and
+    another on the candidate, so :func:`_judge` cannot identify it. The card cannot
+    pass while its first failing command fails identically on the base, whatever a
+    worker changes. A command that passes on the base, or whose candidate row names
+    its failing tests, stays as judged.
+    """
+    if not ordered or ordered[0]["outcome"] != BASE_FAILED:
+        return
+    for entry in ordered[1:]:
+        if entry.get("reason") == _IDENTITY_UNPARSED and not failed_node_ids(candidate_rows.get(entry["command"])):
+            entry.update(outcome=BASE_FAILED, reason=AFTER_BASE_FAILED)
 
 
 def triage(
@@ -509,6 +527,7 @@ def _triage(
     ordered = [
         _judge(results[command], candidate_rows.get(command)) for command in dict.fromkeys(commands)
     ]
+    _follow_first_failure(ordered, candidate_rows)
     for entry in ordered:
         entry.pop("base_failed_node_ids", None)
     base["commands"] = ordered

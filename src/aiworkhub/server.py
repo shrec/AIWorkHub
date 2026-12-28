@@ -1672,7 +1672,7 @@ def _card_identity(card: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _card_review_state(card: Mapping[str, Any]) -> dict[str, Any]:
-    """``reject_count``/``reject_cap``/``required_reviewer_lenses`` (NF-2026-02241).
+    """``reject_count``/``reject_cap``/``required_reviewer_lenses`` (NF-2026-02241) and ``returned_for``.
 
     The process manager is resolved only when the card names a review request
     whose required lenses need the reviewer ledger.
@@ -1681,9 +1681,11 @@ def _card_review_state(card: Mapping[str, Any]) -> dict[str, Any]:
         repo: Any = core.repo_root()
     except Exception:  # noqa: BLE001 -- reported as unavailable, never as zero
         repo = None
-    return manager_card_amend.review_state_fields(
+    fields = manager_card_amend.review_state_fields(
         card, repo=repo, manager=process_launcher.default_manager
     )
+    returned_for = validation_auto_rework.returned_for(card)
+    return {**fields, "returned_for": returned_for} if returned_for else fields
 
 
 def _card_view(card: Mapping[str, Any], include_card: str) -> dict[str, Any] | None:
