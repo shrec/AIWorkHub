@@ -256,6 +256,8 @@ class NeighbourSelection:
     budget_files: int = field(default=0, compare=False)
     budget_used_files: int = field(default=0, compare=False)
     budget_reason: str = field(default="", compare=False)
+    # NF-2026-03292: the ordering the reach tier was cut by, named for the evidence.
+    budget_order: str = field(default="", compare=False)
     # NF-2026-02777: the collected tests pinned because their text binds a changed
     # ``src/`` module's ``<STEM>_MAX_LINES`` ratchet, each row {"test", "reason",
     # "path"}. A pin is never cut by MAX_REFERENCING_TESTS, the dev budget or partial
@@ -295,6 +297,8 @@ class NeighbourSelection:
             record["budget_used_files"] = self.budget_used_files
         if self.budget_reason:
             record["budget_reason"] = self.budget_reason
+        if self.budget_order:
+            record["budget_order"] = self.budget_order
         if self.direct or self.direct_omitted:
             record["direct"] = list(self.direct)
             record["direct_omitted"] = self.direct_omitted
@@ -452,7 +456,10 @@ def select_neighbour_tests(
         failed = f"{PRIMARY_TEST_PREFIX}_failed:{type(exc).__name__}"
         selection = replace(selection, primary_test_reason=failed)
     # NF-2026-02734: the development budget orders and cuts the composed selection.
-    selection = _with_dev_budget(selection, changed_paths, declared_commands)
+    selection = _with_dev_budget(
+        selection, changed_paths, declared_commands,
+        repo_root=repo_root, candidate_root=candidate_root,
+    )
     if not selection.tests and not selection.reason:
         selection = replace(selection, reason="no_related_tests")
     if candidate_root is None:
@@ -490,6 +497,9 @@ def _apply_dev_budget(
     selection: NeighbourSelection,
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
+    *,
+    repo_root: Path | str | None = None,
+    candidate_root: Path | str | None = None,
 ) -> NeighbourSelection:
     from .accept_neighbour_tests import (
         _BUDGET_TIER_CHANGED,
@@ -506,6 +516,7 @@ def _apply_dev_budget(
         _production_paths,
         _pytest_whole_files,
     )
+    from .neighbour_symbol_order import reach_symbol_scores
 
     budget = DEV_NEIGHBOUR_BUDGET_FILES
     first_tier: dict[str, int] = {}
@@ -536,8 +547,18 @@ def _apply_dev_budget(
             selection, budget_files=budget, budget_used_files=total,
             budget_reason=f"{DEV_BUDGET_PREFIX}_skipped:{REFERENCING_SCAN_FAILED}",
         )
+    # NF-2026-03292: the reach tier is ordered by changed-symbol score, then selection order.
+    reach = tuple(file for file in order if first_tier.get(file) == _BUDGET_TIER_REACH)
+    scores, budget_order = reach_symbol_scores(
+        repo_root, candidate_root, _production_paths(changed_paths), reach
+    )
     ranked = sorted(
-        order, key=lambda file: (first_tier.get(file, _BUDGET_TIER_RANKED), order[file])
+        order,
+        key=lambda file: (
+            first_tier.get(file, _BUDGET_TIER_RANKED),
+            -scores.get(file, 0),
+            order[file],
+        ),
     )
     kept: set[str] = set()
     used = 0
@@ -561,7 +582,7 @@ def _apply_dev_budget(
     deferred = tuple(sorted(entry for entry in selection.tests if _entry_file(entry) not in kept))
     return replace(
         selection, tests=tests, deferred_tests=deferred,
-        budget_files=budget, budget_used_files=used,
+        budget_files=budget, budget_used_files=used, budget_order=budget_order,
     )
 
 

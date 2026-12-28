@@ -326,6 +326,9 @@ def _with_dev_budget(
     selection: NeighbourSelection,
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
+    *,
+    repo_root: Path | str | None = None,
+    candidate_root: Path | str | None = None,
 ) -> NeighbourSelection:
     """NF-2026-02734: cut ``selection`` to :data:`DEV_NEIGHBOUR_BUDGET_FILES` files.
 
@@ -339,7 +342,10 @@ def _with_dev_budget(
     """
     selection = _native.with_native_entries(selection, declared_commands)
     try:
-        return _apply_dev_budget(selection, changed_paths, declared_commands)
+        return _apply_dev_budget(
+            selection, changed_paths, declared_commands,
+            repo_root=repo_root, candidate_root=candidate_root,
+        )
     except Exception as exc:  # an unknown cost never drops a test: the selection runs uncut
         return replace(
             selection,
