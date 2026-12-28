@@ -49,6 +49,20 @@
 
 ### Fixed
 
+- An accept no longer runs all checks a second time because an unrelated uncommitted file appeared in the project meanwhile. In a hosted project that happened in 10 of 60 accepts and cost 8 to 20 minutes each time (NF-2026-03291)
+- The accept's limited set of neighbour tests starts with the tests that name a changed function. The set was filled in alphabetical order, and one accept had left out all 11 test files that its change broke (NF-2026-03292)
+- Finished worktrees are renamed aside at once and deleted in the background: deleting them was about 150 seconds of every accept on a slow disk (NF-2026-03290)
+- Before each validation command only the Python files of the tree are checked against the repository, not every file
+- The storage cleanup reads the card table in 3 s of processor time instead of 17, after every task event
+- An input that a failed validation run names and that git ignores is copied into the validation tree from then on, by itself or from the `include` list in `.aiworkhub/validation_inputs.json` (NF-2026-03289)
+- When the login of a provider has expired, a reviewer waits for the proven route instead of starting on one that had only failed there (NF-2026-03288)
+- A manager correction may be up to 1 MiB, a refusal names the limit, and the reason of a blocked worker is kept up to 1000 characters and says when it was cut
+- A worker creates a file in one edit call and changes several places of a file in one call (NF-2026-03272)
+- Source Graph `mode=lines` reads several places in one call (NF-2026-03269) and works on a file the worker has edited or created (NF-2026-03267)
+- A hand promotion can confirm a finding that its commit already fixed (NF-2026-03275)
+- The candidate tree view names the programs that run with low rights on the host (NF-2026-03276)
+- Source Graph no longer leaves build files of a stopped refresh behind, and a complete answer no longer says it was truncated (NF-2026-03246)
+- When a declared duplicate count grows, the message names the new pair first
 - A read-only database is mapped into memory on Windows. One scan of a 1 GB task store made 141,229 read calls and now makes 9; the MCP server had been reading 80 MB a second in the background (NF-2026-03281)
 - The review queue verifies only the reviews that are still open after each step instead of its whole history: up to 2.9 s of processor time became 10 ms
 - Finding out which card a fix belongs to no longer walks the history of old cards commit by commit; the background scan had spent up to two minutes on it (NF-2026-03264)
