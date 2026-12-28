@@ -4105,8 +4105,11 @@ def claude_advisor_decision(setting: str, model: str | None) -> tuple[str | None
     ``alias`` is the ``--advisor`` value, or None.  ``status`` is
     ``advisor_off``, ``advisor_applied:<alias>`` or
     ``advisor_skipped:<reason>``: an unknown executor model fails closed
-    (``executor_model_unknown``) and an advisor ranked below the executor is
-    refused (``advisor_weaker_than_executor``) -- recorded, never dropped.
+    (``executor_model_unknown``) and an advisor that is not stronger than the
+    executor is refused (``advisor_weaker_than_executor``,
+    ``advisor_same_tier_as_executor``) -- recorded, never dropped.  An equal
+    tier measured about 18 % of the attempt cost and no gain in first-pass
+    acceptance (NF-2026-03313).
     """
 
     if setting == "off" or setting not in CLAUDE_ADVISOR_CHOICES:
@@ -4117,6 +4120,8 @@ def claude_advisor_decision(setting: str, model: str | None) -> tuple[str | None
         return None, CLAUDE_ADVISOR_SKIPPED_PREFIX + "executor_model_unknown"
     if _CLAUDE_FAMILY_RANK[setting] < executor_rank:
         return None, CLAUDE_ADVISOR_SKIPPED_PREFIX + "advisor_weaker_than_executor"
+    if _CLAUDE_FAMILY_RANK[setting] == executor_rank:
+        return None, CLAUDE_ADVISOR_SKIPPED_PREFIX + "advisor_same_tier_as_executor"
     return setting, CLAUDE_ADVISOR_APPLIED_PREFIX + setting
 
 

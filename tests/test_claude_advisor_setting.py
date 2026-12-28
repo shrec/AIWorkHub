@@ -262,6 +262,7 @@ def test_unknown_executor_fails_closed_with_a_reason(tmp_path: Path, executor: s
         pytest.param("opus", None, "executor_model_unknown", id="opus-no-model"),
         pytest.param("opus", "claude-fable-5-1", "advisor_weaker_than_executor", id="opus-fable"),
         pytest.param("sonnet", "opus", "advisor_weaker_than_executor", id="sonnet-opus"),
+        pytest.param("opus", "opus", "advisor_same_tier_as_executor", id="opus-opus"),
     ],
 )
 def test_a_skipped_decision_keeps_the_kill_switch_and_emits_no_flag(
@@ -301,8 +302,9 @@ def test_advisor_flag_is_placed_directly_after_the_model_flag(tmp_path: Path) ->
         ("off", "claude-haiku-5-5", (None, "advisor_off")),
         ("unexpected", "claude-haiku-5-5", (None, "advisor_off")),
         ("sonnet", "claude-haiku-5-5", ("sonnet", "advisor_applied:sonnet")),
-        ("sonnet", "claude-sonnet-5-5", ("sonnet", "advisor_applied:sonnet")),
-        ("opus", "claude-opus-5-5", ("opus", "advisor_applied:opus")),
+        ("opus", "claude-sonnet-5-5", ("opus", "advisor_applied:opus")),
+        ("sonnet", "claude-sonnet-5-5", (None, "advisor_skipped:advisor_same_tier_as_executor")),
+        ("opus", "claude-opus-5-5", (None, "advisor_skipped:advisor_same_tier_as_executor")),
         ("sonnet", "claude-opus-5-5", (None, "advisor_skipped:advisor_weaker_than_executor")),
         ("opus", "claude-fable-5-1", (None, "advisor_skipped:advisor_weaker_than_executor")),
         ("opus", "claude-mythos-1", (None, "advisor_skipped:advisor_weaker_than_executor")),
@@ -791,7 +793,9 @@ def test_nothing_resolvable_keeps_the_fail_closed_unknown_executor(
 @pytest.mark.parametrize(
     ("setting", "flag", "status"),
     [
-        pytest.param("opus", "opus", "advisor_applied:opus", id="opus-equal-applies"),
+        pytest.param(
+            "opus", None, "advisor_skipped:advisor_same_tier_as_executor", id="opus-same-tier"
+        ),
         pytest.param(
             "sonnet", None, "advisor_skipped:advisor_weaker_than_executor", id="sonnet-weaker"
         ),

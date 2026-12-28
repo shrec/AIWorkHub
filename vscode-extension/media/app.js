@@ -6699,7 +6699,7 @@ function renderSettings(payload, options = {}) {
     copy.className = "settings-copy";
     copy.append(
       createElement("strong", "", "Claude advisor"),
-      createElement("small", "", "Claude Code advisor for this repository's claude_cli workers; skipped when weaker than the worker model."),
+      createElement("small", "", "Claude Code advisor for this repository's claude_cli workers; skipped when weaker than the worker model or of the same tier."),
     );
     const select = document.createElement("select");
     select.dataset.claudeAdvisor = "true";
