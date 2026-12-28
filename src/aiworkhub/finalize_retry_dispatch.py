@@ -1195,6 +1195,7 @@ def record_finalizer_failed(
     and the detached finalization retry (``settle_admitted``).
     """
     from . import process_launcher as pl  # lazy: process_launcher imports this module
+    from . import process_launcher_ext12 as _cancel_gate
 
     if active_finalizer_fenced(manager, request_id):
         # NF-2026-02275: a fenced (cancelled or ended) finalizer never moves the card.
@@ -1254,6 +1255,11 @@ def record_finalizer_failed(
         terminal_state = "finalize_failed"
         error_detail = error
         pl.unlink_if_regular(manager._terminal_authority_grant_path(request_id))
+    elif abandon_cause is not None and _cancel_gate.reserved_launch_cancelled(manager, request_id):
+        # NF-2026-03320: nothing failed here. The manager cancelled a launch that
+        # held no card yet, so the row says so instead of naming a finalizer fault.
+        terminal_state = "cancelled"
+        error_detail = f"{_cancel_gate.CANCELLED_BEFORE_CLAIM}:cancel_marker"
     elif abandon_cause is not None:
         terminal_state = "finalize_abandoned"
         error_detail = (
@@ -1267,8 +1273,8 @@ def record_finalizer_failed(
         "request_id": request_id,
         "state": terminal_state,
         "worker_terminal_state": (
-            "finalize_abandoned"
-            if terminal_state == "finalize_abandoned"
+            terminal_state
+            if terminal_state in {"finalize_abandoned", "cancelled"}
             else "finalize_failed"
         ),
         "exit_code": supervisor_returncode,

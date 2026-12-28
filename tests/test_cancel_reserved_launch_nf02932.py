@@ -86,6 +86,8 @@ def hooks(monkeypatch):
         return {"ok": True}
 
     def fake_terminal(repo, task_id, runner, substatus, *, evidence=None, request_id=""):
+        if not calls["claim"]:  # the real store moves no card nobody claimed
+            return {"ok": False, "stderr": "not_processing"}
         return {"ok": True, "callback_enqueued": False}
 
     monkeypatch.setattr(process_launcher.task_engine, "claim_start_exact", fake_claim)
@@ -294,7 +296,8 @@ def test_cancelled_reservation_is_never_claimed_or_spawned(tmp_path, monkeypatch
 
         reply = mgr.cancel(RID, reason="owner_cancelled")
 
-        assert reply["state"] in process_launcher.TERMINAL_PROCESS_STATES, reply
+        # NF-2026-03320: the ledger names the cancel, not a finalizer fault.
+        assert reply["state"] == "cancelled", reply
         assert gate.reserved_launch_cancelled(mgr, RID)
         # The launch is still in flight, yet a fresh launch is not refused
         # as a duplicate of the cancelled reservation.
@@ -317,6 +320,7 @@ def test_cancelled_reservation_is_never_claimed_or_spawned(tmp_path, monkeypatch
     # The cancel settled the reservation once; the stopped launch adds no row.
     tail = process_launcher.split_lifecycle_tail(mgr._request_events(RID))[0]
     assert tail["state"] == reply["state"]
+    assert "finalize" not in str([tail.get(k) for k in ("error", "diagnostic", "failure_kind")])
 
 
 def test_fresh_launch_after_cancel_is_not_refused_duplicate(tmp_path, hooks):
