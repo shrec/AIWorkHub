@@ -653,8 +653,9 @@ def test_staging_symlink_swap_cannot_publish_or_overwrite_target(tmp_path, monke
     real_probe = source_graph.probe_generation
 
     def swap_before_probe(staging_path, **kwargs):
-        staging_path.unlink()
-        staging_path.symlink_to(target)
+        if staging_path != canonical:  # the live index is probed too, before the candidate
+            staging_path.unlink()
+            staging_path.symlink_to(target)
         return real_probe(staging_path, **kwargs)
 
     monkeypatch.setattr(source_graph, "probe_generation", swap_before_probe)
