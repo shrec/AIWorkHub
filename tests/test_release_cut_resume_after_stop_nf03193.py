@@ -296,6 +296,11 @@ def test_changed_corpus_bytes_or_tree_replays_again(loaded, tmp_path):
 
 
 def test_silent_child_is_stopped_after_the_budget_and_a_printing_one_is_not(loaded, monkeypatch):
+    # At the runner's own priority, as in test_release_cut_stall_watchdog_nf02312: beside busy
+    # xdist workers a below-normal child may not print within a budget this short.
+    priority = loaded._src_module("aiworkhub.validation_stall")
+    monkeypatch.setattr(priority, "background_creationflags", lambda: 0)
+    monkeypatch.setattr(priority, "lower_background_priority", lambda pid: None)
     monkeypatch.setattr(loaded, "STALL_BUDGET_SECONDS", 3.0)
     monkeypatch.setattr(loaded, "STALL_POLL_SECONDS", 0.2)
     silent = [sys.executable, "-c", "import time; time.sleep(60)", loaded.FIRST_CONTACT_SCRIPT]
