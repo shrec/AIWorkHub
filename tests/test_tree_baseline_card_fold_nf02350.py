@@ -116,6 +116,21 @@ def _write_request_json(path: Path, workspace: WorkerWorkspace) -> None:
     )
 
 
+def test_attempt_bundle_stores_the_same_folded_block_as_the_card(launcher_repo: Path) -> None:
+    from aiworkhub.process_launcher import ProcessManager
+
+    launcher = ProcessManager(repo=launcher_repo)
+    workspace = WorkerWorkspace.from_metadata(_metadata(_tree(MEASURED_ENTRIES), root=launcher_repo))
+    receipt = launcher._persist_attempt_artifacts(
+        REQUEST_ID, {"task_id": TASK_ID, "stdout_path": str(launcher_repo / "none.log")}, workspace,
+        target_state="worker_failed", changed_paths=[],
+    )
+    stored = Path(receipt["manifest_path"]).parent / "metadata.json"
+    assert stored.stat().st_size < CARD_BOUND_BYTES
+    block = json.loads(stored.read_text(encoding="utf-8"))["workspace"]
+    assert block == json.loads(json.dumps(projection.card_workspace_metadata(workspace)))
+
+
 def test_request_metadata_path_is_the_launcher_written_path(launcher_repo: Path) -> None:
     from aiworkhub import process_launcher
     from aiworkhub.process_launcher import ProcessManager

@@ -8580,7 +8580,9 @@ class ProcessManager:
                 "provider_stream_mode": str(
                     metadata.get("provider_stream_mode") or "terminal_events"
                 ),
-                "workspace": workspace.as_metadata(),
+                # The baseline maps stay in <request_id>.request.json; a full copy
+                # here cost megabytes per attempt and never equalled the card's.
+                "workspace": _card_workspace_metadata(workspace),
             },
             "diff": {
                 "schema_id": "aiworkhub.attempt_diff_index.v1",

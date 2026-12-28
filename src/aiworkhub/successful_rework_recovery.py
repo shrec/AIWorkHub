@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import attempt_artifacts, platform_io, runtime_temp, worker_workspace
+from .tree_baseline_projection import project_workspace_metadata
 
 
 class SuccessfulReworkRecoveryError(ValueError):
@@ -353,7 +354,10 @@ def recover_descriptor(
         or metadata.get("request_identity") != {
             key: identity.get(key) for key in ("request_id", "task_id", "runner", "topic")
         }
-        or metadata.get("workspace") != workspace_meta
+        or not isinstance(metadata.get("workspace"), Mapping)
+        # A bundle sealed before the fold carries the full baseline maps; the
+        # stand-in's digest binds them to the card's folded block.
+        or project_workspace_metadata(metadata["workspace"]) != project_workspace_metadata(workspace_meta)
         or not isinstance(diff, Mapping)
         or diff.get("schema_id") != "aiworkhub.attempt_diff_index.v1"
         or diff.get("changed_path_hashes") != hashes

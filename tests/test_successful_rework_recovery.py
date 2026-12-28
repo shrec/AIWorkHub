@@ -18,6 +18,7 @@ from aiworkhub import (
     rework_delta_artifact,
     runtime_temp,
     task_store,
+    tree_baseline_projection,
     worker_workspace,
 )
 from aiworkhub import successful_rework_recovery as recovery
@@ -119,6 +120,33 @@ def test_recovery_authenticates_legacy_epoch_and_materializes_exact_bytes(episod
     )
     assert (target / "src/consumer.py").read_bytes() == b"exact candidate\n"
     assert descriptor["claim_epoch"] == 3
+
+
+@pytest.mark.parametrize("bundle_folded", [True, False])
+def test_recovery_binds_the_folded_card_block_to_either_bundle_form(
+    episode, bundle_folded, require_directory_authority,
+):
+    """The card stores the baseline maps as stand-ins; a bundle sealed before the
+    fold still carries them whole, and a different map is still refused."""
+    require_directory_authority(episode.workspace)
+    full = {**episode.evidence["workspace"], "tree_baseline": {"src/consumer.py": "a" * 64}}
+    folded = tree_baseline_projection.project_workspace_metadata(full)
+    assert folded != full
+    episode.evidence["workspace"] = folded
+    _republish(episode)
+    if not bundle_folded:
+        episode.payloads["metadata"]["workspace"] = full
+        episode.evidence["attempt_artifact_manifest"] = attempt_artifacts.persist_json_bundle(
+            episode.bundle, attempt_id=episode.request_id, payloads=episode.payloads,
+        )
+    assert _seal(episode)["request_id"] == episode.request_id
+
+    episode.payloads["metadata"]["workspace"] = {**full, "tree_baseline": {"src/consumer.py": "b" * 64}}
+    episode.evidence["attempt_artifact_manifest"] = attempt_artifacts.persist_json_bundle(
+        episode.bundle, attempt_id=episode.request_id, payloads=episode.payloads,
+    )
+    with pytest.raises(recovery.SuccessfulReworkRecoveryError, match="artifact_identity_mismatch"):
+        _seal(episode)
 
 
 @pytest.mark.parametrize("tamper", ["candidate", "manifest", "repo", "request", "claim", "episode_claim", "runner", "outcome"])
