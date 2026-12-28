@@ -4434,6 +4434,9 @@ def run_env_skip_stage_before_review(
     task_id: str,
     workspace: Any,
     evidence: Mapping[str, Any],
+    *,
+    resource_wait_seconds: float | None = None,
+    archive_result: bool = False,
 ) -> dict[str, Any] | None:
     """Run the host stage for *evidence*'s routed env-skip rows synchronously; its final result.
 
@@ -4446,6 +4449,12 @@ def run_env_skip_stage_before_review(
     contention, a stage ``error``, an unreadable result or a generated-file join
     (there is no seal to join into yet) raises :class:`HostStageError` by name;
     only a ``passed``/``failed`` result is returned.
+
+    NF-2026-03312 (the worker-time run, ``worker_host_env_skip``):
+    ``resource_wait_seconds`` bounds the wait for the CPU slot (``None``: the
+    stage default), and ``archive_result`` renames the result to a
+    ``result.superseded.*.json`` while the marker is still held, so neither the
+    finalizer nor accept ever reads it as final; only row reuse sees it.
     """
     if not isinstance(card, Mapping):
         return None
@@ -4458,15 +4467,19 @@ def run_env_skip_stage_before_review(
     root = Path(repo_root)
     directory = stage_dir(root, request_id)
     stage_kwargs = _stage_kwargs(root, request_id, task_id, workspace, routed, spec, paths, directory)
+    if resource_wait_seconds is not None:
+        stage_kwargs["resource_wait_seconds"] = float(resource_wait_seconds)
     token = claim_running(directory)
     if token is None:
         raise HostStageError(f"{ERROR_REFUSAL}:{PENDING_REFUSAL}")
     try:
         _archive_superseded_result(directory)
         run_host_stage(**stage_kwargs, marker_token=token)
+        result = read_result(root, request_id)
+        if archive_result:
+            _archive_superseded_result(directory)
     finally:
         release_running(directory, token)
-    result = read_result(root, request_id)
     state = str((result or {}).get("state") or "unreadable")
     if result is None or state not in _FINAL_STATES:
         detail = (result or {}).get("error") or (result or {}).get("detail") or ""
@@ -4482,6 +4495,24 @@ def run_env_skip_stage_before_review(
 # the host runner never advances) nor ``materializing``: the plain heartbeat
 # alone proves this finalizer is alive.
 FINALIZER_HOST_STAGE_PHASE = "host_validating"
+# NF-2026-03312: how long, and how often, the finalizer polls a live running
+# marker of its own request (the worker's MCP server running the worker-time
+# stage) before it claims the marker itself.
+WORKER_TIME_STAGE_WAIT_SECONDS = 300.0
+WORKER_TIME_STAGE_POLL_SECONDS = 2.0
+
+
+def _await_worker_time_stage(directory: Path, heartbeat: Any, total: int) -> None:
+    """Poll (bounded, heartbeat kept) while a live marker holds *directory*.
+
+    A marker that is not live adds no heartbeat note and no wait. A dead
+    holder's marker is retired by :func:`claim_running`; one still live after
+    the bound is reported by the caller's claim as ``pending``, exactly as before.
+    """
+    deadline = time.monotonic() + WORKER_TIME_STAGE_WAIT_SECONDS
+    while running_marker_live(directory) and time.monotonic() < deadline:
+        heartbeat.note(FINALIZER_HOST_STAGE_PHASE, total)
+        time.sleep(WORKER_TIME_STAGE_POLL_SECONDS)
 
 
 def env_skip_host_stage_before_review(
@@ -4519,6 +4550,7 @@ def env_skip_host_stage_before_review(
         card = process_launcher._parse_card(launcher._show_task(task_id), task_id)
     except Exception as exc:  # noqa: BLE001 -- a named refusal, never a silent skip
         raise WorkspaceError(f"{ERROR_REFUSAL}:card_unreadable:{type(exc).__name__}:{exc}"[:300]) from exc
+    _await_worker_time_stage(stage_dir(launcher.repo, request_id), heartbeat, len(validations))
     heartbeat.note(FINALIZER_HOST_STAGE_PHASE, len(validations))
     try:
         result = run_env_skip_stage_before_review(

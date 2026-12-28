@@ -167,6 +167,8 @@ def stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Stage:
     monkeypatch.setattr(hvs, "run_host_stage", fake)
     monkeypatch.setattr(hvs, "workspace_tree_ops", lambda *_a, **_kw: fake.ops())
     monkeypatch.setattr(hvs.hub_resource_queue, "default_db_path", lambda _root: fake.db)
+    # NF-2026-03312: a live marker is polled for at most this bound before the claim.
+    monkeypatch.setattr(hvs, "WORKER_TIME_STAGE_WAIT_SECONDS", 0.0)
     # The canonical lane test the base digest is computed over.
     (tmp_path / "tests").mkdir(parents=True, exist_ok=True)
     (tmp_path / LANE_TEST).write_text("def test_native_git():\n    pass\n", encoding="utf-8")

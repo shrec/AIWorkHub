@@ -11666,16 +11666,11 @@ def validation_run(
     (``_contained_validation_blocker``) keeps the refusal, and the
     coordinator's post-exit validation stays the only run.
 
-    On the combined full-snapshot lane (``index="all"``, NF-2026-02052) an
-    explicit ``timeout_seconds`` is ignored and reported as
-    ``timeout_seconds_ignored``, because the reuse record must match the
-    declared timeouts the finalizer itself uses.  Omitted, ``timeout_seconds``
-    is ``WORKER_ROW_TIMEOUT_SECONDS`` (900 s); a row known to be longer needs
-    an explicit ``timeout_seconds``.
-
-    ``command`` (NF-2026-03061) is handled by ``_worker_command_run`` before
-    anything above: one worker argv line on the AppContainer lane only, as
-    feedback that never counts.  Without it this function is unchanged.
+    On the full-snapshot lane (``index="all"``, NF-2026-02052) an explicit ``timeout_seconds``
+    is ignored (``timeout_seconds_ignored``); omitted, it is ``WORKER_ROW_TIMEOUT_SECONDS``.
+    ``command`` (NF-2026-03061) goes to ``_worker_command_run``: feedback that never counts.
+    NF-2026-03312: a green contained run of every row hands its routed env-skip rows to
+    ``worker_host_env_skip.attach``, the host stage while this worker still runs.
     """
 
     if command is not None:
@@ -11791,6 +11786,9 @@ def validation_run(
         result["snapshot_refusal"] = dict(refusal)
     green = not refusal and all(row.get("returncode") == 0 for row in results)
     result["all_passed"] = green
+    if contained and green and set(selected) == set(range(len(commands))):
+        from .worker_host_env_skip import attach  # NF-2026-03312
+        green = attach(ctx, result, workspace, candidate_digest)
     if green and set(selected) == set(range(len(commands))):
         attached = _auto_attach_exit_preflight(ctx)
         if attached is not None:
@@ -12404,6 +12402,8 @@ def _contained_validation_receipt(
         ),
     }
     _attach_receipt_excerpt(receipt, row=row)  # NF-2026-03209
+    from .worker_host_env_skip import routed_fields  # NF-2026-03312: a cached row still routes
+    receipt.update(routed_fields(row))
     if not feedback_only:  # NF-2026-03061: a worker command never enters a row memo
         _remember_validation_receipt(memo_key, receipt)
     _append_audit(
