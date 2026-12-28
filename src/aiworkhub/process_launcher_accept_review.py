@@ -5110,8 +5110,9 @@ def promotion_section_enter() -> dict[str, Any] | None:
 def _reviewer_finding_path(finding: Mapping[str, Any], finding_id: str) -> str:
     """The repo-relative path a sealed reviewer finding cites, or ``""``.
 
-    Read from the sealed receipt behind one ``_correctable_findings`` entry; a
-    finding that cites no path yields ``""``, which never matches a commit path.
+    Read from the sealed receipt behind one ``_correctable_findings`` entry, whose
+    findings name their place under ``evidence_reference`` only; a finding that
+    cites no path yields ``""``, which never matches a commit path.
     """
     receipt = finding.get("reviewer_receipt")
     report = receipt.get("report") if isinstance(receipt, Mapping) else None
@@ -5119,7 +5120,8 @@ def _reviewer_finding_path(finding: Mapping[str, Any], finding_id: str) -> str:
     raw_id = finding_id.split(":", 2)[-1]
     for row in rows if isinstance(rows, list) else []:
         if isinstance(row, Mapping) and str(row.get("id") or "") == raw_id:
-            cited = row.get("path")
+            reference = row.get("evidence_reference")
+            cited = reference.get("path") if isinstance(reference, Mapping) else None
             if isinstance(cited, str):
                 return cited.replace("\\", "/").removeprefix("./")
     return ""

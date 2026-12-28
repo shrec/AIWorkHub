@@ -55,8 +55,12 @@ def _finding(*, severity: str = "medium", path: str | None = TARGET) -> dict:
         "title": "duplicate test def shadows the first",
         "detail": "test_widget is defined twice; the first body never runs.",
     }
-    if path is not None:
-        row["path"] = path
+    # The shape quality_reviewer seals: a finding never carries a top-level ``path``.
+    row["evidence_reference"] = (
+        {"kind": "check", "check_id": "pytest"}
+        if path is None
+        else {"kind": "source", "path": path, "line_start": 1, "line_end": 1}
+    )
     return row
 
 
