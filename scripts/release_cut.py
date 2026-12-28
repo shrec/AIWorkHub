@@ -585,9 +585,17 @@ FIRST_CONTACT_BASELINE_PARTS = ("scripts", "first_contact_baselines")
 FIRST_CONTACT_SOURCE_PARTS = (".aiworkhub", "runtime", "first_contact", "sources")
 # A corpus id becomes one directory name, so it may not carry a separator or a leading dot.
 FIRST_CONTACT_CORPUS_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-# One replay: a clean-room clone, a cold and a warm index of the corpus. The cold index of the
-# largest tracked corpus measured 154 s, so this only ends a hung run.
-FIRST_CONTACT_TIMEOUT_SECONDS = 3600.0
+# NF-2026-03193: a replay child is watched for progress as a suite run is (run_subprocess): it
+# is ended only once it printed nothing new for STALL_BUDGET_SECONDS, and its failure names the
+# corpus. A cold index of the largest tracked corpus measured 154 s, well inside that. A passed
+# replay leaves a verdict per corpus (FIRST_CONTACT_VERDICT_SCHEMA_ID), keyed by the tree and the
+# corpus digest, so a retry repeats only the corpora without one.
+FIRST_CONTACT_VERDICT_SUFFIX = ".verdict.json"
+FIRST_CONTACT_VERDICT_SCHEMA_ID = "aiworkhub.release_cut.first_contact_verdict.v1"
+# NF-2026-03193: what the bump step records in the version's scratch directory; a run that stopped
+# between the bump and the commit undoes it before its first step (_undo_stopped_bump).
+BUMP_RECORD_NAME = "bump_record.json"
+BUMP_RECORD_SCHEMA_ID = "aiworkhub.release_cut.bump_record.v1"
 # NF-2026-03138: an untracked --allow-dirty path is hashed in reads of at most this many bytes.
 UNTRACKED_HASH_CHUNK_BYTES = 1 << 20
 
@@ -638,6 +646,85 @@ def _decode(raw: bytes | None, *, wsl: bool) -> str:
     return (raw.replace(b"\x00", b"") if wsl else raw).decode("utf-8", "replace")
 
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_relative_path(rel: str) -> bool:
+    """Whether ``rel`` names a path inside the repository: relative, no parent step, no drive."""
+
+    posix, windows = PurePosixPath(rel), PureWindowsPath(rel)
+    return (
+        bool(rel)
+        and not posix.is_absolute()
+        and ".." not in posix.parts
+        and not windows.drive
+        and not windows.root
+    )
+
+
+def _bump_relative(root: Path, item: object) -> str | None:
+    """``item`` as a repository-relative posix path, or None when it names none."""
+
+    path = Path(str(item))
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root)
+        except ValueError:
+            return None
+    rel = path.as_posix()
+    return rel if _is_relative_path(rel) else None
+
+
+def _file_digest(path: Path) -> str | None:
+    """The sha256 of a file's bytes; None when it cannot be read."""
+
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write ``payload`` to ``path`` through a temporary file, so no reader sees half of it."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _read_bump_record(path: Path, version: str) -> tuple[dict[str, Any] | None, str]:
+    """The bump record of ``version`` at ``path``, or None with why it cannot be used.
+
+    Bounded like a resume record (MAX_RESUME_RECORD_BYTES). Every recorded path must be a
+    repository-relative path and every digest a sha256; anything else refuses the whole record.
+    """
+
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"unreadable:{type(exc).__name__}"
+    if len(raw) > MAX_RESUME_RECORD_BYTES:
+        return None, f"over_{MAX_RESUME_RECORD_BYTES}_bytes"
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, "invalid_json"
+    if not isinstance(payload, dict) or payload.get("schema_id") != BUMP_RECORD_SCHEMA_ID:
+        return None, "schema_mismatch"
+    if payload.get("version") != version or not _is_commit_id(payload.get("head")):
+        return None, "version_or_head_invalid"
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        return None, "files_invalid"
+    for rel, digest in files.items():
+        if not _is_relative_path(rel) or not isinstance(digest, str):
+            return None, f"entry_invalid:{rel!r}"
+        if _SHA256_HEX.fullmatch(digest) is None:
+            return None, f"entry_invalid:{rel!r}"
+    return payload, ""
+
+
 def run_subprocess(
     argv: Sequence[str],
     *,
@@ -649,7 +736,8 @@ def run_subprocess(
 
     A suite run, the one command that hands pytest a basetemp (_pytest_basetemp), is
     watched for progress and ended with its whole process tree once it stalls
-    (_run_watched); every other command runs as it always did.
+    (_run_watched), and so is a first-contact replay (FIRST_CONTACT_SCRIPT), on its output alone
+    (NF-2026-03193); every other command runs as it always did.
     """
 
     command = list(argv)
@@ -658,7 +746,7 @@ def run_subprocess(
     # PATHEXT lookup: on Windows ``npm`` is npm.cmd, which a bare name misses.
     command[0] = shutil.which(command[0]) or command[0]
     try:
-        if basetemp is not None:
+        if basetemp is not None or FIRST_CONTACT_SCRIPT in command:
             return _run_watched(
                 command, cwd=cwd, env=env, timeout=timeout, wsl=wsl, basetemp=basetemp
             )
@@ -743,7 +831,7 @@ def _run_watched(
     env: Mapping[str, str] | None,
     timeout: float | None,
     wsl: bool,
-    basetemp: str,
+    basetemp: str | None,
 ) -> Completed:
     """One suite run to its end, unless it stops making progress (NF-2026-02312).
 
@@ -760,7 +848,7 @@ def _run_watched(
     what it exited with and printed, and what it left running is ended.
     """
 
-    watched = None if wsl else cwd / basetemp
+    watched = None if wsl or basetemp is None else cwd / basetemp
     drains: list[_Drain] = []
     verdict: tuple[str, float] | None = None
     # NF-2026-01195: the suite starts below normal priority (one owner: validation_stall)
@@ -850,7 +938,7 @@ def _progress(
 def _stall_line(
     seconds: float,
     watched: Path | None,
-    basetemp: str,
+    basetemp: str | None,
     reach: str,
     in_flight: Sequence[str] = (),
 ) -> str:
@@ -862,6 +950,9 @@ def _stall_line(
     """
 
     flight = f"; in flight: {_listing(in_flight)}" if in_flight else ""
+    if basetemp is None:
+        # NF-2026-03193: a first-contact replay has no basetemp, only its output to watch.
+        return f"stalled {seconds:.0f} s (no new output), {reach}"
     if watched is None:
         return (
             f"stalled {seconds:.0f} s (no new output; the WSL basetemp {basetemp} is not "
@@ -2105,6 +2196,8 @@ class ReleaseCut:
     # -- the run -----------------------------------------------------------
 
     def run(self) -> int:
+        # NF-2026-03193: a cut stopped after its bump undoes that bump before any step.
+        self._undo_stopped_bump()
         failed = self._refused_allow_dirty()
         if failed is None:
             failed = self._run_steps()
@@ -2131,6 +2224,80 @@ class ReleaseCut:
             self.host.out(f"recovery: {recovery}")
         self.host.out(json.dumps(self._summary(failed, recovery), sort_keys=True))
         return 0 if failed is None else 1
+
+    def _undo_stopped_bump(self) -> None:
+        """Undo the bump a stopped cut left, when HEAD is still the commit that cut started on.
+
+        NF-2026-03193: the bump step recorded HEAD and the sha256 of each file it wrote
+        (_record_bump). Each recorded generated file (_generated_files) whose bytes still have
+        its digest is restored from HEAD, and only then: the record is readable, HEAD is the
+        recorded commit and HEAD's canonical version file does not carry VERSION. A file edited
+        since the bump keeps its bytes, and the worktree step's refusal names it. The release
+        documents the bump projected are recorded but not restored: the rerun rewrites them, and
+        HEAD's copies lack the VERSION prose its preflight needs. CHANGELOG.md is never written by
+        the bump and never restored. The record goes once the run has acted on it. A dry run names
+        what it would restore and writes nothing. No git command runs without a record.
+        """
+
+        path = self.scratch / BUMP_RECORD_NAME
+        if not path.is_file():
+            return
+        record, why = _read_bump_record(path, self.version)
+        if record is None:
+            self._emit("kept", "bump", f"{self._relative(path)} unusable ({why}); nothing restored")
+            return
+        recorded = str(record["head"])
+        try:
+            head = self._read_head()
+        except StepFailed as exc:
+            self._emit("kept", "bump", f"HEAD cannot be read ({exc}); nothing restored")
+            return
+        if head != recorded:
+            self._emit(
+                "kept",
+                "bump",
+                f"HEAD is {head[:12]}, not the recorded {recorded[:12]}; nothing restored",
+            )
+            return
+        shown = self._git("show", f"HEAD:{release_metadata.CANONICAL_VERSION_FILE}")
+        if shown.returncode != 0:
+            self._emit("kept", "bump", "HEAD's version file cannot be read; nothing restored")
+            return
+        version_line = f'__version__ = "{self.version}"'
+        if version_line in shown.stdout or version_line.replace('"', "'") in shown.stdout:
+            self._emit("kept", "bump", f"HEAD already carries {self.version}; nothing restored")
+            return
+        generated = set(self._generated_files())
+        restore: list[str] = []
+        changed: list[str] = []
+        for rel in sorted(record["files"]):
+            if rel not in generated:
+                continue
+            if _file_digest(self.root / rel) == record["files"][rel]:
+                restore.append(rel)
+            else:
+                changed.append(rel)
+        documents = sorted(rel for rel in record["files"] if rel not in generated)
+        if restore and not self.options.dry_run:
+            try:
+                self._require(self._git("checkout", "HEAD", "--", *restore), "git checkout HEAD")
+            except StepFailed as exc:
+                self._emit("failed", "bump", f"{exc}; the record stays for a rerun")
+                return
+        if not self.options.dry_run:
+            path.unlink(missing_ok=True)
+        parts: list[str] = []
+        if restore:
+            verb = "would restore" if self.options.dry_run else "restored from HEAD"
+            parts.append(f"{verb} {_listing(restore)}")
+        if changed:
+            parts.append(f"left alone, changed since the bump: {_listing(changed)}")
+        if documents:
+            parts.append(
+                f"release documents the rerun rewrites, left as they are: {_listing(documents)}"
+            )
+        if parts:
+            self._emit("restored", "bump", "; ".join(parts))
 
     def _refused_allow_dirty(self) -> StepResult | None:
         """The worktree step's refusal of an --allow-dirty prefix, made before any step runs."""
@@ -2683,23 +2850,59 @@ class ReleaseCut:
     # -- the cut -----------------------------------------------------------
 
     def _step_bump(self) -> str:
-        release_metadata.bump(self.root, self.version)
-        # NF-2026-03222: the CHANGELOG.md section fills the three other release documents.
-        note = ""
+        written: list[str] = []
         try:
-            projected = release_metadata.project_notes(self.root, self.version, write=True)
-        except release_metadata.HighlightsMissing as missing:
-            # Named, never silent: the preflight steps already refused a document that still
-            # lacked this version, so a section without Highlights leaves hand-written ones.
-            note = f"; no notes projected: {missing}"
-        else:
-            written = projected["written"]
-            if isinstance(written, list) and written:
-                note = f"; projected the CHANGELOG.md notes into {_listing([str(p) for p in written])}"
+            release_metadata.bump(self.root, self.version)
+            # NF-2026-03222: the CHANGELOG.md section fills the three other release documents.
+            note = ""
+            try:
+                projected = release_metadata.project_notes(self.root, self.version, write=True)
+            except release_metadata.HighlightsMissing as missing:
+                # Named, never silent: the preflight steps already refused a document that still
+                # lacked this version, so a section without Highlights leaves hand-written ones.
+                note = f"; no notes projected: {missing}"
+            else:
+                names = projected["written"]
+                if isinstance(names, list) and names:
+                    written = [str(name) for name in names]
+                    note = f"; projected the CHANGELOG.md notes into {_listing(written)}"
+        finally:
+            # NF-2026-03193: recorded even when the bump raised, so what it wrote can be undone.
+            self._record_bump(written)
         return (
             f"{release_metadata.CANONICAL_VERSION_FILE} and "
             f"{len(release_metadata.PROJECTION_FILES)} projections carry {self.version}{note}"
         )
+
+    def _record_bump(self, written: Sequence[str]) -> None:
+        """Record HEAD and the sha256 of each file the bump wrote, for _undo_stopped_bump.
+
+        NF-2026-03193. A bump that changed nothing (the working version already VERSION, a local
+        build's, NF-2026-02783) records nothing: the undo must never restore what a build wrote.
+        A HEAD that is not a commit id records nothing either. A file that cannot be read is left
+        out of the record, so the undo never restores it. CHANGELOG.md is never recorded.
+        """
+
+        path = self.scratch / BUMP_RECORD_NAME
+        path.unlink(missing_ok=True)
+        head = self._head_once()
+        if self.current == self.version or head is None or not _is_commit_id(head):
+            return
+        files: dict[str, str] = {}
+        for item in dict.fromkeys((*self._generated_files(), *written)):
+            rel = _bump_relative(self.root, item)
+            if rel is None or rel == "CHANGELOG.md":
+                continue
+            digest = _file_digest(self.root / rel)
+            if digest is not None:
+                files[rel] = digest
+        payload = {
+            "schema_id": BUMP_RECORD_SCHEMA_ID,
+            "version": self.version,
+            "head": head,
+            "files": files,
+        }
+        _write_json_atomic(path, payload)
 
     def _step_metadata_check(self) -> str:
         result = release_metadata.check(self.root, tag=self.tag)
@@ -2723,7 +2926,8 @@ class ReleaseCut:
         version after a failed cut, a suite whose record entry matches this cut's inputs
         runs the node ids that failed there plus the impact selection since the entry's
         commit, and test_selection names the ``resume`` lane when the host suite does.
-        --full-suite, the notes' marker and unreadable notes never resume; a suite whose
+        --full-suite never resumes but carries (NF-2026-03193); the notes' marker and
+        unreadable notes neither; a suite whose
         resumed run pytest exits PYTEST_USAGE_ERROR for runs the normal selection instead
         (_abandon_resume). A suite that does not resume (no entry, or one skipped or
         dropped) and whose normal selection is the whole suite skips what its progress
@@ -2736,12 +2940,15 @@ class ReleaseCut:
 
         targets: tuple[str, ...] = ()
         base: str | None = None
+        # NF-2026-03193: unreadable notes narrow nothing; --full-suite resumes nothing but carries.
+        metadata = self._metadata_full_suite_reason()
         if self.options.full_suite:
             reason = "full_suite_flag"
         else:
-            reason = self._metadata_full_suite_reason()
+            reason = metadata
         # Asked for everything, or notes that cannot be read: no record narrows that run.
         resumable = not reason
+        carry_only = self.options.full_suite and not metadata
         if not reason:
             base = self._last_release_tag()
             if base is None:
@@ -2756,17 +2963,17 @@ class ReleaseCut:
         self.lane_notes = {"normal": reason}
         host: tuple[str, ...] = ()
         wsl: tuple[str, ...] = ()
-        if resumable:
+        if resumable or carry_only:
             records, unusable = self._read_resume_records()
-            host = self._resume_or_carry("host_tests", records, unusable)
+            host = self._resume_or_carry("host_tests", records, unusable, resume=resumable)
             if not self.options.skip_wsl:
-                wsl = self._resume_or_carry("wsl_tests", records, unusable)
+                wsl = self._resume_or_carry("wsl_tests", records, unusable, resume=resumable)
         self.test_targets = host or self.normal_test_targets
         self.wsl_test_targets = wsl or self.normal_test_targets
         self._note_test_selection()
 
     def _resume_or_carry(
-        self, step: str, records: Mapping[str, Any], unusable: str
+        self, step: str, records: Mapping[str, Any], unusable: str, *, resume: bool = True
     ) -> tuple[str, ...]:
         """What ``step`` resumes with (_resume), else ``()`` and what it carries (_carry).
 
@@ -2777,7 +2984,7 @@ class ReleaseCut:
         lane note names the resume note, then the carry note, each only when there is one.
         """
 
-        targets, note = self._resume(step, records, unusable)
+        targets, note = self._resume(step, records, unusable) if resume else ((), "")
         if not targets:
             note = ";".join(part for part in (note, self._carry(step)) if part)
         self.lane_notes[step] = note
@@ -3951,8 +4158,17 @@ class ReleaseCut:
 
     def _replay_first_contact(self, baseline: Path, corpus_id: str, clone: Path) -> str:
         out = self.scratch / f"first_contact_{corpus_id}.json"
+        verdict = self.scratch / f"first_contact_{corpus_id}{FIRST_CONTACT_VERDICT_SUFFIX}"
+        # NF-2026-03193: a corpus with a passed verdict for this tree and corpus digest is not
+        # replayed again; a failed or unfinished corpus never leaves a verdict to reuse.
+        key = self._first_contact_key(baseline, clone)
+        if key is not None and self._passed_verdict(verdict, key):
+            return f"{corpus_id}: passed verdict reused for tree {key['tree'][:12]}"
+        verdict.unlink(missing_ok=True)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.unlink(missing_ok=True)  # a stale artifact is never read as this run's
+        # No fixed limit (NF-2026-03193): run_subprocess ends the replay only once it has printed
+        # nothing new for STALL_BUDGET_SECONDS, and the failure below names the corpus.
         done = self._run(
             [
                 self.host.python,
@@ -3963,8 +4179,7 @@ class ReleaseCut:
                 self._relative(clone),
                 "--out",
                 self._relative(out),
-            ],
-            timeout=FIRST_CONTACT_TIMEOUT_SECONDS,
+            ]
         )
         result = self._read_json(out)
         problems = self._first_contact_problems(result)
@@ -3973,9 +4188,49 @@ class ReleaseCut:
             if not problems:
                 problems = [_last_line(done.output)]
             raise StepFailed(f"first_contact replay of {corpus_id}{exited}: {'; '.join(problems)}")
+        if key is not None:
+            _write_json_atomic(
+                verdict,
+                {"schema_id": FIRST_CONTACT_VERDICT_SCHEMA_ID, "corpus_id": corpus_id, "state": "passed", **key},
+            )
         replay = result.get("replay") if isinstance(result, dict) else None
         improved = len(replay.get("improvements") or []) if isinstance(replay, dict) else 0
         return f"{corpus_id}: no regression, {improved} improvement(s)"
+
+    def _first_contact_key(self, baseline: Path, clone: Path) -> dict[str, str] | None:
+        """What a replay's verdict is keyed by (NF-2026-03193), or None when any part is unknown.
+
+        The tree HEAD names is the key that matters: a retry after a reset re-commits the same
+        bytes under a new commit id, which a commit-only key would never match. The commit under
+        test is recorded beside it, and the corpus digest covers the baseline's bytes and the
+        clone's commit. Unknown anything runs the replay and leaves no verdict.
+        """
+
+        tree = self._git("rev-parse", "HEAD^{tree}")
+        clone_head = self._run(["git", "-C", str(clone), "rev-parse", "HEAD"])
+        try:
+            baseline_bytes = baseline.read_bytes()
+        except OSError:
+            return None
+        tree_id, clone_id = tree.stdout.strip(), clone_head.stdout.strip()
+        commit = self.release_commit
+        if tree.returncode != 0 or clone_head.returncode != 0 or commit is None:
+            return None
+        if not (_is_commit_id(commit) and _is_commit_id(tree_id) and _is_commit_id(clone_id)):
+            return None
+        digest = hashlib.sha256(baseline_bytes + b"\0" + clone_id.encode("ascii")).hexdigest()
+        return {"commit": commit, "tree": tree_id, "corpus_digest": digest}
+
+    def _passed_verdict(self, path: Path, key: Mapping[str, str]) -> bool:
+        """Whether ``path`` holds a passed verdict for this tree and corpus digest."""
+
+        payload = self._read_json(path)
+        return (
+            isinstance(payload, dict)
+            and payload.get("schema_id") == FIRST_CONTACT_VERDICT_SCHEMA_ID
+            and payload.get("state") == "passed"
+            and all(payload.get(name) == key[name] for name in ("tree", "corpus_digest"))
+        )
 
     @staticmethod
     def _read_json(path: Path) -> Any:

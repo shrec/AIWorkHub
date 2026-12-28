@@ -901,13 +901,15 @@ def test_the_real_head_commit_asks_the_host_runner_for_head(
     root = _repo(tmp_path)
     if repository:
         (root / ".git").mkdir()
-    # NF-2026-03054: the host suite reads HEAD first, for the commit it is about to test.
-    tested = [Completed(0, f"{HEAD_SHA}\n")]
+    # NF-2026-03193: in a repository the bump record's read is the first HEAD read and takes the
+    # failing answer; the host suite's read after it gets the commit it is about to test (NF-2026-03054).
+    bump_read = [repository]
 
     def head(call: tuple[str, ...]) -> Any:
-        if tested:
-            return tested.pop()
-        return answer(call) if callable(answer) else answer
+        if bump_read[0]:
+            bump_read[0] = False
+            return answer(call) if callable(answer) else answer
+        return Completed(0, f"{HEAD_SHA}\n")
 
     responses = {
         "pytest": _full_then_alone(HOST_FAILURE, FAILS_ALONE_TOO),

@@ -3056,11 +3056,15 @@ def test_a_cut_replays_every_baseline_sorted_one_after_another_and_never_with_a_
     # suites and before the receipt (NF-2026-03138).
     cut = FULL_CUT[:-2]  # without --push neither "git push" nor the ci-watch Release probe runs
     at = cut.index("receipt record")
-    assert runner.labels == cut[:at] + ["first_contact"] * 2 + cut[at:]
+    # Each replay first reads the release tree and its corpus clone's HEAD for the verdict key
+    # (NF-2026-03193), then runs the child.
+    replay = ["git rev-parse", "git -C", "first_contact"]
+    assert runner.labels == cut[:at] + replay * 2 + cut[at:]
     for call in runner.calls:
         assert "--with-card" not in call.argv
         if label(call.argv) == "first_contact":
-            assert call.cwd == root and call.timeout == release_cut.FIRST_CONTACT_TIMEOUT_SECONDS
+            # No fixed timeout (NF-2026-03193): the watch stops a replay that goes silent.
+            assert call.cwd == root and call.timeout is None
 
 
 def test_a_regressing_replay_fails_the_replay_step_naming_it_after_both_suites(
