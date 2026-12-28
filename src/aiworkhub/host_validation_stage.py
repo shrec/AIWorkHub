@@ -3173,6 +3173,8 @@ def _marker_lock(directory: Path) -> Iterator[None]:
     other remover runs in between, and a fresh claim (O_CREAT|O_EXCL) can never
     create over a file that still exists -- so the file judged is the file
     removed, and a marker a live run just created is never deleted as stale.
+    Pollers read the marker without this lock, and on Windows an open reader
+    denies the unlink, so a removal uses ``retrying_unlink`` (NF-2026-03321).
     """
     from . import platform_io
 
@@ -3212,7 +3214,7 @@ def claim_running(
             with _marker_lock(directory):
                 if _marker_live(marker, is_alive):
                     return None
-                marker.unlink(missing_ok=True)
+                platform_io.retrying_unlink(marker, missing_ok=True)
             continue
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(
@@ -3229,7 +3231,7 @@ def release_running(directory: Path, token: str) -> None:
         return
     with _marker_lock(directory):
         if owns_running(directory, token):
-            (directory / RUNNING_FILE).unlink(missing_ok=True)
+            platform_io.retrying_unlink(directory / RUNNING_FILE, missing_ok=True)
 
 
 def _record_handover(directory: Path, decision: str, refusal: str, key: object = "") -> None:
@@ -3295,7 +3297,7 @@ def _retire_foreign_marker(directory: Path) -> str:
             or _marker_live(marker, None)
         ):
             return ""
-        marker.unlink(missing_ok=True)
+        platform_io.retrying_unlink(marker, missing_ok=True)
     skew = version_skew_refusal(payload)
     _record_handover(directory, HANDOVER_MARKER_RETIRED, skew, payload.get("token"))
     return skew

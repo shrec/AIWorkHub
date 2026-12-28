@@ -36,6 +36,8 @@ noted by package/extension version and release tag.
 
 - A returned card starts again when main changed a large file that its candidate had changed too. The two versions are merged as they are for small files; before, the launch was refused and the card stayed blocked (NF-2026-03317)
 - A card whose candidate the manager merged into main by hand while it was still being checked no longer ends as failed (NF-2026-03319)
+- A finished check or accept always removes its "running" mark on Windows. When another process was reading the mark at that moment, the removal failed, and the card waited for a run that was already over (NF-2026-03321)
+- A launch that the manager cancels while its worktree is still being prepared is recorded as `cancelled`. It used to be recorded as `finalize_abandoned`, which looks like a fault (NF-2026-03320)
 - An interrupted attempt is carried into its retry when the worker had created a new file under a `**` pattern, or when main got a commit to a changed file. The whole attempt used to be dropped (NF-2026-03315)
 - The process event of a failed worker records the failure class and what decided it, so a retried attempt can be explained afterwards (NF-2026-03315)
 - A retained successful attempt can be recovered for rework again. The check compared two different forms of the same worktree record and refused every real one (NF-2026-03316)

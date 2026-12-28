@@ -1138,7 +1138,7 @@ def _release_dead_lock(directory: Path) -> None:
         return
     with hvs._marker_lock(directory):
         if _releasable():
-            marker.unlink(missing_ok=True)
+            platform_io.retrying_unlink(marker, missing_ok=True)
 
 
 def _start_thread(

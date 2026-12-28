@@ -702,6 +702,19 @@ def test_a_stale_running_marker_is_reclaimed_and_a_live_one_is_not(tmp_path):
     assert not (directory / hvs.RUNNING_FILE).exists()
 
 
+def test_a_marker_is_released_while_a_poller_has_it_open_nf03321(tmp_path):
+    directory = hvs.stage_dir(tmp_path, REQUEST)
+    token = hvs.claim_running(directory)
+    reader = (directory / hvs.RUNNING_FILE).open("rb")  # denies an unlink on Windows
+    closer = threading.Timer(0.05, reader.close)
+    closer.start()
+    try:
+        hvs.release_running(directory, token)
+    finally:
+        closer.join()
+    assert not (directory / hvs.RUNNING_FILE).exists()
+
+
 def test_a_direct_run_while_another_holds_the_marker_does_nothing(tmp_path):
     candidate_root, _tree, _bases, runner, ops, db = _setup(tmp_path)
     directory = hvs.stage_dir(tmp_path, REQUEST)
