@@ -14,11 +14,13 @@ import hashlib
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from aiworkhub import dirty_canonical_seed, promotion_conflict_detail, worker_workspace
 from aiworkhub.promotion_merge import (
+    _merge_drifted_seed,
     promote_merged,
     rework_pinned_parent_baseline,
 )
@@ -270,6 +272,19 @@ def test_unpinnable_drift_beside_the_predecessor_insert_keeps_both(repo: Path) -
         )
     finally:
         worker_workspace.cleanup_workspace(repo, successor.path, successor.home)
+
+
+def test_two_different_new_files_are_never_glued_together(repo: Path, tmp_path: Path) -> None:
+    """NF-2026-03297: a path absent at launch has no ancestor, so both adds conflict."""
+
+    (repo / "out" / "new.txt").write_bytes(b"canonical\n")
+    seeded = tmp_path / "seeded" / "out" / "new.txt"
+    seeded.parent.mkdir(parents=True)
+    seeded.write_bytes(b"predecessor\n")
+    source = SimpleNamespace(parent_baseline={}, base_oid=None)
+    with pytest.raises(worker_workspace.WorkspaceError, match="rework_canonical_drift_conflict"):
+        _merge_drifted_seed(repo, tmp_path / "seeded", source, ["out/new.txt"])
+    assert seeded.read_bytes() == b"predecessor\n"
 
 
 def test_committed_canonical_drift_still_promotes_both_hunks(repo: Path) -> None:

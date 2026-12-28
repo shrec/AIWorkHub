@@ -3010,15 +3010,16 @@ def test_rework_overlay_still_conflicts_on_a_canonical_commit_on_the_worker_line
 ) -> None:
     """The launch-time ancestor narrows the merge; it never widens acceptance.
 
-    The overlap is still a conflict (NF-2026-02165 only changes its outcome): the
-    path holds canonical bytes and the worker is told, never merged bytes.
+    Both sides rewrote the same launch-time line.  The overlap is still a conflict
+    (NF-2026-02165 only changes its outcome): the path holds canonical bytes and
+    the worker is told, never merged bytes.
     """
     monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
     assert _git(repo, "config", "core.autocrlf", "false").returncode == 0
-    committed = _rebase_spliced("canonical-a\n", "canonical-c\n")
+    committed = _rebase_spliced("canonical-c\n")
     successor = _seed_dirty_canonical_rework(
         repo,
-        _rebase_spliced(*_WORKER_HUNK),
+        _rebase_spliced("worker-b\n"),
         uncommitted=_rebase_spliced(*_SEEDED_HUNK),
         committed=committed,
     )

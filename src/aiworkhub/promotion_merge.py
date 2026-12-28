@@ -355,6 +355,20 @@ def _free_marker_size(inputs: Iterable[bytes]) -> int:
     return size
 
 
+def _both_inserts(first: list[bytes], second: list[bytes]) -> list[bytes]:
+    """Two inserts at one point, ``first`` leading; one that holds the other is enough.
+
+    git keeps equal inserts once.  An insert that is part of the other one is
+    the same work landed twice, so its lines are not doubled either.
+    """
+
+    for part, whole in ((first, second), (second, first)):
+        size = len(part)
+        if any(whole[at : at + size] == part for at in range(len(whole) - size + 1)):
+            return whole
+    return first + second
+
+
 def _resolve_block(
     ours: list[bytes], base: list[bytes], theirs: list[bytes]
 ) -> list[bytes] | None:
@@ -370,7 +384,7 @@ def _resolve_block(
 
     size = len(base)
     if not size:
-        return ours + theirs
+        return _both_inserts(ours, theirs)
     ours_at, theirs_at = (
         [at for at in range(len(side) - size + 1) if side[at : at + size] == base]
         for side in (ours, theirs)
@@ -380,8 +394,8 @@ def _resolve_block(
     if ours_at and theirs_at:
         first, second = ours_at[0], theirs_at[0]
         return (
-            ours[:first] + theirs[:second] + base
-            + ours[first + size :] + theirs[second + size :]
+            _both_inserts(ours[:first], theirs[:second]) + base
+            + _both_inserts(ours[first + size :], theirs[second + size :])
         )
     if ours_at and theirs:
         return ours[: ours_at[0]] + theirs + ours[ours_at[0] + size :]
@@ -855,7 +869,8 @@ def rework_base_drift_rebase(
                 clean = (attr_source, "hash-object", "-w", f"--path={relative}", str(sides[2]))
                 meta = drifted[relative]
                 ancestor, ours = (None if set(oid) == {"0"} else oid for oid in meta[2:4])
-                ancestor = launch_ancestor(relative, failed, sides[1]) or ancestor
+                launch_blob = launch_ancestor(relative, failed, sides[1])
+                ancestor = launch_blob or ancestor
                 sides[2].write_bytes(theirs or b"")
                 result = None if theirs is None else os.fsdecode(git(failed, *clean)).strip()
                 if {meta[0].lstrip(":"), meta[1]} - {"100644", "100755", "000000"}:
@@ -884,9 +899,11 @@ def rework_base_drift_rebase(
                     # Exit 1..127 is the conflict count; <0, 255 (binary refusal)
                     # or any other failure stays a hard refusal.
                     content_conflict = 1 <= merge.returncode <= 127
-                    if content_conflict:
+                    if content_conflict and launch_blob:
                         # NF-2026-03297: the same rule promotion uses, so the
-                        # worker never redoes work that merges by itself.
+                        # worker never redoes work that merges by itself. Only on
+                        # the verified launch bytes: against a guessed ancestor a
+                        # line both sides already had looks like two inserts.
                         three_way = _merge_concurrent_inserts(
                             Path(scratch), sides[0], sides[1].read_bytes(), sides[2]
                         )
@@ -1018,7 +1035,9 @@ def _merge_drifted_seed(
             returncode, merged = _merge_file(
                 Path(scratch), lf_sides[0], base, lf_sides[1]
             )
-            if returncode:
+            # Two different new files share no ancestor: keeping both would
+            # glue one whole file after the other.
+            if returncode and recorded is not None:
                 kept = _merge_concurrent_inserts(
                     Path(scratch), lf_sides[0], base, lf_sides[1]
                 )

@@ -15,6 +15,10 @@ def _lines(text: str) -> list[bytes]:
     ("ours", "base", "theirs", "expected"),
     [
         pytest.param("a", "", "b", "a b", id="two-inserts"),
+        # Work that already landed on the other side is not doubled.
+        pytest.param("a", "", "a b", "a b", id="canonical-holds-part-of-the-insert"),
+        pytest.param("a b", "", "b", "a b", id="canonical-holds-the-whole-insert"),
+        pytest.param("a L", "L", "a b L", "a b L", id="same-line-added-by-both-sides"),
         pytest.param("x L y", "L", "L2", "x L2 y", id="canonical-added-around"),
         pytest.param("L2 M2", "L M", "x L M", "x L2 M2", id="candidate-added-before"),
         pytest.param("x L y", "L", "p L q", "x p L y q", id="both-added-around"),
