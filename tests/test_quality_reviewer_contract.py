@@ -1501,6 +1501,55 @@ def test_review_workspace_keeps_already_canonical_candidate_observable(
         worker_workspace.cleanup_workspace(repo, source.path, source.home)
 
 
+def test_nf3177_candidate_already_on_main_is_named_even_when_cleanup_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A candidate whose bytes are committed on main leaves a reviewer no delta.
+
+    The refusal names that and the next step, and the live-candidate hold that
+    refuses the cleanup of the half-built review tree never replaces it.
+    """
+    repo = _quality_review_repo(tmp_path, monkeypatch)
+    source_file = repo / "source.py"
+    source_file.write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "source.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=repo, check=True)
+    source = worker_workspace.create_workspace(
+        repo,
+        "5" * 32,
+        {"allowed_writes": ["source.py"], "required_outputs": []},
+        "validation",
+    )
+    (source.path / "source.py").write_text("value = 2\n", encoding="utf-8")
+    source_file.write_text("value = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "landed by hand"], cwd=repo, check=True)
+
+    real_cleanup = worker_workspace.cleanup_workspace
+    held: list[tuple[Path, Path, Path]] = []
+
+    def refuse(repo_path: Path, path: Path, home: Path, **_kwargs: object) -> None:
+        held.append((repo_path, path, home))
+        raise worker_workspace.WorkspaceError(
+            "workspace_cleanup_live_candidate_retained:non_terminal_candidate:processing"
+        )
+
+    monkeypatch.setattr(worker_workspace, "cleanup_workspace", refuse)
+    try:
+        with pytest.raises(worker_workspace.WorkspaceError) as caught:
+            worker_workspace.create_quality_review_workspace(
+                source, "6" * 32, ["source.py"], "validation"
+            )
+        assert len(held) == 1
+        assert str(caught.value) == (
+            "quality_review_candidate_already_in_canonical:"
+            "accept_with_hand_promotion_or_archive_the_card:source.py"
+        )
+    finally:
+        for tree in held:
+            real_cleanup(*tree)
+        real_cleanup(repo, source.path, source.home)
+
+
 def _quality_review_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()

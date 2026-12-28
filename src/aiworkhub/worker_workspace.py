@@ -3667,10 +3667,10 @@ def create_workspace(
         # ``.git/worktrees`` registration. Use the same exact, process-free
         # reciprocal cleanup path; a wedged Git process must not force another
         # Git process into the failure path.
-        cleanup_workspace(repo, path, home)
+        _discard_failed_workspace(repo, path, home)
         raise
     if result.returncode != 0:
-        cleanup_workspace(repo, path, home)
+        _discard_failed_workspace(repo, path, home)
         # Git reports the actionable cause (for example ENOSPC) at the end,
         # after a long checkout progress stream. Preserve that tail.
         raise WorkspaceError(f"git_worktree_add_failed:{result.stderr[-1000:]}")
@@ -3790,7 +3790,7 @@ def create_workspace(
         # is still marked here.
         _refuse_if_promotion_in_flight(repo)
     except Exception:
-        cleanup_workspace(repo, path, home)
+        _discard_failed_workspace(repo, path, home)
         raise
     try:
         phase_started = time.monotonic()
@@ -3801,7 +3801,7 @@ def create_workspace(
             (time.monotonic() - phase_started) * 1000.0, 3
         )
     except WorkspaceError:
-        cleanup_workspace(repo, path, home)
+        _discard_failed_workspace(repo, path, home)
         raise
     from .promotion_merge import record_base_blobs
 
@@ -3896,7 +3896,7 @@ def rebuild_collected_rework_predecessor(
             if observed != expected:
                 raise _rework_hash_mismatch(relative, "worktree", expected, content)
     except BaseException:
-        cleanup_workspace(repo, workspace.path, workspace.home)
+        _discard_failed_workspace(repo, workspace.path, workspace.home)
         raise
     return workspace
 
@@ -4079,6 +4079,19 @@ def _rmtree_workspace_owned(root: Path) -> None:
         raise WorkspaceError(
             f"workspace_cleanup_remove_failed:{root.name}:{type(exc).__name__}"
         ) from exc
+
+
+def _discard_failed_workspace(repo: Path, path: Path, home: Path) -> None:
+    """Clean up a workspace that failed to build; the caller re-raises its own error.
+
+    NF-2026-03177: a cleanup that raised inside the ``except`` block replaced the
+    error it was cleaning up after, so a live-candidate hold was reported as the
+    launch failure.  A tree that stays behind is the janitor's.
+    """
+    try:
+        cleanup_workspace(repo, path, home)
+    except Exception as exc:  # noqa: BLE001 - the first error is the reported one
+        logging.getLogger(__name__).warning("failed workspace not removed: %s", exc)
 
 
 def cleanup_workspace(
@@ -4558,7 +4571,7 @@ def create_combined_validation_workspace(
             "validation_tree": tree_record,
         }
     except Exception:
-        cleanup_workspace(repo, combined.path, combined.home)
+        _discard_failed_workspace(repo, combined.path, combined.home)
         raise
 
 
@@ -4867,10 +4880,17 @@ def create_quality_review_workspace(
             replace(review_workspace, workspace_baseline=canonical_baseline)
         )
         if observed != candidate:
-            raise WorkspaceError(
-                "quality_review_candidate_mismatch:"
-                + ",".join(sorted(set(observed) ^ set(candidate))[:20])
+            differing = sorted(set(observed) ^ set(candidate))
+            # NF-2026-03177: bytes already committed on main leave nothing to review.
+            landed = set(observed) <= set(candidate) and all(
+                _same_regular_file_content(source_workspace.path / relative, repo / relative)
+                for relative in differing
             )
+            raise WorkspaceError((
+                "quality_review_candidate_already_in_canonical:"
+                "accept_with_hand_promotion_or_archive_the_card:"
+                if landed else "quality_review_candidate_mismatch:"
+            ) + ",".join(differing[:20]))
         # NF-2026-02448: a reviewer may run the candidate's checks, so this tree
         # gets the same index parity and repo hook as the combined tree; hook
         # output joins the read-only baseline and is never a reviewer edit.
@@ -4907,7 +4927,7 @@ def create_quality_review_workspace(
             "readonly": True,
         }
     except Exception:
-        cleanup_workspace(repo, review_workspace.path, review_workspace.home)
+        _discard_failed_workspace(repo, review_workspace.path, review_workspace.home)
         raise
 
 

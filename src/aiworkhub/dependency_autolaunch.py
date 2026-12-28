@@ -152,6 +152,7 @@ TRANSIENT_DENIAL_REASONS = frozenset(
         "workspace_required_input_missing",
         "unexpected_launch_error",
         "quality_review_candidate_mismatch",
+        "quality_review_candidate_already_in_canonical",  # same comparison, NF-2026-03177
         "workspace_exists",
         "vscode_lm_initial_source_graph_prefetch_failed",
         # NF-2026-02484 transient: trampoline timeout/spawn failure; breakaway denial is retried.
