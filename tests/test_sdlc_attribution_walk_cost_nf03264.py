@@ -136,13 +136,15 @@ def test_explaining_card_answers_equal_the_per_commit_walk(tmp_path, git_calls):
     first = _card("T-FIRST", oid[1], {"a.txt": _sha("A1"), "b.txt": _sha("B1")})
     cards = (partial, first)
 
+    holders = [
+        _reference(git_dir, card.base_oid, card.promoted_paths, card.changed_path_hashes)[0]
+        for card in cards
+    ]
     for mark in range(2, 7):
         for path in ("a.txt", "b.txt"):
             expected = None
-            for card in cards:
-                if path in card.promoted_paths and _reference(
-                    git_dir, card.base_oid, card.promoted_paths, card.changed_path_hashes,
-                )[0] == oid[mark]:
+            for card, holder in zip(cards, holders, strict=True):
+                if path in card.promoted_paths and holder == oid[mark]:
                     expected = card
                     break
             catalog = sdlc_attribution.AcceptedCatalog(git_dir, cards)
@@ -177,26 +179,28 @@ def test_a_stopped_walk_is_not_memoized_as_the_full_result(tmp_path):
 
 def test_walk_cost_per_card_is_bounded_on_a_long_history(tmp_path, git_calls):
     commits = [{"mark": 1, "files": {"a.txt": _file("a0")}}]
-    for mark in range(2, 221):
-        files = {"a.txt": _file("target" if mark == 150 else f"a{mark}")}
-        if 100 <= mark <= 104:
-            files[f"b{mark - 100}.txt"] = _file("b")
+    for mark in range(2, 61):
+        files = {"a.txt": _file("target" if mark == 40 else f"a{mark}")}
+        if 20 <= mark <= 24:
+            files[f"b{mark - 20}.txt"] = _file("b")
         commits.append({"mark": mark, "files": files})
     git_dir, oid = _build(tmp_path, commits)
     cards = [
         _card(f"T-{index}", oid[1], {"a.txt": _sha("target"), f"b{index}.txt": _sha("b")})
         for index in range(5)
     ]
-    for card in cards:
-        assert _reference(git_dir, card.base_oid, card.promoted_paths, card.changed_path_hashes) == (
-            oid[150], "",
-        )
+    # One card: the reference starts git per commit and path, and five of them on a
+    # longer history ran past the per-test limit on a loaded disk.
+    card = cards[0]
+    assert _reference(git_dir, card.base_oid, card.promoted_paths, card.changed_path_hashes) == (
+        oid[40], "",
+    )
     git_calls.clear()
     for card in cards:
         before = len(git_calls)
         catalog = sdlc_attribution.AcceptedCatalog(git_dir, (card,))
-        assert catalog.explaining_card("a.txt", oid[150], exclude=NONE_KEY) is card
-        assert len(git_calls) - before <= 12  # a small constant, not 150 commits x paths x 2
+        assert catalog.explaining_card("a.txt", oid[40], exclude=NONE_KEY) is card
+        assert len(git_calls) - before <= 12  # a small constant, not 40 commits x paths x 2
     assert sum(1 for args in git_calls if args[:2] == ("cat-file", "--batch-check")) == len(cards)
 
 

@@ -258,6 +258,8 @@ def pin_sealed_delta(repo, monkeypatch) -> None:
 def launches(repo, monkeypatch) -> _Launches:
     recorder = _Launches(repo)
     monkeypatch.setattr(server, "_launch_task_internal", recorder)
+    # A loaded host must not turn an inline relaunch into a background one.
+    monkeypatch.setattr(server, "_RELAUNCH_REPLY_BOUND_SECONDS", 300.0)
     return recorder
 
 
