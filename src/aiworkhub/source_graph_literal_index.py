@@ -44,7 +44,8 @@ from pathlib import Path
 
 from .sqlite_readonly import connect_readonly
 
-SCHEMA_ID = "aiworkhub.source_graph.literal_index.v2"
+# v3: v2 stored a legacy-encoded file (Windows-1251, Latin-1) without its words.
+SCHEMA_ID = "aiworkhub.source_graph.literal_index.v3"
 INDEX_FILE_SUFFIX = ".literal_index.sqlite"
 # A larger file is never indexed: it stays unknown and the scan decides it.
 MAX_INDEXED_FILE_BYTES = 8 * 1024 * 1024
@@ -106,11 +107,32 @@ def index_db_path(graph_db: Path) -> Path:
     return graph_db.with_name(graph_db.stem + INDEX_FILE_SUFFIX)
 
 
+def decode_source_text(raw: bytes) -> str:
+    """Decode source bytes: strict UTF-8, else UTF-8 with replacement characters.
+
+    Newlines are ASCII in every encoding this accepts, so line numbers and the
+    declaration structure stay exact for a Windows-1251 or Latin-1 file. The
+    real encoding is never guessed. Bytes that are not text (a NUL byte in
+    content that is not valid UTF-8, e.g. UTF-16) re-raise the strict error.
+
+    The extractors, the bodygrep scan, its regex matchers and this index all read
+    a file through this one function: an index that decodes less than the scan
+    proves absent what the scan would find.
+    """
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if b"\0" in raw:
+            raise
+    return raw.decode("utf-8", errors="replace")
+
+
 def vocabulary(raw: bytes) -> bytes:
     """Sorted, newline-joined distinct word runs of ``raw``'s casefolded text."""
 
     try:
-        text = raw.decode("utf-8")
+        text = decode_source_text(raw)
     except UnicodeDecodeError:
         # The scan skips an undecodable file, so it can hold no literal hit.
         return b""
@@ -250,7 +272,7 @@ def regex_match_file(job: tuple[str, int]) -> list[tuple[int, str]]:
     if required and required not in raw:  # type: ignore[operator]
         return []
     try:
-        text = raw.decode("utf-8")
+        text = decode_source_text(raw)
     except UnicodeDecodeError:
         return []
     del raw

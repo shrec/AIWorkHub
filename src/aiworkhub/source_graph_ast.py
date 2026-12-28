@@ -54,6 +54,7 @@ from pathlib import Path
 
 from . import source_graph_languages as languages
 from . import source_graph_sql as sql_ddl
+from .source_graph_literal_index import decode_source_text
 
 EXTRACTOR_ID = "aiworkhub.source_graph_ast.python_stdlib_ast.v2"
 FILE_EVIDENCE_EXTRACTOR_ID = "aiworkhub.source_graph_ast.file_evidence.v1"
@@ -191,23 +192,6 @@ class FileExtraction:
     entities: tuple[Entity, ...] = field(default_factory=tuple)
     edges: tuple[Edge, ...] = field(default_factory=tuple)
     error: str = ""
-
-
-def decode_source_text(raw: bytes) -> str:
-    """Decode source bytes: strict UTF-8, else UTF-8 with replacement characters.
-
-    Newlines are ASCII in every encoding this accepts, so line numbers and the
-    declaration structure stay exact for a Windows-1251 or Latin-1 file. The
-    real encoding is never guessed. Bytes that are not text (a NUL byte in
-    content that is not valid UTF-8, e.g. UTF-16) re-raise the strict error.
-    """
-
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        if b"\0" in raw:
-            raise
-    return raw.decode("utf-8", errors="replace")
 
 
 def _decode_python_source(raw: bytes) -> str:

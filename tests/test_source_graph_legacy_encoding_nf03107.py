@@ -8,6 +8,7 @@ follows PEP 263, and a file that is not text (a NUL byte) still fails closed.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,10 @@ def _write_repo(root: Path) -> None:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
+        # Settled long ago, as real files are: the literal index then answers for
+        # them. A file younger than its racy window is always read, which hid that
+        # the index stored these two without their words (NF-2026-03307).
+        os.utime(target, (1_700_000_000, 1_700_000_000))
 
 
 def _rows(root: Path, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
@@ -194,9 +199,12 @@ def test_end_to_end_modes_serve_legacy_files(
     assert "function legacy_fn($a) {" in preview.splitlines()
     assert window["contexts"][0]["source_preview_line_start"] <= 3
 
-    reply = sg.bodygrep_query(root, "return $a;")
-    hits = reply["matches"]
-    assert [(m["file_path"], m["line_start"]) for m in hits] == [(PHP_REL, 5)], reply
+    # The C++ file holds "return" too; only the second term proves it absent there.
+    for term, line, pruned in (("return $a;", 5, 0), (r"re:legacy_fn\(\$\w\)", 3, 1)):
+        reply = sg.bodygrep_query(root, term)
+        hits = reply["matches"]
+        assert [(m["file_path"], m["line_start"]) for m in hits] == [(PHP_REL, line)], reply
+        assert (reply["literal_index"], reply["literal_index_pruned"]) == ("used", pruned)
 
 
 def test_decode_error_row_is_retried_without_build_revision_change(
