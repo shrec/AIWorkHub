@@ -209,8 +209,8 @@ def _base_triage(
     triage = validation_base_triage.triage(
         manager.repo,
         card=card,
-        base_oid=validation_auto_rework._evidence_base_oid(
-            evidence if isinstance(evidence, Mapping) else {}
+        base_oid=validation_auto_rework._replay_base_oid(
+            manager.repo, evidence if isinstance(evidence, Mapping) else {}
         ),
         adapter_id=str((events[-1] if events else {}).get("adapter_id") or ""),
         commands=commands,

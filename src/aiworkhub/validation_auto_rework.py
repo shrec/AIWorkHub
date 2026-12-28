@@ -1524,6 +1524,15 @@ def _evidence_base_oid(evidence: Mapping[str, Any]) -> str:
     return ""
 
 
+def _replay_base_oid(repo: Any, evidence: Mapping[str, Any]) -> str:
+    """The commit every base replay of this evidence runs on (NF-2026-03240: one resolver)."""
+    return validation_base_triage.resolve_replay_oid(
+        repo,
+        validation_base_triage.recorded_validated_oid(repo, evidence),
+        _evidence_base_oid(evidence),
+    )
+
+
 def _unrunnable_triage(reason: str) -> dict[str, Any]:
     return {
         "schema_id": validation_base_triage.SCHEMA_ID,
@@ -1565,7 +1574,7 @@ def _base_triage(
         triage = validation_base_triage.triage(
             repo,
             card=card,
-            base_oid=_evidence_base_oid(evidence),
+            base_oid=_replay_base_oid(repo, evidence),
             adapter_id=str(record.get("adapter_id") or ""),
             commands=commands,
             candidate_rows=candidate_rows,

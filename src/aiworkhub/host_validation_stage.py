@@ -2139,6 +2139,8 @@ def run_sweep(
     base_rows: dict[int, Row] = {}
     if candidate_ids:
         base = build_base()
+        # NF-2026-03240: the comparison names the commit the base replay actually ran on.
+        base_oid = str((getattr(base, "record", None) or {}).get("base_oid") or base_oid)
         try:
             order: list[int] = []
             jobs: list[tuple[list[str], Path]] = []
@@ -3881,6 +3883,7 @@ def workspace_tree_ops(
 ) -> TreeOps:
     """Real trees: the combined full candidate tree and a full pinned-base tree."""
     from . import dependency_trees, worker_materialize, worker_workspace as ww, workspace_prepare
+    from . import validation_base_triage  # NF-2026-03240: the one replay-oid resolver
 
     paths = sorted(candidate_paths)
 
@@ -3945,6 +3948,9 @@ def workspace_tree_ops(
         ww.cleanup_workspace(resolved["repo"], resolved["path"], resolved["home"])
         return None
 
+    # NF-2026-03240: the HEAD the candidate rows were validated on, set by build_candidate.
+    validated_head: dict[str, str] = {}
+
     def build_candidate() -> TreeHandle:
         # NF-2026-02410: the combined tree already ran the repo hook once; its
         # receipt is reused, never re-run, and an unrecorded one fails closed.
@@ -3953,20 +3959,27 @@ def workspace_tree_ops(
         if not isinstance(handle.record.get("workspace_prepare"), Mapping):
             handle.cleanup()
             raise HostStageError("host_stage_candidate_workspace_prepare_unrecorded")
+        # The combined tree's base is the pre-commit HEAD its rows ran on.
+        validated_head["oid"] = str(getattr(combined, "base_oid", "") or "")
+        handle.record[validation_base_triage.VALIDATED_OID_FIELD] = validated_head["oid"]
         _bind_sparse(handle)
         return handle
 
     def build_base() -> TreeHandle:
         base_card = dict(card)
         base_card.pop("rework_predecessor", None)
+        # NF-2026-03240: the one base replay runs on the HEAD the rows were validated on.
+        replay_oid = validation_base_triage.resolve_replay_oid(
+            workspace.repo, validated_head.get("oid", ""), workspace.base_oid
+        )
         base = ww.create_workspace(
             workspace.repo,
             f"hostbase_{uuid.uuid4().hex}",
             base_card,
             "validation",
-            pinned_base_oid=workspace.base_oid,
+            pinned_base_oid=replay_oid,
         )
-        handle = _handle(base, {"base_oid": workspace.base_oid})
+        handle = _handle(base, {"base_oid": replay_oid})
         try:
             # NF-2026-02952: full, or the sparse validation closure; mode + files/bytes.
             handle.record["validation_tree"] = worker_materialize.expand_full_tree(

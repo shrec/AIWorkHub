@@ -198,6 +198,60 @@ def base_tree(repo: str | Path, base_oid: str) -> str:
     return tree
 
 
+# NF-2026-03240: the HEAD the candidate rows were validated on is recorded under this one name
+# in the host-stage tree record and the validation evidence.
+VALIDATED_OID_FIELD = "validated_base_oid"
+
+
+def resolve_replay_oid(repo: str | Path, validated_oid: object, fallback_oid: str) -> str:
+    """The commit one base replay runs on: the HEAD the rows were validated on, else the fallback.
+
+    Every base replay (host stage, auto-return, accept failure cause) resolves through here,
+    so a test red on main is judged on the HEAD the candidate was validated against. An
+    absent, malformed or non-commit value, or a git call that cannot answer, falls back to
+    ``fallback_oid`` (today's base_oid); the fallback is never a pass.
+    """
+    value = str(validated_oid or "").strip()
+    if not value or not _OID_RE.match(value):
+        return fallback_oid
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"{value}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return fallback_oid
+    return value if completed.returncode == 0 else fallback_oid
+
+
+def recorded_validated_oid(repo: str | Path, evidence: Mapping[str, Any]) -> str:
+    """The HEAD the rows were validated on, as the evidence or its host-stage result recorded it.
+
+    The stage writes it into its tree record (host_validation_stage build_candidate). The
+    terminal evidence does not carry that record, so it is read back through the one
+    host-stage reader (the evidence's own copy, else the request's stage result). Empty when
+    nothing recorded it: the caller then uses today's base_oid.
+    """
+    direct = evidence.get(VALIDATED_OID_FIELD)
+    if direct:
+        return str(direct)
+    identity = evidence.get("request_identity")
+    request_id = str(
+        evidence.get("request_id")
+        or (identity.get("request_id") if isinstance(identity, Mapping) else "")
+        or ""
+    )
+    if not request_id:
+        return ""
+    result = validation_failed_packet._host_stage_result(dict(evidence), request_id, repo)
+    tree = result.get("tree") if isinstance(result, Mapping) else None
+    record = tree.get("record") if isinstance(tree, Mapping) else None
+    return str(record.get(VALIDATED_OID_FIELD) or "") if isinstance(record, Mapping) else ""
+
+
 def _process_launcher() -> Any:
     # Re-bound at call time, as in finding_reproduction.manager_reproducer.
     from . import process_launcher as _pl
