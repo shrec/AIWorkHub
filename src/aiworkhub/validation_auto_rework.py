@@ -75,6 +75,7 @@ from . import (
     launch_replay_guard,
     load_flake_rerun,
     process_identity,
+    promotion_conflict_detail,
     sqlite_readonly,
     task_store,
     validation_base_triage,
@@ -101,6 +102,10 @@ DECISION_BASE_RED_OR_FLAKE = validation_replay_policy.BASE_RED_OR_FLAKE
 # The decisions after_finalize carries out; both defer the manager callback.
 _EXECUTED_DECISIONS = (DECISION_AUTO_RETURN, DECISION_LOAD_FLAKE_REPLAY, DECISION_BASE_RED_OR_FLAKE)
 _REPLAY_DECISIONS = (DECISION_LOAD_FLAKE_REPLAY, DECISION_BASE_RED_OR_FLAKE)
+# NF-2026-03309: a real merge conflict is returned like a red validation; the review
+# substates a return may start from, and the one a conflict record names.
+PROMOTION_CONFLICT_STATE = "promotion_conflict"
+_RETURN_STATES = ("validation_failed", PROMOTION_CONFLICT_STATE)
 LOAD_FLAKE_REJECT_CATEGORY = validation_replay_policy.GATE_FLAKE_CATEGORY
 # NF-2026-02944: a manager accept job of this request is in flight; the manager's
 # decision wins, so the auto-return neither rejects nor relaunches.
@@ -158,6 +163,9 @@ class Manager(Protocol):
     # the manager supplies the repository binding, the relaunch and, when it
     # has one, ``cancel_disposed_reviewer_processes``.
     def launch(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    # Read only by the accept entry (NF-2026-03309): the request's launch identity.
+    def _request_events(self, request_id: str) -> list[dict[str, Any]]: ...
 
 
 def _complete_lines(tail: str) -> str:
@@ -301,6 +309,11 @@ def reason_with_feedback(
     log_ref = packet.get("log_ref")
     if isinstance(log_ref, Mapping) and log_ref.get("path"):
         lines.append(f"full log: {log_ref.get('path')}")
+    return _join_reason(intro, lines, manager_feedback)
+
+
+def _join_reason(intro: list[str], lines: list[str], manager_feedback: str) -> tuple[str, bool]:
+    """``intro`` and ``lines`` cut to REASON_MAX_BYTES, the manager feedback in the bytes left; (reason, carried)."""
     feedback = str(manager_feedback or "").strip()
     carried = False
     if feedback:
@@ -920,26 +933,9 @@ def _decide(
         # NF-2026-02682: base-green neighbour tests only; the remaining holds
         # below still win, the amendment rides on the auto-return record.
         auto_scope = {"auto_amend_allowed_writes": out_of_scope, "base_comparison": comparison}
-    predecessor = card.get("rework_predecessor")
-    predecessor_hashes = predecessor.get("changed_path_hashes") if isinstance(predecessor, dict) else None
-    current_hashes = evidence.get("changed_path_hashes")
-    counted = launch_replay_guard.counted_candidate_code_rejects(
-        reject_events, launch_replay_guard.task_contract_identity(card)
-    )
     adapter_id = str(metadata.get("adapter_id") or "").strip()
     model = str(metadata.get("model") or "").strip()
-    decision = relaunch_decision(
-        no_progress=(
-            isinstance(predecessor_hashes, dict)
-            and bool(predecessor_hashes)
-            and isinstance(current_hashes, dict)
-            and current_hashes == predecessor_hashes
-        ),
-        repeat_signature=signature in prior_signatures,
-        prior_auto_returns=prior,
-        counted_rejects=len(counted),
-        launch_identity=bool(adapter_id and model),
-    )
+    decision = _relaunch_verdict(card, evidence, reject_events, signature, adapter_id, model)
     if not decision["relaunch"]:
         return _manager_record(decision["reason"], prior, signature)
     reason, carried = reason_with_feedback(
@@ -969,6 +965,106 @@ def _decide(
         "reason": reason,
         **auto_scope,
         **gate,
+    }
+
+
+def _relaunch_verdict(
+    card: Mapping[str, Any], evidence: Mapping[str, Any], reject_events: list[dict[str, Any]],
+    signature: str, adapter_id: str, model: str,
+) -> dict[str, Any]:
+    """``relaunch_decision`` of one candidate's facts: the one rule every return entry shares."""
+    prior_signatures = auto_return_signatures(reject_events)
+    predecessor = card.get("rework_predecessor")
+    predecessor_hashes = predecessor.get("changed_path_hashes") if isinstance(predecessor, dict) else None
+    current_hashes = evidence.get("changed_path_hashes")
+    counted = launch_replay_guard.counted_candidate_code_rejects(
+        reject_events, launch_replay_guard.task_contract_identity(card)
+    )
+    return relaunch_decision(
+        no_progress=(
+            isinstance(predecessor_hashes, dict)
+            and bool(predecessor_hashes)
+            and isinstance(current_hashes, dict)
+            and current_hashes == predecessor_hashes
+        ),
+        repeat_signature=signature in prior_signatures,
+        prior_auto_returns=len(prior_signatures),
+        counted_rejects=len(counted),
+        launch_identity=bool(adapter_id and model),
+    )
+
+
+def conflict_signature(entries: list[Mapping[str, Any]]) -> str:
+    """sha256 over the sorted conflicting paths, each with the canonical sha256 observed on it.
+
+    The same conflict against unchanged canonical is a repeat; canonical that moved
+    again is a new signature.
+    """
+    pairs = sorted({(str(entry["path"]), str(entry["observed_sha256"])) for entry in entries})
+    payload = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def conflict_reason(
+    signature: str, auto_return: int, paths: list[str], manager_feedback: str = ""
+) -> tuple[str, bool]:
+    """The rework instruction of a merge conflict and whether the manager feedback made it in."""
+    shown = paths[: promotion_conflict_detail.MAX_CONFLICT_ENTRIES]
+    intro = [
+        _HEADER.format(signature=signature, count=auto_return),
+        f"reason_code={REASON_CODE} actor={ACTOR}",
+        "This candidate was refused at promotion: canonical changed the same lines of the file(s) "
+        "below, so the two sides do not merge. It was returned automatically for rework on the "
+        "same adapter and model; no manager decision was made. The conflict notice in your worker "
+        "prompt holds the current canonical bytes and the predecessor diff per file: re-apply your "
+        "change on top of those canonical bytes and keep canonical's own changes.",
+    ]
+    lines = ["conflicting files:", *(f"- {path}" for path in shown)]
+    if len(paths) > len(shown):
+        lines.append(f"... {len(paths) - len(shown)} more")
+    return _join_reason(intro, lines, manager_feedback)
+
+
+def conflict_decision(
+    repo: Path, task_id: str, error: str, evidence: Mapping[str, Any],
+    reject_events: list[dict[str, Any]], *, adapter_id: str, model: str,
+) -> dict[str, Any]:
+    """NF-2026-03309: the return decision of a refused promotion, for both entries.
+
+    Only a ``promotion_merge_*`` refusal that names a path is a content conflict a
+    worker can resolve. ``parent_changed_*``, ``promotion_scope*``, dirty-at-seed and a
+    refusal without a parsable path mean canonical holds bytes a worker cannot fix:
+    the manager decides (the closed vocabulary's ``environmental``). The caps and the
+    launch identity are :func:`relaunch_decision`'s, through :func:`_relaunch_verdict`.
+    """
+    prior_signatures = auto_return_signatures(reject_events)
+    prior = len(prior_signatures)
+    text = str(error or "")
+    entries = promotion_conflict_detail.conflict_entries([text])["promotion_conflicts"]
+    if not text.startswith("promotion_merge_") or not entries:
+        return _held(ENVIRONMENTAL_HOLD, prior)
+    card = task_store.get_task(repo, task_id)
+    if not isinstance(card, dict):
+        return _held(CARD_UNREADABLE_HOLD, prior)
+    paths = sorted({entry["path"] for entry in entries})
+    signature = conflict_signature(entries)
+    adapter_id, model = adapter_id.strip(), model.strip()
+    decision = _relaunch_verdict(card, evidence, reject_events, signature, adapter_id, model)
+    if not decision["relaunch"]:
+        return _manager_record(decision["reason"], prior, signature)
+    reason, carried = conflict_reason(signature, prior + 1, paths, _manager_feedback(reject_events))
+    return {
+        "schema_id": SCHEMA_ID,
+        "decision": DECISION_AUTO_RETURN,
+        "cause": REASON_CODE,
+        "prior_auto_returns": prior,
+        "signature": signature,
+        "adapter_id": adapter_id,
+        "model": model,
+        "manager_feedback_carried": carried,
+        "reason": reason,
+        "terminal_state": PROMOTION_CONFLICT_STATE,
+        "conflicting_paths": paths,
     }
 
 
@@ -1277,10 +1373,11 @@ def plan(
     exception is ``FinalizationCancelled`` from the isolated rerun (NF-2026-02718):
     a fenced finalizer must write no terminal.
     """
-    if terminal_state != "validation_failed":
+    if terminal_state not in _RETURN_STATES:
         return {}
     repo = Path(repo)
     task_id = str(metadata.get("task_id") or "")
+    conflict = terminal_state == PROMOTION_CONFLICT_STATE
     try:
         reject_events = _reject_history(repo, task_id)
         prior = len(auto_return_signatures(reject_events))
@@ -1288,12 +1385,21 @@ def plan(
         record = _manager_record(f"plan_failed:{type(exc).__name__}", None)
     else:
         try:
-            record = _decide(repo, metadata, terminal_state, error, evidence, reject_events)
+            # NF-2026-03309: a merge conflict has no failing command: its own decision.
+            record = (
+                conflict_decision(
+                    repo, task_id, error, evidence, reject_events,
+                    adapter_id=str(metadata.get("adapter_id") or ""), model=str(metadata.get("model") or ""),
+                )
+                if conflict
+                else _decide(repo, metadata, terminal_state, error, evidence, reject_events)
+            )
         except Exception as exc:  # noqa: BLE001 -- unknown is never an auto-return
             record = _manager_record(f"plan_failed:{type(exc).__name__}", prior)
-        record = _with_isolated_rerun(repo, metadata, evidence, record, reject_events)
-        # NF-2026-02986: before a gate-only auto-return, judge its untouched failing test file.
-        record = _with_gate_flake(repo, metadata, evidence, record, reject_events)
+        if not conflict:
+            record = _with_isolated_rerun(repo, metadata, evidence, record, reject_events)
+            # NF-2026-02986: before a gate-only auto-return, judge its untouched failing test file.
+            record = _with_gate_flake(repo, metadata, evidence, record, reject_events)
     keys: dict[str, Any] = {"validation_auto_rework": record}
     if record["decision"] in _EXECUTED_DECISIONS:
         keys["manager_callback_deferred"] = {"reason": REASON_CODE}
@@ -1353,7 +1459,7 @@ def _enqueue_wake(repo: Path, task_id: str, card: Mapping[str, Any], substatus: 
 
     episode = (
         callback_store.decision_outcome_episode(EVENT, request_id)
-        if substatus == "validation_failed" and request_id
+        if substatus in _RETURN_STATES and request_id
         else None
     )
     conn = _write_connection(repo)
@@ -1384,16 +1490,14 @@ def _wake_manager(repo: Path, task_id: str, request_id: str) -> bool:
     card = task_store.get_task(repo, task_id)
     if not isinstance(card, Mapping):
         return False
-    if (
-        str(card.get("worker_status") or "") != "review"
-        or str(card.get("terminal_substatus") or "") != "validation_failed"
-    ):
+    substatus = str(card.get("terminal_substatus") or "")
+    if str(card.get("worker_status") or "") != "review" or substatus not in _RETURN_STATES:
         return False
     review = card.get("terminal_review")
     evidence = review.get("evidence") if isinstance(review, Mapping) else None
     if not isinstance(evidence, Mapping) or str(evidence.get("request_id") or "") != request_id:
         return False
-    return _enqueue_wake(repo, task_id, card, "validation_failed", request_id)
+    return _enqueue_wake(repo, task_id, card, substatus, request_id)
 
 
 _CLAIM_REQUEST_KEYS = ("request_id", "claimed_request_id", "active_request_id")
@@ -2254,24 +2358,20 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
             record_decline(repo, task_id, request_id, declined["reason"])
         return None
     assert isinstance(card, Mapping)
-    receipt: dict[str, Any] = {
-        "schema_id": SCHEMA_ID,
-        "reason_code": REASON_CODE,
-        "actor": ACTOR,
-        "rework_kind": "mechanical",
-        "request_id": request_id,
-        "signature": record.get("signature"),
-        "auto_return": int(record.get("prior_auto_returns") or 0) + 1,
-    }
+    receipt = _base_receipt(request_id, record)
     if (
         str(card.get("worker_status") or "") != "review"
-        or str(card.get("terminal_substatus") or "") != "validation_failed"
+        or str(card.get("terminal_substatus") or "") not in _RETURN_STATES
     ):
         receipt["state"] = "skipped_card_moved"
         return receipt
     # NF-2026-02986: a base_red_or_flake gate failure takes the same provider-free replay.
     if record.get("decision") in _REPLAY_DECISIONS:
         return _replay_load_flake(manager, repo, task_id, request_id, record, receipt)
+    if record.get("terminal_state") == PROMOTION_CONFLICT_STATE:
+        # NF-2026-03309: no command failed, so there is nothing to triage on the base.
+        receipt["conflicting_paths"] = list(record.get("conflicting_paths") or [])
+        return _return_to_worker(manager, repo, task_id, request_id, event, card, record, receipt)
     # NF-2026-01923: a command that fails identically on the base commit is
     # environment, never the worker's to fix: no reject, no relaunch.
     triage, packet = _base_triage(repo, card, record)
@@ -2281,10 +2381,36 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
         return _environment_blocked(repo, task_id, request_id, receipt, triage, packet)
     if triage["outcome"] == validation_base_triage.BASE_UNRUNNABLE:
         receipt["base_unrunnable_reason"] = str(triage.get("reason") or "unknown")[:200]
-    # NF-2026-02944: base triage is the long window; a manager accept (with its
-    # correction) that started meanwhile owns the card, so neither a reject to
-    # pending nor a relaunch may race it. The manager's decision wins.
-    if _manager_accept_in_flight(repo, request_id, task_id):
+    return _return_to_worker(manager, repo, task_id, request_id, event, card, record, receipt)
+
+
+def _base_receipt(request_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """The receipt both return entries start from."""
+    return {
+        "schema_id": SCHEMA_ID,
+        "reason_code": REASON_CODE,
+        "actor": ACTOR,
+        "rework_kind": "mechanical",
+        "request_id": request_id,
+        "signature": record.get("signature"),
+        "auto_return": int(record.get("prior_auto_returns") or 0) + 1,
+    }
+
+
+def _return_to_worker(
+    manager: Manager, repo: Path, task_id: str, request_id: str, event: Mapping[str, Any],
+    card: Mapping[str, Any], record: Mapping[str, Any], receipt: dict[str, Any],
+    *, own_accept: bool = False,
+) -> dict[str, Any]:
+    """Reject the card back to pending, pinned to ``request_id``, and relaunch it (both entries).
+
+    NF-2026-02944: a manager accept (with its correction) of this request that is in
+    flight owns the card, so neither a reject nor a relaunch may race it. The
+    manager's decision wins. ``own_accept`` (NF-2026-03309): the caller is the
+    accept that produced the refusal this return answers; it is over, so it is no
+    such accept.
+    """
+    if not own_accept and _manager_accept_in_flight(repo, request_id, task_id):
         receipt["state"] = DEFERRED_MANAGER_ACCEPT_IN_FLIGHT
         _record_event(repo, task_id, receipt)
         return receipt
@@ -2322,6 +2448,62 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
             receipt["manager_woken"] = False
     _record_event(repo, task_id, receipt)
     return receipt
+
+
+def _request_launch_identity(manager: Manager, request_id: str, task_id: str) -> dict[str, str]:
+    """Adapter, model, runner and topic of the newest request event that names all four, else ``{}``."""
+    for event in reversed(list(manager._request_events(request_id))):
+        if not isinstance(event, Mapping) or str(event.get("task_id") or "") != task_id:
+            continue
+        found = {name: str(event.get(name) or "").strip() for name in ("adapter_id", "model", "runner", "topic")}
+        if all(found.values()):
+            return found
+    return {}
+
+
+def return_after_accept_conflict(
+    manager: Manager, request_id: str, task_id: str, reply: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """NF-2026-03309: the automatic return of a refused accept's real merge conflict.
+
+    Called after the refusing ``accept_review`` released its locks (the reply is
+    its unchanged refusal). The decision and the execution are the finalizer's own
+    (:func:`conflict_decision`, :func:`_return_to_worker`). ``None`` when the card is
+    no longer this request's review, or when the manager keeps the card: that hold
+    is recorded as a decline row from the closed vocabulary. Otherwise a short
+    summary of the receipt, for the accept reply.
+    """
+    repo = Path(manager.repo)
+    card = task_store.get_task(repo, task_id)
+    review = card.get("terminal_review") if isinstance(card, Mapping) else None
+    evidence = review.get("evidence") if isinstance(review, Mapping) else None
+    if (
+        not isinstance(card, Mapping)
+        or str(card.get("worker_status") or "") != "review"
+        or not isinstance(evidence, Mapping)
+        or str(evidence.get("request_id") or "") != request_id
+    ):
+        return None
+    identity = _request_launch_identity(manager, request_id, task_id)
+    record = conflict_decision(
+        repo, task_id, str(reply.get("error") or ""), evidence, _reject_history(repo, task_id),
+        adapter_id=identity.get("adapter_id", ""), model=identity.get("model", ""),
+    )
+    if record.get("decision") != DECISION_AUTO_RETURN:
+        record_decline(repo, task_id, request_id, str(record.get("cause") or ""))
+        return None
+    receipt = _base_receipt(request_id, record)
+    receipt["conflicting_paths"] = list(record.get("conflicting_paths") or [])
+    try:
+        receipt = _return_to_worker(
+            manager, repo, task_id, request_id, identity, card, record, receipt, own_accept=True
+        )
+    except Exception as exc:  # noqa: BLE001 -- the reply still names the failed return
+        receipt, _recorded = _record_failed_return(
+            repo, task_id, request_id, type(exc).__name__, f"{type(exc).__name__}:{exc}"
+        )
+    keep = ("state", "auto_return", "conflicting_paths", "relaunch", "error", "manager_woken")
+    return {name: receipt[name] for name in keep if name in receipt}
 
 
 def _record_failed_return(
@@ -2363,7 +2545,7 @@ def after_finalize(manager: Manager, event: Mapping[str, Any] | None) -> dict[st
     NF-2026-03233: once it returned or recorded its failure, the request's
     planned-return marker is removed; only process death leaves one behind.
     """
-    if not isinstance(event, Mapping) or event.get("state") != "validation_failed":
+    if not isinstance(event, Mapping) or event.get("state") not in _RETURN_STATES:
         return None
     task_id = str(event.get("task_id") or "")
     request_id = str(event.get("request_id") or "")
@@ -2427,12 +2609,15 @@ def _note_planned_return(
         if not task_id or not request_id:
             return
         pid = os.getpid()
+        state = str(record.get("terminal_state") or "validation_failed")
         _write_marker_atomic(planned_return_path(repo, task_id), {
             "schema_id": PLANNED_RETURN_SCHEMA_ID,
             "task_id": task_id,
             "request_id": request_id,
             "runner": str(metadata.get("runner") or ""),
             "topic": str(metadata.get("topic") or ""),
+            # NF-2026-03309: a non-validation_failed return names its state; a marker without one is validation_failed.
+            **({} if state == "validation_failed" else {"state": state}),
             "owner_pid": pid,
             "owner_pid_start_ticks": process_identity._pid_start_ticks(pid),
             "attempts": 0,
@@ -2458,7 +2643,7 @@ def _planned_return_moved(repo: Path, card: Any, task_id: str, request_id: str) 
         return "card_absent"
     if (
         str(card.get("worker_status") or "") != "review"
-        or str(card.get("terminal_substatus") or "") != "validation_failed"
+        or str(card.get("terminal_substatus") or "") not in _RETURN_STATES
     ):
         return "card_moved"
     # Also covers a newer request: its terminal review carries another request id.
@@ -2523,8 +2708,10 @@ def drain_planned_return(
             return {"state": "kept", "reason": "failed_receipt_unrecorded"}
         path.unlink(missing_ok=True)
         return {"state": "failed", "reason": "attempts_exhausted"}
+    state = owed.get("state")
     event = {
-        "state": "validation_failed", "task_id": task_id, "request_id": request_id,
+        "state": state if state in _RETURN_STATES else "validation_failed",
+        "task_id": task_id, "request_id": request_id,
         "runner": owed["runner"], "topic": owed["topic"],
     }
 

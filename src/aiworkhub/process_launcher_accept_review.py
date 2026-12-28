@@ -32,6 +32,7 @@ from . import __version__
 from . import accept_failure_cause
 from . import hidden_unicode_gate
 from . import manager_skill_tools
+from . import promotion_conflict_return as _promotion_conflict_return
 from . import quality_evidence
 from . import reviewer_hub_inspection
 # NF-2026-01056: the candidate-binding helpers are bound to their owner module
@@ -8738,6 +8739,13 @@ def accept_review(
                 "finished_at": _utcnow(),
             }, disposition="removed")
         return accepted_reply
+
+
+# NF-2026-03309: a pre-write promotion conflict refusal is handed back to its
+# worker once the accept ended; rebound here, after the def, so the body stays as is.
+accept_review = _promotion_conflict_return.returns_conflict(
+    accept_review, hand_promotion=_HAND_PROMOTION_PAYLOAD
+)
 
 
 def dismissal_probe_skip_reason(
