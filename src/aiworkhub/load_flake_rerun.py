@@ -27,6 +27,7 @@ replay was already spent is read from the durable reject history by the caller.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -252,3 +253,140 @@ def _isolated_rerun(
         "duration_seconds": entry.get("duration_seconds"),
         "cached": cached,
     }
+
+
+WALL_CLOCK_BOUND_MARKER = "wall_clock_bound"  # the pytest marker that tests/conftest.py also names
+_MARKER_SOURCE_MAX = 2 * 1024 * 1024  # bytes; a larger test file is not read, so it is not marked
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _is_wall_clock_marker(expr: ast.expr) -> bool:
+    """True for ``pytest.mark.wall_clock_bound``, bare or called."""
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == WALL_CLOCK_BOUND_MARKER
+        and isinstance(expr.value, ast.Attribute)
+        and expr.value.attr == "mark"
+        and isinstance(expr.value.value, ast.Name)
+        and expr.value.value.id == "pytest"
+    )
+
+
+def _module_marked(tree: ast.Module) -> bool:
+    """The last top-level ``pytestmark`` decides, as Python binds it: one mark or a list."""
+    marked = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            names, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            names, value = [stmt.target], stmt.value
+        else:
+            continue
+        if not any(isinstance(name, ast.Name) and name.id == "pytestmark" for name in names):
+            continue
+        marks = [] if value is None else (value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value])
+        marked = any(_is_wall_clock_marker(mark) for mark in marks)
+    return marked
+
+
+def _node_marked(tree: ast.Module, parts: Sequence[str]) -> bool:
+    """Whether the test named by ``parts`` (``[name]`` or ``[class, name]``) is marked."""
+    if _module_marked(tree):
+        return True
+    name = parts[-1].split("[", 1)[0]
+    if len(parts) == 1:
+        found = [(node, None) for node in tree.body if isinstance(node, _FUNCTION_NODES) and node.name == name]
+    else:
+        found = [
+            (method, owner)
+            for owner in tree.body
+            if isinstance(owner, ast.ClassDef) and owner.name == parts[0]
+            for method in owner.body
+            if isinstance(method, _FUNCTION_NODES) and method.name == name
+        ]
+    return bool(found) and all(
+        any(_is_wall_clock_marker(dec) for dec in func.decorator_list)
+        or (owner is not None and any(_is_wall_clock_marker(dec) for dec in owner.decorator_list))
+        for func, owner in found
+    )
+
+
+def _parse_test_file(read_source: Callable[[str], str | None], path: str) -> ast.Module | None:
+    try:
+        text = read_source(path)
+        return None if text is None else ast.parse(text, filename=path)
+    except Exception:  # noqa: BLE001 -- unreadable or unparsable is never a marker
+        return None
+
+
+def wall_clock_bound_verdict(nodes: Sequence[str], read_source: Callable[[str], str | None]) -> bool:
+    """True only when every node id names a test whose source marks it ``wall_clock_bound``.
+
+    ``read_source`` returns a repo-relative file's text, or None. An unreadable, oversized
+    or unparsable file, an unknown test or a malformed node id is not marked: unknown is
+    never a marker. Pure: the source is read by the caller, parsed here with ``ast`` only.
+    """
+    if not nodes:
+        return False
+    trees: dict[str, ast.Module | None] = {}
+    for node in nodes:
+        path, sep, rest = node.partition("::")
+        parts = rest.split("::") if sep else []
+        if not path or len(parts) not in (1, 2) or not all(parts):
+            return False
+        if path not in trees:
+            trees[path] = _parse_test_file(read_source, path)
+        tree = trees[path]
+        if tree is None or not _node_marked(tree, parts):
+            return False
+    return True
+
+
+def auto_return_wall_clock_bound(evidence: Mapping[str, Any], read_source: Callable[[str], str | None]) -> bool:
+    """True only when every failing row parses and every failed node is ``wall_clock_bound``.
+
+    A refusal (over the node maximum, an unsafe node id) is False too, so such an automatic
+    return stays exactly as it is, with no rerun. Nodes come from the same parse as the rerun.
+    """
+    rows = _failing_rows(evidence)
+    if not rows:
+        return False
+    found: set[str] = set()
+    for row in rows:
+        if validation_base_triage._row_outcome(row)[0] != validation_base_triage.BASE_FAILED:
+            return False
+        ids = validation_base_triage.failed_node_ids(row)
+        if not ids:
+            return False
+        found |= ids
+    nodes = sorted(found)
+    return not _node_refusal(nodes) and wall_clock_bound_verdict(nodes, read_source)
+
+
+def candidate_test_source(evidence: Mapping[str, Any]) -> Callable[[str], str | None]:
+    """Reader of a failing test file as the candidate has it.
+
+    A file the candidate changed is read from its own worktree; any other from the canonical
+    repo, because the worker worktree is sparse. Returns None when the file cannot be read,
+    is over ``_MARKER_SOURCE_MAX`` bytes, or is not a repo-relative ``.py`` path.
+    """
+    workspace = evidence.get("workspace")
+    workspace = workspace if isinstance(workspace, Mapping) else {}
+    changed = evidence.get("changed_path_hashes")
+    changed_paths = set(changed) if isinstance(changed, Mapping) else set()
+
+    def read(rel: str) -> str | None:
+        root = workspace.get("path") if rel in changed_paths else workspace.get("repo")
+        if not root or not rel.endswith(".py") or ".." in rel.split("/"):
+            return None
+        try:
+            path = Path(str(root)) / rel
+            if path.stat().st_size > _MARKER_SOURCE_MAX:
+                return None
+            return path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return None
+
+    return read

@@ -1004,14 +1004,22 @@ def _with_isolated_rerun(
 ) -> dict[str, Any]:
     """NF-2026-02718: a manager hold whose failing tests all pass alone is a load flake.
 
-    Applies only to a hold with a failure signature, i.e. one that judged a failing
-    command. Any other verdict returns ``record`` with ``isolated_rerun`` added and
+    Applies to a manager hold, and to an automatic return whose failing nodes are all
+    wall_clock_bound (NF-2026-03198), with a failure signature, i.e. one that judged a
+    failing command. Any other verdict returns ``record`` with ``isolated_rerun`` added and
     nothing else changed. The one replay per candidate and signature, and whether a
     replay could start at all, are checked first, so a hold that cannot become a
     replay never even reruns.
     """
     signature = str(record.get("signature") or "")
-    if record.get("decision") != DECISION_MANAGER or not signature:
+    decision = record.get("decision")
+    if decision not in (DECISION_MANAGER, DECISION_AUTO_RETURN) or not signature:
+        return record
+    # NF-2026-03198: an automatic return reruns only when every failing node is wall_clock_bound,
+    # read from the candidate's own test source; any other automatic return is left exactly as is.
+    if decision == DECISION_AUTO_RETURN and not load_flake_rerun.auto_return_wall_clock_bound(
+        evidence, load_flake_rerun.candidate_test_source(evidence)
+    ):
         return record
     # NF-2026-02940: a gate-only or host-stage-only hold has a signature but no
     # red declared row to rerun alone; it is never judged a load flake.
