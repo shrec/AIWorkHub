@@ -574,6 +574,9 @@ def reject_refusal(
     guard. The refusal names the card's status, substatus and claim_epoch.
     """
     in_flight = _in_flight_request_ids(repo_root, str(task_id), str(request_id or ""))
+    if in_detached_job():
+        # NF-2026-03309: the job itself returns the card its own accept refused.
+        in_flight = [running for running in in_flight if running != request_id]
     if not in_flight:
         return None
     running = in_flight[0]

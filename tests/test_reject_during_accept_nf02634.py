@@ -113,6 +113,19 @@ def test_finished_job_with_unreadable_record_does_not_refuse(tmp_path: Path) -> 
     assert accept_job.reject_refusal(tmp_path, _card(), TASK_ID, "") is None
 
 
+def test_the_job_itself_returns_the_card_it_refused(tmp_path: Path) -> None:
+    """NF-2026-03309: a refused accept's automatic return runs inside its own, still unfinished job."""
+    _start_job(tmp_path)
+    own = accept_job._IN_DETACHED_JOB.set(True)
+    try:
+        assert accept_job.reject_refusal(tmp_path, _card(), TASK_ID, REQUEST_ID) is None
+        _start_job(tmp_path, request_id="req-other")
+        refusal = accept_job.reject_refusal(tmp_path, _card(), TASK_ID, REQUEST_ID)
+        assert refusal is not None and refusal["error"] == "accept_in_progress:req-other"
+    finally:
+        accept_job._IN_DETACHED_JOB.reset(own)
+
+
 def test_core_reject_review_refuses_while_job_in_flight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
