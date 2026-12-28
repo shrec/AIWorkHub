@@ -6,7 +6,7 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.59] - 2026-12-27
+## [0.13.60] - 2026-12-28
 
 ### Highlights
 
@@ -19,9 +19,12 @@ noted by package/extension version and release tag.
 - **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
 - **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
 - **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
+- **A red main branch is found and named.** The whole test suite can run in idle time; a test that turned red is traced to the commit that broke it, and it is no longer blamed on the next card.
+- **Fewer paid repeats.** A check that fails only under load is repeated without a model, and one refused write of a status file no longer ends a healthy worker run.
 
 ### Added
 
+- The whole test suite can run by itself in idle time on the latest commit. It gives way to cards, continues later, and traces every newly red test to the commit that broke it, with one NeedFix for each such commit. A project turns it on with `.aiworkhub/config/post_land_suite.json`; see `docs/VALIDATION_LANE.md` (NF-2026-03186, NF-2026-03293)
 - `scripts/model_uplift.py`: runs the same tasks with and without AIWorkHub and reports the difference for each model (NF-2026-03215)
 - A manager correction can be edited in a prepared copy of the candidate and passed as `patch_path`; the manager no longer types the patch into the call (NF-2026-03221)
 - The Linux test replay recipe can test a sealed candidate and a patch on top of it (NF-2026-03218)
@@ -34,6 +37,7 @@ noted by package/extension version and release tag.
 
 ### Changed
 
+- The choice of tests by changed lines no longer adds the same 341 test files to every change. A test that starts a small Python child or was skipped is chosen only when something it uses changed (NF-2026-03192)
 - A card made from a NeedFix gets the related tests in its write scope by itself (NF-2026-03216)
 - A NeedFix with a long description becomes a card with an objective and acceptance items instead of being refused (NF-2026-03223)
 - The recipe hint and the compaction rules reach every manager session (NF-2026-03214)
@@ -55,6 +59,11 @@ noted by package/extension version and release tag.
 
 ### Fixed
 
+- A check that is red only while the computer is loaded no longer costs a paid worker. The failed tests are run once more alone; when they pass, the card gets one new validation instead of a return (NF-2026-03198)
+- A test that is already red on the main branch is no longer blamed on the card. The comparison ran on the commit the worker had started from, now on the commit the card was checked against (NF-2026-03240)
+- Automatic accept stops when the rework of a returned card changed or removed the assertions of the test that had returned it. Such a card had passed with a weakened test (NF-2026-03200)
+- One refused write of the status file no longer ends a healthy worker run. On a stalled disk a single write outlasted the whole retry time (NF-2026-03294)
+- A clock that steps back no longer puts the newest event archive before an older one, after which a finished run could read as still running (NF-2026-03295)
 - An accept no longer runs all checks a second time because an unrelated uncommitted file appeared in the project meanwhile. In a hosted project that happened in 10 of 60 accepts and cost 8 to 20 minutes each time (NF-2026-03291)
 - The accept's limited set of neighbour tests starts with the tests that name a changed function. The set was filled in alphabetical order, and one accept had left out all 11 test files that its change broke (NF-2026-03292)
 - Finished worktrees are renamed aside at once and deleted in the background: deleting them was about 150 seconds of every accept on a slow disk (NF-2026-03290)

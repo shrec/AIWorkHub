@@ -96,7 +96,7 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.59
+## What's new in 0.13.60
 
 Highlights since 0.13.57:
 
@@ -109,6 +109,8 @@ Highlights since 0.13.57:
 - **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
 - **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
 - **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
+- **A red main branch is found and named.** The whole test suite can run in idle time; a test that turned red is traced to the commit that broke it, and it is no longer blamed on the next card.
+- **Fewer paid repeats.** A check that fails only under load is repeated without a model, and one refused write of a status file no longer ends a healthy worker run.
 
 ## Get started
 

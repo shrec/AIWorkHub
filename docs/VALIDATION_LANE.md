@@ -332,3 +332,37 @@ exclusively (an existing file or link at that path is never written through).
 A value the row declares itself (`AWH_CHANGED_PATHS_FILE=x cmd`) is kept, and
 an inherited value from the worker's own process environment never reaches a
 row. `lane:` rows are unchanged.
+
+## The whole suite in idle time
+
+A card runs the tests selected for it, so a test that nobody selected can stay
+red on the main branch. A project can let AIWorkHub run its whole suite on the
+latest commit while nothing else runs. Create
+`.aiworkhub/config/post_land_suite.json`:
+
+```json
+{
+  "commands": [
+    {
+      "name": "tests",
+      "argv": ["python", "-m", "pytest", "-q", "-n", "4"],
+      "files": ["tests/test_*.py"]
+    }
+  ],
+  "settle_seconds": 300,
+  "chunk_files": 40
+}
+```
+
+- The command runs without a shell, in a separate tree that holds only the
+  tracked files of the commit. Give an interpreter from an untracked folder
+  such as `.venv` by its absolute path.
+- With `files` the matching tracked files are appended to the command in groups
+  of `chunk_files`. Without it the command runs once.
+- The run starts when no card and no accept is running and the last commit is
+  older than `settle_seconds`. It stops before the next group when work arrives
+  and continues later.
+- The result is in `.aiworkhub/runtime/post_land_suite/last.json`. For a pytest
+  command with `files`, every test that was not red in the previous run is
+  traced to the commit that broke it, and each such commit gets one NeedFix. The
+  first run has nothing to compare with.
