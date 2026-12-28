@@ -255,6 +255,23 @@ def test_unpinnable_drift_on_the_same_hunk_refuses_provisioning(repo: Path) -> N
     assert f"rework_canonical_drift_conflict:{_TARGET}" in str(exc.value)
 
 
+def test_unpinnable_drift_beside_the_predecessor_insert_keeps_both(repo: Path) -> None:
+    """NF-2026-03297: an insert next to a line canonical edited is no conflict."""
+
+    successor = _seed_rework(
+        repo,
+        candidate=_content(line5="line-5\npredecessor\n"),
+        drifted=_content(line5="canonical-5\n"),
+        blob_record={},
+    )
+    try:
+        assert (successor.path / "out" / "result.txt").read_bytes() == _content(
+            line5="canonical-5\npredecessor\n"
+        )
+    finally:
+        worker_workspace.cleanup_workspace(repo, successor.path, successor.home)
+
+
 def test_committed_canonical_drift_still_promotes_both_hunks(repo: Path) -> None:
     """The pin leaves NF-2026-01113's committed-drift rebase working."""
 

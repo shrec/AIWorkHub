@@ -103,6 +103,16 @@ def _merge(tmp_path: Path, base: bytes, canonical: bytes, candidate: bytes) -> b
             b"x\n<<<<<<< a\n||||||| b\n>>>>>>> c\nA\nB\n",
             id="the-other-three-marker-characters",
         ),
+        # NF-2026-03297: one side only appended, the other edited the last line.
+        pytest.param(
+            b"one\nlast", b"one\nlastA", b"one\nlast\nB", b"one\nlastA\nB\n", id="edit-then-append"
+        ),
+        pytest.param(
+            b"one\nlast", b"one\nlast\nA", b"one\nlastB", b"one\nlastB\nA\n", id="append-then-edit"
+        ),
+        pytest.param(
+            b"T\n=======\n", b"T\n=======\nA\n", b"T\nB\n", b"T\nB\nA\n", id="underline-edit"
+        ),
     ],
 )
 def test_two_appends_merge(tmp_path, native_git_cwd_or_skip, base, canonical, candidate, expected):
@@ -115,13 +125,9 @@ def test_two_appends_merge(tmp_path, native_git_cwd_or_skip, base, canonical, ca
         pytest.param(b"one\nlast", b"one\nlastA", b"one\nlastB", id="same-last-line-no-newline"),
         pytest.param(b"one\nlast\n", b"one\nlastA\n", b"one\nlastB\n", id="same-last-line-newline"),
         pytest.param(b"one\nlast", b"one\nlastA\n", b"one\nlastB", id="same-last-line-mixed"),
-        pytest.param(b"one\nlast", b"one\nlastA", b"one\nlast\nB", id="edit-then-append"),
-        pytest.param(b"one\nlast", b"one\nlast\nA", b"one\nlastB", id="append-then-edit"),
-        pytest.param(b"one\nlast\n", b"one\nlastA\n", b"one\nlast\nB\n", id="edit-then-append-newline"),
-        pytest.param(b"T\n=======\n", b"T\n=======\nA\n", b"T\nB\n", id="underline-edit"),
     ],
 )
-def test_anything_but_two_appends_still_refuses(
+def test_two_edits_of_one_line_still_refuse(
     tmp_path, native_git_cwd_or_skip, base, canonical, candidate
 ):
     assert _merge(tmp_path, base, canonical, candidate) is None
@@ -142,10 +148,11 @@ def test_free_marker_size_avoids_every_run_length_in_use(inputs, expected):
     assert promotion_merge._free_marker_size(inputs) == expected
 
 
-def test_insert_only_conflicts_follows_the_marker_size():
+def test_resolve_conflicts_follows_the_marker_size():
     block = b"<" * 9 + b" canonical\na\n" + b"|" * 9 + b" base\n" + b"=" * 9 + b"\nb\n"
     block += b">" * 9 + b" candidate\n"
-    assert promotion_merge._insert_only_conflicts(block, 9) == 1
+    assert promotion_merge._resolve_conflicts(block, 9) == (b"a\nb\n", 1)
     # A seven-character underline inside a size-9 block is plain content.
-    assert promotion_merge._insert_only_conflicts(block.replace(b"\nb\n", b"\n=======\n"), 9) == 1
-    assert promotion_merge._insert_only_conflicts(block) is None
+    underlined = block.replace(b"\nb\n", b"\n=======\n")
+    assert promotion_merge._resolve_conflicts(underlined, 9) == (b"a\n=======\n", 1)
+    assert promotion_merge._resolve_conflicts(block) is None

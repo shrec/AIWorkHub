@@ -413,3 +413,39 @@ def test_blob_carried_path_still_fails_closed_in_the_delta_artifact_lane(
         worker_workspace.create_workspace(
             repo, "drift-successor", {**scope, "rework_predecessor": rework}, "validation"
         )
+
+
+def _inserted(after: str, text: str) -> bytes:
+    return _bytes().replace(f"{after}\n".encode(), f"{after}\n{text}\n".encode())
+
+
+@pytest.mark.parametrize("extra_card", [None, _REPLAY_CARD], ids=["rework", "replay"])
+@pytest.mark.parametrize(
+    ("candidate", "canonical", "expected"),
+    [
+        pytest.param(
+            _inserted("line-4", "predecessor"),
+            _inserted("line-4", "canonical"),
+            _inserted("line-4", "canonical\npredecessor"),
+            id="both-inserted-at-one-point",
+        ),
+        pytest.param(
+            _inserted("line-4", "predecessor"),
+            _bytes(line4="canonical-4\n"),
+            _bytes(line4="canonical-4\npredecessor\n"),
+            id="insert-beside-an-edited-line",
+        ),
+    ],
+)
+def test_adjacent_work_merges_instead_of_being_redone(
+    tmp_path: Path, repo: Path, candidate, canonical, expected, extra_card
+) -> None:
+    """NF-2026-03297: the worker keeps its own lines; no conflict notice is written."""
+    successor = _seed(
+        repo, tmp_path, {RESULT: candidate}, {RESULT: canonical}, extra_card=extra_card
+    )
+    try:
+        assert (successor.path / RESULT).read_bytes() == expected
+        assert not list(tmp_path.rglob(NOTICE_NAME))
+    finally:
+        worker_workspace.cleanup_workspace(repo, successor.path, successor.home)

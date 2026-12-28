@@ -6,8 +6,8 @@ recorded parent baseline nor the second candidate's bytes.  This module records
 parent blob OIDs at workspace creation and merges drifted paths with
 ``git merge-file`` against that recorded base, so disjoint edits from two
 worktrees promote sequentially and overlapping edits fail closed with a named
-conflict error (NF-2026-01381).  Two sides that only insert lines at the same
-point keep both inserts, canonical first (NF-2026-02838).
+conflict error (NF-2026-01381).  A conflict in which one side only inserted
+lines keeps both sides' work, canonical first (NF-2026-02838, NF-2026-03297).
 
 It also owns the rework base-drift rebase, which merges one predecessor
 worktree onto a newer successor base and prefers those same recorded blobs as
@@ -355,29 +355,72 @@ def _free_marker_size(inputs: Iterable[bytes]) -> int:
     return size
 
 
-def _insert_only_conflicts(
+def _resolve_block(
+    ours: list[bytes], base: list[bytes], theirs: list[bytes]
+) -> list[bytes] | None:
+    """One conflict block with both sides' work kept, or None for a real conflict.
+
+    Two inserts at one point keep both, canonical first (NF-2026-02838).  A side
+    that still holds the base lines only added lines around them, so the other
+    side's version takes the place of those base lines (NF-2026-03297).  The
+    base lines must occur exactly once there: with two copies (a closing brace)
+    the original one would be a guess.  A side that deleted the base lines stays
+    a conflict.
+    """
+
+    size = len(base)
+    if not size:
+        return ours + theirs
+    ours_at, theirs_at = (
+        [at for at in range(len(side) - size + 1) if side[at : at + size] == base]
+        for side in (ours, theirs)
+    )
+    if len(ours_at) > 1 or len(theirs_at) > 1:
+        return None
+    if ours_at and theirs_at:
+        first, second = ours_at[0], theirs_at[0]
+        return (
+            ours[:first] + theirs[:second] + base
+            + ours[first + size :] + theirs[second + size :]
+        )
+    if ours_at and theirs:
+        return ours[: ours_at[0]] + theirs + ours[ours_at[0] + size :]
+    if theirs_at and ours:
+        return theirs[: theirs_at[0]] + ours + theirs[theirs_at[0] + size :]
+    return None
+
+
+def _resolve_conflicts(
     diff3_output: bytes, marker_size: int = _DEFAULT_MARKER_SIZE
-) -> int | None:
-    """Count the conflict blocks when every base section is empty, else None.
+) -> tuple[bytes, int] | None:
+    """The merged bytes and block count when every block resolves, else None.
 
     None also covers unbalanced or unexpected markers and an output without
-    any block, so nothing unproven counts as insert-only (NF-2026-02838).
+    any block, so nothing unproven counts as resolved (NF-2026-02838).
     ``marker_size`` is the size the merge ran with.
     """
 
     marker_re = _marker_re(marker_size)
     markers = _diff3_markers(marker_size)
+    merged: list[bytes] = []
+    sections: list[list[bytes]] = []  # canonical, base, candidate of the open block
     blocks = 0
-    expected = 0  # index in ``markers`` of the next marker
     for raw in diff3_output.split(b"\n"):
-        if marker_re.match(raw):
-            if raw.rstrip(b"\r") != markers[expected]:
-                return None
-            expected = (expected + 1) % len(markers)
-            blocks += expected == 0
-        elif expected == 2:  # a line between the base and ======= markers
+        if not marker_re.match(raw):
+            (sections[-1] if sections else merged).append(raw)
+            continue
+        if raw.rstrip(b"\r") != markers[len(sections)]:
             return None
-    return blocks if blocks and expected == 0 else None
+        if len(sections) < 3:
+            sections.append([])
+            continue
+        block = _resolve_block(*sections)
+        if block is None:
+            return None
+        merged += block
+        sections = []
+        blocks += 1
+    return (b"\n".join(merged), blocks) if blocks and not sections else None
 
 
 def _own_line_ending(data: bytes) -> bytes | None:
@@ -411,13 +454,13 @@ def _with_final_newline(inputs: tuple[bytes, ...]) -> tuple[bytes, ...]:
 def _merge_concurrent_inserts(
     home: Path, parent_path: Path, base: bytes, candidate_path: Path
 ) -> bytes | None:
-    """Keep both sides when every conflict is two inserts at one point.
+    """Keep both sides when in every conflict one side only inserted lines.
 
-    Returns canonical's lines then the candidate's for each block, or None
-    when any block touches a base line or git fails (NF-2026-02838).  Inputs
+    ``_resolve_block`` decides each block; None when any block is a real
+    conflict or git fails (NF-2026-02838, NF-2026-03297).  Inputs
     without a final newline are completed in temporary copies under ``home``
     first, so the result ends with a newline; the canonical and worktree files
-    are never written.  Both runs use a marker size no input line has, so a
+    are never written.  The run uses a marker size no input line has, so a
     line that already looks like a marker cannot be mistaken for one
     (NF-2026-03185).
     """
@@ -442,18 +485,10 @@ def _merge_concurrent_inserts(
                     fh.write(completed)
                 path = copies[-1]
             paths.append(path)
+        # diff3 also stops git's default refinement from collapsing lines both
+        # inserts share (a blank separator, a closing brace) into one copy.
         conflicts, marked = _merge_file(
             home, paths[0], base, paths[1], diff3=True, marker_size=size
-        )
-        # git caps the exit code at 127 conflicts.
-        blocks = _insert_only_conflicts(marked, size) if conflicts else None
-        if blocks is None or min(blocks, 127) != conflicts:
-            return None
-        # diff3 here too: it stops git's default refinement from collapsing
-        # lines both inserts share (a blank separator, a closing brace) into
-        # one copy.
-        returncode, merged_bytes = _merge_file(
-            home, paths[0], base, paths[1], union=True, diff3=True, marker_size=size
         )
     except OSError:
         return None
@@ -463,7 +498,11 @@ def _merge_concurrent_inserts(
                 copy.unlink()
             except OSError:
                 pass
-    return merged_bytes if returncode == 0 else None
+    resolved = _resolve_conflicts(marked, size) if conflicts else None
+    # git caps the exit code at 127 conflicts.
+    if resolved is None or min(resolved[1], 127) != conflicts:
+        return None
+    return resolved[0]
 
 
 def plan_merges(
@@ -476,8 +515,8 @@ def plan_merges(
     Only paths whose canonical hash matches neither the recorded parent
     baseline nor the candidate worktree are considered.  A path additionally
     needs a recorded blob OID whose verified digest equals the parent baseline
-    and regular parent and candidate files.  Conflicts that are all inserts at
-    the same point keep both sides, canonical first (NF-2026-02838).  Any other
+    and regular parent and candidate files.  A conflict in which one side only
+    inserted lines keeps both sides (NF-2026-02838, NF-2026-03297).  Any other
     conflict exit code raises ``promotion_merge_conflict`` before any canonical
     write; binary or failed merges leave the path for ``promote``'s existing
     parent-changed refusal.
@@ -845,6 +884,13 @@ def rework_base_drift_rebase(
                     # Exit 1..127 is the conflict count; <0, 255 (binary refusal)
                     # or any other failure stays a hard refusal.
                     content_conflict = 1 <= merge.returncode <= 127
+                    if content_conflict:
+                        # NF-2026-03297: the same rule promotion uses, so the
+                        # worker never redoes work that merges by itself.
+                        three_way = _merge_concurrent_inserts(
+                            Path(scratch), sides[0], sides[1].read_bytes(), sides[2]
+                        )
+                        content_conflict = three_way is None
                     if notice_home is not None and content_conflict:
                         # A regular-file content conflict: provision CURRENT canonical
                         # bytes and keep the predecessor's own diff for the worker.
@@ -968,9 +1014,16 @@ def _merge_drifted_seed(
             lf_sides = (Path(scratch, "canonical"), Path(scratch, "candidate"))
             lf_sides[0].write_bytes(_eol_normalised(canonical))
             lf_sides[1].write_bytes(_eol_normalised(seeded))
+            base = _eol_normalised(base)
             returncode, merged = _merge_file(
-                Path(scratch), lf_sides[0], _eol_normalised(base), lf_sides[1]
+                Path(scratch), lf_sides[0], base, lf_sides[1]
             )
+            if returncode:
+                kept = _merge_concurrent_inserts(
+                    Path(scratch), lf_sides[0], base, lf_sides[1]
+                )
+                if kept is not None:
+                    returncode, merged = 0, kept
             if returncode != 0:  # ``None`` is merge-file itself failing.
                 raise WorkspaceError(f"rework_canonical_drift_conflict:{rel}")
             merged = _eol_styled(merged, canonical)

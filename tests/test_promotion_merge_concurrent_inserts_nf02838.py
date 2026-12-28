@@ -129,12 +129,6 @@ def test_combined_tree_validates_the_bytes_that_are_promoted(drift):
         ),
         pytest.param(
             BASE,
-            BASE + b"from A\n",
-            BASE.replace(b"eight\n", b"EIGHT\nfrom B\n"),
-            id="insert-and-edit-in-one-block",
-        ),
-        pytest.param(
-            BASE,
             BASE.replace(b"two\n", b"two A\n") + b"from A\n",
             BASE.replace(b"two\n", b"two B\n") + b"from B\n",
             id="insert-block-beside-an-edit-block",
@@ -142,7 +136,7 @@ def test_combined_tree_validates_the_bytes_that_are_promoted(drift):
         pytest.param(
             BASE,
             BASE + b"from A\n",
-            BASE.replace(b"eight\n", b"from B\n"),
+            BASE.replace(b"eight\n", b""),
             id="insert-against-a-deleted-line",
         ),
         pytest.param(
@@ -161,15 +155,12 @@ def test_anything_but_pure_inserts_still_refuses(drift, base, first, second):
     _assert_conflict_keeps_canonical(repo, ws_b, first)
 
 
-@pytest.mark.parametrize("failing_union", [False, True], ids=["diff3-run", "union-run"])
-def test_git_failure_after_the_conflict_keeps_the_refusal(drift, monkeypatch, failing_union):
+def test_git_failure_after_the_conflict_keeps_the_refusal(drift, monkeypatch):
     repo, ws_b = drift(BASE, BASE + b"from A\n", BASE + b"from B\n")
     real = promotion_merge._merge_file
 
-    def failing(*args, union=False, diff3=False, **kwargs):
-        if diff3 and union == failing_union:
-            return None, b""
-        return real(*args, union=union, diff3=diff3, **kwargs)
+    def failing(*args, diff3=False, **kwargs):
+        return (None, b"") if diff3 else real(*args, diff3=diff3, **kwargs)
 
     monkeypatch.setattr(promotion_merge, "_merge_file", failing)
     _assert_conflict_keeps_canonical(repo, ws_b, BASE + b"from A\n")
@@ -193,7 +184,8 @@ def test_missing_base_blob_refuses_even_for_two_appends(drift):
             BASE + b"\nA {\n  x\n}\n\nB {\n  y\n}\n",
         ),
         (BASE.replace(b"four", b"four A"), BASE.replace(b"four", b"four B"), None),
-        (BASE + b"A\n", BASE.replace(b"eight\n", b"EIGHT\nB\n"), None),
+        (BASE + b"A\n", BASE.replace(b"eight\n", b"EIGHT\nB\n"),
+         BASE.replace(b"eight\n", b"EIGHT\nB\nA\n")),
         # NF-2026-03185: a ======= line no longer blocks the merge.
         (BASE + b"=======\nA\n", BASE + b"B\n", BASE + b"=======\nA\nB\n"),
     ],
@@ -221,9 +213,9 @@ _BLOCK = b"<<<<<<< canonical\na\n||||||| base\n=======\nb\n>>>>>>> candidate\n"
 @pytest.mark.parametrize(
     ("output", "expected"),
     [
-        (_BLOCK, 1),
-        (b"x\n" + _BLOCK + b"y\n" + _BLOCK, 2),
-        (_BLOCK.replace(b"\n", b"\r\n"), 1),
+        (_BLOCK, (b"a\nb\n", 1)),
+        (b"x\n" + _BLOCK + b"y\n" + _BLOCK, (b"x\na\nb\ny\na\nb\n", 2)),
+        (_BLOCK.replace(b"\n", b"\r\n"), (b"a\r\nb\r\n", 1)),
         (b"", None),
         (b"no blocks\n", None),
         (_BLOCK.replace(b"base\n", b"base\nold\n"), None),
@@ -234,8 +226,8 @@ _BLOCK = b"<<<<<<< canonical\na\n||||||| base\n=======\nb\n>>>>>>> candidate\n"
         (_BLOCK.replace(b"candidate", b"other"), None),
     ],
 )
-def test_only_balanced_blocks_with_empty_base_count(output, expected):
-    assert promotion_merge._insert_only_conflicts(output) == expected
+def test_only_balanced_resolvable_blocks_merge(output, expected):
+    assert promotion_merge._resolve_conflicts(output) == expected
 
 
 # NF-2026-03185: appends without a final newline or beside marker-like lines.
@@ -284,6 +276,19 @@ _CRLF_NO_NL = b"one\r\ntwo"
             BASE + b"||||||| base\nfrom A\n=======\nfrom B\n",
             id="other-marker-characters",
         ),
+        # NF-2026-03297: one side only appended, the other edited the last line.
+        pytest.param(
+            _NO_NL, _NO_NL + b"A", _NO_NL + b"\nB", _NO_NL + b"A\nB\n",
+            id="edit-then-append-no-newline",
+        ),
+        pytest.param(
+            b"one\ntwo\n", b"one\ntwoA\n", b"one\ntwo\nB\n", b"one\ntwoA\nB\n",
+            id="edit-then-append",
+        ),
+        pytest.param(
+            _NO_NL, _NO_NL + b"\nA", _NO_NL + b"B", _NO_NL + b"B\nA\n",
+            id="append-then-edit-no-newline",
+        ),
     ],
 )
 def test_appends_with_edge_cases_keep_both_sides(drift, base, first, second, expected):
@@ -298,12 +303,9 @@ def test_appends_with_edge_cases_keep_both_sides(drift, base, first, second, exp
     [
         pytest.param(_NO_NL, _NO_NL + b"A", _NO_NL + b"B", id="same-last-line-no-newline"),
         pytest.param(b"one\ntwo\n", b"one\ntwoA\n", b"one\ntwoB\n", id="same-last-line-newline"),
-        pytest.param(_NO_NL, _NO_NL + b"A", _NO_NL + b"\nB", id="edit-then-append-no-newline"),
-        pytest.param(b"one\ntwo\n", b"one\ntwoA\n", b"one\ntwo\nB\n", id="edit-then-append"),
-        pytest.param(_NO_NL, _NO_NL + b"\nA", _NO_NL + b"B", id="append-then-edit-no-newline"),
     ],
 )
-def test_last_line_edits_still_refuse(drift, base, first, second):
+def test_two_edits_of_the_last_line_still_refuse(drift, base, first, second):
     repo, ws_b = drift(base, first, second)
 
     _assert_conflict_keeps_canonical(repo, ws_b, first)
