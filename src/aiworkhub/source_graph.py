@@ -7093,7 +7093,7 @@ def lines_reply_from_file_payload(
         text = row.get("preview")
     else:
         return None
-    file_path = row.get("file_path")
+    file_path = row.get("file_path") or (nested if isinstance(nested := row.get("file"), dict) else {}).get("file_path")
     served = [
         row.get("source_preview_line_start"),
         row.get("source_preview_line_end"),

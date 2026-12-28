@@ -15,6 +15,7 @@ follows it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -205,3 +206,58 @@ def test_changed_file_is_answered_without_fallback_and_canonical_is_untouched(
     assert "existing_symbol_nf02713" in canonical_text
     assert "changed_symbol_nf02713" not in canonical_text
     assert "retrieval_reason" not in canonical
+
+
+def _assert_lines_reply(
+    ctx: w.WorkerToolContext, relative: str, data: bytes, window: tuple[int, int],
+) -> None:
+    from tests.test_source_graph_lines_mode_nf02509 import REPLY_KEYS
+
+    first, last = window
+    # A lines-mode reply is the lean payload itself, not a content envelope.
+    payload = _query(ctx, "lines", f"{first}-{last}", target=relative)
+    expected = data.decode().splitlines()
+    assert set(payload) == REPLY_KEYS, payload
+    assert payload["ok"] is True
+    assert payload["file_path"] == relative
+    assert payload["line_start"] == first
+    assert payload["line_end"] == last
+    assert payload["total_lines"] == len(expected)
+    assert payload["source_hash"] == hashlib.sha256(data).hexdigest()
+    numbered = [f"{n}:{expected[n - 1]}" for n in range(first, last + 1)]
+    assert payload["text"].splitlines() == numbered
+
+
+def test_lines_mode_serves_the_worktree_bytes_of_an_edited_file(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    _warm(ctx)
+    edited = (
+        b"def changed_symbol_nf02713():\n"
+        b"    first = 'changed_marker_nf02713'\n"
+        b"    second = 'second_marker_nf02713'\n"
+        b"    return first, second\n"
+    )
+    (ctx.repo / _EXISTING).write_bytes(edited)
+
+    _assert_lines_reply(ctx, _EXISTING, edited, (2, 3))
+    # Canonical bytes are untouched, so the served text cannot come from them.
+    assert (ctx.authority_repo / _EXISTING).read_bytes() == _EXISTING_BODY
+
+
+def test_lines_mode_serves_a_file_the_worker_created(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    _warm(ctx)
+    _create(ctx, _NEW, _NEW_BODY)
+
+    _assert_lines_reply(ctx, _NEW, _NEW_BODY, (4, 5))
+    assert not (ctx.authority_repo / _NEW).exists()
+
+
+def test_lines_mode_past_the_end_of_an_edited_file_is_still_refused(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    _warm(ctx)
+    (ctx.repo / _EXISTING).write_bytes(b"def changed_symbol_nf02713():\n    return 1\n")
+
+    reply = w.source_graph_query(ctx, mode="lines", query="40-50", budget=16, target=_EXISTING)
+    assert reply["ok"] is False, reply
+    assert "lines_window_unavailable" in json.dumps(reply)
