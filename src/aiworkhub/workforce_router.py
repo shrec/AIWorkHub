@@ -608,6 +608,13 @@ def _candidate_sort_key(candidate: CandidateRecord) -> tuple[Any, ...]:
     return (
         int(candidate.excluded),
         components.get("deadline_penalty", 0),
+        # "Capable" comes before "cheapest": measured evidence that this route
+        # fails as often as it succeeds in this class outweighs any price; only a
+        # manager's own score adjustment outweighs that evidence.
+        int(
+            bool(components.get("outcome_evidence_admissible"))
+            and components.get("manager_adjusted_success_rate", 0.0) <= 0.0
+        ),
         # Cost keeps its place ahead of quality: this module's contract is
         # "cheapest capable".  A null cost is never silently treated as a tie --
         # an unknown cost sorts behind every cost-bearing candidate as (1, inf)
@@ -689,6 +696,7 @@ def rank_workforce(
                 "authoritative pins/provider constraints",
                 "availability/credentials/quota",
                 "capability/tool/context/risk/quality compatibility",
+                "a route whose measured results of this class fail as often as they succeed goes last",
                 "cheapest estimated cost",
                 "a missing cost is estimated from the published price ratio and labelled; a route with neither sorts last",
                 "higher effective accepted/review-ready outcome",

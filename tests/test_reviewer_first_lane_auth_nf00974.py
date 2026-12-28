@@ -59,6 +59,7 @@ def _orchestrator(
     monkeypatch.setattr(_ro, "select_reviewer_route", _ranker)
     monkeypatch.setattr(_ro, "reviewer_route_adapter_refusal", lambda _route: "")
     orchestrator = object.__new__(_ro.ReviewOrchestrator)
+    orchestrator.db_path = tmp_path / "side.sqlite"  # absent: no route is proven
     orchestrator.manager = SimpleNamespace(
         repo=tmp_path,
         _latest_by_request=lambda: {row["request_id"]: row for row in rows},

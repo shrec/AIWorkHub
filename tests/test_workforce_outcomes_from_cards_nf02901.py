@@ -320,7 +320,10 @@ def test_rank_compares_models_inside_one_class_not_on_overall_rates(tmp_path: Pa
 
     decision = _rank(root, snapshot, risk="medium")
 
-    assert decision["selected_worker_id"] == "claude-opus-5"
+    # The rates of this class decide, not the overall ones: Haiku is the cheapest
+    # route, but here it fails as often as it succeeds, so it goes last.
+    chain = decision["fallback_chain"]
+    assert chain.index("claude-opus-5") < chain.index("claude-haiku") == len(chain) - 1
     evidence = {
         item["worker_id"]: item["score_components"]["outcome_evidence"]
         for item in decision["candidates"]

@@ -247,6 +247,12 @@ def test_callback_wait_claims_at_route_level(tmp_path, monkeypatch):
         callback_store, "_task_still_in_matching_terminal_state", lambda *a, **k: True
     )
     _seed_callback("T-CB-A", origin_thread_id="SESSION-A")
+    # A live route: only an origin nobody has seen lately is adopted by another manager.
+    conn = core._canonical_connect()
+    try:
+        callback_store._record_route_origin_seen(conn, "claude", "SESSION-A")
+    finally:
+        conn.close()
 
     # Session B: must not touch A's batch.
     monkeypatch.setattr(

@@ -318,7 +318,7 @@ def test_manager_apply_passes_allow_escape_level_change_through(
     seen: list[dict] = []
 
     class _FakeSession:
-        def apply(self, **kwargs):
+        def apply_or_one_shot(self, **kwargs):
             seen.append(kwargs)
             return {"ok": True, "tool": "semantic_edit_apply"}
 

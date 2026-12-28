@@ -392,8 +392,8 @@ def test_unknown_cost_stays_a_deliberate_no_op_rather_than_a_free_candidate():
     priced = rank_workforce(task, [_worker("priced", cost=1.0, sample_count=40)]).candidates[0]
     unpriced = rank_workforce(task, [_worker("unpriced", cost=None, sample_count=40)]).candidates[0]
 
-    assert _candidate_sort_key(priced)[2:4] == (0, pytest.approx(80.0))
-    assert _candidate_sort_key(unpriced)[2:4] == (1, float("inf"))
+    assert _candidate_sort_key(priced)[3:5] == (0, pytest.approx(80.0))
+    assert _candidate_sort_key(unpriced)[3:5] == (1, float("inf"))
     assert unpriced.score_components["evidence_sources"]["cost_usd_per_1k_tokens"] == "unknown"
 
     # Fleet-wide unknown: the two cost keys are identical for everyone, so they
@@ -402,5 +402,5 @@ def test_unknown_cost_stays_a_deliberate_no_op_rather_than_a_free_candidate():
         task,
         [_worker(f"w{i}", provider=f"p{i}", cost=None, sample_count=40) for i in range(4)],
     )
-    cost_keys = {_candidate_sort_key(c)[2:4] for c in fleet.candidates}
+    cost_keys = {_candidate_sort_key(c)[3:5] for c in fleet.candidates}
     assert cost_keys == {(1, float("inf"))}

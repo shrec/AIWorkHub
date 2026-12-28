@@ -7267,13 +7267,7 @@ def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
 # exempt: ``launch_quality_reviewer`` after an auth failure (it relaunches with the
 # binding) and the reservation reaper (the review chain relaunches the card).
 # NF-2026-03256: the same launcher requeue also serves an infrastructure start failure.
-_REVIEWER_INTERNAL_RETRY_REASON_PREFIXES = (
-    _rlr.REVIEWER_AUTH_RELAUNCH_REASON_PREFIX,
-    _rlr.REVIEWER_INFRA_RELAUNCH_REASON_PREFIX,
-    "reservation_expired", "reservation_process_false", "preparation_heartbeat_stalled:",
-)
-
-
+# Read inside the function: a module-level read would load the lazy ``_rlr`` at import.
 def _reviewer_card_retry_refusal(card: Mapping[str, Any], reason: str) -> str:
     """Name why a plain terminal retry must not requeue this reviewer card.
 
@@ -7287,7 +7281,10 @@ def _reviewer_card_retry_refusal(card: Mapping[str, Any], reason: str) -> str:
 
     if str(card.get("topic") or "") != "quality_review":
         return ""
-    if reason.startswith(_REVIEWER_INTERNAL_RETRY_REASON_PREFIXES):
+    if reason.startswith((
+        _rlr.REVIEWER_AUTH_RELAUNCH_REASON_PREFIX, _rlr.REVIEWER_INFRA_RELAUNCH_REASON_PREFIX,
+        "reservation_expired", "reservation_process_false", "preparation_heartbeat_stalled:",
+    )):
         return ""
     terminal_failure = card.get("terminal_failure")
     evidence = terminal_failure.get("evidence") if isinstance(terminal_failure, Mapping) else None

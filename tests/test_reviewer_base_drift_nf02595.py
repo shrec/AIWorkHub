@@ -280,5 +280,4 @@ def test_semantic_projection_falls_back_for_a_drifted_row(tmp_path: Path) -> Non
             row=row,
             authority_repo=tmp_path,
             candidate_repo=tmp_path,
-            graph=None,
         )

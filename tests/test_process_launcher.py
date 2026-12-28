@@ -12161,7 +12161,7 @@ def _nf523_baseline_compare(baseline_row):
             base_oid=kwargs.get("pinned_base_oid"),
         )
 
-    def cleanup_workspace(repo, path, home):
+    def cleanup_workspace(repo, path, home, **_kwargs):
         return None
 
     def run_validations(target, commands, **route):
