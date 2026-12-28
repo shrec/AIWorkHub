@@ -12761,7 +12761,8 @@ def run_validations(
                         "environment": _validation_environment_provenance(env),
                     }
             if result.returncode != 0:
-                record.update(row_failure_excerpt(_is_pytest_validation_command(tokens), stdout, stderr))  # NF-2026-03209: after every verdict field
+                record.update(row_failure_excerpt(  # NF-2026-03209: after every verdict field
+                    _is_pytest_validation_command(tokens), stdout, stderr, record.get("validation_output_dir")))
             results.append(record)
             if on_row is not None:  # NF-2026-03187: the caller may store a green row now
                 on_row(index, record)

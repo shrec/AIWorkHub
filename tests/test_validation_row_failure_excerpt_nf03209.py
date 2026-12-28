@@ -219,3 +219,35 @@ def test_excerpt_changes_no_verdict_even_when_it_imitates_an_environment_restric
     )
     assert ww._validation_failure_class(plain) == ww._validation_failure_class(imitating)
     assert ww._validation_failure_receipt(plain) == ww._validation_failure_receipt(imitating)
+
+
+_PKG = "D:/tree/out/build/default/CMakeFiles/pkgRedirects"
+_CMAKE_ERR = (
+    "CMake Error: Unable to (re)create the private pkgRedirects directory:\n"
+    f"  {_PKG}\n"
+    "This may be caused by not having read/write access to the build directory.\n"
+    "Try specifying a location with read/write access like:\n"
+    "  cmake -B build\n"
+    "\n"
+    "Preset CMake variables: unrelated\n"
+)
+
+
+def test_a_cause_line_ending_with_a_colon_keeps_the_lines_that_name_the_path():
+    lines = _excerpt_of(_CMAKE_ERR).splitlines()
+    assert lines[1] == _PKG
+    assert lines[-1] == "cmake -B build"  # stops at the empty line
+
+
+def test_a_refused_build_dir_leads_the_excerpt_with_its_reason():
+    refused = {
+        "path": "out/build/default",
+        "granted": False,
+        "reason": "validation_output_dir_not_granted:tracked_files",
+    }
+    lines = vfm.row_failure_excerpt(False, "", _CMAKE_ERR, refused)["failure_excerpt"].splitlines()
+    assert "out/build/default" in lines[0] and "tracked_files" in lines[0]
+    assert _PKG in lines
+    plain = vfm.row_failure_excerpt(False, "", _CMAKE_ERR)
+    assert vfm.row_failure_excerpt(False, "", _CMAKE_ERR, dict(refused, granted=True)) == plain
+    assert vfm.row_failure_excerpt(True, "", _CMAKE_ERR, refused) == {}

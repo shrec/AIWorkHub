@@ -10,7 +10,8 @@ a verdict.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 # (framework, pattern, names_a_failing_case). A line matching any pattern is a
 # failure-marker line; the case-header subset names one failing test/assertion.
@@ -95,9 +96,10 @@ def cause_excerpt(lines: Iterable[str]) -> str:
     """The cause lines of a failed run out of ``lines``, bounded and in output order.
 
     Kept: pytest ``E `` lines, lines matching :data:`EXCERPT_CAUSE` and the
-    case-header line of catch2, ctest and gtest; after a catch2/gtest header
-    also the following non-empty lines up to the first empty line, at most
-    :data:`EXCERPT_BLOCK_LINES`. Deduplicated, each line cut to
+    case-header line of catch2, ctest and gtest; after a catch2/gtest header, or
+    a cause line that ends with ``:`` (CMake puts the path and the message on the
+    next lines), also the following non-empty lines up to the first empty line,
+    at most :data:`EXCERPT_BLOCK_LINES`. Deduplicated, each line cut to
     :data:`MAX_EXCERPT_LINE_CHARS`; the joined string never exceeds
     :data:`MAX_EXCERPT_CHARS`. Empty when nothing matches.
     """
@@ -108,8 +110,9 @@ def cause_excerpt(lines: Iterable[str]) -> str:
     for raw in lines:
         text = raw.rstrip()
         header = [with_block for pattern, with_block in _EXCERPT_CASE_HEADERS if pattern.search(text)]
-        wanted = bool(header) or bool(EXCERPT_PYTEST_LINE.match(text) or EXCERPT_CAUSE.search(text))
-        if True in header:
+        cause = bool(EXCERPT_CAUSE.search(text))
+        wanted = bool(header) or cause or bool(EXCERPT_PYTEST_LINE.match(text))
+        if True in header or (cause and text.endswith(":")):
             block = EXCERPT_BLOCK_LINES
         elif block:
             if not text.strip():
@@ -131,16 +134,26 @@ def cause_excerpt(lines: Iterable[str]) -> str:
     return "\n".join(kept)
 
 
-def row_failure_excerpt(is_pytest_command: bool, stdout: str, stderr: str) -> dict[str, str]:
+def row_failure_excerpt(
+    is_pytest_command: bool, stdout: str, stderr: str, output_dir: Mapping[str, Any] | None = None
+) -> dict[str, str]:
     """The ``failure_excerpt`` field of a failed or timed-out declared row, or ``{}``.
 
     Reads the FULL in-memory stdout then stderr (the stored head/tail keep only
     4096 characters each). A pytest command has its own digest and gets none.
-    Evidence for a reader only: the caller sets it after every verdict field.
+    ``output_dir`` is the row's ``validation_output_dir`` receipt: a refused build
+    dir leads the excerpt with its path and reason, since the tool's own error
+    only says it could not write there. Evidence for a reader only: the caller
+    sets it after every verdict field.
     """
     if is_pytest_command:
         return {}
-    excerpt = cause_excerpt(str(stdout or "").splitlines() + str(stderr or "").splitlines())
+    refused = (
+        [f"build dir write access refused: {output_dir.get('path')} ({output_dir.get('reason')})"]
+        if output_dir and output_dir.get("granted") is False
+        else []
+    )
+    excerpt = cause_excerpt(refused + str(stdout or "").splitlines() + str(stderr or "").splitlines())
     return {"failure_excerpt": excerpt} if excerpt else {}
 
 

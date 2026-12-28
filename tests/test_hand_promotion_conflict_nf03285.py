@@ -359,6 +359,7 @@ def test_conflict_refusal_without_hand_promotion_names_the_argument(
     assert result["ok"] is False
     assert result["error"].startswith("terminal_substatus_not_review_ready:promotion_conflict")
     assert "hand_promotion" in result["next"]
+    assert "aiworkhub_task_reject_review" in result["next"]
 
 
 def test_review_ready_hand_promotion_runs_no_declared_command(

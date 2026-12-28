@@ -38,6 +38,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
     subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
     task_store.initialize_repository(root)
+    # The release cut's basetemp lies inside a git checkout: not what is tested here.
+    monkeypatch.setattr(card_read_roots, "_nearest_git_ancestor", lambda _key: None)
     monkeypatch.setattr(core, "repo_root", lambda: root)
     monkeypatch.setattr(
         core,

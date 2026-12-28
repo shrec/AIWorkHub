@@ -5894,7 +5894,12 @@ def accept_review(
                 "task_id": task_id,
                 # NF-2026-03285: only a promotion_conflict card has a way forward.
                 **(
-                    {"next": "aiworkhub_agent_accept_review with hand_promotion={commit_sha, reason}"}
+                    {
+                        "next": "aiworkhub_task_reject_review with to=pending, relaunch=true and a "
+                        "reason naming the conflicting files: the worker redoes the merge on current "
+                        "canonical; or merge by hand, commit, then "
+                        "aiworkhub_agent_accept_review with hand_promotion={commit_sha, reason}"
+                    }
                     if str(terminal_review.get("substatus") or "")
                     == HAND_PROMOTION_CONFLICT_SUBSTATUS
                     else {}
