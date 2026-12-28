@@ -909,6 +909,7 @@ def test_preflight_names_each_of_the_six_measured_failure_classes(
         "module_size_ratchet_exceeded",
         "lint_ruff",
         "lint_diff_check",
+        "lint_declared_check",
         "os_dependency_boundary",
     }
 

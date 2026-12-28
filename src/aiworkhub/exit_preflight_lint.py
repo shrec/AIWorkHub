@@ -12,19 +12,28 @@ and the containment rules are identical.  No raw subprocess is spawned here.
 The result is advisory: a missing tool, a timeout, a contained worker or an
 unparseable output is reported as ``{checked: False, reason}`` and never
 raises, never blocks and never marks anything satisfied.
+The declared lint/typecheck step runs the repo's applicable lint and typecheck
+commands through the same lane.
 """
 
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+import shlex
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 LINT_RUFF_CLASS = "lint_ruff"
 LINT_DIFF_CHECK_CLASS = "lint_diff_check"
-LINT_FAILURE_CLASSES: tuple[str, ...] = (LINT_RUFF_CLASS, LINT_DIFF_CHECK_CLASS)
+LINT_DECLARED_CLASS = "lint_declared_check"
+LINT_FAILURE_CLASSES: tuple[str, ...] = (
+    LINT_RUFF_CLASS,
+    LINT_DIFF_CHECK_CLASS,
+    LINT_DECLARED_CLASS,
+)
 
 MAX_LINT_FINDINGS = 20
 MAX_LINT_MESSAGE_CHARS = 200
@@ -34,6 +43,7 @@ MAX_LINT_OUTPUT_BYTES = 1 << 20
 LINT_TIMEOUT_SECONDS = 120
 # Distinct receipt slots so a lint log never shares a file with a declared row.
 _SLOT_RUFF, _SLOT_UNTRACKED, _SLOT_TRACKED, _SLOT_NO_INDEX = 9001, 9002, 9003, 9004
+_SLOT_DECLARED = 9005
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 _DIFF_CHECK_LINE_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+): (?P<message>\S.*)$")
@@ -47,11 +57,23 @@ def _clip(text: Any) -> str:
     return " ".join(str(text).split())[:MAX_LINT_MESSAGE_CHARS]
 
 
-def _run(ctx: Any, workspace: Any, command: str, slot: int, digest: str) -> tuple[int, str]:
-    """Run one command through the validation runner; return (returncode, output)."""
+def _run(
+    ctx: Any,
+    workspace: Any,
+    command: str,
+    slot: int,
+    digest: str,
+    timeout: int | None = None,
+    force: bool = True,
+) -> tuple[int, str]:
+    """Run one command through the validation runner; return (returncode, output).
+
+    ``timeout`` bounds this one command; ``None`` keeps LINT_TIMEOUT_SECONDS.
+    """
 
     from . import worker_ai_tools_mcp as tools
 
+    seconds = LINT_TIMEOUT_SECONDS if timeout is None else timeout
     run_dir = tools._validation_run_dir(ctx, getattr(workspace, "repo", None))
     if getattr(ctx, "contained_worker", None):
         # An AppContainer worker's server runs on the host and never executes
@@ -67,8 +89,8 @@ def _run(ctx: Any, workspace: Any, command: str, slot: int, digest: str) -> tupl
                 selected=[0],
                 candidate_digest=digest,
                 run_dir=run_dir,
-                force=True,
-                timeout_seconds=LINT_TIMEOUT_SECONDS,
+                force=force,
+                timeout_seconds=seconds,
             )
     else:
         receipt = tools._run_one_validation(
@@ -78,8 +100,8 @@ def _run(ctx: Any, workspace: Any, command: str, slot: int, digest: str) -> tupl
             index=slot,
             candidate_digest=digest,
             run_dir=run_dir,
-            force=True,
-            timeout_seconds=LINT_TIMEOUT_SECONDS,
+            force=force,
+            timeout_seconds=seconds,
         )
     if receipt.get("timed_out"):
         raise _Unchecked("timeout")
@@ -94,6 +116,98 @@ def _run(ctx: Any, workspace: Any, command: str, slot: int, digest: str) -> tupl
     if len(raw) > MAX_LINT_OUTPUT_BYTES:
         raise _Unchecked("output_too_large")
     return returncode, raw.decode("utf-8", errors="replace")
+
+
+LINT_DECLARED_TIMEOUT_CAP_SECONDS = 300
+MAX_DECLARED_FALLBACK_LINES = 5
+_DECLARED_KINDS = ("lint", "typecheck")
+_RUFF_HEAD = ("{python}", "-m", "ruff", "check")
+
+
+def _declared(
+    ctx: Any, workspace: Any, root: Path, changed_paths: Sequence[Any], digest: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run the repo's declared lint/typecheck checks that apply to the changed paths.
+
+    The policy is the canonical repo's, unless the changed paths include the repo
+    config itself (the rule ``run_review_ready_quality_gate`` uses).  Test and
+    build kinds never run here, and a ``{python} -m ruff check`` entry is the ruff
+    step's job.  Applicability sees every changed path, deleted ones included.
+    Returns ``(findings, meta)``: a malformed config or a check that cannot run is
+    ``checked: False`` with its reason and never a finding.
+    """
+
+    from . import quality_evidence as qe
+    from .task_templates import COMMAND_PYTHON
+
+    paths = sorted({str(path).strip().replace("\\", "/") for path in changed_paths} - {""})
+    if not paths:
+        return [], {"checked": True, "reason": "no_applicable_changed_files"}
+    policy_root = (
+        root
+        if any(posixpath.normpath(path) == qe.CONFIG_RELATIVE_PATH for path in paths)
+        else Path(workspace.repo)
+    )
+    try:
+        config = qe.load_repo_config(policy_root)
+    except qe.MalformedConfigError as exc:
+        return [], {"checked": False, "reason": _clip(f"malformed_config:{exc}")}
+    selected: list[dict[str, Any]] = []
+    for entry in config.get("checks", []):
+        command = tuple(str(part) for part in entry.get("command", ()))
+        if entry.get("kind") not in _DECLARED_KINDS or command[:4] == _RUFF_HEAD:
+            continue
+        applies, _skip_reason = qe._declared_check_applicability(
+            entry, changed_paths=tuple(paths), effective_risk_tier=qe.RISK_HIGH
+        )
+        if applies:
+            selected.append(entry)
+    if not selected:
+        return [], {"checked": True, "reason": "no_applicable_declared_checks"}
+    findings: list[dict[str, Any]] = []
+    ran: list[str] = []
+    unchecked: dict[str, str] = {}
+    for entry in selected:
+        check_id = str(entry.get("id"))
+        argv = [COMMAND_PYTHON if part == "{python}" else part for part in entry["command"]]
+        command_text = shlex.join(str(part) for part in argv)
+        declared_timeout = entry.get("timeout_seconds")
+        seconds = min(
+            declared_timeout
+            if isinstance(declared_timeout, int) and not isinstance(declared_timeout, bool)
+            else LINT_TIMEOUT_SECONDS,
+            LINT_DECLARED_TIMEOUT_CAP_SECONDS,
+        )
+        try:
+            returncode, text = _run(
+                ctx, workspace, command_text, _SLOT_DECLARED, digest,
+                timeout=seconds, force=False,
+            )
+        except _Unchecked as exc:
+            unchecked[check_id] = str(exc)
+            continue
+        ran.append(check_id)
+        if returncode == 0:
+            continue
+        if "No module named" in text:  # the declared tool is not installed here
+            unchecked[check_id] = "tool_unavailable"
+            continue
+        lines = qe._failure_violation_lines(f"stdout:\n{text}")
+        if not lines:
+            tail = [line for line in text.splitlines() if line.strip()]
+            lines = tail[-MAX_DECLARED_FALLBACK_LINES:] or [f"exit {returncode}"]
+        for line in lines:
+            findings.append({
+                "failure_class": LINT_DECLARED_CLASS,
+                "check_id": check_id,
+                "message": _clip(line),
+                "action": _clip(
+                    f"fix declared check {check_id} ({command_text}); the accept gate "
+                    "runs that declared command on the whole candidate"
+                ),
+            })
+    reason = "; ".join(f"{key}:{value}" for key, value in sorted(unchecked.items())) or "ok"
+    return findings, {"checked": not unchecked, "reason": reason, "checks": ran}
 
 
 def _existing(root: Path, paths: Sequence[Any]) -> list[str]:
@@ -278,6 +392,11 @@ def lint_findings(
                 continue
             findings.extend(rows)
             meta[name] = {"checked": True, "findings": len(rows), **detail}
+        declared_rows, declared_meta = _declared(ctx_like, workspace, root, changed_paths, digest)
+        findings.extend(declared_rows)
+        meta["declared"] = declared_meta
+        if not declared_meta["checked"]:
+            unchecked["declared"] = str(declared_meta["reason"])
         meta["findings_total"] = len(findings)
         meta["truncated"] = len(findings) > MAX_LINT_FINDINGS
         meta["checked"] = not unchecked

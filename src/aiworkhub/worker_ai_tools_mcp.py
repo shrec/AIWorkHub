@@ -12478,7 +12478,7 @@ EXIT_PREFLIGHT_FAILURE_CLASSES: tuple[str, ...] = (
     # Same vocabulary as ``exit_preflight_lint.LINT_FAILURE_CLASSES``; a test
     # pins the two together (that module is imported lazily, see exit_preflight).
     "lint_ruff",
-    "lint_diff_check",
+    "lint_diff_check", "lint_declared_check",
     "os_dependency_boundary",
 )
 _GATEABLE_MCP_TOOLS: tuple[str, ...] = (
