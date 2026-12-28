@@ -55,6 +55,7 @@ test in every selection (NF-2026-01148). A release cut's basetemp is
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import shlex
@@ -62,6 +63,7 @@ import shutil
 import sys
 import sysconfig
 import tempfile
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -148,6 +150,9 @@ _NARROWING_OPTIONS = frozenset(
 )
 # Option destinations under which pytest reports tests without running their bodies.
 _NO_RUN_OPTIONS = (("collectonly", "collect_only"), ("setuponly", "setup_only"), ("setupplan", "setup_plan"))
+# NF-2026-03192: distinct child sources scanned per process kept for reuse (a test repeats its
+# payload; the least recently used goes first).
+_SCAN_CACHE_LIMIT = 256
 
 
 class RecorderError(RuntimeError):
@@ -162,19 +167,33 @@ class _Sink:
     errors: int = 0
     # NF-2026-02542: why ``errors`` counted, ``<phase or audit event>:<exception type>`` -> count.
     reasons: dict[str, int] = field(default_factory=dict)
+    # NF-2026-03192: how many of ``errors`` were a skip, and why each ``*`` child is the whole
+    # repository (reason -> count).
+    skips: int = 0
+    child_reasons: dict[str, int] = field(default_factory=dict)
 
-    def fail(self, reason: str) -> None:
+    def fail(self, reason: str, *, skipped: bool = False) -> None:
         """Count one error that makes the record incomplete, with its named reason."""
         self.errors += 1
         self.reasons[reason] = self.reasons.get(reason, 0) + 1
+        if skipped:
+            self.skips += 1
+
+    def whole(self, reason: str) -> None:
+        """Record a child that cannot be narrowed: the whole repository, with its reason."""
+        self.children.add(_select.WHOLE_REPOSITORY)
+        self.child_reasons[reason] = self.child_reasons.get(reason, 0) + 1
 
     def absorb(self, other: _Sink) -> None:
         self.code |= other.code
         self.reads |= other.reads
         self.children |= other.children
         self.errors += other.errors
+        self.skips += other.skips
         for reason, count in other.reasons.items():
             self.reasons[reason] = self.reasons.get(reason, 0) + count
+        for reason, count in other.child_reasons.items():
+            self.child_reasons[reason] = self.child_reasons.get(reason, 0) + count
 
     def row(self, test_file: str) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -186,12 +205,16 @@ class _Sink:
         }
         if self.errors > 0 and self.reasons:
             row[_select.INCOMPLETE_REASONS_KEY] = {reason: self.reasons[reason] for reason in sorted(self.reasons)}
+        if self.errors > 0 and self.skips == self.errors:  # a skip is all that stopped it
+            row[_select.SKIPPED_KEY] = True
+        if self.child_reasons:
+            row[_select.CHILD_REASONS_KEY] = {reason: self.child_reasons[reason] for reason in sorted(self.child_reasons)}
         return row
 
 
-def incomplete_reasons(row: Mapping[str, Any]) -> dict[str, int]:
-    """The well-formed ``INCOMPLETE_REASONS_KEY`` counts of a decoded row; {} without them."""
-    found = row.get(_select.INCOMPLETE_REASONS_KEY)
+def _row_counts(row: Mapping[str, Any], key: str) -> dict[str, int]:
+    """The well-formed ``reason -> count`` mapping a decoded row holds under ``key``; {} without."""
+    found = row.get(key)
     if not isinstance(found, Mapping):
         return {}
     return {
@@ -199,6 +222,16 @@ def incomplete_reasons(row: Mapping[str, Any]) -> dict[str, int]:
         for reason, count in found.items()
         if isinstance(reason, str) and isinstance(count, int) and not isinstance(count, bool) and count > 0
     }
+
+
+def incomplete_reasons(row: Mapping[str, Any]) -> dict[str, int]:
+    """The well-formed ``INCOMPLETE_REASONS_KEY`` counts of a decoded row; {} without them."""
+    return _row_counts(row, _select.INCOMPLETE_REASONS_KEY)
+
+
+def child_reasons(row: Mapping[str, Any]) -> dict[str, int]:
+    """The well-formed ``CHILD_REASONS_KEY`` counts of a decoded row; {} without them."""
+    return _row_counts(row, _select.CHILD_REASONS_KEY)
 
 
 def function_qualname(qualname: str) -> str:
@@ -511,7 +544,7 @@ def _read_shards(shards: Iterable[Path]) -> _ShardRead:
             sink.absorb(
                 _Sink(
                     set(row["code"]), set(row["reads"]), set(row["children"]), int(row["incomplete"]),
-                    incomplete_reasons(row),
+                    incomplete_reasons(row), int(row.get(_select.SKIPPED_KEY) is True), child_reasons(row),
                 )
             )
         read.import_time.update(payload["import_time"])
@@ -622,6 +655,8 @@ def merge_shards(
         "digests": digests,
         "import_time": sorted(read.import_time),
         "import_reads": {path: sorted(read.import_reads[path]) for path in sorted(read.import_reads)},
+        # NF-2026-03192: a skipped row is a complete record only on the platform that recorded it.
+        _select.PLATFORM_KEY: _select.current_platform(),
     }
     # NF-2026-02559: where the selector finds the recorded content to classify drift since
     # this recording; outside a git checkout it is omitted and the selector walks history.
@@ -713,6 +748,10 @@ class ImpactRecorder:
         self.shard_dir: Path | None = None
         self._shard_refused: tuple[str, ...] = ()
         self._shard_outcomes: list[dict[str, Any]] = []
+        # NF-2026-03192: child source scans, (directory, sha256) -> (entries, reason), bounded by
+        # _SCAN_CACHE_LIMIT; ``scan_stats`` counts the hits and misses that measure the cache.
+        self._scan_cache: OrderedDict[tuple[str | None, str], tuple[frozenset[str], str | None]] = OrderedDict()
+        self.scan_stats = {"hits": 0, "misses": 0}
 
     # -- monitoring -------------------------------------------------------------------
 
@@ -807,7 +846,7 @@ class ImpactRecorder:
         path = self._code_path(code.co_filename)
         if path is None:
             if self._windows and _is_unaudited_launcher(code):
-                self._windows[-1].children.add(_select.WHOLE_REPOSITORY)
+                self._windows[-1].whole("unaudited_launcher")
             return sys.monitoring.DISABLE
         if code.co_name == "<module>":
             if self._windows:  # a lazy import: its body may call what this window already disabled
@@ -848,7 +887,7 @@ class ImpactRecorder:
             elif sink is not None and event == "subprocess.Popen":
                 self._on_popen(sink, args)
             elif sink is not None and not _inside_subprocess():
-                sink.children.add(_select.WHOLE_REPOSITORY)  # os.spawn*, os.system, fork, ...
+                sink.whole(f"unobserved_event:{event}")  # os.spawn*, os.system, fork, ...
         except Exception as exc:  # noqa: BLE001 -- raising here would fail the audited call itself
             if sink is not None:  # the test is then recorded incomplete and always selected
                 sink.fail(f"audit:{event}:{type(exc).__name__}")
@@ -886,9 +925,12 @@ class ImpactRecorder:
         program = os.fsdecode(executable) if executable is not None else (words[0] if words else "")
         directory = os.fsdecode(cwd) if cwd is not None else os.getcwd()
         if _is_python(program):
-            sink.children.update(self.child_entries(words[1:], directory))
+            entries, reason = self._child_entries(words[1:], directory)
+            sink.children.update(entries)
+            if reason is not None:
+                sink.child_reasons[reason] = sink.child_reasons.get(reason, 0) + 1
         elif runs_unseen_code(program, words[1:], directory, env):
-            sink.children.add(_select.WHOLE_REPOSITORY)
+            sink.whole("unobserved_launcher")
 
     def _exists(self, path: str) -> bool:
         return (self.root / path).is_file()
@@ -898,8 +940,14 @@ class ImpactRecorder:
 
         A child that cannot be narrowed to repository files can still import repository
         code, so it is the whole repository. Only a child with no entry point at all
-        (``python -V``) is empty.
+        (``python -V``) is empty, and a ``-c`` payload or script outside the repository that
+        imports only the standard library (NF-2026-03192).
         """
+        return self._child_entries(args, cwd)[0]
+
+    def _child_entries(self, args: list[str], cwd: str) -> tuple[set[str], str | None]:
+        """``child_entries`` and, when the child is ``*``, the short reason it could not be narrowed."""
+        whole = {_select.WHOLE_REPOSITORY}
         index = 0
         while index < len(args):
             word = args[index]
@@ -907,24 +955,73 @@ class ImpactRecorder:
             if word in ("-m", "-c") or (word[:2] in ("-m", "-c") and not word.startswith("--")):
                 payload = value if len(word) == 2 else word[2:]
                 if word.startswith("-m"):
-                    return set(_select.resolve_module(payload, self._exists)) or {_select.WHOLE_REPOSITORY}
-                scan = _select.scan_imports(payload, self._exists)
-                if scan is None or scan.dynamic or scan.opaque:  # it imports beyond its statements
-                    return {_select.WHOLE_REPOSITORY}
-                return set(scan.static) or {_select.WHOLE_REPOSITORY}
+                    found = set(_select.resolve_module(payload, self._exists))
+                    return (found, None) if found else (whole, "module_unresolved")
+                return self._scan_child(payload, cwd)  # it imports beyond its statements: ``*``
             if word in _OPTIONS_WITH_VALUE:
                 index += 2
                 continue
             if word == "-":
-                return {_select.WHOLE_REPOSITORY}
+                return whole, "stdin"
             if word.startswith("-"):
                 if word in _EXITS_BEFORE_RUNNING:
-                    return set()
+                    return set(), None
                 index += 1
                 continue
-            script = self._relative(os.path.join(cwd, word))
-            return {script} if script is not None and script.endswith(".py") else {_select.WHOLE_REPOSITORY}
-        return {_select.WHOLE_REPOSITORY}  # no script and no -c/-m: the program comes from stdin
+            path = os.path.join(cwd, word)
+            script = self._relative(path)
+            if script is None:
+                return self._scan_script(path)
+            return ({script}, None) if script.endswith(".py") else (whole, "script_not_python")
+        return whole, "stdin"  # no script and no -c/-m: the program comes from stdin
+
+    def _scan_script(self, path: str) -> tuple[set[str], str | None]:
+        """A script outside the repository, read once up to the scan bound (NF-2026-03192).
+
+        Only a regular file is opened: ``/dev/stdin``, a FIFO or ``CON`` would block on, or
+        consume, what the traced program itself reads.
+        """
+        try:
+            if not os.path.isfile(path):
+                return {_select.WHOLE_REPOSITORY}, "script_unreadable"
+            with open(path, "rb") as handle:
+                data = handle.read(_select.MAX_CHILD_SOURCE + 1)
+        except OSError:
+            return {_select.WHOLE_REPOSITORY}, "script_unreadable"
+        return self._scan_child(data, os.path.dirname(path))
+
+    def _scan_child(self, source: str | bytes, directory: str) -> tuple[set[str], str | None]:
+        """Scan a child's source once per distinct (directory, content); never raises.
+
+        The directory is the child's ``sys.path[0]``: a standard-library name with a module of
+        that name there is not the standard library. A failure of the scan is the reason the
+        child stays ``*``; it never reaches the traced program.
+        """
+        try:
+            raw = source if isinstance(source, bytes) else source.encode("utf-8", "surrogatepass")
+            key = (directory, hashlib.sha256(raw).hexdigest())
+            cached = self._scan_cache.get(key)
+            if cached is None:
+                self.scan_stats["misses"] += 1
+
+                def shadowed(name: str) -> bool:
+                    base = os.path.join(directory, name)
+                    return os.path.isfile(f"{base}.py") or os.path.isfile(os.path.join(base, "__init__.py"))
+
+                scan = _select.scan_child_source(source, self._exists, shadowed=shadowed)
+                cached = (scan.entries, scan.reason)
+                self._scan_cache[key] = cached
+                while len(self._scan_cache) > _SCAN_CACHE_LIMIT:
+                    self._scan_cache.popitem(last=False)
+            else:
+                self.scan_stats["hits"] += 1
+                self._scan_cache.move_to_end(key)
+        except Exception as exc:  # noqa: BLE001 -- the traced program must not see a scan failure
+            return {_select.WHOLE_REPOSITORY}, f"scan_error:{type(exc).__name__}"
+        entries, reason = cached
+        if reason is not None:
+            return {_select.WHOLE_REPOSITORY}, reason
+        return set(entries), None
 
     # -- pytest hooks -----------------------------------------------------------------
 
@@ -982,8 +1079,10 @@ class ImpactRecorder:
         self, item: pytest.Item, call: pytest.CallInfo[None]
     ) -> Generator[None, object, object]:
         if call.excinfo is not None and item.nodeid in self._open_tests:
-            # it stopped before its tail ran; the phase and exception name why (NF-2026-02542)
-            self._open_tests[item.nodeid].fail(f"{call.when}:{call.excinfo.typename}")
+            # it stopped before its tail ran; the phase and exception name why (NF-2026-02542).
+            # NF-2026-03192: a skip is marked, so the selector can tell it from a failure.
+            skipped = isinstance(call.excinfo.value, pytest.skip.Exception)
+            self._open_tests[item.nodeid].fail(f"{call.when}:{call.excinfo.typename}", skipped=skipped)
         return (yield)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)

@@ -143,6 +143,31 @@ RECORDED_HEAD_KEY = "recorded_head"
 # count; explain_incomplete sums them over the map. A row recorded before has none.
 INCOMPLETE_REASONS_KEY = "incomplete_reasons"
 UNEXPLAINED_INCOMPLETE = "unexplained"
+# NF-2026-03192: a row whose only incompleteness is a skip (``SKIPPED_KEY``), the platform the
+# map was recorded on (``PLATFORM_KEY``), and why each ``*`` child of a row is the whole
+# repository (``CHILD_REASONS_KEY``, reason -> count). A map or row without them is read as
+# before: a skipped row is incomplete, and a ``*`` is unexplained.
+SKIPPED_KEY = "skipped"
+PLATFORM_KEY = "platform"
+CHILD_REASONS_KEY = "child_reasons"
+# A child's ``-c`` payload or script longer than this is not parsed: its child stays ``*``.
+MAX_CHILD_SOURCE = 65536
+
+
+def current_platform() -> str:
+    """``windows``, ``linux`` or ``macos`` for this process; ``""`` when it is none of them.
+
+    The recorder stamps it into the map (``PLATFORM_KEY``) and the selector compares it, so
+    a skip is trusted only on a platform this names. Unknown is never equal to anything.
+    """
+    try:
+        from .platform_io import is_linux, is_macos, is_windows
+    except ImportError:  # loaded outside the package: the platform is not known
+        return ""
+    for name, probe in (("windows", is_windows), ("linux", is_linux), ("macos", is_macos)):
+        if probe():
+            return name
+    return ""
 # NF-2026-02542: builtins whose call on pure arguments only builds a value, so a module
 # binding assigned one stays a pure binding (_pure_expression).
 _PURE_CONSTRUCTORS = frozenset({"frozenset", "set", "tuple", "list", "dict"})
@@ -418,6 +443,144 @@ def imported_files(
     """Repository files ``source`` imports with ``import`` statements; None when it does not parse."""
     scan = scan_imports(source, exists, origin=origin)
     return None if scan is None else set(scan.static)
+
+
+# NF-2026-03192: what a child's source can do that no import edge shows. Each is a name the
+# scan refuses to narrow (the child stays ``*``): code built or imported by name at run time,
+# a nested process launch, and a file read (a data file a child reads has no edge either).
+_UNSEEN_NAMES = _MODULE_IMPORTERS | frozenset(
+    {
+        "exec", "eval", "getattr", "globals", "locals", "vars", "breakpoint", "run_path", "exec_module",
+        "load_module", "find_module", "__builtins__",
+    }
+)
+_LAUNCH_NAMES = frozenset(
+    {
+        "system", "popen", "Popen", "fork", "forkpty", "posix_spawn", "posix_spawnp", "startfile",
+        "check_call", "check_output", "getoutput", "getstatusoutput", "create_subprocess_exec",
+        "create_subprocess_shell", "subprocess_exec", "subprocess_shell",
+    }
+)
+_EXEC_FAMILY = re.compile(r"(?:exec|spawn)[lv]p?e?")
+_FILE_ACCESS_NAMES = frozenset(
+    {
+        "open", "fdopen", "open_code", "FileIO", "read_text", "read_bytes",
+        "listdir", "scandir", "walk", "fwalk", "iterdir", "glob", "rglob",
+    }
+)
+# The standard-library modules a narrowed child may import: none reads a file, runs code or
+# launches a process for its caller except through a name above. An allowlist, so a module nobody
+# thought of (sqlite3, shutil, zipfile, ...) keeps the child ``*`` instead of hiding what it read.
+_PLAIN_MODULES = frozenset(
+    {
+        "__future__", "_thread", "abc", "array", "asyncio", "atexit", "base64", "binascii", "bisect",
+        "builtins", "collections", "contextlib", "contextvars", "copy", "dataclasses", "datetime",
+        "decimal", "enum", "errno", "faulthandler", "fractions", "functools", "gc", "getpass",
+        "hashlib", "heapq", "hmac", "io", "itertools", "json", "locale", "math", "msvcrt", "numbers",
+        "operator", "os", "pathlib", "platform", "queue", "random", "re", "resource", "secrets",
+        "select", "selectors", "signal", "socket", "stat", "statistics", "string", "struct", "sys",
+        "tempfile", "textwrap", "threading", "time", "traceback", "types", "typing", "uuid",
+        "warnings", "weakref", "zlib",
+    }
+)
+_STDLIB_MODULES: frozenset[str] = frozenset(getattr(sys, "stdlib_module_names", ()))
+
+
+@dataclass(frozen=True)
+class ChildScan:
+    """What a child interpreter's source starts from: repository files, or why it is ``*``."""
+
+    entries: frozenset[str]
+    reason: str | None = None  # set: the child cannot be narrowed (``entries`` is then empty)
+
+
+def _unseen_reason(name: str) -> str | None:
+    if name in _UNSEEN_NAMES:
+        return f"unseen_code:{name}"
+    if name in _LAUNCH_NAMES or _EXEC_FAMILY.fullmatch(name):
+        return f"process_launch:{name}"
+    if name in _FILE_ACCESS_NAMES:
+        return f"file_access:{name}"
+    return None
+
+
+def _node_reason(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return _unseen_reason(node.id)
+    if isinstance(node, ast.Attribute):
+        return _unseen_reason(node.attr)
+    if isinstance(node, ast.ImportFrom):
+        return next((found for alias in node.names if (found := _unseen_reason(alias.name))), None)
+    if isinstance(node, ast.Call) and _dynamic_target(node)[0]:
+        return "unseen_code:dynamic_import"
+    return None
+
+
+def scan_child_source(
+    source: bytes | str,
+    exists: Callable[[str], bool],
+    *,
+    shadowed: Callable[[str], bool] | None = None,
+) -> ChildScan:
+    """The repository files a child's ``-c`` payload or script starts from (NF-2026-03192).
+
+    One parse, bounded by ``MAX_CHILD_SOURCE``. Static imports of repository modules are the
+    entries. A source importing only the standard library, with no dynamic import or
+    execution, no nested process launch and no file access, has no entries at all. Anything
+    else -- too long, unparsable, a refused name, a standard-library module outside
+    ``_PLAIN_MODULES``, a relative import, an import that is neither repository nor
+    standard library -- is the named reason it stays ``*``.
+    ``shadowed`` says a standard-library name is a local module of the script's directory.
+    """
+    if len(source) > MAX_CHILD_SOURCE:
+        return ChildScan(frozenset(), "payload_oversized")
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ChildScan(frozenset(), "payload_unparsable")
+    entries: set[str] = set()
+    foreign: set[str] = set()
+    for node in ast.walk(tree):
+        reason = _node_reason(node)
+        if reason is not None:
+            return ChildScan(frozenset(), reason[:80])
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                return ChildScan(frozenset(), "relative_import")
+            base = node.module or ""
+            modules = [base, *(f"{base}.{alias.name}" if base else alias.name for alias in node.names)]
+        else:
+            continue
+        for name in modules:
+            if not name or name.endswith(".*"):
+                continue
+            found = resolve_module(name, exists)
+            top = name.split(".", 1)[0]
+            if found:
+                entries.update(found)
+            elif top not in _STDLIB_MODULES or (shadowed is not None and shadowed(top)):
+                foreign.add(top)
+            elif top not in _PLAIN_MODULES:
+                return ChildScan(frozenset(), f"unseen_module:{name}"[:80])
+    if entries:
+        return ChildScan(frozenset(entries))
+    if foreign:
+        return ChildScan(frozenset(), f"non_stdlib_import:{min(foreign)}"[:80])
+    return ChildScan(frozenset())
+
+
+def child_can_load(path: str, package_prefixes: tuple[str, ...]) -> bool:
+    """Whether a changed path can alter an opaque child (NF-2026-03192).
+
+    A child imports Python files that are not test modules, and loads as data the non-Python
+    files under a package directory (``package_prefixes``, each ending in ``/``). A changed
+    document elsewhere, or a changed test module, is neither.
+    """
+    if path.endswith(".py"):
+        return not is_test_module(path)
+    return path.startswith(package_prefixes)
 
 
 def _reach(starts: Iterable[str], edges: Mapping[str, Iterable[str]]) -> set[str]:
@@ -884,6 +1047,26 @@ def explain_incomplete(payload: Mapping[str, Any]) -> dict[str, Any]:
         for reason in named or [UNEXPLAINED_INCOMPLETE]:
             counts[reason] = counts.get(reason, 0) + 1
     return {"tests": len(rows), "incomplete": incomplete, "reasons": dict(sorted(counts.items()))}
+
+
+def explain_children(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """How many recorded tests have a ``*`` child, and how many carry each reason (NF-2026-03192).
+
+    A test counts once per distinct reason its row names (``CHILD_REASONS_KEY``); a ``*`` row
+    without reasons (recorded before them) counts as ``UNEXPLAINED_INCOMPLETE``.
+    """
+    rows = payload["tests"]
+    counts: dict[str, int] = {}
+    whole = 0
+    for row in rows.values():
+        if WHOLE_REPOSITORY not in row["children"]:
+            continue
+        whole += 1
+        reasons = row.get(CHILD_REASONS_KEY)
+        named = sorted(reason for reason in reasons if isinstance(reason, str)) if isinstance(reasons, Mapping) else []
+        for reason in named or [UNEXPLAINED_INCOMPLETE]:
+            counts[reason] = counts.get(reason, 0) + 1
+    return {"tests": len(rows), "whole_repository": whole, "reasons": dict(sorted(counts.items()))}
 
 
 def _io_workers(jobs: int) -> int:
@@ -2119,6 +2302,8 @@ class _Recorded:
     incomplete: bool
     # NF-2026-02560: the row's own digests (``ROW_DIGESTS_KEY``), overriding the shared ones.
     digests: Mapping[str, str] = field(default_factory=dict, compare=False)
+    # NF-2026-03192: the row's only incompleteness is a skip (``SKIPPED_KEY``).
+    skipped: bool = False
 
 
 def row_digests(row: Mapping[str, Any]) -> dict[str, str]:
@@ -2197,8 +2382,14 @@ def load_map(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 
 
 class _Selector:
-    def __init__(self, root: Path, base: str, head: str | None, payload: Mapping[str, Any]):
+    def __init__(
+        self, root: Path, base: str, head: str | None, payload: Mapping[str, Any], platform: str | None = None
+    ):
         self.root, self.base, self.head = root, base, head
+        # NF-2026-03192: a skip is a complete record only for the platform that recorded it.
+        self.platform = current_platform() if platform is None else platform
+        recorded_platform = payload.get(PLATFORM_KEY)
+        self.recorded_platform = recorded_platform if isinstance(recorded_platform, str) and recorded_platform else None
         objects = payload["objects"]
         self.tests: dict[str, _Recorded] = {}
         for nodeid, row in payload["tests"].items():
@@ -2211,6 +2402,7 @@ class _Selector:
                 children=frozenset(row["children"]),
                 incomplete=bool(row["incomplete"]),
                 digests=row_digests(row),
+                skipped=row.get(SKIPPED_KEY) is True,
             )
         self.digests: dict[str, str] = dict(payload["digests"])
         # A v2 map without it (or with a malformed one) still drifts through the history walk.
@@ -2313,7 +2505,9 @@ class _Selector:
                     self._pick(test.file if path == test.file else nodeid, f"stale:{path}")
             for path in sorted(references & forced):
                 self._pick(test.file, f"moved:{path}")
-            if test.incomplete:
+            # NF-2026-03192: a skip recorded on this platform is a complete record; one recorded
+            # elsewhere, or by a map without a platform, is as unknown as any other incomplete row.
+            if test.incomplete and not (test.skipped and self.recorded_platform == self.platform):
                 self._pick(nodeid, "incomplete_record")
         # NF-2026-02707: a moved path reaches its import-time importers like a stale one;
         # no row names a module only import executes, so skipping it would fail open.
@@ -2736,10 +2930,16 @@ class _Selector:
     ) -> None:
         """A child is opaque: re-run its test when the child's import closure changed.
 
-        A child that could not be narrowed (``*``) or whose closure imports a target this
-        selector cannot name can run anything, so any change at all re-runs the test.
+        A child that could not be narrowed (``*``) can run anything, so any change at all
+        re-runs the test. One whose closure imports a target this selector cannot name
+        (opaque) can import any Python file or load any data file of a package, so a change it
+        can load re-runs the test: a Python file that is not a test module, or a non-Python
+        file under a package directory (``child_can_load``, NF-2026-03192).
         Drift since recording passes ``prefix="drift:"`` with the drifted paths.
         """
+        package_directories = {"src", *(p.rsplit("/", 1)[0] for p in self.new_sources if p.endswith("/__init__.py"))}
+        package_prefixes = tuple(f"{directory}/" for directory in sorted(package_directories))
+        loadable = {path for path in changed if child_can_load(path, package_prefixes)}
         closures: dict[frozenset[str], set[str]] = {}
         for nodeid, test in self.tests.items():
             if not test.children:
@@ -2747,8 +2947,10 @@ class _Selector:
             if test.children not in closures:
                 closures[test.children] = graph.closure(test.children - {WHOLE_REPOSITORY})
             closure = closures[test.children]
-            if WHOLE_REPOSITORY in test.children or not closure.isdisjoint(graph.opaque):
+            if WHOLE_REPOSITORY in test.children:
                 hits = changed
+            elif not closure.isdisjoint(graph.opaque):
+                hits = loadable
             else:
                 hits = closure & changed_python
             for path in sorted(hits):
@@ -3087,6 +3289,7 @@ def select_tests(
     paths: Sequence[str] = (),
     map_path: Path | None = None,
     moved: Sequence[str] = (),
+    platform: str | None = None,
 ) -> Selection:
     """Apply the selection rules to the diff ``base..head`` (or ``base..working tree``).
 
@@ -3109,19 +3312,22 @@ def select_tests(
     if reasons or payload is None:
         return Selection(True, tuple(reasons), {}, changed_paths)
     try:
-        selector = _Selector(root, base, head, payload)
+        selector = _Selector(root, base, head, payload, platform)
     except (KeyError, IndexError, TypeError, AttributeError):
         return Selection(True, ("map_schema_mismatch",), {}, changed_paths)
     return selector.run(changes, changed_paths, forced)
 
 
-def _explain_main(map_path: Path, as_json: bool) -> int:
-    """``--explain-incomplete``: the map's incomplete records counted per reason (NF-2026-02542)."""
+def _explain_main(map_path: Path, as_json: bool, children: bool = False) -> int:
+    """``--explain-incomplete``: the map's incomplete records counted per reason (NF-2026-02542).
+
+    ``children`` counts the ``*`` children per reason instead (``--explain-children``).
+    """
     payload, problem = load_map(map_path)
     explained: dict[str, Any] | None = None
     if payload is not None:
         try:
-            explained = explain_incomplete(payload)
+            explained = explain_children(payload) if children else explain_incomplete(payload)
         except (KeyError, TypeError, AttributeError):
             problem = "map_schema_mismatch"
     if explained is None:
@@ -3132,7 +3338,10 @@ def _explain_main(map_path: Path, as_json: bool) -> int:
         return 0
     for reason, count in explained["reasons"].items():
         print(f"{reason}\t{count}")
-    print(f"incomplete {explained['incomplete']} of {explained['tests']} recorded test(s)")
+    if children:
+        print(f"whole repository {explained['whole_repository']} of {explained['tests']} recorded test(s)")
+    else:
+        print(f"incomplete {explained['incomplete']} of {explained['tests']} recorded test(s)")
     return 0
 
 
@@ -3154,19 +3363,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="print how many recorded tests are incomplete per reason instead of selecting",
     )
+    parser.add_argument(
+        "--explain-children",
+        action="store_true",
+        help="print how many recorded tests have a whole-repository child per reason instead of selecting",
+    )
     args = parser.parse_args(argv)
-    if args.base is None and not args.explain_incomplete:
+    explaining = args.explain_incomplete or args.explain_children
+    if args.base is None and not explaining:
         parser.error("--base is required")
     try:
-        if args.explain_incomplete and args.map:
-            return _explain_main(Path(args.map), args.json)
+        if explaining and args.map:
+            return _explain_main(Path(args.map), args.json, args.explain_children)
         if args.root is not None:
             root = Path(args.root)
         else:
             toplevel = _git(Path.cwd(), ["rev-parse", "--show-toplevel"])
             root = Path(toplevel.decode("utf-8", "surrogateescape").strip())
-        if args.explain_incomplete:
-            return _explain_main(map_directory(root) / MAP_FILE_NAME, args.json)
+        if explaining:
+            return _explain_main(map_directory(root) / MAP_FILE_NAME, args.json, args.explain_children)
         selection = select_tests(
             root,
             args.base,
