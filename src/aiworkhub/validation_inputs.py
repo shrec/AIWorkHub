@@ -11,9 +11,10 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PureWindowsPath
 from threading import Lock
+from typing import Any
 
 SCHEMA_ID = "aiworkhub.validation_inputs.v1"
 CONFIG_RELATIVE_PATH = ".aiworkhub/validation_inputs.json"
@@ -350,6 +351,27 @@ def _read_learned(repo: str | os.PathLike[str]) -> list[str]:
     ):
         return list(dict.fromkeys(recent))
     return list(dict.fromkeys(paths))
+
+
+def seeded_build_outputs(workspace: Any, changed: Collection[str]) -> set[str]:
+    """The ``changed`` paths that are a build output an earlier version learned as an input.
+
+    Such a file was seeded into the worktree, so the card's own build rewrites it
+    and it reads as candidate delta: the combined tree then tracks it, the build
+    directory loses its sandbox grant and CMake cannot write there.  No new
+    workspace is given one (:func:`_hydratable_size`), but a card launched before
+    that, and every rework that replays its saved delta, still holds them.  A path
+    the card names exactly, or one Git does not ignore, stays delta.
+    """
+    learned = set(_read_learned(workspace.repo)).intersection(changed)
+    if not learned:
+        return set()
+    from . import worker_workspace as _ww
+    from .validation_changed_paths import ignored_paths
+
+    learned -= {_ww._relative_repo_path(raw) for raw in workspace.allowed_writes}
+    built = sorted(path for path in learned if _in_build_output(workspace.repo, path))
+    return ignored_paths(_ww._run, workspace, built, git_phase="workspace_scope")
 
 
 def remember_inputs(

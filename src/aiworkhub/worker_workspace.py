@@ -5014,6 +5014,7 @@ def assert_gc_safe_workspace_shape(
 def _reconcile_workspace_baseline(workspace: WorkerWorkspace, rows: set[str]) -> None:
     # Shared by git path and manifest fallback: judge workspace_baseline paths by hash; inherited rework
     # paths and ABSENT paths with a parent_baseline entry against it (a deleted hub placeholder is no change).
+    from .validation_inputs import seeded_build_outputs
     from .worker_workspace_seed_copy import hash_paths
     current = hash_paths(workspace.path, workspace.workspace_baseline)
     for relative, initial_hash in workspace.workspace_baseline.items():
@@ -5022,10 +5023,8 @@ def _reconcile_workspace_baseline(workspace: WorkerWorkspace, rows: set[str]) ->
             changed = current_hash != workspace.parent_baseline.get(relative)
         else:
             changed = current_hash != initial_hash
-        if changed:
-            rows.add(_relative_repo_path(relative))
-        else:
-            rows.discard(_relative_repo_path(relative))
+        (rows.add if changed else rows.discard)(_relative_repo_path(relative))
+    rows -= seeded_build_outputs(workspace, rows)  # NF-2026-03306: a rebuilt program is no delta
 
 
 def changed_paths(
