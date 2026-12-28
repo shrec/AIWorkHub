@@ -6,6 +6,40 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.61] - 2026-12-28
+
+### Highlights
+
+- **CMake projects no longer need a promotion by hand.** The coordinator's `cmake --preset` check could fail on every card with a `pkgRedirects` error although the worker's own check was green. Cards that are already running or were returned heal by themselves after the update.
+- **A merge conflict returns to its worker by itself.** When two cards change the same lines, the second one goes back with the conflicting files named and continues from there. Before, it waited for the manager.
+- **A paid review is not lost over one small remark.** A low finding without a usable location stays in the review as a note.
+- **A card that could not start is refused when you create it.** On Windows the files of a card's read folders are copied for the worker, and a folder that was too large stopped the card only at launch, without a reason. Now the creation refuses it and names the largest file. The limit grew from 32 to 256 MiB.
+- **A wrong folder in a card's write list is noticed.** When a listed file does not exist but the repository has a file of the same name elsewhere, the reply shows where it is. Before, the worker ran and could only stop.
+- **The idle-time test suite works in every project.** It starts without AIWorkHub in the project's own Python, and the tests run as they do in your terminal. In 0.13.60 the server's settings could turn green tests red.
+
+### Added
+
+- The reply of a card creation names each `allowed_writes` file that does not exist while git tracks the same file name in up to three other places (`allowed_writes_elsewhere`). It is a hint, not a refusal, because a card may create a new file (NF-2026-03303)
+
+### Changed
+
+- A card whose candidate conflicts with a change that landed meanwhile goes back to its worker by itself, with the conflicting files named. It keeps the limits of the other automatic returns, and a second identical conflict stays with the manager (NF-2026-03309)
+- On Windows the read folders of a card may hold up to 256 MiB together, was 32 MiB. Copying, comparing and deleting took 0.6 s for 32 MiB and 2.6 s for 256 MiB on a slow disk (NF-2026-03302)
+- The release cut of this repository creates the tag only after CI is green on the pushed commit. A stopped cut undoes its own version bump, and the next run repeats only what is not proven yet (NF-2026-03193, NF-2026-03197, NF-2026-03300, NF-2026-03301)
+
+### Fixed
+
+- `cmake --preset` no longer fails in the coordinator's check with "Unable to (re)create the private pkgRedirects directory" on a card that was launched before the update or was returned for rework. Such a card still held built programs that an earlier version had copied into its worktree. The card's own build rewrote them, they counted as its changes, and the build folder lost its write permission. Keep `.aiworkhub/runtime/validation_inputs_learned.json`: it is how these programs are recognised (NF-2026-03306)
+- A read folder that the launch would refuse is refused when the card is created. The refusal names the largest file and says what to do (NF-2026-03302)
+- A worker process that exits while the running ones are counted leaves the table in the same pass. It could stay listed until the next call
+- The whole test suite in idle time starts in a project whose interpreter does not have AIWorkHub installed, and its tests no longer see the `AIWORKHUB_*` environment of the MCP server (NF-2026-03305)
+- A finished review is kept when one low finding cannot be tied to a changed line or cites a file the change did not touch. Before, the whole review was refused and paid for again. Medium and higher findings are still refused without a location (NF-2026-03191, NF-2026-03125)
+- A file that another program is reading for a moment no longer makes AIWorkHub's own replacement of it fail on Windows. Every module now waits and tries again the same way (NF-2026-03194)
+- Text search in Source Graph finds a match in a file that is not UTF-8. The first index refresh after the update rebuilds the text index once
+- A failed native check names the path that was refused and the reason, and a merge refusal says which call returns the card for rework
+- A promotion by hand can name the review findings that its commit fixed. Every named finding used to be refused as not touched by the commit (NF-2026-03310)
+- The storage cleaner no longer files a NeedFix in a folder where AIWorkHub was never set up (NF-2026-03304)
+
 ## [0.13.60] - 2026-12-28
 
 ### Highlights
