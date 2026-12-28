@@ -445,7 +445,7 @@ def refuse_unseedable_read_roots(
     roots: Sequence[str],
     *,
     repo_root: str | os.PathLike[str],
-    windows: bool = os.name == "nt",
+    windows: bool | None = None,
 ) -> None:
     """The launch's own seed check, run when the card is created (NF-2026-03302).
 
@@ -453,7 +453,9 @@ def refuse_unseedable_read_roots(
     Raises the launch's ``read_roots_windows_unreadable`` refusal, plus a
     ``fields`` mapping that the create reply carries.
     """
-    if not windows:
+    from .platform_io import is_windows  # lazy: a direct script has no package
+
+    if not (is_windows() if windows is None else windows):
         return
     try:
         read_root_seed_paths(roots, repo_root=repo_root, request_id="create", stage=False)

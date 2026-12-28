@@ -120,7 +120,7 @@ def allowed_writes_elsewhere(
 
     ``[{"path", "exists_at"}]``.  A wrong directory costs a worker run: the real
     file is outside its scope, so it can only stop.  Git is asked only when a
-    declared file is absent.
+    declared file is absent from a git checkout.
     """
     absent: dict[str, str] = {}
     for path in allowed_writes:
@@ -132,7 +132,7 @@ def allowed_writes_elsewhere(
         except OSError:
             continue
         absent[path] = PurePosixPath(path).name
-    if not absent:
+    if not absent or not (repo_root / ".git").exists():
         return []
     from .toolchain_authority import repository_tracked_paths
 
