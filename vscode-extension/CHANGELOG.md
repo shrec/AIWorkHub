@@ -14,7 +14,7 @@
 - **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
 - **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
 - **A red main branch is found and named.** The whole test suite can run in idle time; a test that turned red is traced to the commit that broke it, and it is no longer blamed on the next card.
-- **Fewer paid repeats.** A check that fails only under load is repeated without a model, and one refused write of a status file no longer ends a healthy worker run.
+- **Fewer paid repeats.** A check that fails only under load is repeated without a model, a broken build environment is no longer sent to a worker as a code fault, and one refused write of a status file no longer ends a healthy worker run.
 
 ### Added
 
@@ -54,6 +54,9 @@
 ### Fixed
 
 - A check that is red only while the computer is loaded no longer costs a paid worker. The failed tests are run once more alone; when they pass, the card gets one new validation instead of a return (NF-2026-03198)
+- When the first failing command of a check also fails on the main branch, the commands that fail after it are no longer blamed on the card. A broken build environment used to be sent to a paid worker as a code fault; it now stops at the manager with one NeedFix. A refused automatic relaunch records its reason (NF-2026-03298)
+- Lines added next to a line that the other side changed are merged by themselves. On real data 4 of 7 refused promotions and 10 of 11 conflicts in reworked files were of this kind and had to be merged by hand (NF-2026-03297)
+- The short view of a returned card names the commands that returned it (NF-2026-03299)
 - A test that is already red on the main branch is no longer blamed on the card. The comparison ran on the commit the worker had started from, now on the commit the card was checked against (NF-2026-03240)
 - Automatic accept stops when the rework of a returned card changed or removed the assertions of the test that had returned it. Such a card had passed with a weakened test (NF-2026-03200)
 - One refused write of the status file no longer ends a healthy worker run. On a stalled disk a single write outlasted the whole retry time (NF-2026-03294)
@@ -64,7 +67,7 @@
 - A provider check of the dashboard on Windows no longer leaves its small output files behind: the next check removes what the previous one could not delete in time
 - Before each validation command only the Python files of the tree are checked against the repository, not every file
 - The storage cleanup reads the card table in 3 s of processor time instead of 17, after every task event
-- An input that a failed validation run names and that git ignores is copied into the validation tree from then on, by itself or from the `include` list in `.aiworkhub/validation_inputs.json` (NF-2026-03289)
+- An input that a failed validation run names and that git ignores is copied into the validation tree from then on, by itself or from the `include` list in `.aiworkhub/validation_inputs.json` (NF-2026-03289). A program that the build itself makes is never taken for such an input (NF-2026-03296)
 - When the login of a provider has expired, a reviewer waits for the proven route instead of starting on one that had only failed there (NF-2026-03288)
 - A manager correction may be up to 1 MiB, a refusal names the limit, and the reason of a blocked worker is kept up to 1000 characters and says when it was cut
 - A worker creates a file in one edit call and changes several places of a file in one call (NF-2026-03272)
