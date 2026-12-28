@@ -2419,15 +2419,39 @@ def normalize_packet_findings(
         evidence = str(finding["evidence"] or "").strip()
         if not summary or not evidence:
             raise ReviewerEvidenceError(f"review_finding_{index}_text_missing")
+        # NF-2026-03191: a non-defect row may end in a note this boundary wrote
+        # itself; a second pass reads past it so the result stays stable.
+        evidence_core, note_present = evidence, False
+        if disposition != "defect":
+            evidence_core, note_present = _split_unbound_note(evidence)
+        out_of_scope_cite: tuple[str, object, object] | None = None
 
-        evidence_reference = _validate_evidence_reference(
-            supplied_reference,
-            index=index,
-            permitted_paths=permitted_paths,
-            permitted_checks=permitted_checks,
-            allow_test_target=True,
-            baseline_deleted_lines=baseline_deleted_lines,
-        )
+        try:
+            evidence_reference = _validate_evidence_reference(
+                supplied_reference,
+                index=index,
+                permitted_paths=permitted_paths,
+                permitted_checks=permitted_checks,
+                allow_test_target=True,
+                baseline_deleted_lines=baseline_deleted_lines,
+            )
+        except ReviewerEvidenceError as exc:
+            cited_ref = (
+                supplied_reference if isinstance(supplied_reference, Mapping) else {}
+            )
+            cited = str(cited_ref.get("path") or "")
+            if (
+                disposition == "defect"
+                or not cited
+                or str(exc) != f"review_finding_{index}_path_out_of_scope"
+            ):
+                raise
+            evidence_reference = None
+            out_of_scope_cite = (
+                cited,
+                cited_ref.get("line_start"),
+                cited_ref.get("line_end"),
+            )
         explicit_path = str(finding.get("path") or "")
         explicit_check = str(finding.get("check_id") or "")
         explicit_line_start = finding.get("line_start")
@@ -2441,7 +2465,20 @@ def normalize_packet_findings(
             raise ReviewerEvidenceError(
                 f"review_finding_{index}_evidence_reference_conflict"
             )
-        if evidence_reference is None and explicit_path:
+        if out_of_scope_cite is not None or note_present:
+            pass
+        elif (
+            evidence_reference is None
+            and explicit_path
+            and explicit_path not in permitted_paths
+            and disposition != "defect"
+        ):
+            out_of_scope_cite = (
+                explicit_path,
+                finding.get("line_start"),
+                finding.get("line_end"),
+            )
+        elif evidence_reference is None and explicit_path:
             if explicit_path not in permitted_paths:
                 raise ReviewerEvidenceError(
                     f"review_finding_{index}_path_out_of_scope"
@@ -2501,13 +2538,17 @@ def normalize_packet_findings(
 
         if evidence_reference is not None:
             _validate_evidence_text_agrees_with_reference(
-                evidence,
+                evidence_core,
                 evidence_reference=evidence_reference,
                 index=index,
                 permitted_paths=permitted_paths,
                 permitted_checks=permitted_checks,
             )
 
+        if out_of_scope_cite is not None and not note_present:
+            evidence = _with_unbound_note(
+                evidence_core, _out_of_scope_note(*out_of_scope_cite)
+            )
         actionable = disposition == "defect"
         if actionable and evidence_reference is None:
             raise ReviewerEvidenceError(
@@ -2533,19 +2574,35 @@ def normalize_packet_findings(
             finding.get("removable_surface") or ""
         ).strip()[:MAX_TEXT_CHARS]
         if category in OVERBUILD_FINDING_CATEGORIES:
-            _validate_overbuild_finding(
-                index=index,
-                category=category,
-                disposition=disposition,
-                evidence_reference=evidence_reference,
-                replacement=replacement,
-                removable_surface=removable_surface,
-                authorized_repo_replacements=authorized_repo_replacements,
-                changed_paths=changed_paths,
-                changed_source_lines=changed_source_lines,
-                symbol_resolver=symbol_resolver,
-                baseline_deleted_lines=baseline_deleted_lines,
-            )
+            try:
+                _validate_overbuild_finding(
+                    index=index,
+                    category=category,
+                    disposition=disposition,
+                    evidence_reference=evidence_reference,
+                    replacement=replacement,
+                    removable_surface=removable_surface,
+                    authorized_repo_replacements=authorized_repo_replacements,
+                    changed_paths=changed_paths,
+                    changed_source_lines=changed_source_lines,
+                    symbol_resolver=symbol_resolver,
+                    baseline_deleted_lines=baseline_deleted_lines,
+                )
+            except ReviewerEvidenceError as exc:
+                # NF-2026-03191: a low row that cannot be bound is kept as a
+                # plain observation, never a reason to lose the whole review.
+                unbound_note = _unbound_overbuild_note(
+                    exc,
+                    index=index,
+                    severity=severity,
+                    replacement=replacement,
+                    removable_surface=removable_surface,
+                )
+                if unbound_note is None:
+                    raise
+                disposition, category, actionable = "observation", "general", False
+                replacement = removable_surface = ""
+                evidence = _with_unbound_note(evidence, unbound_note)
         derived_level = (
             EvidenceLevel.STATIC_EVIDENCE
             if evidence_reference is not None
@@ -3883,6 +3940,96 @@ def _validate_overbuild_finding(
                     removable_surface, changed_paths, changed_source_lines
                 )
             )
+
+
+# NF-2026-03191: the notes this boundary appends to a non-defect row's evidence.
+_UNBOUND_NOTE_RE = re.compile(
+    r" (?:Not bound: (?:replacement|removable_surface) .*? could not be bound"
+    r"|Cited outside review scope: .*?)\.\Z",
+    re.S,
+)
+_UNBOUND_NOTE_REASONS = (
+    (" Not bound: replacement ", "overbuild_replacement_unbound"),
+    (" Not bound: removable_surface ", "overbuild_removable_surface_unbound"),
+    (" Cited outside review scope: ", "path_out_of_scope"),
+)
+
+
+def _with_unbound_note(evidence: str, note: str) -> str:
+    return evidence[: max(0, MAX_TEXT_CHARS - len(note))] + note
+
+
+def _split_unbound_note(evidence: str) -> tuple[str, bool]:
+    match = _UNBOUND_NOTE_RE.search(evidence)
+    if match is None:
+        return evidence, False
+    return evidence[: match.start()], True
+
+
+def _cited_lines_text(start: object, end: object) -> str:
+    # Exact int type: a bool or any other subclass cites no line.
+    if type(start) is not int or start < 1:
+        return ""
+    if type(end) is int and end >= 1 and end != start:
+        return f":{start}-{end}"
+    return f":{start}"
+
+
+def _out_of_scope_note(path: str, line_start: object, line_end: object) -> str:
+    lines = _cited_lines_text(line_start, line_end)
+    return f" Cited outside review scope: {path[:300]}{lines}."
+
+
+def _unbound_overbuild_note(
+    exc: ReviewerEvidenceError,
+    *,
+    index: int,
+    severity: str,
+    replacement: str,
+    removable_surface: str,
+) -> str | None:
+    """Name the unbindable field of a LOW overbuild refusal; None keeps the refusal."""
+
+    if severity != "low":
+        return None
+    reason = str(exc)
+    if reason == f"review_finding_{index}_overbuild_replacement_unbound":
+        field, value = "replacement", replacement
+    elif reason.startswith(
+        f"review_finding_{index}_overbuild_removable_surface_unbound"
+    ):
+        field, value = "removable_surface", removable_surface
+    else:
+        return None
+    return f" Not bound: {field} {value[:200]!r} could not be bound."
+
+
+def unbound_ack(
+    findings: Iterable[Mapping[str, Any]], dropped: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Submit-acknowledgement keys naming every row dropped or recorded unbound."""
+
+    ack: dict[str, Any] = {}
+    if dropped:
+        ack["dropped_unbound_overbuild"] = dropped
+    recorded: list[dict[str, Any]] = []
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, Mapping) or finding.get("disposition") == "defect":
+            continue
+        match = _UNBOUND_NOTE_RE.search(str(finding.get("evidence") or ""))
+        if match is None:
+            continue
+        reason = next(
+            name
+            for prefix, name in _UNBOUND_NOTE_REASONS
+            if match.group(0).startswith(prefix)
+        )
+        recorded.append(
+            {"index": index, "reason": reason, "note": "recorded_unbound_observation"}
+        )
+    if recorded:
+        ack["recorded_unbound"] = recorded
+    return ack
 
 
 def _canonicalize_structured_evidence(
@@ -5412,5 +5559,6 @@ __all__ = [
     "reviewer_packet_changed_paths_refusal",
     "rework_delta_hunks",
     "verify_review_packet_candidate",
+    "unbound_ack",
     "verify_reviewer_receipt",
 ]

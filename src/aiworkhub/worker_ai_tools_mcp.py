@@ -9920,8 +9920,7 @@ def quality_review_submit(
             "packet_sha256": packet_sha256,
             "finding_count": len(normalized_findings),
         }
-        if dropped_overbuild:
-            ack["dropped_unbound_overbuild"] = dropped_overbuild
+        ack.update(quality_reviewer.unbound_ack(normalized_findings, dropped_overbuild))
         return ack
 
     def verified_payloads() -> tuple[dict[str, Any], list[dict[str, Any]]]:

@@ -1559,7 +1559,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Invented builtin members are not platform authority.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1584,7 +1584,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Lookalike platform replacements are not authoritative.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1608,7 +1608,7 @@ class TestNormalizePacketFindings:
                 packet,
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "duplicate_existing_symbol",
                     "summary": "A helper added in this diff cannot replace itself.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1626,7 +1626,7 @@ class TestNormalizePacketFindings:
                 packet,
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "duplicate_existing_symbol",
                     "summary": "Locationless rows do not prove pre-existing code.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1694,7 +1694,9 @@ class TestNormalizePacketFindings:
             quality_reviewer.normalize_packet_findings(
                 packet,
                 lens="code_quality",
-                findings=[self._duplicate_finding("src/module.py.helper")],
+                findings=[
+                    self._duplicate_finding("src/module.py.helper", severity="medium")
+                ],
                 symbol_resolver=lambda qualname: rows,
             )
 
@@ -1708,7 +1710,11 @@ class TestNormalizePacketFindings:
             quality_reviewer.normalize_packet_findings(
                 packet,
                 lens="code_quality",
-                findings=[self._duplicate_finding("src/other.py.existing_helper")],
+                findings=[
+                    self._duplicate_finding(
+                        "src/other.py.existing_helper", severity="medium"
+                    )
+                ],
             )
 
     def test_canonical_index_resolver_without_index_returns_no_rows(self, tmp_path):
@@ -1727,7 +1733,7 @@ class TestNormalizePacketFindings:
                 packet,
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Locationless impact rows do not prove a base-tree helper.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1753,7 +1759,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Reviewer supplied import-time code as a replacement.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1796,7 +1802,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Ambient packages are not platform authority.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1816,7 +1822,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Invalid stdlib names must not execute top-level code.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1833,7 +1839,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "duplicate_existing_symbol",
                     "summary": "Duplicate findings require repository replacement evidence.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1846,7 +1852,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Platform findings require platform authority.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1868,7 +1874,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Forged ambient stubs are not platform authority.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -1951,7 +1957,7 @@ class TestNormalizePacketFindings:
                 _packet_with_changed_source(),
                 lens="code_quality",
                 findings=[{
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Reviewer-controlled replacement must not shape stdlib paths.",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2114,7 +2120,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "duplicate_existing_symbol",
                     "summary": "Remedy is too vague to act on",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2124,7 +2130,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Invented extension-module symbol is not authoritative",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2134,7 +2140,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "duplicate_existing_symbol",
                     "summary": "Concrete-looking symbol was not in scoped-audit evidence",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2144,7 +2150,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "handrolled_standard_or_platform_capability",
                     "summary": "Invented platform symbol is not authoritative",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2154,7 +2160,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "unnecessary_abstraction",
                     "summary": "Line-like surface is outside changed source evidence",
                     "evidence": "Source Graph and diff show src/module.py:12",
@@ -2164,7 +2170,7 @@ class TestNormalizePacketFindings:
             ),
             (
                 {
-                    "severity": "low",
+                    "severity": "medium",
                     "category": "excess_scope",
                     "summary": "Named surface does not identify changed lines",
                     "evidence": "Source Graph and diff show src/module.py:12",

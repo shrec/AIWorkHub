@@ -81,7 +81,9 @@ def _packet() -> dict:
 
 def _overbuild(surface: str) -> dict:
     return {
-        "severity": "low",
+        # NF-2026-03191: a LOW unbound overbuild row is recorded as an
+        # observation; these refusal cases are medium.
+        "severity": "medium",
         "category": "excess_scope",
         "summary": "Wrapper adds scope nobody uses",
         "evidence": f"Source Graph and diff show {PATH}:12",
