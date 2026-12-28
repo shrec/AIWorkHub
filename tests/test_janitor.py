@@ -141,6 +141,30 @@ def test_lock_busy_step_is_skipped_without_a_needfix_and_the_next_step_runs(
     assert result.get("needfix", []) == []
 
 
+# NF-2026-03304: a checkout without a project manifest is not ours to report on.
+@pytest.mark.parametrize(
+    ("reason", "skipped"),
+    [
+        ("manifest_invalid:manifest_missing:x", True),
+        ("manifest_invalid:manifest_unreadable:x", False),
+    ],
+)
+def test_only_a_missing_manifest_is_skipped_without_a_needfix(
+    monkeypatch, tmp_path: Path, reason: str, skipped: bool
+) -> None:
+    def not_ready(root: Path) -> dict:
+        raise RuntimeError(f"repository_storage_not_ready:{reason}")
+
+    _stub_steps(monkeypatch, [], _janitor_logs=not_ready)
+
+    result = storage_retention._run_repository_cleanup(tmp_path, base=tmp_path, now=_NOW)
+
+    assert result["ok"] is skipped
+    assert bool(result["needfix"]) is not skipped
+    if skipped:
+        assert result["logs"]["skipped"] == "repository_not_initialized"
+
+
 # (b) GC failures become one NeedFix carrying the failure list
 def test_rework_seal_failures_become_one_needfix(monkeypatch, tmp_path: Path) -> None:
     failures = [

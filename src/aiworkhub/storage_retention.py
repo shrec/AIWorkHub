@@ -3260,6 +3260,11 @@ def _janitor_step(
         result[name] = {"ok": True, "skipped": "lock_busy", "detail": str(exc)[:300]}
         return False
     except Exception as exc:
+        if "manifest_invalid:manifest_missing" in str(exc):
+            # Never initialized (a plain checkout, NF-2026-03304): nothing of
+            # ours to clean, and a NeedFix would dirty its tracked database.
+            result[name] = {"ok": True, "skipped": "repository_not_initialized"}
+            return False
         error_class = type(exc).__name__
         result[name] = {"ok": False, "error": f"{error_class}: {exc}"[:500]}
         _file_janitor_needfix(
