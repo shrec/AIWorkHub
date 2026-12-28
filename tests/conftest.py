@@ -781,6 +781,21 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+# A test that drops or replaces ``aiworkhub`` modules in ``sys.modules`` left a second
+# package behind: every later test in the process then patched modules nobody used, or
+# failed with "module 'aiworkhub' has no attribute ...", depending on the order.
+@pytest.fixture(autouse=True)
+def stable_aiworkhub_modules():
+    before = {name: module for name, module in sys.modules.items() if name.partition(".")[0] == "aiworkhub"}
+    package = before.get("aiworkhub")
+    yield
+    if package is not None and sys.modules.get("aiworkhub") is not package:
+        # Submodules first imported under the replaced package belong to that package.
+        for name in [n for n in sys.modules if n.startswith("aiworkhub.") and n not in before]:
+            del sys.modules[name]
+    sys.modules.update(before)
+
+
 @pytest.fixture(autouse=True)
 def hermetic_manager_chat_seat(request: pytest.FixtureRequest, monkeypatch):
     if request.node.get_closest_marker(LIVE_MANAGER_CHAT_SEAT_MARKER) is not None:

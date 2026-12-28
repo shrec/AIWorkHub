@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+import aiworkhub as _REAL_PACKAGE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -142,6 +144,13 @@ def test_legacy_and_branded_console_entry_points_resolve_to_same_main():
     assert scripts["aiworkhub"] == scripts["aiworkhub"]
     assert scripts["awh"] == scripts["aiworkhub"]
     assert scripts["aiworkhub-mcp"] == scripts["aiworkhub"]
+
+
+def test_the_alias_tests_give_the_real_package_back():
+    from aiworkhub import core
+
+    assert sys.modules["aiworkhub"] is _REAL_PACKAGE
+    assert sys.modules["aiworkhub.core"] is core is _REAL_PACKAGE.core
 
 
 def test_aiworkhub_package_exports_canonical_version():
