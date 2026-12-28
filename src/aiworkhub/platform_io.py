@@ -2930,6 +2930,7 @@ def delete_windows_relative_child(parent_handle: int, child_name: str) -> None:
 
 
 WINDOWS_REPLACE_RETRY_SECONDS = 1.0
+WINDOWS_REPLACE_MIN_ATTEMPTS = 8
 # One bounded advisory-lock wait shared by every platform -- not a second
 # constant beside a Windows one. A blocking ``lock_fd`` still waits for a
 # genuine holder to release, but it stops meaning *forever*: an unbounded wait
@@ -3291,7 +3292,9 @@ def _retry_windows_sharing_denial(
     ``MoveFileExW``, so only the writer can absorb the race. The
     retry is bounded by ``WINDOWS_REPLACE_RETRY_SECONDS`` with a short capped
     exponential backoff; a denial that outlives it is re-raised naming the
-    operation and the path, which the bare ``[Errno 13]`` never did.
+    operation and the path, which the bare ``[Errno 13]`` never did. On a
+    stalled disk one call can outlast that whole budget, so the time counts
+    only once ``WINDOWS_REPLACE_MIN_ATTEMPTS`` were made (NF-2026-03294).
     """
 
     if os.name != "nt":
@@ -3304,7 +3307,7 @@ def _retry_windows_sharing_denial(
         try:
             return action()
         except PermissionError as exc:
-            if time.monotonic() >= deadline:
+            if attempts >= WINDOWS_REPLACE_MIN_ATTEMPTS and time.monotonic() >= deadline:
                 raise PermissionError(
                     exc.errno or errno.EACCES,
                     f"{operation}: {exc.strerror or exc} (after {attempts} attempts)",

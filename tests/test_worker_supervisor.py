@@ -393,6 +393,35 @@ def test_supervisor_error_status_salvages_bounded_child_outputs(
     assert "salvage-out" in salvage["stdout_tail"]
     assert "salvage-err" in salvage["stderr_tail"]
     assert salvage["child_returncode"] == 42
+
+
+def test_denied_heartbeat_write_does_not_stop_a_healthy_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NF-2026-03294: one denied periodic beat ended a paid worker with exit 126."""
+    _spec_path, spec = _spec(
+        tmp_path, [sys.executable, "-c", "import time; time.sleep(1.5)"], timeout=60
+    )
+    spec["heartbeat_interval_seconds"] = 0.05
+    real_write = worker_supervisor._write_json_0600
+    beats: list[int] = []
+
+    def deny_first_beat(path, payload):
+        if payload.get("state") == "running" and payload.get("heartbeat_seq"):
+            beats.append(payload["heartbeat_seq"])
+            if len(beats) == 1:
+                raise PermissionError(13, "runtime_replace_denied")
+        real_write(path, payload)
+
+    monkeypatch.setattr(worker_supervisor.signal, "signal", lambda *a, **k: None)
+    monkeypatch.setattr(worker_supervisor, "_write_json_0600", deny_first_beat)
+
+    assert worker_supervisor.supervise(spec) == 0
+    assert len(beats) > 1
+    assert _read_status(Path(spec["status_path"]))["state"] == "exited"
+
+
 def test_poll_teardown_error_still_persists_supervisor_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

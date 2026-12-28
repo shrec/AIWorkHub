@@ -1045,6 +1045,31 @@ def test_atomic_replace_persistent_denial_is_bounded_and_names_operation_and_pat
     assert budget - 1e-9 <= sum(slept) < budget + 0.032
 
 
+def test_atomic_replace_retries_after_a_first_call_that_outlasts_the_budget(monkeypatch):
+    """NF-2026-03294: a stalled disk spent the whole budget inside one denied call."""
+    now = [0.0]
+    calls: list[tuple] = []
+    caller = threading.get_ident()
+    real = os.replace
+
+    def stalled(*args):
+        if threading.get_ident() != caller:
+            return real(*args)
+        calls.append(args)
+        now[0] += 5.0
+        if len(calls) < 3:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return None
+
+    _fake_windows_clock(monkeypatch)
+    monkeypatch.setattr(platform_io.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(platform_io.os, "replace", stalled)
+
+    platform_io.atomic_replace("status.json.tmp", "status.json")
+
+    assert len(calls) == 3
+
+
 def test_atomic_replace_does_not_retry_on_posix(monkeypatch):
     calls: list[tuple] = []
     monkeypatch.setattr(platform_io.os, "name", "posix")

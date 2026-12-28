@@ -162,6 +162,18 @@ def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
         retrying_unlink(temp, missing_ok=True)
 
 
+def _write_heartbeat(path: Path, payload: dict[str, Any]) -> None:
+    """Write one periodic running beat; a denied one is skipped (NF-2026-03294).
+
+    The beat is only a liveness signal and the next one writes the newer state, so a
+    file another process holds must not stop a healthy paid child.
+    """
+    try:
+        _write_json_0600(path, payload)
+    except PermissionError:
+        pass
+
+
 def _open_0600(path: Path) -> BinaryIO:
     make_request_dir(path.parent, parents=True, exist_ok=True)
     chmod_path(path.parent, 0o700)
@@ -1582,7 +1594,7 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 # still set exclusively by the transitions above/below.
                 _observe_output(TelemetryAuthority.ENFORCED_LIVE, "live")
                 heartbeat_seq += 1
-                _write_json_0600(status_path, {
+                _write_heartbeat(status_path, {
                     "state": "running",
                     "supervisor_pid": supervisor_pid,
                     "supervisor_pid_start_ticks": supervisor_pid_start_ticks,
