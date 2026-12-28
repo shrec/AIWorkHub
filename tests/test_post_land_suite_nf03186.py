@@ -433,6 +433,46 @@ def test_the_new_failures_seam_is_called_after_a_finished_run_with_failed_ids(en
     assert record["commands"]["suite"]["failed_ids"] == ["tests/test_bad.py::test_x"]
 
 
+def test_a_newly_red_test_is_bisected_and_an_already_red_one_is_not(env, monkeypatch):
+    from aiworkhub import post_land_bisect
+
+    argv = [sys.executable, "fake_suite.py"]
+    env.configure([{"name": "suite", "argv": argv, "files": ["tests/*.py"]}])
+    calls: list[tuple] = []
+    trees: list[tuple] = []
+
+    def attribute(root, *, good_commit, bad_commit, failed_ids, run_ids):
+        calls.append((good_commit, bad_commit, failed_ids))
+        run_ids(good_commit, failed_ids)
+        return {"guilty": ["x"]}
+
+    monkeypatch.setattr(post_land_bisect, "attribute", attribute)
+    monkeypatch.setattr(post_land_bisect, "run_ids_in_tree", lambda *args: trees.append(args) or {})
+    pls.tick(env.repo)
+    _execute(env.repo, on_new_failures=pls._name_guilty)
+    assert calls == [], "the first run has no commit to compare with"
+    good = _last(env.repo)["commit"]
+
+    (pls.run_dir(env.repo) / pls.RUN_FILE).unlink()
+    (pls.run_dir(env.repo) / pls.PROGRESS_FILE).unlink()
+    _commit(env.repo, "tests/test_bad_too.py")
+    pls.tick(env.repo)
+    _execute(env.repo, on_new_failures=pls._name_guilty)
+
+    last = _last(env.repo)
+    assert calls == [(good, last["commit"], ["tests/test_bad_too.py::test_x"])]
+    ((_root, commit, ids, prefix, _timeout),) = trees
+    assert (commit, ids, prefix) == (good, ["tests/test_bad_too.py::test_x"], argv)
+    assert last["bisect"] == {"suite": {"guilty": ["x"]}}
+
+
+def test_the_job_step_names_the_guilty_commit(env, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(pls, "run", lambda *args, **kwargs: seen.update(kwargs) or {"status": "finished"})
+    assert pls.main(["run", "--repo", str(env.repo), "--state", str(_run_path(env.repo))]) == 0
+    assert seen == {"on_new_failures": pls._name_guilty}
+
+
 # --- yield and resume -----------------------------------------------------------------
 
 

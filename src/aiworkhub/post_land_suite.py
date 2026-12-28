@@ -65,6 +65,7 @@ MAX_GLOBS = 32
 MAX_FAILED_IDS = 200
 MAX_RECORD_FILES = 200
 MAX_ATTEMPTS = 5
+BISECT_TIMEOUT_SECONDS = 1800.0
 LOG_TAIL_BYTES = 512 * 1024
 # A run.json without a job id this long after it was written lost its starter.
 START_ORPHAN_SECONDS = 300.0
@@ -578,6 +579,39 @@ def _complete(root: Path, run_rec: Mapping[str, Any]) -> dict[str, Any]:
             "tree": discard}
 
 
+# --- naming the guilty commit ------------------------------------------------------
+
+
+def _name_guilty(root: Path, previous: Any, record: dict[str, Any]) -> None:
+    """Bisect each newly red test to the landed commit that broke it and file it (NF-2026-03293).
+
+    Only a command with ``files`` takes test ids as arguments. The report is kept in
+    ``last.json`` under ``bisect``; the NeedFix is filed by ``post_land_bisect``.
+    """
+    from . import post_land_bisect
+
+    good = record.get("previous_commit")
+    run_rec = _read_json(run_dir(root) / RUN_FILE)
+    if not good or run_rec is None:
+        return  # the first run has nothing to compare with
+    before = (previous or {}).get("commands") or {}
+    reports: dict[str, Any] = {}
+    for cmd in run_rec["commands"]:
+        known = set((before.get(cmd["name"]) or {}).get("failed_ids") or ())
+        fresh = [node for node in record["commands"][cmd["name"]]["failed_ids"] if node not in known]
+        if not fresh or "files" not in cmd:
+            continue
+
+        def run_ids(commit: str, ids: Sequence[str], argv: Sequence[str] = cmd["argv"]) -> dict[str, str]:
+            return post_land_bisect.run_ids_in_tree(root, commit, ids, argv, BISECT_TIMEOUT_SECONDS)
+
+        reports[cmd["name"]] = post_land_bisect.attribute(
+            root, good_commit=str(good), bad_commit=record["commit"], failed_ids=fresh, run_ids=run_ids
+        )
+    if reports:
+        _write_json(run_dir(root) / LAST_FILE, {**record, "bisect": reports})
+
+
 # --- command line (the host job's step) ------------------------------------------
 
 
@@ -589,7 +623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner.add_argument("--state", required=True)
     args = parser.parse_args(argv)
     try:
-        progress = run(args.repo, args.state)
+        progress = run(args.repo, args.state, on_new_failures=_name_guilty)
     except Exception as exc:  # noqa: BLE001 -- a non-zero exit is the host job's failure signal
         print(f"post_land_suite_run_failed:{type(exc).__name__}:{exc}", file=sys.stderr)
         return 1
