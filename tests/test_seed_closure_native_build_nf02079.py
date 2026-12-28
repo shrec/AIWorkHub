@@ -306,8 +306,11 @@ def test_tree_over_the_limit_only_through_the_excluded_folder_is_seeded(
     rows = ["cmake --preset ci"]
     monkeypatch.setattr(worker_workspace, "MAX_SEED_FILES", len(_FILES))
 
-    with pytest.raises(worker_workspace.WorkspaceError, match="seed_file_limit"):
+    with pytest.raises(worker_workspace.WorkspaceError, match="seed_file_limit") as caught:
         native_build_support(repo, rows)
+    # NF-2026-03318: the refusal names what fills the seed and how to leave it out.
+    assert f"eval:{len(_EVAL)}" in str(caught.value).split("largest=")[1]
+    assert "native_exclude, .aiworkhub/validation_inputs.json" in str(caught.value)
 
     _write_native_config(repo, native_exclude=["eval/**"])
     seeded = native_build_support(repo, rows)

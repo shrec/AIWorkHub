@@ -21,6 +21,7 @@ from __future__ import annotations
 import ntpath
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -267,7 +268,7 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
     roots = native_build_roots(rows)
     if not roots:
         return ()
-    from .validation_inputs import native_exclude_patterns
+    from .validation_inputs import CONFIG_RELATIVE_PATH, native_exclude_patterns
     from .worker_workspace import (
         MAX_SEED_FILES,
         WorkspaceError,
@@ -292,8 +293,15 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
     if excluded:
         tracked = {row for row in tracked if not _matches(row, excluded)}
     if len(tracked) > MAX_SEED_FILES:
-        raise seed_file_limit_error(
+        refusal = seed_file_limit_error(
             len(tracked), source="native seed", entry=",".join(roots), files=tracked
+        )
+        # NF-2026-03318: name the folders that fill the seed and the setting that
+        # leaves a data folder out, or the reader cannot act on the refusal.
+        heaviest = Counter(row.split("/", 1)[0] for row in tracked).most_common(3)
+        raise WorkspaceError(
+            f"{refusal} largest={','.join(f'{name}:{count}' for name, count in heaviest)}"
+            f" (tracked folders no build reads belong in native_exclude, {CONFIG_RELATIVE_PATH})"
         )
     seeded: set[str] = set()
     # NF-2026-02079: a tracked path under a symlinked parent directory

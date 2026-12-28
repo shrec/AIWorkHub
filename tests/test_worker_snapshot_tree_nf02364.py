@@ -24,7 +24,12 @@ from aiworkhub import storage_registry  # noqa: F401
 from aiworkhub import worker_materialize  # noqa: F401
 from aiworkhub import worker_snapshot_tree as tree
 from aiworkhub import worker_validation_reuse as reuse_mod
-from aiworkhub.worker_workspace import WorkspaceError, cleanup_workspace, create_workspace
+from aiworkhub.worker_workspace import (
+    WorkspaceError,
+    cleanup_workspace,
+    create_combined_validation_workspace,
+    create_workspace,
+)
 
 _COMMAND = "python -c \"print('probe')\""
 _CARD = {
@@ -222,6 +227,42 @@ def test_snapshot_is_head_plus_canonical_delta_plus_candidate(env) -> None:
     finally:
         assert tree.cleanup_worker_snapshot(snapshot.repo, snapshot.path, snapshot.home) is None
     assert not _snapshots(env.granted)
+
+
+@pytest.mark.parametrize("lane", ["worker", "host"])
+def test_candidate_already_merged_into_newer_canonical_is_not_missing(env, lane) -> None:
+    """NF-2026-03319: canonical holds the merge result, not the candidate's own bytes."""
+    lines = [f"LINE_{index} = {index}\n" for index in range(1, 9)]
+    feature = env.repo / "pkg" / "feature.py"
+    feature.write_text("".join(lines), encoding="utf-8", newline="")
+    _git(env.repo, "add", "pkg/feature.py")
+    _git(env.repo, "commit", "-m", "longer")
+    ws = create_workspace(env.repo, "ab" * 16, _CARD, "validation")
+    try:
+        own = ["LINE_1 = 'candidate'\n", *lines[1:]]
+        (ws.path / "pkg" / "feature.py").write_text("".join(own), encoding="utf-8", newline="")
+        # The manager merged this candidate by hand onto another card's change.
+        merged = "".join([*own[:-1], "LINE_8 = 'canonical'\n"])
+        feature.write_text(merged, encoding="utf-8", newline="")
+        if lane == "worker":
+            snapshot, combined = tree.create_worker_snapshot(
+                ws, _CARD, ["pkg/feature.py"], writable_root=env.granted
+            )
+        else:
+            snapshot, combined = create_combined_validation_workspace(
+                ws, _CARD, ["pkg/feature.py"]
+            )
+        try:
+            assert (snapshot.path / "pkg" / "feature.py").read_text(encoding="utf-8") == merged
+            assert combined["observed_candidate_paths"] == []
+            assert combined["candidate_paths_already_in_canonical"] == ["pkg/feature.py"]
+        finally:
+            if lane == "worker":
+                tree.cleanup_worker_snapshot(snapshot.repo, snapshot.path, snapshot.home)
+            else:
+                cleanup_workspace(snapshot.repo, snapshot.path, snapshot.home)
+    finally:
+        cleanup_workspace(ws.repo, ws.path, ws.home)
 
 
 def test_builder_writes_only_beneath_its_root_and_never_runs_git_worktree(env) -> None:

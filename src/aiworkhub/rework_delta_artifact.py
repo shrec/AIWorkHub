@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -789,8 +790,8 @@ def materialize_rework_delta_artifact(
 ) -> list[str]:
     """Verify and materialize one sealed changed/deleted-file delta.
 
-    Blob-carried paths are stream-copied from their verified sidecar blob and
-    never handed to ``rebase``; base drift on one fails closed instead.
+    A blob-carried path is stream-copied from its verified sidecar blob unless
+    canonical changed it since; then its bytes are merged like an inline path.
     """
     planned = verify_rework_delta_artifact(
         artifact,
@@ -806,12 +807,14 @@ def materialize_rework_delta_artifact(
         relative: content for relative, content in planned
         if isinstance(content, ReworkDeltaBlob)
     }
-    inline = [(relative, content) for relative, content in planned if relative not in blobs]
-    merged = {} if rebase is None else rebase(inline)
-    if rebase is not None:
-        _refuse_blob_rebase(rebase, sorted(blobs))
+    drifted = {} if rebase is None else _drifted_blob_bytes(rebase, blobs)
+    # One call: a conflict notice names every path of that call.
+    merged = {} if rebase is None else rebase([
+        (relative, drifted.get(relative, content)) for relative, content in planned
+        if relative not in blobs or relative in drifted
+    ])
     for relative, content in planned:
-        if relative in blobs:
+        if relative in blobs and relative not in merged:
             _write_rework_blob(worktree / relative, relative, blobs[relative])
             continue
         content = merged.get(relative, content)
@@ -819,22 +822,37 @@ def materialize_rework_delta_artifact(
     return sorted(relative for relative, _ in planned)
 
 
-def _refuse_blob_rebase(rebase: ReworkRebase, blob_paths: list[str]) -> None:
-    """Fail closed when base drift would have to merge a blob-carried path.
+def _drifted_blob_bytes(
+    rebase: ReworkRebase, blobs: Mapping[str, ReworkDeltaBlob]
+) -> dict[str, bytes]:
+    """Bytes of every blob-carried path that base drift has to merge.
 
-    The three-way merge works on whole in-memory bytes, so a sidecar blob is
-    never merged.  Each blob path is probed alone as a byte-free deletion
+    An ordinary source file becomes a blob when other files spent the delta's
+    inline budget first, so "blob" does not mean "too large to merge"
+    (NF-2026-03317).  Each blob path is probed alone as a byte-free deletion
     marker: the rebase returns (or conflicts on) exactly the drifted paths.
+    The merge needs whole in-memory bytes, so the drifted blobs together get
+    one more inline budget; past it the launch fails closed.
     """
-    for relative in blob_paths:
+    drifted: dict[str, bytes] = {}
+    remaining = MAX_REWORK_OVERLAY_CONTENT_BYTES
+    for relative, blob in sorted(blobs.items()):
         try:
             merged = rebase([(relative, None)])
         except WorkspaceError as exc:
             if not str(exc).startswith("rework_base_drift:"):
                 raise
             merged = {relative: None}
-        if relative in merged:
+        if relative not in merged:
+            continue
+        remaining -= blob.size
+        if remaining < 0:
             raise WorkspaceError(f"rework_delta_blob_rebase_conflict:{relative}")
+        content = io.BytesIO()
+        if blob.copy_into(content) != (blob.sha256, blob.size):
+            raise WorkspaceError(f"rework_delta_content_hash_mismatch:{relative}")
+        drifted[relative] = content.getvalue()
+    return drifted
 
 
 # Import-cycle resolution: ``WorkspaceError`` (and the helpers below) must stay

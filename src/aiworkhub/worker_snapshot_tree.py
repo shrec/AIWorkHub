@@ -45,7 +45,6 @@ from .worker_workspace import (
     _relative_repo_path,
     _require_beneath,
     _rmtree_workspace_owned,
-    _same_regular_file_content,
     changed_paths,
 )
 from . import platform_io
@@ -511,7 +510,11 @@ def _populate(
         base_oid=head,
     )
     with _step("merge_plan"):
-        from .promotion_merge import merged_path_hashes, plan_merges  # NF-2026-01381 part A
+        from .promotion_merge import (  # NF-2026-01381 part A
+            merged_path_hashes,
+            paths_already_in_canonical,
+            plan_merges,
+        )
 
         merges = plan_merges(source_workspace, candidate)
     with _step("candidate_overlay"):
@@ -525,11 +528,7 @@ def _populate(
         observed = changed_paths(replace(snapshot, base_oid=None))
         unexpected = sorted(set(observed) - set(candidate))
         not_observed = sorted(set(candidate) - set(observed))
-        already_in_canonical = [
-            relative
-            for relative in not_observed
-            if _same_regular_file_content(source_workspace.path / relative, repo / relative)
-        ]
+        already_in_canonical = paths_already_in_canonical(source_workspace, merges, not_observed)
         missing = sorted(set(not_observed) - set(already_in_canonical))
     if unexpected:
         raise SnapshotStepError(

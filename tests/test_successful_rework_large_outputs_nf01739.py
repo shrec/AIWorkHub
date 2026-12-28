@@ -291,7 +291,7 @@ def test_the_carried_cap_fails_closed_with_an_explicit_error(large_episode, monk
         )
 
 
-def test_rebase_never_merges_a_blob_carried_path(large_episode, tmp_path):
+def test_rebase_never_merges_a_blob_past_the_inline_budget(large_episode, tmp_path):
     _paths, _hashes, descriptor = _candidate(large_episode)
     seen: list[list[str]] = []
 
@@ -304,7 +304,7 @@ def test_rebase_never_merges_a_blob_carried_path(large_episode, tmp_path):
     target.mkdir()
     with pytest.raises(worker_workspace.WorkspaceError, match=f"rework_delta_blob_rebase_conflict:{LARGE}"):
         _materialize(large_episode, descriptor, target, rebase=drifted_large)
-    assert seen[0] == [SMALL]
+    assert seen == [[LARGE]]  # the byte-free probe only: 40 MB is never read back
     assert list(target.iterdir()) == []
 
     target = tmp_path / "undrifted"

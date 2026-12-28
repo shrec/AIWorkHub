@@ -28,12 +28,14 @@ noted by package/extension version and release tag.
 - A card whose candidate conflicts with a change that landed meanwhile goes back to its worker by itself, with the conflicting files named. It keeps the limits of the other automatic returns, and a second identical conflict stays with the manager (NF-2026-03309)
 - On Windows the read folders of a card may hold up to 256 MiB together, was 32 MiB. Copying, comparing and deleting took 0.6 s for 32 MiB and 2.6 s for 256 MiB on a slow disk (NF-2026-03302)
 - The release cut of this repository creates the tag only after CI is green on the pushed commit. A stopped cut undoes its own version bump, and the next run repeats only what is not proven yet (NF-2026-03193, NF-2026-03197, NF-2026-03300, NF-2026-03301)
-
 - A worker gets the configured advisor only when the advisor is a stronger model than the worker. The `opus` setting still gives Sonnet and Haiku workers an Opus advisor
 - The stored record of an attempt no longer contains the list of every file in the worktree, which took several megabytes per attempt in a large project. The list stays in the request's own file (NF-2026-03316)
+- The whole-tree copy of a native build takes up to 50 000 tracked files, was 20 000. A refusal names the largest folders and the `native_exclude` setting that leaves a folder out (NF-2026-03318)
 
 ### Fixed
 
+- A returned card starts again when main changed a large file that its candidate had changed too. The two versions are merged as they are for small files; before, the launch was refused and the card stayed blocked (NF-2026-03317)
+- A card whose candidate the manager merged into main by hand while it was still being checked no longer ends as failed (NF-2026-03319)
 - An interrupted attempt is carried into its retry when the worker had created a new file under a `**` pattern, or when main got a commit to a changed file. The whole attempt used to be dropped (NF-2026-03315)
 - The process event of a failed worker records the failure class and what decided it, so a retried attempt can be explained afterwards (NF-2026-03315)
 - A retained successful attempt can be recovered for rework again. The check compared two different forms of the same worktree record and refused every real one (NF-2026-03316)

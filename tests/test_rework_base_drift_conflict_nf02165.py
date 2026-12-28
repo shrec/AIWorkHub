@@ -16,6 +16,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aiworkhub import promotion_merge  # noqa: E402
+from aiworkhub import rework_delta_artifact  # noqa: E402
 from aiworkhub import rework_overlay_packet  # noqa: E402
 from aiworkhub import worker_workspace  # noqa: E402
 
@@ -383,9 +384,10 @@ class _BlobSource:
         return self.sha256, self.size
 
 
-def test_blob_carried_path_still_fails_closed_in_the_delta_artifact_lane(
-    tmp_path: Path, repo: Path
-) -> None:
+def _seed_blob_successor(
+    repo: Path, tmp_path: Path, canonical: bytes
+) -> worker_workspace.WorkerWorkspace:
+    """A successor whose predecessor delta carries RESULT as a sidecar blob."""
     scope = {"allowed_writes": [RESULT]}
     predecessor = worker_workspace.create_workspace(
         repo, "drift-predecessor", scope, "validation"
@@ -405,14 +407,47 @@ def test_blob_carried_path_still_fails_closed_in_the_delta_artifact_lane(
         ),
     }
     worker_workspace.cleanup_workspace(repo, predecessor.path, predecessor.home)
-    _commit(repo, {RESULT: _bytes(line1="canonical-1\n")}, "canonical drift")
+    _commit(repo, {RESULT: canonical}, "canonical drift")
+    return worker_workspace.create_workspace(
+        repo, "drift-successor", {**scope, "rework_predecessor": rework}, "validation"
+    )
+
+
+def test_blob_carried_path_merges_like_an_inline_one(tmp_path: Path, repo: Path) -> None:
+    """NF-2026-03317: a blob is often plain source other files pushed past the budget."""
+    successor = _seed_blob_successor(repo, tmp_path, _bytes(line8="canonical-8\n"))
+    try:
+        assert (successor.path / RESULT).read_bytes() == _bytes(
+            line1="predecessor-1\n", line8="canonical-8\n"
+        )
+        assert not (successor.home / "task_mcp_worker_runtime" / NOTICE_NAME).exists()
+    finally:
+        worker_workspace.cleanup_workspace(repo, successor.path, successor.home)
+
+
+def test_blob_carried_conflict_provisions_canonical_bytes_and_notice(
+    tmp_path: Path, repo: Path
+) -> None:
+    canonical = _bytes(line1="canonical-1\n")
+    successor = _seed_blob_successor(repo, tmp_path, canonical)
+    try:
+        assert (successor.path / RESULT).read_bytes() == canonical
+        notice = _notice(successor)
+        assert notice["paths"] == [RESULT]
+        assert "+predecessor-1" in notice["conflicts"][0]["predecessor_diff"]
+    finally:
+        worker_workspace.cleanup_workspace(repo, successor.path, successor.home)
+
+
+def test_drifted_blob_past_the_inline_budget_still_fails_closed(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rework_delta_artifact, "MAX_REWORK_OVERLAY_CONTENT_BYTES", 16)
     with pytest.raises(
         worker_workspace.WorkspaceError,
         match=f"^rework_delta_blob_rebase_conflict:{RESULT}$",
     ):
-        worker_workspace.create_workspace(
-            repo, "drift-successor", {**scope, "rework_predecessor": rework}, "validation"
-        )
+        _seed_blob_successor(repo, tmp_path, _bytes(line8="canonical-8\n"))
 
 
 def _inserted(after: str, text: str) -> bytes:

@@ -47,6 +47,7 @@ from .worker_workspace import (
     _hash_path,
     _isolated_worktree_base_oid,
     _run,
+    _same_regular_file_content,
     configured_runtime_root,
     promote,
     promotion_preflight,
@@ -134,6 +135,27 @@ def merged_path_hashes(merges: dict[str, bytes]) -> dict[str, str]:
     """Map merged paths to the sha256 of their merged bytes."""
 
     return {rel: hashlib.sha256(data).hexdigest() for rel, data in merges.items()}
+
+
+def paths_already_in_canonical(
+    workspace: WorkerWorkspace, merges: Mapping[str, bytes], paths: Iterable[str]
+) -> list[str]:
+    """``paths`` whose bytes to promote are the bytes canonical holds now.
+
+    For a merged path those are the merged bytes, not the candidate's own: a
+    candidate already promoted by hand onto a newer canonical merges to exactly
+    the canonical file, while its worktree file still differs (NF-2026-03319).
+    """
+
+    repo = workspace.repo.resolve()
+    return [
+        rel for rel in paths
+        if (
+            _regular_file(repo / rel) and (repo / rel).read_bytes() == merges[rel]
+            if rel in merges
+            else _same_regular_file_content(workspace.path / rel, repo / rel)
+        )
+    ]
 
 
 def _parent_digest(workspace: WorkerWorkspace, rel: str) -> str | None:

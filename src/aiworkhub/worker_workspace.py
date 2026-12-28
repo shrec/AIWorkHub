@@ -350,7 +350,7 @@ SANDBOX_AUTHORITY_REPO = "/authority-repo"
 # authority_repo, so it needs its own independent host-path binding rather
 # than being expressed as an offset inside the authority_repo alias.
 SANDBOX_PACKAGE_IMPORT_ROOT = "/aiworkhub-package-root"
-MAX_SEED_FILES = 20_000
+MAX_SEED_FILES = 50_000
 _VALIDATION_WORKER_PACKAGE_SUPPORT = (
     # Keep pytest configuration inside the sparse worktree.  Without this
     # anchor pytest walks up through ``.aiworkhub/runtime/worktrees`` and
@@ -4522,6 +4522,7 @@ def create_combined_validation_workspace(
         from .promotion_merge import (  # NF-2026-01381 part A
             drop_noop_candidate_paths,
             merged_path_hashes,
+            paths_already_in_canonical,
             plan_merges,
         )
 
@@ -4538,10 +4539,7 @@ def create_combined_validation_workspace(
         observed = changed_paths(combined)
         unexpected = sorted(set(observed) - set(candidate))
         not_observed = sorted(set(candidate) - set(observed))
-        already_in_canonical = [
-            relative for relative in not_observed
-            if _same_regular_file_content(source_workspace.path / relative, repo / relative)
-        ]
+        already_in_canonical = paths_already_in_canonical(source_workspace, merges, not_observed)
         missing = sorted(set(not_observed) - set(already_in_canonical))
         if unexpected:
             raise WorkspaceError("combined_tree_unexpected_delta:" + ",".join(unexpected[:20]))
@@ -12986,7 +12984,7 @@ if __package__:
         _REWORK_BLOB_CHUNK_BYTES,
         _link_like,
         _materialize_rework_predecessor_from_worktree,
-        _refuse_blob_rebase,
+        _drifted_blob_bytes,
         _seal_rework_delta_blob,
         _rework_blob_dir,
         _rework_blob_source,
