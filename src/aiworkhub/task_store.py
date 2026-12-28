@@ -3623,17 +3623,19 @@ def register_canonical_status_sql(conn: sqlite3.Connection) -> None:
 
 def card_json_object_proven_sql(conn: sqlite3.Connection) -> str:
     """SQL expression that is 1 only when SQLite proves ``card_json`` is
-    printable-ASCII, strict RFC-8259 JSON whose top level is an object: text
-    ``json.loads`` is certain to decode to a dict. 0 means "not proven", never
-    "malformed" -- callers still parse such rows exactly as before. Without
-    the JSON functions nothing is ever proven."""
+    strict RFC-8259 JSON whose top level is an object: text ``json.loads`` is
+    certain to decode to a dict. 0 means "not proven", never "malformed" --
+    callers still parse such rows exactly as before. Without the JSON functions
+    nothing is ever proven. NUL is refused apart: SQLite's JSON parser stops
+    there and Python's does not. (A printable-ASCII GLOB here was nine tenths of
+    a scan's time and sent every non-ASCII card to Python.)"""
     try:
         conn.execute("SELECT json_valid('{}'), json_type('{}')").fetchone()
     except sqlite3.Error:
         return "0"
     return (
         "(CASE WHEN typeof(card_json) <> 'text' THEN 0"
-        " WHEN card_json GLOB '*[^ -~]*' THEN 0"
+        " WHEN instr(card_json, char(0)) > 0 THEN 0"
         " WHEN json_valid(card_json) = 0 THEN 0"
         " WHEN json_type(card_json) = 'object' THEN 1 ELSE 0 END)"
     )

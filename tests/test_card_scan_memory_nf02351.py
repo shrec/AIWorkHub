@@ -416,6 +416,13 @@ def test_protected_attempt_ids_matches_old(seeded_repo: Path) -> None:
     assert "t-fin-bad" in new[3]  # malformed parses to {} and stays terminal
 
 
+def test_proof_covers_non_ascii_objects_and_refuses_nul() -> None:
+    conn = sqlite3.connect(":memory:")
+    proven = task_store.card_json_object_proven_sql(conn).replace("card_json", "?1")
+    texts = ['{"a": "caf\u00e9"}', '{"a": 1}\0x', "[1]", "{bad", '{"a": NaN}', ""]
+    assert [conn.execute(f"SELECT {proven}", (t,)).fetchone()[0] for t in texts] == [1, 0, 0, 0, 0, 0]
+
+
 def test_referenced_rework_delta_digests_matches_old(seeded_repo: Path) -> None:
     new = task_store.referenced_rework_delta_digests(seeded_repo)
     assert new == _old_referenced_rework_delta_digests(seeded_repo)
