@@ -31,6 +31,7 @@ ALL_PHASES = [
     "transient_retry_relaunch",
     "owed_relaunch_drain",
     "planned_return_drain",
+    "post_land_suite",
     "operational_retry_relaunch",
     "orphan_claim_release",
     "sdlc_sync",
@@ -63,6 +64,7 @@ def _patch_phases(monkeypatch, on_call=None):
     monkeypatch.setattr(tr, "_scan_transient_retry_relaunch", _wrap("transient_retry_relaunch", {}))
     monkeypatch.setattr(tr, "_scan_owed_relaunches", _wrap("owed_relaunch_drain", {}))
     monkeypatch.setattr(tr, "_scan_planned_returns", _wrap("planned_return_drain", {}))
+    monkeypatch.setattr(tr, "_scan_post_land_suite", _wrap("post_land_suite", {}))
     monkeypatch.setattr(
         tr, "_scan_operational_retry_relaunch", _wrap("operational_retry_relaunch", {})
     )

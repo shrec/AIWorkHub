@@ -652,6 +652,10 @@ def run_scan(
     # when idle, and the run itself happens on its own thread.
     with _phase("planned_return_drain"):
         planned_return_drain = _scan_planned_returns(mgr)
+    # NF-2026-03186: the repository's whole suite on HEAD in idle time; one stat
+    # when the repository has no post_land_suite config.
+    with _phase("post_land_suite"):
+        post_land_suite = _scan_post_land_suite(mgr)
     # NF-2026-01926, the second named exception: a blocked work card whose
     # failure is purely operational, inside its own finite durable budget.
     with _phase("operational_retry_relaunch"):
@@ -707,6 +711,7 @@ def run_scan(
         "transient_retry_relaunch": transient_retry_relaunch,
         "owed_relaunch_drain": owed_relaunch_drain,
         "planned_return_drain": planned_return_drain,
+        "post_land_suite": post_land_suite,
         "operational_retry_relaunch": operational_retry_relaunch,
         "orphan_claim_release": orphan_claim_release,
         "sdlc_sync": sdlc,
@@ -1263,6 +1268,16 @@ def _scan_planned_returns(mgr: process_launcher.ProcessManager) -> dict[str, Any
         count_key="planned",
         failure_state="kept",
     )
+
+
+def _scan_post_land_suite(mgr: process_launcher.ProcessManager) -> dict[str, Any]:
+    """One ``post_land_suite.tick`` for the repository; never raises into the scan."""
+    try:
+        from . import post_land_suite
+
+        return post_land_suite.tick(Path(mgr.repo).resolve())
+    except Exception as exc:  # noqa: BLE001 -- a scan must never fail on this phase
+        return {"state": "error", "reason": f"{type(exc).__name__}:{exc}"[:200]}
 
 
 def _positive_seconds(value: Any) -> int | None:
