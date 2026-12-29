@@ -44,7 +44,6 @@ _TOOL_TOKEN = re.compile(r"\b(?:aiworkhub|needfix|roadmap)_[a-z0-9_]+")
 _SCANNED_PROFILES = (mcp_tool_metadata.MCP_PROFILE_MANAGER, mcp_tool_metadata.MCP_PROFILE_DASHBOARD)
 # The aliases this card found, resolving exactly as they did when they were plain strings.
 _EXISTING_ALIASES = {
-    "aiworkhub_router_known_repositories": "aiworkhub_repo_list",
     "aiworkhub_manager_task_archive": "aiworkhub_task_archive",
     "aiworkhub_manager_task_supersede": "aiworkhub_task_supersede",
     # NF-2026-00964: pre-rename needfix_*/roadmap_* names alias their aiworkhub_-prefixed tools.
@@ -358,10 +357,21 @@ def test_existing_aliases_resolve_exactly_as_before() -> None:
         assert mcp_tool_metadata.alias_description(alias, "Body.") == (
             f"Deprecated alias of {canonical}; call {canonical}. Body."
         )
-    for name in ("aiworkhub_repo_list", "aiworkhub_no_such_tool", None, 5):
+    for name in ("aiworkhub_repo_current", "aiworkhub_no_such_tool", None, 5):
         assert mcp_tool_metadata.alias_canonical(name) is None
         assert mcp_tool_metadata.canonical_tool_name(name) == name
-    assert mcp_tool_metadata.alias_description("aiworkhub_repo_list", "Body.") == "Body."
+    assert mcp_tool_metadata.alias_description("aiworkhub_repo_current", "Body.") == "Body."
+
+
+def test_the_known_repositories_list_and_the_repository_switch_are_gone() -> None:
+    # NF-2026-03344: neither a registered tool, a profile row nor an alias.
+    gone = ("aiworkhub_router_known_repositories", "aiworkhub_repo_list", "aiworkhub_repo_switch")
+    registered = _registered_functions()
+    for name in gone:
+        assert name not in registered, name
+        assert name not in mcp_tool_metadata.MCP_TOOL_PROFILES, name
+        assert name not in mcp_tool_metadata.MCP_TOOL_ALIASES, name
+    assert "aiworkhub_repo_current" in registered
 
 
 def test_no_alias_outlives_its_remove_in_release() -> None:

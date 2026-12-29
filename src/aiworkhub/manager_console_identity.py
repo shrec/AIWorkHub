@@ -34,8 +34,7 @@ Audit of every consumer of the identity's ``provider`` field (handoff record):
   stamp its own route, the same as for Codex; otherwise this dict is stamped.
 - ``core.create_task``: ``provider`` is recorded on the card; with no origin a
   callback-required card refuses ``callback_route_pending:manager_console_origin_id_not_observed``.
-- ``core._repository_switch_locked`` and ``core.repository_current`` resolve
-  their own Claude/Codex chain, never this one; a switch still needs Codex.
+- ``core.repository_current`` resolves its own Claude/Codex chain, never this one.
 - ``core.dispatcher_health`` and ``manager_callback_wait.claude_callback_wait``/
   ``claude_callback_ack`` read ``core._claude_manager_identity`` only, so the
   dispatch/manager_inbox decision and the Claude callback lane are unchanged.

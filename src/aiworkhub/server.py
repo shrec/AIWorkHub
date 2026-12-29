@@ -938,7 +938,6 @@ from . import server_ext5
 from . import card_contract_advice, manager_card_amend
 from . import validation_failed_packet
 from . import repo_policy
-from . import shared_router
 from . import task_templates
 
 
@@ -5664,65 +5663,11 @@ def aiworkhub_vscode_lm_worker_tool(
     )
 
 
-def _known_repositories(limit: int, include_inactive: bool) -> dict[str, Any]:
-    """The one repository-listing body both tool names expose.
-
-    ``aiworkhub_router_known_repositories`` and ``aiworkhub_repo_list`` had
-    byte-identical bodies. Two tool names answering one question is a choice;
-    two copies of the answer is how they start disagreeing, and a model calling
-    either has no way to know which one drifted.
-    """
-
-    return shared_router.list_known_repositories(
-        current_root=core.repo_root(),
-        limit=limit,
-        include_inactive=include_inactive,
-    )
-
-
-@mcp.tool()
-def aiworkhub_router_known_repositories(limit: int = 64, include_inactive: bool = False) -> dict[str, Any]:
-    """READ-ONLY: bounded shared registry of live AIWorkHub repository routes.
-
-    This is discovery only.  Task storage and task mutation remain scoped to
-    the current repository's own ``.aiworkhub`` MCP child.
-
-    Args:
-        limit: Maximum registry records to read, newest first; default 64, clamped to 1-256.
-        include_inactive: True also lists routes whose extension host is not alive or is stale; default false keeps only live routes and the current repository (the rest are summarized under inactive).
-    """
-
-    return _known_repositories(limit, include_inactive)
-
-
-@mcp.tool()
-def aiworkhub_repo_list(limit: int = 64, include_inactive: bool = False) -> dict[str, Any]:
-    """READ-ONLY: bounded live repository identities available to this manager.
-
-    Args:
-        limit: Maximum registry records to read, newest first; default 64, clamped to 1-256.
-        include_inactive: True also lists routes whose extension host is not alive or is stale; default false keeps only live routes and the current repository (the rest are summarized under inactive).
-    """
-
-    return _known_repositories(limit, include_inactive)
-
-
 @mcp.tool()
 def aiworkhub_repo_current() -> dict[str, Any]:
     """READ-ONLY: exact current repository, binding source, and manager route."""
 
     return core.repository_current()
-
-
-@mcp.tool()
-def aiworkhub_repo_switch(repo_id: str) -> dict[str, Any]:
-    """MANAGER OPERATION: atomically switch to one live manager-owned repo_id.
-
-    Args:
-        repo_id: Repository id of a live repository route (repo_ followed by 32 lowercase hex characters), taken from the repo_id field of aiworkhub_repo_list. A path is not accepted.
-    """
-
-    return core.repository_switch(repo_id)
 
 
 class _StdioFieldHint:

@@ -289,9 +289,9 @@ and later return to A without reusing the wrong task store or callback route.
 
 Required contract:
 
-- Add bounded `repo_list`, `repo_current`, and manager-only `repo_switch`
-  operations. Selection uses a verified `repo_id`; a model never supplies an
-  arbitrary filesystem path.
+- Keep the bounded `repo_current` operation. The repository list and the
+  manager-only `repo_switch` were removed (NF-2026-03344): a chat resolves its
+  own window's repository, and a model never supplies a filesystem path.
 - Bind authority to the complete tuple `(repo_id, window_id, provider,
   thread_id, claim_episode)`.
 - Treat manager identity, MCP repository authority, callback route, Source

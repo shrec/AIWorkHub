@@ -501,10 +501,7 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_hub_mail_inbox": _MANAGER_CALLABLE,
     "aiworkhub_manager_hub_mail_peers": _MANAGER_CALLABLE,
     "aiworkhub_vscode_lm_worker_tool": _MANAGER_CALLABLE_DASHBOARD,
-    "aiworkhub_router_known_repositories": _MANAGER_CALLABLE,
-    "aiworkhub_repo_list": _MANAGER,
     "aiworkhub_repo_current": _MANAGER,
-    "aiworkhub_repo_switch": _MANAGER,
     "aiworkhub_task_create": _MANAGER,
     "aiworkhub_task_create_plan": _MANAGER,
     "aiworkhub_task_create_from_template": _MANAGER,
@@ -759,7 +756,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # hint names it, and a client that exposes only tools/list cannot reach a callable-only tool.
 # NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is listed: one listed row
 # makes every callable-only manager tool reachable for a client that exposes only tools/list.
-MANAGER_LISTED_CEILING = 122
+# NF-2026-03344: 122 -> 120, the known-repositories list and the repository switch are gone.
+MANAGER_LISTED_CEILING = 120
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.
@@ -812,9 +810,6 @@ MCP_PREFIX_RENAMED_TOOLS: tuple[str, ...] = (
 )
 
 MCP_TOOL_ALIASES: Mapping[str, Mapping[str, Any]] = MappingProxyType({
-    "aiworkhub_router_known_repositories": _alias_record(
-        "aiworkhub_repo_list", since="0.13.7", remove_in="0.14.0"
-    ),
     "aiworkhub_manager_task_archive": _alias_record(
         "aiworkhub_task_archive", since="0.13.7", remove_in="0.14.0"
     ),

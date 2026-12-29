@@ -66,8 +66,9 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # registration-gated (it writes only its own dry-run copy under runtime): 270 / 266.
 # NF-2026-02841: + aiworkhub_manager_exchange_push/_pull/_confirm, manager-callable (unlisted) and
 # not registration-gated (OFF until client.json names a server url): 273 / 269.
-_PRE_TABLE_ALL_COUNT = 274
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 270
+# NF-2026-03344: - aiworkhub_router_known_repositories, aiworkhub_repo_list, aiworkhub_repo_switch: 271 / 267.
+_PRE_TABLE_ALL_COUNT = 271
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 267
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -91,7 +92,8 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 270
 # so 122 stays.
 # NF-2026-03096: aiworkhub_task_create_plan is listed and aiworkhub_manager_skill_evidence_sweep became
 # manager-callable (unlisted), so 122 stays.
-_LISTED_COUNTS = {"manager": 122, "worker": 22, "dashboard": 67}
+# NF-2026-03344: 122 -> 120, aiworkhub_repo_list and aiworkhub_repo_switch are removed _MANAGER rows.
+_LISTED_COUNTS = {"manager": 120, "worker": 22, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard

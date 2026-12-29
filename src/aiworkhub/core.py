@@ -341,25 +341,6 @@ def _codex_shared_repo_route_manager_identity() -> dict[str, str] | None:
     thread_id = str(route.get("thread_id") or "").strip()
     session_id = str(route.get("session_id") or record.get("window_id") or "").strip()
     window_id = str(record.get("window_id") or "")
-    ownership = record.get("manager_route_ownership")
-    # A transfer projects the original verified owner onto a different window's
-    # repo record. Only its coherent ledger projection can carry that authority.
-    if (
-        isinstance(ownership, dict)
-        and str(ownership.get("provider") or "").strip().lower() == "codex"
-        and _UUID_RE.fullmatch(thread_id)
-        and str(ownership.get("thread_id") or "").strip().lower() == thread_id.lower()
-        and str(ownership.get("repo_id") or "") == str(readiness.repo_id)
-        and str(route.get("repo_id") or "") == str(readiness.repo_id)
-        and type(ownership.get("epoch")) is int
-        and ownership["epoch"] >= 1
-        and type(route.get("ownership_epoch")) is int
-        and route["ownership_epoch"] == ownership["epoch"]
-        and str(ownership.get("window_id") or "").strip()
-        and str(route.get("owner_window_id") or "").strip()
-        == str(ownership["window_id"]).strip()
-    ):
-        window_id = str(ownership["window_id"]).strip()
     return {
         "provider": "codex",
         "session_id": thread_id if _UUID_RE.fullmatch(thread_id) else session_id,
@@ -1424,8 +1405,10 @@ def repo_root() -> Path:
 
     ``AIWORKHUB_REPO_ROOT`` is the installable extension's canonical binding.
     ``AIWORKHUB_REPO`` remains a legacy explicit binding for old children and
-    tests, but it must never silently override the canonical root.  A manager
-    switch override is process-local and takes precedence over that legacy
+    tests, but it must never silently override the canonical root.  The
+    process-local override (held under ``_REPOSITORY_SWITCH_LOCK`` by the task
+    reconciler and reviewer-reservation recovery while they work on one
+    manager's repository) takes precedence over that legacy
     starting point.  Live Codex route discovery is used only for a genuinely
     repo-neutral process; it must never steal an explicitly bound child.
     """
@@ -3779,160 +3762,6 @@ def repository_current() -> dict[str, Any]:
         "manager_route": identity or {},
         "runtime_generation": runtime_generation.status(repo_root=root),
     }
-
-
-def repository_switch(repo_id: str) -> dict[str, Any]:
-    """Serialize one complete repository lifecycle handoff.
-
-    The lock covers route validation, old-service shutdown, binding swap,
-    target-service convergence and rollback.  Other switch requests therefore
-    observe either the old repository or the fully-started target, never an
-    interleaved half-switch.
-    """
-
-    with _REPOSITORY_SWITCH_LOCK:
-        return _repository_switch_locked(repo_id)
-
-
-def _repository_switch_locked(repo_id: str) -> dict[str, Any]:
-    """Atomically bind a repo-neutral Codex manager MCP to one live repo.
-
-    The caller supplies only a manifest ``repo_id``.  The path is resolved
-    from a live shared-router record and must carry this exact verified
-    manager thread/window.  Explicit extension/worker children remain
-    immutable and require their owner to replace the child instead.
-    """
-
-    global _PROCESS_REPO_ROOT_OVERRIDE
-
-    requested = str(repo_id or "").strip()
-    if not _REPO_ID_RE.fullmatch(requested):
-        return {"ok": False, "error": "repo_id_invalid"}
-    if os.environ.get("AIWORKHUB_REPO_ROOT", "").strip():
-        return {"ok": False, "error": "explicit_repo_child_binding_immutable"}
-    identity = _claude_manager_identity() or _codex_manager_identity()
-    if not isinstance(identity, dict):
-        return {"ok": False, "error": "verified_manager_identity_required"}
-    provider = str(identity.get("provider") or "").strip().lower()
-    if provider != "codex":
-        return {"ok": False, "error": "repository_switch_requires_codex_route"}
-    thread_id = str(identity.get("thread_id") or identity.get("session_id") or "").strip()
-    window_id = str(identity.get("window_id") or "").strip()
-    if not _valid_origin_thread_id(thread_id) or not window_id:
-        return {"ok": False, "error": "callback_capable_manager_route_required"}
-    registry = shared_router.list_known_repositories(limit=256)
-    matches = [
-        record for record in registry.get("repositories", [])
-        if isinstance(record, dict)
-        and str(record.get("repo_id") or "") == requested
-        and bool(record.get("extension_host_alive"))
-        and not bool(record.get("stale"))
-    ] if registry.get("ok") else []
-    if len(matches) != 1:
-        return {"ok": False, "error": "repository_route_not_live" if not matches else "repository_route_ambiguous"}
-    record = matches[0]
-    try:
-        target_root = Path(str(record.get("repo_root") or "")).resolve()
-        readiness = task_store.storage_readiness(target_root)
-    except (OSError, RuntimeError, task_store.TaskStoreError):
-        return {"ok": False, "error": "target_repository_unavailable"}
-    if not readiness.ready or str(readiness.repo_id or "") != requested:
-        return {"ok": False, "error": "target_repository_identity_mismatch"}
-    current_root = repo_root()
-    if current_root == target_root:
-        return {**repository_current(), "switched": False}
-    try:
-        current_readiness = task_store.storage_readiness(current_root)
-    except (OSError, RuntimeError, task_store.TaskStoreError):
-        return {"ok": False, "error": "current_repository_unavailable"}
-    current_repo_id = str(current_readiness.repo_id or "")
-    if not current_readiness.ready or not _REPO_ID_RE.fullmatch(current_repo_id):
-        return {"ok": False, "error": "current_repository_identity_mismatch"}
-    route_transfer = shared_router.transfer_manager_route(
-        provider=provider,
-        thread_id=thread_id,
-        window_id=window_id,
-        source_repo_id=current_repo_id,
-        target_repo_id=requested,
-        repositories=[
-            row for row in registry.get("repositories", []) if isinstance(row, dict)
-        ],
-    )
-    if not route_transfer.get("ok"):
-        return {
-            "ok": False,
-            "error": str(route_transfer.get("error") or "route_transfer_failed"),
-            "route_transfer": route_transfer,
-        }
-    previous_override = _PROCESS_REPO_ROOT_OVERRIDE
-    bridge = _callback_bridge_module()
-    daemon = _source_graph_daemon_module()
-    target_binding_active = False
-    try:
-        bridge.stop_dispatcher(current_root)
-        daemon.stop_daemon(current_root)
-        _PROCESS_REPO_ROOT_OVERRIDE = target_root
-        target_binding_active = True
-        rebound_identity = _codex_manager_identity()
-        if (
-            not isinstance(rebound_identity, dict)
-            or str(rebound_identity.get("thread_id") or rebound_identity.get("session_id") or "") != thread_id
-        ):
-            raise RuntimeError("target_manager_identity_not_verified")
-        source_graph = daemon.ensure_started(target_root)
-        if isinstance(source_graph, dict) and not source_graph.get("ok", True):
-            raise RuntimeError(
-                str(source_graph.get("error") or source_graph.get("reason") or "source_graph_start_failed")
-            )
-        callback = dispatcher_ensure_started()
-        if not callback.get("ok") and callback.get("status") not in {"manager_inbox", "started"}:
-            raise RuntimeError(str(callback.get("reason") or callback.get("status") or "callback_start_failed"))
-        return {
-            **repository_current(),
-            "switched": True,
-            "previous_repo_root": str(current_root),
-            "route_transfer": route_transfer,
-            "source_graph": source_graph,
-            "callback": callback,
-        }
-    except (OSError, RuntimeError, ValueError, task_store.TaskStoreError) as exc:
-        # A failed target convergence must not leave target-owned background
-        # services alive after authority returns to the old repository.
-        if target_binding_active:
-            try:
-                bridge.stop_dispatcher(target_root)
-            except (OSError, RuntimeError, ValueError, task_store.TaskStoreError):
-                pass
-            try:
-                daemon.stop_daemon(target_root)
-            except (OSError, RuntimeError, ValueError, task_store.TaskStoreError):
-                pass
-        _PROCESS_REPO_ROOT_OVERRIDE = previous_override
-        rollback = shared_router.rollback_manager_route(
-            provider=provider,
-            thread_id=thread_id,
-            window_id=window_id,
-            failed_repo_id=requested,
-            restore_repo_id=current_repo_id,
-            expected_epoch=int(route_transfer["epoch"]),
-        )
-        try:
-            daemon.ensure_started(current_root)
-            dispatcher_ensure_started()
-        except (OSError, RuntimeError, ValueError, task_store.TaskStoreError):
-            pass
-        if not rollback.get("ok"):
-            return {
-                "ok": False,
-                "error": "repository_switch_rollback_failed",
-                "switch_error": f"{type(exc).__name__}:{str(exc)[:160]}",
-                "route_rollback": rollback,
-            }
-        return {
-            "ok": False,
-            "error": f"repository_switch_failed:{type(exc).__name__}:{str(exc)[:160]}",
-            "route_rollback": rollback,
-        }
 
 
 def _task_contract_path(raw: Any) -> str:

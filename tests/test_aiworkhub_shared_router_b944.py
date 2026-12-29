@@ -427,16 +427,6 @@ def _identity(repo, monkeypatch, *, full_list):
     return core._codex_shared_repo_route_manager_identity(), calls
 
 
-def _ownership_row(repo_id):
-    return {
-        "provider": "codex",
-        "thread_id": _OWNER_THREAD,
-        "repo_id": repo_id,
-        "epoch": 1,
-        "window_id": "window_owner",
-    }
-
-
 def test_identity_gate_inspects_only_its_own_repository(tmp_path, monkeypatch):
     repos = _register_repos(tmp_path, monkeypatch)
     repo, _repo_id, _record = repos[1]
@@ -481,22 +471,6 @@ def test_identity_gate_answer_equals_full_list_answer(tmp_path, monkeypatch):
     one, _ = _identity(repo, monkeypatch, full_list=False)
     full, _ = _identity(repo, monkeypatch, full_list=True)
     assert one is None and full is None
-
-    # transferred ownership row
-    repo, repo_id, record = repos[3]
-    real_apply = shared_router._apply_manager_route_ownership
-
-    def apply(records):
-        records, error = real_apply(records)
-        for item in records:
-            item["manager_route_ownership"] = _ownership_row(item["repo_id"])
-        return records, error
-
-    monkeypatch.setattr(shared_router, "_apply_manager_route_ownership", apply)
-    one, _ = _identity(repo, monkeypatch, full_list=False)
-    full, _ = _identity(repo, monkeypatch, full_list=True)
-    assert one is not None and one == full
-    assert one["window_id"] == "window_owner"
 
 
 def test_list_known_repositories_default_still_lists_all(tmp_path, monkeypatch):
