@@ -134,9 +134,11 @@ def _patterns(module: str) -> tuple[re.Pattern[bytes], re.Pattern[bytes]]:
     )
     sure = rb"^[ \t]*(?:from[ \t]+" + parent + rb"[ \t]+import\b" + names + rb"|" + form + rb")"
     next_import = parent + rb"\s+import\b"
+    # NF-2026-03349: a whole comment is one step, so a ")" inside it does not end the list.
+    listed = rb"(?:#[^\n]*\n|[^)#])"
     tail = (
         rb"(?:(?!" + next_import + rb")(?:[^\n(]|\\\r?\n))*?"
-        + rb"(?:\b" + last + rb"\b|\((?:(?!" + next_import + rb")[^)])*?\b" + last + rb"\b)"
+        + rb"(?:\b" + last + rb"\b|\((?:(?!" + next_import + rb")" + listed + rb")*?\b" + last + rb"\b)"
     )
     maybe = rb"(?:" + full + rb"\b|" + next_import + tail + rb")"
     return re.compile(sure, re.MULTILINE), re.compile(maybe)

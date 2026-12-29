@@ -55,6 +55,8 @@ SHAPES = (
     ("from aiworkhub import (\r\n    other,\r\n    target_mod,\r\n)\r\n", True),
     ("from aiworkhub import (\n    other,  # target_mod\n    third,\n)\n", False),
     ("from aiworkhub import other  # target_mod\n", False),
+    ("from aiworkhub import (\n    other,  # the store (canonical)\n    target_mod,\n)\n", True),
+    ("from aiworkhub import (\n    other,  # the store (canonical)\n    third,\n)\ntarget_mod = 1\n", False),
     ("import sys\r\nfrom aiworkhub import target_mod\r\n", True),
     ("x = 1; import aiworkhub.target_mod\n", True),
 )
