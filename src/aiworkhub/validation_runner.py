@@ -2478,6 +2478,24 @@ def decode_timeout_stream(stream: Any) -> str:
     return str(stream or "")
 
 
+_CPYTHON_PATH_WARNING_PREFIX = "Failed to find real location of "
+
+
+def drop_cpython_path_warning(text: str | None) -> str | None:
+    """``text`` without the lines CPython start-up prints inside a Windows AppContainer.
+
+    NF-2026-03386: the container cannot resolve the interpreter's real path, so the
+    text compiled into python3XX.dll leads every row's stderr. Only a whole line that
+    starts with the prefix goes; every other line stays byte-identical.
+    """
+    if not text or _CPYTHON_PATH_WARNING_PREFIX not in text:
+        return text
+    return "".join(
+        line for line in text.splitlines(keepends=True)
+        if not line.startswith(_CPYTHON_PATH_WARNING_PREFIX)
+    )
+
+
 # Per-run keys a ``run_validations`` row carries that a skipped row inherits from
 # the timed-out row, so every consumer reading them of every row still finds them.
 _SKIPPED_ROW_CARRIED_KEYS = ("sandbox_backend", "execution_boundary", "python_candidate_authority")

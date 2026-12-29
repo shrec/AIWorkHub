@@ -12553,6 +12553,7 @@ def run_validations(
                         env=env,
                         timeout_seconds=bounded_timeout,
                     )
+                    result.stderr = validation_runner.drop_cpython_path_warning(result.stderr)  # NF-2026-03386
                     from .windows_build_env import ninja_pipe_denied
                     if result.returncode != 0 and ninja_pipe_denied(result.stdout, result.stderr):
                         # NF-2026-01337: the global \\.\pipe\ninja_pid* an
@@ -12580,6 +12581,8 @@ def run_validations(
                 _raise_if_finalization_cancelled()
                 stdout = validation_runner.decode_timeout_stream(exc.stdout)
                 stderr = validation_runner.decode_timeout_stream(exc.stderr)
+                if selected_backend == WINDOWS_APPCONTAINER_BACKEND:  # NF-2026-03386
+                    stderr = validation_runner.drop_cpython_path_warning(stderr) or ""
                 timeout_record = {
                         **base_record,
                         "returncode": None,

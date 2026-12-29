@@ -991,7 +991,7 @@ def _relaunch_verdict(
         repeat_signature=signature in prior_signatures,
         prior_auto_returns=len(prior_signatures),
         counted_rejects=len(counted),
-        launch_identity=bool(adapter_id and model),
+        launch_identity=bool(adapter_id),  # NF-2026-03386: an empty model is the adapter default
     )
 
 
@@ -2051,7 +2051,8 @@ def _relaunch_kwargs(
 
 def _relaunch(manager: Manager, kwargs: Mapping[str, str]) -> Any:
     """``manager.launch`` with ``kwargs``; an empty owner prompt keeps the launch default."""
-    call: dict[str, Any] = {name: kwargs[name] for name in _LAUNCH_FIELDS}
+    # NF-2026-03386: an empty model means the adapter default: the launcher is given none.
+    call: dict[str, Any] = {name: kwargs[name] for name in _LAUNCH_FIELDS if name != "model" or kwargs[name]}
     if kwargs.get("owner_prompt"):
         call["owner_prompt"] = kwargs["owner_prompt"]
     try:
@@ -2477,7 +2478,7 @@ def _request_launch_identity(manager: Manager, request_id: str, task_id: str) ->
         if not isinstance(event, Mapping) or str(event.get("task_id") or "") != task_id:
             continue
         found = {name: str(event.get(name) or "").strip() for name in ("adapter_id", "model", "runner", "topic")}
-        if all(found.values()):
+        if all(found[name] for name in ("adapter_id", "runner", "topic")):  # empty model: adapter default
             return found
     return {}
 
