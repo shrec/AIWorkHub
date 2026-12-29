@@ -139,15 +139,39 @@ def _supervisor_record(event: Mapping[str, Any]) -> dict[str, Any]:
     return process_launcher.read_supervisor_status(Path(path)) if path else {}
 
 
-def _not_lost_reason(event: Mapping[str, Any]) -> str:
-    """Why this attempt is not lost, else ``""``."""
+def _launcher_stamped_incomplete(record: Mapping[str, Any]) -> bool:
+    """A supervisor record the launcher settled for a supervisor that vanished.
+
+    ``process_launcher.finalize_supervisor_record`` replaces a stale
+    ``running`` claim with ``worker_failed`` plus the typed
+    ``supervisor_incomplete`` reason and ``finalized_by: launcher``. No exit
+    code was ever seen, so it is not a worker that ran to its end.
+    """
+    from . import task_reconciler
+
+    return (
+        record.get("state") == "worker_failed"
+        and record.get("finalized_by") == "launcher"
+        and record.get("exit_code") is None
+        and task_reconciler._SUPERVISOR_INCOMPLETE_MARKER in str(record.get("error") or "")
+    )
+
+
+def _not_lost_reason(event: Mapping[str, Any], *, dead_finalizer: bool = False) -> str:
+    """Why this attempt is not lost, else ``""``.
+
+    ``dead_finalizer`` (NF-2026-03387): the row is a dead finalizer's, whose
+    supervisor record the launcher may already have settled as incomplete.
+    """
     verdict = _event_verdict(event)
     if verdict is None:
         return "identity_not_recorded"
     if verdict is not _Verdict.MISMATCH:
         return f"identity_{verdict.value}"
     record = _supervisor_record(event)
-    if str(record.get("state") or "") not in {"", "starting", "running"}:
+    if str(record.get("state") or "") not in {"", "starting", "running"} and not (
+        dead_finalizer and _launcher_stamped_incomplete(record)
+    ):
         return "finished_left_to_finalizer"
     child, ambiguous = process_launcher._parse_durable_pid(record.get("child_pid"))
     if ambiguous or (
@@ -504,14 +528,25 @@ def _enqueue_lost_callback(repo: Path, task_id: str, request_id: str) -> None:
         conn.close()
 
 
-def _mark_lost(observer: process_launcher.ProcessManager, row: Mapping[str, Any]) -> str:
+def mark_lost(
+    observer: process_launcher.ProcessManager,
+    row: Mapping[str, Any],
+    *,
+    dead_finalizer: bool = False,
+) -> str:
     """Block the lost worker's card and settle its ledger row; ``""`` on success.
 
     Under the request lock a finalizer takes, after re-reading the row, so the
-    two can never both settle one attempt.
+    two can never both settle one attempt. ``dead_finalizer`` (NF-2026-03387)
+    settles a ``finalizing`` row whose finalizer died with a worker that never
+    exited: the same process_lost record, delta and callback, never a second.
     """
     request_id, task_id = str(row["request_id"]), str(row["task_id"])
     runner = str(row.get("runner") or "")
+    settles = (
+        frozenset({"finalizing"}) if dead_finalizer
+        else process_launcher.TAKEOVER_FINALIZATION_ROW_STATES
+    )
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(observer._request_lock(request_id, blocking=False))
@@ -519,9 +554,11 @@ def _mark_lost(observer: process_launcher.ProcessManager, row: Mapping[str, Any]
             return f"request_lock_busy:{type(exc).__name__}"
         events = observer._request_events(request_id)
         current = observer._latest_by_request().get(request_id) or {}
-        if current.get("state") not in process_launcher.TAKEOVER_FINALIZATION_ROW_STATES:
+        if current.get("state") not in settles:
             return "attempt_already_settled"
-        reason = _not_lost_reason({**observer._event_identity(events), **current})
+        reason = _not_lost_reason(
+            {**observer._event_identity(events), **current}, dead_finalizer=dead_finalizer
+        )
         if reason:
             return reason
         card = task_store.get_task(observer.repo, task_id) or {}
@@ -581,12 +618,24 @@ def _recover_worker(
     request_id, task_id = str(row["request_id"]), str(row.get("task_id") or "")
     outcome: dict[str, Any] = {"task_id": task_id, "lost_request_id": request_id}
     if not row.get("already_marked"):
-        reason = _mark_lost(observer, row)
+        reason = mark_lost(observer, row)
         if reason:
             return {**outcome, "state": "not_marked", "reason": reason}
     substatus = stale_recovery.PROCESS_LOST_SUBSTATUS
     outcome["marked"] = substatus
     runner, topic = str(row.get("runner") or ""), str(row.get("topic") or "")
+    launcher: Any = None
+    try:
+        launcher = manager()
+        # NF-2026-03387: a worker that had already written its final result
+        # needs no second paid run; the manager admits that case itself.
+        finalization = launcher.retry_finalization(request_id, task_id)
+    except Exception:  # noqa: BLE001 -- any refusal or failure keeps today's retry
+        finalization = None
+    if isinstance(finalization, Mapping) and (
+        finalization.get("ok") is True or finalization.get("already_in_flight")
+    ):
+        return {**outcome, "state": "refinalized"}
     refusal = _retry_refusal(observer.repo, task_id)
     if not refusal:
         retry = core.retry_terminal_task(
@@ -604,9 +653,8 @@ def _recover_worker(
             refusal = "already_retried_elsewhere"
     if refusal:
         return {**outcome, "state": "marked_only", "reason": refusal}
-    launcher: Any = None
     try:
-        launcher = manager()
+        launcher = launcher if launcher is not None else manager()
         launch = task_reconciler._operational_launch(launcher, task_id, runner, topic, request_id)
     except Exception as exc:  # noqa: BLE001 -- the card must not stay silently pending
         launch = {"ok": False, "error": _error(exc)}
@@ -632,7 +680,7 @@ def _act(
     staged: list[tuple[bool, dict[str, Any]]] = []  # (recover?, row or outcome)
     for row in lost_workers[:capacity]:
         try:
-            reason = "" if row.get("already_marked") else _mark_lost(observer, row)
+            reason = "" if row.get("already_marked") else mark_lost(observer, row)
             if reason:
                 staged.append((False, {
                     "task_id": str(row.get("task_id") or ""),
@@ -694,7 +742,7 @@ def mark_lost_workers(root: str | Path) -> dict[str, Any]:
         errors: list[str] = []
         for row in lost.workers:
             try:
-                if not _mark_lost(observer, row):
+                if not mark_lost(observer, row):
                     marked.append(str(row["task_id"]))
             except Exception as exc:  # noqa: BLE001 -- isolate one card, report it
                 errors.append(f"worker:{row.get('task_id')}:{_error(exc)}")

@@ -1014,9 +1014,56 @@ def _refinalize_dead_finalizer(
     tail = pl.split_lifecycle_tail(events)[0] if events else {}
     if tail.get("state") in pl.TERMINAL_PROCESS_STATES:
         return tail
-    return _record_end(manager, request_id, latest, events, reason, {
-        "finalization_retry_refused": str(result.get("error") or "")[:300],
-    })
+    refusal = str(result.get("error") or "")
+    extra = {"finalization_retry_refused": refusal[:300]}
+    settled, lost_refusal = _settle_lost_worker(manager, request_id, latest, events, refusal)
+    if settled is not None:
+        return settled
+    if lost_refusal:
+        extra["lost_worker_settle_refused"] = lost_refusal[:300]
+    return _record_end(manager, request_id, latest, events, reason, extra)
+
+
+# The refusal ``ProcessManager.retry_finalization`` answers when the supervisor
+# never recorded a successful worker exit.
+RETRY_WORKER_NOT_SUCCESSFUL = "finalization_retry_worker_not_successful"
+
+
+def _settle_lost_worker(
+    manager: Any,
+    request_id: str,
+    latest: dict[str, Any],
+    events: list[dict[str, Any]],
+    refusal: str,
+) -> tuple[dict[str, Any] | None, str]:
+    """NF-2026-03387: settle a dead finalizer's lost worker as ``process_lost``.
+
+    ``(terminal row, "")`` once ``restart_recovery.mark_lost`` blocked the card
+    with the measured attempt delta and one manager callback -- the same code a
+    lost worker without a finalizer goes through. ``(None, "")`` when this is
+    not that case (another refusal, or a quality reviewer) and ``(None, why)``
+    when the settle itself was refused, so the caller still ends the request.
+    The request lock was released before the fence, so ``mark_lost`` takes it
+    itself and reads the card's own claim epoch, never the fence's.
+    """
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+    from . import restart_recovery  # lazy: it imports process_launcher too
+
+    if refusal != RETRY_WORKER_NOT_SUCCESSFUL:
+        return None, ""
+    row = {**manager._event_identity(events), **latest, "request_id": request_id}
+    if row.get("topic") == restart_recovery._REVIEWER_TOPIC:
+        return None, ""
+    try:
+        refused = restart_recovery.mark_lost(manager, row, dead_finalizer=True)
+    except Exception as exc:  # noqa: BLE001 -- the request must never stay open
+        refused = f"{type(exc).__name__}:{exc}"
+    if refused:
+        return None, refused
+    settled = pl.split_lifecycle_tail(manager._request_events(request_id))[0]
+    if settled.get("state") in pl.TERMINAL_PROCESS_STATES:
+        return settled, ""
+    return None, "lost_worker_row_not_terminal"
 
 
 def _end_finalization(

@@ -463,7 +463,7 @@ def test_every_lost_worker_is_marked_before_the_first_manager_is_built(
         return object()
 
     monkeypatch.setattr(task_reconciler, "OPERATIONAL_RETRY_RELAUNCH_CAPACITY", 4)
-    monkeypatch.setattr(restart_recovery, "_mark_lost", _mark)
+    monkeypatch.setattr(restart_recovery, "mark_lost", _mark)
     monkeypatch.setattr(restart_recovery, "_retry_refusal", lambda *_a: "")
     monkeypatch.setattr(core, "retry_terminal_task", lambda *_a, **_k: {"ok": True})
     monkeypatch.setattr(
