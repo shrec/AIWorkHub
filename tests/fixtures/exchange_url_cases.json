@@ -4,7 +4,9 @@
   "name": "client.json",
   "max_bytes": 65536,
   "file_mode": 384,
-  "acl_timeout_seconds": 30
+  "acl_timeout_seconds": 30,
+  "shared_key": "shared",
+  "machine_dir_parts": [".aiworkhub", "exchange"]
 },
 "cases": [
   {"url": "http://exchange-host:8765", "valid": true},

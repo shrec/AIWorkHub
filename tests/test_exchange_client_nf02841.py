@@ -315,6 +315,9 @@ def test_client_file_vocabulary_matches_the_shared_fixture() -> None:
     assert exchange_client.MAX_CONFIG_BYTES == vocabulary["max_bytes"]
     assert exchange_client.FILE_MODE == vocabulary["file_mode"] == 0o600
     assert exchange_client.ACL_TIMEOUT_SECONDS == vocabulary["acl_timeout_seconds"]
+    assert exchange_client.SHARED_KEY == vocabulary["shared_key"] == "shared"
+    assert list(exchange_client.MACHINE_PARTS) == vocabulary["machine_dir_parts"]
+    assert vocabulary["machine_dir_parts"] == [".aiworkhub", "exchange"]
 
 
 def test_url_and_token_rules_answer_the_shared_fixture() -> None:
@@ -406,6 +409,266 @@ def test_client_json_nested_too_deep_is_refused_by_name(
             "error": "exchange_client_config_invalid",
             "detail": "json_too_deep",
         }
+    assert no_socket == []
+
+
+# --------------------------------------------------------------------------- shared join
+
+MACHINE_URL = "http://machine-host:9"
+MACHINE_TOKEN = "m" * 32
+REPO_URL = "http://repo-host:1"
+REPO_TOKEN = "r" * 32
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home folder under tmp_path, which the client reads through its one _home()."""
+
+    folder = tmp_path / "home"
+    folder.mkdir()
+    monkeypatch.setattr(exchange_client, "_home", lambda: folder)
+    return folder
+
+
+@pytest.fixture
+def home_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse() -> Path:
+        raise AssertionError("the home folder was consulted")
+
+    monkeypatch.setattr(exchange_client, "_home", refuse)
+
+
+def _machine_file(home: Path) -> Path:
+    return home.joinpath(*exchange_client.MACHINE_PARTS, exchange_client.CONFIG_NAME)
+
+
+def _machine(home: Path, url: str = MACHINE_URL, token: str = MACHINE_TOKEN, **extra: Any) -> Path:
+    path = _machine_file(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"url": url, "token": token, **extra}), encoding="utf-8")
+    return path
+
+
+def _shared(root: Path, **extra: Any) -> Path:
+    """A repository file that joins the shared address but also holds a url and token of
+    its own, which must be ignored."""
+
+    return _configure(root, REPO_URL, REPO_TOKEN, shared=True, **extra)
+
+
+def _tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in sorted(root.rglob("*"))
+    }
+
+
+def _clean(reply: Any, home: Path) -> None:
+    """Neither the reply nor the status written from it names a token or the home folder."""
+
+    text = json.dumps(reply) + json.dumps(exchange_client._sync_status(reply))
+    assert MACHINE_TOKEN not in text and REPO_TOKEN not in text
+    assert str(home) not in text, text
+
+
+def test_shared_takes_url_and_token_from_the_machine_file_on_every_load(
+    repo: Path, home: Path, no_socket: list
+) -> None:
+    _shared(repo, hub_id=HUB_ID, label="mine")
+    machine = _machine(home)
+    own = exchange_client.config_path(repo).read_bytes()
+    config = exchange_client.load_config(repo)
+    assert config == exchange_client.ExchangeConfig(
+        url=MACHINE_URL, label="mine", token=MACHINE_TOKEN, hub_id=HUB_ID
+    )
+    # The machine file changes; the repository file does not, and the next load follows.
+    _machine(home, "https://other-host:7/base", "n" * 40)
+    again = exchange_client.load_config(repo)
+    assert again == exchange_client.ExchangeConfig(
+        url="https://other-host:7/base", label="mine", token="n" * 40, hub_id=HUB_ID
+    )
+    assert exchange_client.config_path(repo).read_bytes() == own
+    assert machine.is_file() and no_socket == []
+
+
+def test_not_shared_never_consults_the_home_folder(
+    repo: Path, home_forbidden: None, no_socket: list
+) -> None:
+    assert _all_operations(repo) == [OFF] * 3, "no repository file: off, home untouched"
+    for extra in ({}, {"shared": False}):
+        _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID, **extra)
+        config = exchange_client.load_config(repo)
+        assert config == exchange_client.ExchangeConfig(
+            url="http://exchange-host:9", label=f"hub-{HUB_ID[:8]}", token="t" * 32, hub_id=HUB_ID
+        )
+    _configure(repo, "", "t" * 32, shared=False)
+    assert _all_operations(repo) == [OFF] * 3
+    assert no_socket == []
+
+
+@pytest.mark.parametrize("value", ["yes", "true", 1, 0, None, [], {}])
+def test_a_shared_marker_that_is_not_a_boolean_is_refused(
+    repo: Path, home_forbidden: None, no_socket: list, value: Any
+) -> None:
+    _configure(repo, REPO_URL, REPO_TOKEN, hub_id=HUB_ID, shared=value)
+    for reply in _all_operations(repo):
+        assert reply == {
+            "ok": False,
+            "error": "exchange_client_config_invalid",
+            "detail": "shared_not_a_boolean",
+        }
+    assert no_socket == []
+
+
+def test_shared_hub_id_is_written_to_the_repository_file_only(
+    repo: Path, home: Path, no_socket: list, owner_only_acl_blocked: bool
+) -> None:
+    if owner_only_acl_blocked:
+        pytest.skip(OWNER_ONLY_LANE_SKIP_REASON)
+    path = _shared(repo)
+    own = json.loads(path.read_text(encoding="utf-8"))
+    machine = _machine(home)
+    machine_bytes = machine.read_bytes()
+    home_tree = _tree(home)
+    config = exchange_client.load_config(repo)
+    assert isinstance(config, exchange_client.ExchangeConfig), config
+    assert (config.url, config.token) == (MACHINE_URL, MACHINE_TOKEN)
+    assert config.label == f"hub-{config.hub_id[:8]}"
+    assert json.loads(path.read_text(encoding="utf-8")) == {**own, "hub_id": config.hub_id}
+    for name, content in _tree(repo).items():
+        assert content is None or (
+            MACHINE_TOKEN.encode() not in content and MACHINE_URL.encode() not in content
+        ), name
+    assert machine.read_bytes() == machine_bytes and _tree(home) == home_tree
+    again = exchange_client.load_config(repo)
+    assert isinstance(again, exchange_client.ExchangeConfig) and again.hub_id == config.hub_id
+    assert no_socket == []
+
+
+def test_shared_without_a_usable_machine_address_is_off_and_writes_nothing(
+    repo: Path, home: Path, no_socket: list
+) -> None:
+    path = _shared(repo)
+    own = path.read_bytes()
+    assert _all_operations(repo) == [OFF] * 3, "no machine folder"
+    assert exchange_client.sync(repo) == OFF
+    assert _tree(home) == {}
+    for state in ("empty folder", "empty url", "blank url"):
+        if state == "empty folder":
+            _machine_file(home).parent.mkdir(parents=True)
+        else:
+            _machine(home, "" if state == "empty url" else "   ", MACHINE_TOKEN)
+        assert _all_operations(repo) == [OFF] * 3, state
+        assert exchange_client.sync(repo) == OFF, state
+    assert path.read_bytes() == own, "no hub_id is generated while off"
+    assert not exchange_client.inbox_dir(repo).exists()
+    assert not path.with_name("sync_status.json").exists()
+    assert no_socket == []
+
+
+def test_shared_repository_with_no_machine_file_makes_the_sync_loop_do_nothing(
+    repo: Path, home: Path, no_socket: list, caplog: pytest.LogCaptureFixture
+) -> None:
+    from aiworkhub import exchange_sync
+
+    _shared(repo)
+    with caplog.at_level(logging.DEBUG):
+        exchange_sync.ExchangeSync(repo)._cycle()
+    assert caplog.records == []
+    assert not exchange_client.config_path(repo).with_name("sync_status.json").exists()
+    assert no_socket == [] and _tree(home) == {}
+
+
+@pytest.mark.parametrize(
+    ("raw", "detail"),
+    [
+        (b"\xff\xfe", "not_utf8"),
+        (b"{not json", "json_syntax"),
+        (b"[]", "not_an_object"),
+        # An explicit id: pytest would otherwise put 64 KiB of spaces in the test's name.
+        pytest.param(
+            b" " * (exchange_client.MAX_CONFIG_BYTES + 1),
+            "too_large:limit_65536_bytes",
+            id="too_large",
+        ),
+        (json.dumps({"url": 5, "token": MACHINE_TOKEN}).encode(), "url_not_a_string"),
+        (json.dumps({"url": MACHINE_URL, "token": 5}).encode(), "token_not_a_string"),
+    ],
+)
+def test_an_unusable_machine_file_is_refused_under_its_own_name(
+    repo: Path, home: Path, no_socket: list, raw: bytes, detail: str
+) -> None:
+    _shared(repo, hub_id=HUB_ID)
+    path = _machine(home)
+    path.write_bytes(raw)
+    for reply in _all_operations(repo):
+        assert reply == {
+            "ok": False,
+            "error": "exchange_machine_config_invalid",
+            "detail": detail,
+        }
+        _clean(reply, home)
+    assert path.read_bytes() == raw and no_socket == []
+
+
+def test_a_machine_file_that_is_a_directory_or_too_deep_is_refused(
+    repo: Path, home: Path, no_socket: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _shared(repo, hub_id=HUB_ID)
+    path = _machine_file(home)
+    path.mkdir(parents=True)
+    for reply in _all_operations(repo):
+        assert reply == {
+            "ok": False,
+            "error": "exchange_machine_config_invalid",
+            "detail": "not_a_file",
+        }
+    path.rmdir()
+    path.write_text("[" * 1_000_000, encoding="utf-8")
+    monkeypatch.setattr(exchange_client, "MAX_CONFIG_BYTES", 2_000_000)
+    for reply in _all_operations(repo):
+        assert reply == {
+            "ok": False,
+            "error": "exchange_machine_config_invalid",
+            "detail": "json_too_deep",
+        }
+    assert no_socket == []
+
+
+@pytest.mark.parametrize("linked", [".aiworkhub", ".aiworkhub/exchange"])
+def test_a_link_in_the_machine_path_is_refused_as_unsafe(
+    tmp_path: Path, repo: Path, home: Path, no_socket: list, linked: str
+) -> None:
+    _shared(repo, hub_id=HUB_ID)
+    outside = tmp_path / "outside"
+    _link_dir(home / linked, outside)
+    machine = (outside / "exchange" if linked == ".aiworkhub" else outside) / "client.json"
+    machine.parent.mkdir(parents=True, exist_ok=True)
+    machine.write_text(
+        json.dumps({"url": MACHINE_URL, "token": MACHINE_TOKEN}), encoding="utf-8"
+    )
+    before = machine.read_bytes()
+    for reply in _all_operations(repo):
+        assert reply["ok"] is False and reply["error"] == "exchange_machine_config_unsafe", reply
+        _clean(reply, home)
+    assert machine.read_bytes() == before and no_socket == []
+
+
+def test_a_bad_machine_address_or_key_keeps_the_ordinary_names(
+    repo: Path, home: Path, no_socket: list
+) -> None:
+    _shared(repo, hub_id=HUB_ID)
+    cases = [
+        ({"url": "ftp://exchange-host/", "token": MACHINE_TOKEN}, "exchange_url_invalid"),
+        ({"url": MACHINE_URL}, "exchange_token_missing"),
+        ({"url": MACHINE_URL, "token": "short"}, "exchange_token_invalid"),
+    ]
+    path = _machine(home)
+    for content, error in cases:
+        path.write_text(json.dumps(content), encoding="utf-8")
+        for reply in _all_operations(repo):
+            assert reply["ok"] is False and reply["error"] == error, (content, reply)
+            _clean(reply, home)
     assert no_socket == []
 
 

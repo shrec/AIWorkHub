@@ -10,6 +10,16 @@ each equals the server's own.
   ``.aiworkhub/runtime``. A missing file or an empty url is OFF: every operation returns
   ``{ok: false, error: "exchange_disabled"}``, writes nothing and opens no socket.
   Anything else malformed refuses by name, still before any socket.
+* Shared address and key: with ``"shared": true`` in that file, ``url`` and ``token`` come
+  from the computer's one ``<home>/.aiworkhub/exchange/client.json`` = ``{url, token}``
+  instead; any url/token in the repository file is ignored, ``hub_id`` and ``label`` stay
+  the repository's. It is read afresh on every ``load_config`` and checked like the
+  repository's file (every folder below the home folder a real directory, a regular file of
+  at most MAX_CONFIG_BYTES, a JSON object); this module only READS it, never writes it. A
+  missing file or folder, or an empty url, is OFF as above; one that cannot be used
+  refuses as ``exchange_machine_config_unsafe`` / ``exchange_machine_config_invalid`` so
+  the owner knows which file to repair. A generated hub_id goes to the repository file
+  only, never the machine url or token. No reply names the token or the home folder.
 * ``hub_id`` is random (``secrets.token_hex(8)``), generated once and persisted; the
   default label is ``"hub-" + hub_id[:8]``. Neither is ever derived from the repository's
   name or a path: the repository is public, hosted names are private.
@@ -101,6 +111,10 @@ __all__ = [
 
 EXCHANGE_PARTS: tuple[str, ...] = (".aiworkhub", "runtime", "exchange")
 CONFIG_NAME = "client.json"
+# The computer's one address and key, <home>/.aiworkhub/exchange/client.json, which a
+# repository joins with SHARED_KEY true; the test pins both to the shared fixture.
+MACHINE_PARTS: tuple[str, ...] = (".aiworkhub", "exchange")
+SHARED_KEY = "shared"
 # sync() records its last outcome here, beside client.json; it never holds the token.
 SYNC_STATUS_NAME = "sync_status.json"
 # confirm_fix records each confirmed problem here (casefolded id -> {verdict, version, at}),
@@ -500,6 +514,48 @@ def _unsafe_config() -> dict[str, Any]:
     )
 
 
+def _home() -> Path:
+    """The home folder; the one place it is read, so a test can replace it."""
+
+    return Path.home()
+
+
+def _machine_config() -> tuple[dict[str, str] | None, dict[str, Any]]:
+    """``({url, token}, {})`` from the machine file, or ``(None, the reply)``.
+
+    The reply is ``exchange_disabled`` for a missing file or folder or an empty url, else a
+    refusal named ``exchange_machine_config_*`` with the repository file's details. It never
+    carries the token or the home folder's path, and nothing is created or written.
+    """
+
+    try:
+        directory = _contained_dir(_home(), MACHINE_PARTS, create=False)
+    except FileNotFoundError:
+        return None, _disabled()
+    except (OSError, RuntimeError) as exc:
+        return None, _refusal("exchange_machine_config_invalid", f"unreadable:{type(exc).__name__}")
+    if directory is None:
+        return None, _refusal(
+            "exchange_machine_config_unsafe",
+            "~/" + "/".join(MACHINE_PARTS) + " must be a real directory under the home "
+            "folder, not under a symlink or junction",
+        )
+    data, refusal = _read_config(directory / CONFIG_NAME)
+    if data is None:
+        if refusal.get("error") == "exchange_client_config_invalid":
+            refusal = {**refusal, "error": "exchange_machine_config_invalid"}
+        return None, refusal
+    url = _text_field(data, "url")
+    if url is None:
+        return None, _refusal("exchange_machine_config_invalid", "url_not_a_string")
+    if not url:
+        return None, _disabled()
+    token = _text_field(data, "token")
+    if token is None:
+        return None, _refusal("exchange_machine_config_invalid", "token_not_a_string")
+    return {"url": url, "token": token}, {}
+
+
 def _write_config(root: Path, data: Mapping[str, Any]) -> dict[str, Any]:
     """Persist client.json owner-only inside its checked directory: ``{}`` or the refusal."""
 
@@ -519,8 +575,12 @@ def _write_config(root: Path, data: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _parse_config(root: Path, data: dict[str, Any]) -> ExchangeConfig | dict[str, Any]:
-    url = _text_field(data, "url")
+def _parse_config(
+    root: Path, data: dict[str, Any], machine: Mapping[str, str] | None = None
+) -> ExchangeConfig | dict[str, Any]:
+    # ``data`` is the repository's file; ``machine`` ({url, token}) replaces its url and token.
+    source = data if machine is None else {**data, **machine}
+    url = _text_field(source, "url")
     if url is None:
         return _refusal("exchange_client_config_invalid", "url_not_a_string")
     if not url:
@@ -532,7 +592,7 @@ def _parse_config(root: Path, data: dict[str, Any]) -> ExchangeConfig | dict[str
             "the url must be http:// or https://host[:port][/path] without credentials, "
             "query or fragment",
         )
-    token = _text_field(data, "token")
+    token = _text_field(source, "token")
     if token is None:
         return _refusal("exchange_client_config_invalid", "token_not_a_string")
     if not token:
@@ -573,6 +633,13 @@ def load_config(repo: str | os.PathLike[str]) -> ExchangeConfig | dict[str, Any]
     each refuse by name. A missing hub_id is generated and persisted here, once:
     owner-only and only inside a real ``.aiworkhub/runtime/exchange`` directory
     (``exchange_client_acl_failed`` / ``exchange_client_config_unsafe`` otherwise).
+
+    ``"shared"`` in client.json: absent or false leaves all of the above as is and never
+    looks at the home folder; true takes url and token from the machine file
+    ``<home>/.aiworkhub/exchange/client.json`` (read again on every call; see
+    ``_machine_config`` for its replies) and ignores any url/token in the repository file;
+    anything else is ``exchange_client_config_invalid`` / ``shared_not_a_boolean``. The
+    generated hub_id is written to the repository file only.
     """
 
     root = Path(repo)
@@ -588,7 +655,15 @@ def load_config(repo: str | os.PathLike[str]) -> ExchangeConfig | dict[str, Any]
         data, refusal = _read_config(directory / CONFIG_NAME)
         if data is None:
             return refusal
-        return _parse_config(root, data)
+        shared = data.get(SHARED_KEY, False)
+        if not isinstance(shared, bool):
+            return _refusal("exchange_client_config_invalid", "shared_not_a_boolean")
+        if not shared:
+            return _parse_config(root, data)
+        machine, refusal = _machine_config()
+        if machine is None:
+            return refusal
+        return _parse_config(root, data, machine)
 
 
 # -- report body -------------------------------------------------------------------------
