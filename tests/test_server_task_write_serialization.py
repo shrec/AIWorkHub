@@ -124,7 +124,7 @@ def test_lifecycle_write_naming_the_accepting_card_is_refused() -> None:
     assert server._ACCEPTING_TASK_IDS == {}
 
 
-def test_accepts_still_exclude_each_other() -> None:
+def test_accepts_of_one_card_still_exclude_each_other() -> None:
     from aiworkhub import server
 
     state_lock = threading.Lock()
@@ -143,7 +143,8 @@ def test_accepts_still_exclude_each_other() -> None:
         return task_id
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        assert sorted(pool.map(accept, ["a", "b", "c"])) == ["a", "b", "c"]
+        # Same card: its accept lock excludes the others. Other cards validate side by side.
+        assert sorted(pool.map(accept, ["a", "a", "a"])) == ["a", "a", "a"]
     assert max_active == 1
     assert server._ACCEPTING_TASK_IDS == {}
 

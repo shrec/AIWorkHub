@@ -280,9 +280,15 @@ def test_the_dependent_start_is_wired_to_both_accept_entry_points_after_the_comm
     [commit] = [node.lineno for node in _calls(tool, "accept_commit.commit_promoted")]
     assert starts[0] < commit < leave < steer < starts[1]
     # The lane: once, after the accept scope's block and steering.
-    lane = _function(SRC / "auto_accept_lane.py", ("run_accept",))
+    # The lane's body is _run_accept; its accept scope is the With on _accept_scope(...).
+    lane = _function(SRC / "auto_accept_lane.py", ("_run_accept",))
     [lane_start] = [node.lineno for node in _calls(lane, START)]
-    [scope] = [node for node in ast.walk(lane) if isinstance(node, ast.With)]
+    [scope] = [
+        node
+        for node in ast.walk(lane)
+        if isinstance(node, ast.With)
+        and any("_accept_scope" in ast.unparse(item.context_expr) for item in node.items)
+    ]
     [lane_steer] = [
         node.lineno for node in _calls(lane, "accept_overlap_steer.steer_after_accept")
     ]
@@ -422,7 +428,9 @@ def test_tool_busy_commit_section_still_starts_the_dependent_once(tool, monkeypa
     held, release = threading.Event(), threading.Event()
 
     def lane() -> None:
-        with server._TaskAcceptScope("T-LANE"):
+        with server._TaskAcceptScope("T-LANE") as scope:
+            # The lane promotes: it holds the canonical-tree section from here on.
+            assert scope.enter_section() is None
             held.set()
             release.wait(10.0)
 

@@ -181,7 +181,9 @@ def test_tool_never_promotes_while_the_lane_scope_holds_the_tree(
     held, release = threading.Event(), threading.Event()
 
     def lane() -> None:
-        with server._TaskAcceptScope("T-LANE"):
+        with server._TaskAcceptScope("T-LANE") as scope:
+            # The lane promotes: it holds the canonical-tree section from here on.
+            assert scope.enter_section() is None
             held.set()
             release.wait(WAIT)
 
@@ -316,7 +318,9 @@ def test_promotion_outside_the_section_fails_closed_when_it_is_busy(
     held, release = threading.Event(), threading.Event()
 
     def lane() -> None:
-        with server._TaskAcceptScope("T-LANE"):
+        with server._TaskAcceptScope("T-LANE") as scope:
+            # The lane promotes: it holds the canonical-tree section from here on.
+            assert scope.enter_section() is None
             held.set()
             release.wait(WAIT)
 

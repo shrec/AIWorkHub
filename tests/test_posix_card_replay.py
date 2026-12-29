@@ -230,6 +230,9 @@ def test_the_accept_reply_is_unchanged_by_the_replay(monkeypatch, tmp_path, stor
     replayed_steer.pop("commit_sha", None)
     baseline_steer.pop("commit_sha", None)
     assert replayed_steer == baseline_steer
+    # NF-2026-02425: accept_phase_seconds are wall-clock timings and differ per run.
+    replayed.pop("accept_phase_seconds", None)
+    baseline.pop("accept_phase_seconds", None)
     assert replayed == baseline
 
 

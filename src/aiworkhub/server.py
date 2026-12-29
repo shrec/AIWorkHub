@@ -1193,8 +1193,8 @@ def _serialize_task_lifecycle_write(function: Any) -> Any:
 #   validation (``process_launcher_accept_review.promotion_section_bound``),
 #   and leaves it after its accept commit (``_CanonicalTreeSection``), so
 #   accepts of different cards validate concurrently.  The auto-accept lane's
-#   ``_TaskAcceptScope`` holds it across its whole accept, so the lane and the
-#   tool never promote or commit concurrently.
+#   ``_TaskAcceptScope`` enters it at its own promotion, through the same hook,
+#   so the lane and the tool never promote or commit concurrently.
 # The card being accepted is registered under the lifecycle lock, so a write
 # that names it either committed before the accept began (and accept_review
 # sees that state) or is refused; it never interleaves with the accept.
@@ -1212,8 +1212,9 @@ _ACCEPTING_TASK_ARGUMENTS = ("task_id", "target_task_id")
 # -- its card's, then the canonical-tree section -- and then answers
 # ``accept_busy`` naming the holder.  Measured: a hung combined-tree validation
 # held the accept lock 3.6 h and every later accept_review queued on it with no
-# reply.  The auto-accept lane and a detached accept job (NF-2026-02825) still
-# wait without bound: neither has a caller waiting on the reply.
+# reply.  The auto-accept lane (its card, then its promotion section) and a
+# detached accept job (NF-2026-02825) still wait without bound: neither has a
+# caller waiting on the reply.
 ACCEPT_LOCK_WAIT_SECONDS = 60.0
 # task_id -> time.time() its accept registration began; reported by accept_busy.
 _ACCEPT_SCOPE_SINCE: dict[str, float] = {}
@@ -1357,44 +1358,65 @@ class HostCheckRefused(RuntimeError):
 
 
 class _TaskAcceptScope:
-    """The auto-accept lane's scope: its card's lock, the canonical-tree section
-    for the whole accept, and the card announced to lifecycle writes."""
+    """The auto-accept lane's scope for one card (NF-2026-02661, the lane's half).
+
+    ``__enter__`` takes the card's accept lock and announces the card to lifecycle
+    writes, so same-card accepts exclude each other and writes naming the card are
+    refused for the whole accept. Validation runs with no canonical-tree lock held.
+    :meth:`enter_promotion` is the promotion hook: the host gate, then the
+    canonical-tree section, as the tool's hook does. :meth:`enter_section` is the
+    commit-time entry for a promotion the hook did not enter. ``__exit__`` leaves
+    the section if it was entered, unregisters the card and releases its lock.
+    """
 
     def __init__(self, task_id: str) -> None:
         self._task_id = str(task_id)
         self._card: _CardAcceptLock | None = None
+        self._section = _CanonicalTreeSection(self._task_id, None)
 
-    def __enter__(self) -> None:
-        card = _CardAcceptLock(self._task_id, None)
+    def __enter__(self) -> Any:
+        self._card = _CardAcceptLock(self._task_id, None)
         try:
-            _enter_canonical_section(self._task_id, None)
-            try:
-                _register_accepting(self._task_id)
-            except BaseException:
-                _leave_canonical_section(self._task_id)
-                raise
+            _register_accepting(self._task_id)
         except BaseException:
-            card.release()
+            self._drop_card()
             raise
-        self._card = card
         from . import host_job
 
-        # NF-2026-01018: checked holding the section, so no gate can slip in after it.
+        # NF-2026-01018: a gating job that is running or red holds the card before
+        # any validation; nothing stays held when it refuses.
         held = host_job.host_check_refusal(self._task_id)
         if held is not None:
             self.__exit__(None, None, None)
             raise HostCheckRefused(held)
+        return self
+
+    def enter_promotion(self, request_id: str) -> dict[str, Any] | None:
+        """The promotion hook: the host gate, then the section; a refusal, or None."""
+        from . import host_job
+
+        held = host_job.gate_refusal(self._task_id, request_id)
+        if held is not None:
+            return held
+        return self._section.enter()
+
+    def enter_section(self) -> dict[str, Any] | None:
+        """Enter the section for a promotion the hook did not enter; idempotent."""
+        return self._section.enter()
+
+    def _drop_card(self) -> None:
+        card, self._card = self._card, None
+        if card is not None:
+            card.release()
 
     def __exit__(self, *exc_info: Any) -> None:
-        card, self._card = self._card, None
         try:
-            _unregister_accepting(self._task_id)
+            self._section.leave()
         finally:
             try:
-                _leave_canonical_section(self._task_id)
+                _unregister_accepting(self._task_id)
             finally:
-                if card is not None:
-                    card.release()
+                self._drop_card()
 
 
 class _TaskAcceptRegistration:

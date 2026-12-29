@@ -628,13 +628,13 @@ def returned_test_packet_facts(
 def _accept_scope(task_id: str) -> Any:
     """The server's accept scope for ``task_id`` when the MCP server is loaded here.
 
-    ``aiworkhub_agent_accept_review`` holds ``server._TaskAcceptScope`` -- the
-    accept lock, NF-2026-02587 -- across accept and commit; a lane accept in the
-    same process takes the same scope, so the two never interleave promotion and
-    ``git commit`` on the one canonical tree, and a lifecycle write that names
-    the card is refused while it runs instead of queueing behind it. It is looked
-    up, never imported: importing the server module would start nothing useful
-    here and pull the whole MCP surface in.
+    ``server._TaskAcceptScope`` holds the card's accept lock and announces the card
+    to lifecycle writes across the whole accept (NF-2026-02587). It enters the
+    canonical-tree section only at promotion, through the hook the tool binds too
+    (NF-2026-02661), so validation runs outside the section while the promotion and
+    commit of one accept stay exclusive against every other accept, lane or tool.
+    It is looked up, never imported: importing the server module would start
+    nothing useful here and pull the whole MCP surface in.
     """
     server = sys.modules.get(f"{__package__}.server")
     scope = getattr(server, "_TaskAcceptScope", None)
@@ -688,22 +688,73 @@ def run_accept(
 
     ``accept_review`` with every override at its default (measured tier,
     every verified bound reviewer, no destructive confirmation), then
-    ``auto_commit`` of exactly the promoted paths with the Resolves
-    trailer, then ``no_new_lesson_reason=mechanical_change_only``. A commit or
+    ``auto_commit`` of exactly the promoted paths with the Resolves trailer,
+    then ``no_new_lesson_reason=mechanical_change_only``. A commit or
     disposition failure never undoes an accept that landed.
 
-    ``confirm_high_risk`` (NF-2026-03128) is True only when :func:`run_attempt`
-    found the packet's high class widened under the repository opt-in; only
-    then does ``accept_review`` receive ``confirm_high_risk=True``, otherwise
-    the call carries no such keyword at all.
+    Validation runs outside the canonical-tree section; the lane enters it only
+    to promote and commit (see :func:`_run_accept`). ``confirm_high_risk``
+    (NF-2026-03128) is True only when :func:`run_attempt` found the packet's
+    high class widened under the repository opt-in; only then does
+    ``accept_review`` receive ``confirm_high_risk=True``, otherwise the call
+    carries no such keyword at all.
+
+    The reply carries ``accept_phase_seconds`` (NF-2026-02425), refusals
+    included: this call's seconds per phase plus ``unattributed``.
+    """
+    from . import process_launcher_accept_review
+
+    started = process_launcher_accept_review.accept_total_started()
+    with process_launcher_accept_review.accept_phases_recorded() as phases:
+        reply = _run_accept(
+            manager,
+            repo=repo,
+            task_id=task_id,
+            request_id=request_id,
+            confirm_high_risk=confirm_high_risk,
+        )
+        reply[process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY] = (
+            process_launcher_accept_review.phases_with_unattributed(phases, started)
+        )
+    return reply
+
+
+def _run_accept(
+    manager: Any,
+    *,
+    repo: str | Path,
+    task_id: str,
+    request_id: str,
+    confirm_high_risk: bool,
+) -> dict[str, Any]:
+    """The accept :func:`run_accept` performs, inside its phase recorder.
+
+    The card's accept lock and registration are held for the whole call
+    (``_TaskAcceptScope``). The canonical-tree section is entered only when the
+    accept promotes, through the hook the scope binds: the host gate first, then
+    the section, then a snapshot taken inside it. The commit is judged against
+    that snapshot and runs before the scope ends.
     """
     from . import accept_commit, accept_overlap_steer, learning_commit_store, task_store
-    from . import process_launcher_ext17
+    from . import process_launcher_accept_review, process_launcher_ext17
 
-    with _accept_scope(task_id):
-        snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
-        confirm = {"confirm_high_risk": True} if confirm_high_risk is True else {}
-        result = manager.accept_review(request_id, task_id, **confirm)
+    confirm = {"confirm_high_risk": True} if confirm_high_risk is True else {}
+    with _accept_scope(task_id) as scope:
+        # The unlocked snapshot serves a manager that promotes without the bound
+        # hook; with the hook, the commit uses the snapshot retaken in the section.
+        snapshots = [accept_commit.snapshot_before_accept(repo, auto_commit=True)]
+        binder: Any = contextlib.nullcontext()
+        if scope is not None:
+
+            def _enter_then_snapshot() -> dict[str, Any] | None:
+                refusal = scope.enter_promotion(request_id)
+                if refusal is None and len(snapshots) == 1:
+                    snapshots.append(accept_commit.snapshot_before_accept(repo, auto_commit=True))
+                return refusal
+
+            binder = process_launcher_accept_review.promotion_section_bound(_enter_then_snapshot)
+        with binder:
+            result = manager.accept_review(request_id, task_id, **confirm)
         if not isinstance(result, dict) or result.get("ok") is not True:
             error = result.get("error") if isinstance(result, Mapping) else None
             return {"ok": False, "error": str(error or "accept_review_invalid_reply")[:400]}
@@ -715,13 +766,26 @@ def run_accept(
             card = task_store.get_task(repo, task_id)
         except Exception:  # noqa: BLE001 -- the accept landed; the card read is best-effort
             card = None
-        commit = accept_commit.commit_promoted(
-            snapshot,
-            receipt,
-            card if isinstance(card, dict) else None,
-            task_id=task_id,
-            request_id=request_id,
-        )
+        # A promotion the bound hook did not enter takes the section here, as the
+        # tool's commit does; a busy section commits nothing and says so.
+        busy = None
+        if scope is not None and result.get("promoted_paths"):
+            busy = scope.enter_section()
+        if busy is None:
+            commit = accept_commit.commit_promoted(
+                snapshots[-1],
+                receipt,
+                card if isinstance(card, dict) else None,
+                task_id=task_id,
+                request_id=request_id,
+            )
+        else:
+            commit = {
+                "state": "failed",
+                "reason": "canonical_section_busy",
+                "paths": list(result.get("promoted_paths") or []),
+                "message_subject": "",
+            }
     _schedule_posix_replay(repo, task_id, request_id, commit, card)
     settle = _settle_callbacks(repo, task_id)
     try:
@@ -803,11 +867,15 @@ def run_attempt(
     ``HOST_PENDING_POLL_SECONDS`` until a non-pending answer or the
     ``HOST_PENDING_WAIT_SECONDS`` deadline (``..._pending_timeout``).
     """
+    from . import process_launcher_accept_review
+
     outcome: dict[str, Any] = {
         "schema_id": OUTCOME_SCHEMA_ID,
         "actor": ACTOR,
         "task_id": str(task_id),
         "request_id": str(request_id),
+        # NF-2026-02425: the accept's phase seconds; {} when no accept ran.
+        process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY: {},
     }
     try:
         packet = packet_fn(manager, request_id=request_id, task_id=task_id)
@@ -840,6 +908,11 @@ def run_attempt(
             "state": STATE_FAILED,
             "reasons": [f"{REASON_INTERNAL_ERROR}:{type(exc).__name__}"],
         }
+    # NF-2026-02425: the phases of the accept call that settled this attempt (a
+    # host-pending retry overwrites the earlier ones).
+    outcome[process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY] = (
+        _mapping(accepted).get(process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY) or {}
+    )
     if not isinstance(accepted, Mapping) or accepted.get("ok") is not True:
         error = accepted.get("error") if isinstance(accepted, Mapping) else None
         return {
@@ -894,15 +967,26 @@ def _refused_outcome(task_id: str, request_id: str, exc: BaseException) -> dict[
     }
 
 
-class AutoAcceptRunner:
-    """Run attempts off the review drain loop; results are collected, not pushed.
+def _pool_width() -> int:
+    """Attempts the lane runs at once: a quarter of the observed CPU capacity, 1 to 3.
 
-    Sequential by design (one worker): every accept promotes into the one
-    canonical tree and commits through the one git index, and the in-process
-    accept lock serializes them anyway, so a second worker could only wait.
-    The accept's own validation already fans out across cores. Parallelism
-    here would change nothing that is measured and could only add index.lock
-    contention.
+    Each accept's own validation already fans out across cores under the host
+    slots, so a wide lane pool would only queue behind those slots. The canonical
+    section serializes promotion and commit at any width, so the width changes
+    throughput only.
+    """
+    from . import parallelism
+
+    return min(3, max(1, parallelism.get_cpu_capacity() // 4))
+
+
+class AutoAcceptRunner:
+    """Run attempts off the review drain loop, on a small bounded pool.
+
+    Up to :func:`_pool_width` attempts run at once, so cards of different ids
+    validate side by side. Each one holds the canonical-tree section only from its
+    promotion through its commit (the lane's :class:`server._TaskAcceptScope`), so
+    promotion and ``git commit`` never interleave. Results are collected, not pushed.
     """
 
     def __init__(
@@ -928,7 +1012,7 @@ class AutoAcceptRunner:
     def _pool(self) -> ThreadPoolExecutor:
         if self._executor is None:
             pool = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="aiworkhub-auto-accept"
+                max_workers=_pool_width(), thread_name_prefix="aiworkhub-auto-accept"
             )
             self._executor = pool
             # NF-2026-03183: interpreter exit closes every pool before it joins
