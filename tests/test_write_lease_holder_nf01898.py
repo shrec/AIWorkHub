@@ -128,3 +128,46 @@ def test_unparseable_sidecar_never_masks_the_timeout(tmp_path: Path) -> None:
     db = _db(tmp_path)
     db_writer.holder_path_for(db).write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
     assert db_writer._read_holder(db) is None
+
+
+def test_holder_and_timeout_name_the_caller_behind_core_canonical_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # NF-2026-03369: the first frame outside db_writer is the connection helper,
+    # which names nothing about the operation; the frame behind it does.
+    from aiworkhub import core
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(core, "_canonical_db_path", lambda *a, **k: db)
+    conn = core._canonical_connect()
+    try:
+        holder = db_writer._read_holder(db)
+        assert holder is not None
+        assert ":_canonical_connect:" in holder["callsite"]
+        assert ":test_holder_and_timeout_name_the_caller_behind_core_canonical_connect:" in holder["caller"]
+
+        errors: list[BaseException] = []
+
+        def contender() -> None:
+            try:
+                with db_writer.write_lease(db, timeout_s=0.2):
+                    pass
+            except BaseException as exc:  # noqa: BLE001 -- collected for the assertion
+                errors.append(exc)
+
+        thread = threading.Thread(target=contender)
+        thread.start()
+        thread.join(10)
+        assert len(errors) == 1 and isinstance(errors[0], db_writer.WriteLeaseTimeout)
+        assert ":caller=" in str(errors[0])
+        assert "test_holder_and_timeout_name_the_caller_behind_core_canonical_connect" in str(errors[0])
+    finally:
+        conn.close()
+
+
+def test_holder_caller_is_absent_when_the_first_frame_is_not_a_helper(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with db_writer.write_lease(db):
+        holder = db_writer._read_holder(db)
+    assert holder is not None
+    assert "caller" not in holder

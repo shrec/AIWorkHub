@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -1318,6 +1319,42 @@ def settle_admitted(manager: Any, request_id: str, task_id: str) -> dict[str, An
     return result
 
 
+DATABASE_BUSY_DEFERRAL_REASON = "database_write_lease_busy"
+
+
+def is_contended_database(exc: BaseException) -> bool:
+    """True for a CONTENDED task database only (NF-2026-03369): a write-lease wait that
+    timed out, or an ``sqlite3.OperationalError`` that says locked or busy.
+
+    It proves nothing about the candidate, so a finalize defers it instead of ending
+    ``finalize_failed``. An ``OSError`` or any other exception is a deterministic fault
+    and keeps its terminal outcome: re-running a whole validation for it is not wanted.
+    """
+    from . import db_writer  # lazy: keep this module's import graph flat
+
+    if isinstance(exc, db_writer.WriteLeaseTimeout):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        text = str(exc).lower()
+        return "locked" in text or "busy" in text
+    return False
+
+
+def database_deferral_budget_left(manager: Any, request_id: str) -> bool:
+    """Same finite budget ``_finalize_after_process_exit`` spends, counted on the request.
+
+    The detached retry records no deferral of its own: the reconciler pass that picks
+    the row up records each one, so a row that keeps hitting a contended database
+    still settles as ``finalize_failed`` once that budget is spent.
+    """
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+
+    used = sum(
+        1 for prior in manager._request_events(request_id) if prior.get("finalizer_transient_deferral")
+    )
+    return used < pl.FINALIZER_TRANSIENT_DEFERRAL_BUDGET
+
+
 def _settle_admitted_once(manager: Any, request_id: str, task_id: str) -> dict[str, Any]:
     """Run an admitted retry's finalize and end its ``finalizing`` row truthfully.
 
@@ -1365,10 +1402,14 @@ def _settle_admitted_once(manager: Any, request_id: str, task_id: str) -> dict[s
         event, failure, deferred_reason = None, "", "request_lock_busy"
     except Exception as exc:  # noqa: BLE001 -- the detached finalize must settle
         event = None
-        failure = (
-            f"finalization_retry_crashed:{type(exc).__name__}:"
-            f"{pl.exception_text_with_site(exc)}"
-        )
+        if is_contended_database(exc) and database_deferral_budget_left(manager, request_id):
+            # NF-2026-03369: a held write lease is contention, not a verdict on the candidate.
+            failure, deferred_reason = "", DATABASE_BUSY_DEFERRAL_REASON
+        else:
+            failure = (
+                f"finalization_retry_crashed:{type(exc).__name__}:"
+                f"{pl.exception_text_with_site(exc)}"
+            )
     if deferred_reason:
         deferred_events = manager._request_events(request_id)
         return {

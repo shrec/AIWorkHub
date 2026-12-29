@@ -128,6 +128,8 @@ class WriteLeaseTimeout(WriteLeaseError):
                 f":holder_pid={holder['pid']}:held_ms={held_ms}"
                 f":callsite={holder.get('callsite', 'unknown')}"
             )
+            if holder.get("caller"):
+                message += f":caller={holder['caller']}"
         super().__init__(message)
         self.db_path = str(db_path)
         self.waited_s = float(waited_s)
@@ -180,16 +182,47 @@ def holder_path_for(db_path: str | Path) -> Path:
     return path.with_name(path.name + _HOLDER_SUFFIX)
 
 
-def _holder_callsite() -> str:
-    """``module:function:line`` of the first caller frame outside this module."""
+# Connection helpers every store opens its lease through. The first frame outside
+# this module is one of them, so it names the helper and not the operation; the
+# frame behind the helper is the one worth recording (NF-2026-03369).
+_HOLDER_HELPERS = frozenset(
+    {"_canonical_connect", "_connect", "_write_connection", "_side_table_connection", "open_db"}
+)
+_HOLDER_MAX_FRAMES = 64
+
+
+def _frame_site(frame: Any) -> str:
+    module = str(frame.f_globals.get("__name__", "?"))
+    return f"{module}:{frame.f_code.co_name}:{frame.f_lineno}"
+
+
+def _holder_sites() -> tuple[str, str]:
+    """``(callsite, caller)``: the first frame outside this module, and, when that
+    frame is a connection helper, the first frame behind the helper(s) (else ``""``).
+
+    Bounded by ``_HOLDER_MAX_FRAMES`` and attribute reads only: it stays cheap.
+    """
     skip = {os.path.normcase(__file__), os.path.normcase(contextlib.__file__)}
     frame = sys._getframe(1)
-    while frame is not None:
+    callsite = ""
+    depth = 0
+    while frame is not None and depth < _HOLDER_MAX_FRAMES:
+        depth += 1
         if os.path.normcase(frame.f_code.co_filename) not in skip:
-            module = str(frame.f_globals.get("__name__", "?"))
-            return f"{module}:{frame.f_code.co_name}:{frame.f_lineno}"
+            is_helper = frame.f_code.co_name in _HOLDER_HELPERS
+            if not callsite:
+                callsite = _frame_site(frame)
+                if not is_helper:
+                    return callsite, ""
+            elif not is_helper:
+                return callsite, _frame_site(frame)
         frame = frame.f_back
-    return "unknown"
+    return callsite or "unknown", ""
+
+
+def _holder_callsite() -> str:
+    """``module:function:line`` of the first caller frame outside this module."""
+    return _holder_sites()[0]
 
 
 def _record_holder(db_path: str | Path, operation: str | None = None) -> None:
@@ -198,14 +231,17 @@ def _record_holder(db_path: str | Path, operation: str | None = None) -> None:
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         now = time.time()
+        callsite, caller = _holder_sites()
         payload: dict[str, Any] = {
             "pid": os.getpid(),
             "thread": threading.current_thread().name,
             "thread_id": threading.get_ident(),
             "acquired_at_epoch": now,
             "held_since": now,
-            "callsite": _holder_callsite(),
+            "callsite": callsite,
         }
+        if caller:
+            payload["caller"] = caller
         if operation:
             payload["operation"] = str(operation)
         tmp.write_text(json.dumps(payload), encoding="utf-8")

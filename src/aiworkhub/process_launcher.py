@@ -11005,9 +11005,9 @@ class ProcessManager:
                         terminal_state = "release_pending"
             except finalize_retry_dispatch.FinalizationCancelled:
                 raise  # NF-2026-02478: fenced as hung; the verdict already recorded the end
-            except Exception as exc:
-                # NF-2026-01351: a filename-less OSError (bare "[Errno 13]") names
-                # its raising aiworkhub frame so the site is traceable.
+            except Exception as exc:  # NF-2026-01351: a filename-less OSError names its raising frame
+                if finalize_retry_dispatch.is_contended_database(exc):
+                    raise  # NF-2026-03369: request lock released, workspace kept; the caller defers
                 error = exception_text_with_site(exc)[:500]
                 terminal_state = "finalize_failed"
                 cleanup = False

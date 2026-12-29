@@ -1287,8 +1287,21 @@ def finalizer_attempt_is_transient(cause: BaseException | None) -> bool:
 
     ``None`` -- the attempt produced no terminal event -- is a decided outcome,
     never a retry; see ``FINALIZER_TRANSIENT_EXCEPTIONS`` for the evidence.
+    ``db_writer.WriteLeaseTimeout`` is a ``RuntimeError`` (NF-2026-03369): another
+    thread held the task database write lease past the bounded wait, which is
+    contention and says nothing about the candidate. It is imported here, not at
+    module level, so this module keeps its standard-library-only import surface;
+    every other ``RuntimeError`` stays a decided failure.
     """
-    return cause is not None and isinstance(cause, FINALIZER_TRANSIENT_EXCEPTIONS)
+    if cause is None:
+        return False
+    if isinstance(cause, FINALIZER_TRANSIENT_EXCEPTIONS):
+        return True
+    try:
+        from .db_writer import WriteLeaseTimeout  # lazy: module level stays stdlib-only
+    except ImportError:  # loaded outside the package: unknown stays decided, never transient
+        return False
+    return isinstance(cause, WriteLeaseTimeout)
 
 
 # --------------------------------------------------------------------------- #
