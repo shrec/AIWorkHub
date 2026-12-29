@@ -220,8 +220,8 @@ def test_unparseable_file_that_names_the_module_counts_fail_closed(tmp_path: Pat
     silent = tmp_path / "tests" / "test_silent.py"
     silent.write_text("def (:\n", encoding="utf-8")
     modules = ("aiworkhub.target_mod",)
-    assert direct_mod.is_direct_importer(broken, modules) is True
-    assert direct_mod.is_direct_importer(silent, modules) is False
+    assert bool(direct_mod.direct_bindings(broken, modules)) is True
+    assert bool(direct_mod.direct_bindings(silent, modules)) is False
 
 
 def test_package_init_and_non_src_paths_name_no_module() -> None:

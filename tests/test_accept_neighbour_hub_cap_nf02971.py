@@ -191,13 +191,15 @@ def test_the_per_module_scan_is_identical_in_parallel(
         assert direct_mod.scan_direct_bindings(candidates, modules, workers=workers) == sequential
 
 
-def test_an_unparseable_importer_binds_every_module_it_mentions(tmp_path: Path) -> None:
+def test_an_unparseable_importer_binds_only_the_module_its_import_line_names(
+    tmp_path: Path,
+) -> None:
     broken = tmp_path / "tests" / "test_broken.py"
     _write(broken, "from aiworkhub import process_launcher_launch_isolated\ndef (:\n")
     modules = (HUB, EXT, ISO)
-    # ``process_launcher`` is a prefix of the mentioned leaf: both bind, fail closed.
-    assert direct_mod.direct_bindings(broken, modules) == frozenset({HUB, ISO})
-    assert direct_mod.is_direct_importer(broken, modules) is True
+    # ``process_launcher`` is a prefix of the leaf the import names, not the leaf itself: no
+    # text pattern binds it, and a file that is not valid Python is not parsed.
+    assert direct_mod.direct_bindings(broken, modules) == frozenset({ISO})
     silent = tmp_path / "tests" / "test_silent.py"
     _write(silent, "def (:\n")
     assert direct_mod.direct_bindings(silent, modules) == frozenset()

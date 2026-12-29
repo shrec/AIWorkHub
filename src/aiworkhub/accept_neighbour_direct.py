@@ -16,9 +16,12 @@ its syntax tree binds that module:
 
 A module only re-exported through another module does not count: the importer
 of the re-exporting module is not a direct importer (the known ceiling). The
-decision is made over ``ast``, never a regex over arbitrary text; a file that
-mentions the module name but cannot be read or parsed counts as a direct
-importer, because an unknown binding must run more, never less.
+decision is text first (:func:`direct_bindings`): an import line that binds the
+module decides it with no parse, and ``ast`` decides only the files that text
+cannot. An import line inside a string literal (a test that writes or launches such
+a file) counts as bound: that runs one test more, never one less. A file that
+mentions the module name but cannot be read counts as a direct importer, because an
+unknown binding must run more, never less.
 
 Beside it live the re-exporter scan and the test node spans: see the section
 comment further down.
@@ -31,6 +34,7 @@ the caps, so it imports nothing from the selector.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -106,39 +110,76 @@ def bound_modules(tree: ast.AST, modules: Sequence[str]) -> frozenset[str]:
     return frozenset(found)
 
 
+@functools.lru_cache(maxsize=256)
+def _patterns(module: str) -> tuple[re.Pattern[bytes], re.Pattern[bytes]]:
+    """``(sure, maybe)`` byte patterns of one dotted module, compiled once per module name.
+
+    ``sure`` matches an import line that binds the module, so the file needs no parse.
+    ``maybe`` matches what only ``ast`` can decide: a dotted name in a string, an import
+    behind ``;`` or a comma, a list opened mid-line. Every tail stops at the next
+    ``parent import`` and at the next statement, and no alternation backtracks per
+    character, so each pattern is one linear pass over a line whatever its length.
+    """
+    head, _, leaf = module.rpartition(".")
+    full = re.escape(module.encode("utf-8"))
+    form = rb"from[ \t]+" + full + rb"(?:\.[\w.]+)?[ \t]+import\b|import[ \t]+" + full + rb"\b"
+    if not head:
+        return re.compile(rb"^[ \t]*(?:" + form + rb")", re.MULTILINE), re.compile(full + rb"\b")
+    parent = re.escape(head.encode("utf-8"))
+    last = re.escape(leaf.encode("utf-8"))
+    stop = rb"(?!(?:from|import)[ \t])"  # a name list ends where the next statement begins
+    names = (
+        rb"(?:[ \t]*\((?:" + stop + rb"[^)#])*?|(?:" + stop + rb"[^\n(#\\]|\\\r?\n)*?)"
+        + rb"\b" + last + rb"\b"
+    )
+    sure = rb"^[ \t]*(?:from[ \t]+" + parent + rb"[ \t]+import\b" + names + rb"|" + form + rb")"
+    next_import = parent + rb"\s+import\b"
+    tail = (
+        rb"(?:(?!" + next_import + rb")(?:[^\n(]|\\\r?\n))*?"
+        + rb"(?:\b" + last + rb"\b|\((?:(?!" + next_import + rb")[^)])*?\b" + last + rb"\b)"
+    )
+    maybe = rb"(?:" + full + rb"\b|" + next_import + tail + rb")"
+    return re.compile(sure, re.MULTILINE), re.compile(maybe)
+
+
 def direct_bindings(path: Path, modules: Sequence[str]) -> frozenset[str]:
     """NF-2026-02971: the ``modules`` the test file at ``path`` directly imports.
 
-    A file that mentions no module's last name is not parsed. Fail closed: an unreadable
-    file binds every module; an oversized or unparseable one binds each module whose
-    last name it mentions.
+    Text first. A module the file mentions (its last name is in the bytes) is bound by its
+    ``sure`` pattern with no parse. A module only its ``maybe`` pattern matches is left to
+    ``ast``, and one parse decides all of those together. A module neither pattern matches
+    is not bound, even in a file with a syntax error: learning that the file is broken
+    would cost the parse this rule avoids. Fail closed where the content is unknown: an
+    unreadable file binds every module, an oversized one binds each module it mentions,
+    and a file that has to be parsed and cannot be binds each module its ``maybe`` matched.
     """
     try:
         with open(path, "rb") as handle:
             data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
     except OSError:
         return frozenset(modules)  # unknown content: run it rather than drop a possible importer
-    mentioned = frozenset(
+    mentioned = [
         module for module in modules if module.rsplit(".", 1)[-1].encode("utf-8") in data
-    )
+    ]
     if not mentioned:
         return frozenset()
     if len(data) > DIRECT_SCAN_MAX_BYTES:
-        return mentioned
+        return frozenset(mentioned)
+    bound: set[str] = set()
+    unsure: list[str] = []
+    for module in mentioned:
+        sure, maybe = _patterns(module)
+        if sure.search(data):
+            bound.add(module)
+        elif maybe.search(data):
+            unsure.append(module)
+    if not unsure:
+        return frozenset(bound)
     try:
         tree = ast.parse(data)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return mentioned  # a pathological file fails closed: run it
-    return bound_modules(tree, modules)
-
-
-def is_direct_importer(path: Path, modules: Sequence[str]) -> bool:
-    """Whether the test file at ``path`` directly imports one of ``modules``.
-
-    A file that does not even mention a module's last name is not parsed. One
-    that does but is unreadable, oversized or not valid Python counts (fail closed).
-    """
-    return bool(direct_bindings(path, modules))
+        return frozenset(bound.union(unsure))  # a file that has to be parsed and cannot be runs
+    return frozenset(bound.union(bound_modules(tree, unsure)))
 
 
 def scan_direct_bindings(
