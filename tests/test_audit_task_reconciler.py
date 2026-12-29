@@ -68,19 +68,6 @@ def _scan_failing_with(svc: tr.ReconcilerService, message: str):
     return _scan
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=UnicodeEncodeError,
-    reason=(
-        "AUDIT high src/aiworkhub/task_reconciler.py:414 write_status encodes "
-        "json.dumps(ensure_ascii=False) and only catches OSError, so a scan error "
-        "whose text holds a lone surrogate (an undecodable file name in an "
-        "OSError message) makes the completed-scan write at 2323-2336 raise "
-        "UnicodeEncodeError; _loop (2105-2155) catches only the two lock "
-        "exceptions, the daemon thread started by server.py ensure_started "
-        "dies, no record says so, and exited workers are never finished again"
-    ),
-)
 def test_scan_error_with_a_lone_surrogate_must_not_kill_the_loop(tmp_path, monkeypatch):
     svc = _service(tmp_path, monkeypatch)
     monkeypatch.setattr(tr, "run_scan", _scan_failing_with(svc, "worktree \udcff unreadable"))
@@ -117,18 +104,6 @@ def _loop_for_three_waits(svc: tr.ReconcilerService, monkeypatch) -> None:
     svc._loop()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=FileExistsError,
-    reason=(
-        "AUDIT medium src/aiworkhub/task_reconciler.py:265 single_instance_lock "
-        "calls lock_path.parent.mkdir(exist_ok=True) outside any handler, so a "
-        "locks path that is a file (or a read-only runtime directory) raises a "
-        "raw OSError instead of ReconcilerLockUnsafe; _loop (2111-2150) does not "
-        "catch it, the thread started once by server.py ensure_started dies "
-        "silently and the repository has no reconciler until the server restarts"
-    ),
-)
 def test_a_lock_directory_that_is_a_file_is_an_unsafe_authority_not_a_dead_loop(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     lock_dir = repo / tr.LOCK_REL_PATH.parent
@@ -184,18 +159,6 @@ def _review_phase_returns_within(monkeypatch, *, lock_held: bool, seconds: float
         scanner.join(5)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/task_reconciler.py:992-996 the scan's "
-        "review_recovery phase (called at 634) takes _REVIEW_RECOVERY_LOCK with "
-        "a blocking with-statement while the review-drain thread (2157-2164) "
-        "already runs the same pass, so one 143 s recovery holds back "
-        "transient_retry_relaunch, orphan_claim_release, post_land_suite and "
-        "sdlc_sync of every scan, and the pass then repeats right after"
-    ),
-)
 def test_review_phase_does_not_wait_for_a_pass_already_in_flight(monkeypatch):
     assert _review_phase_returns_within(monkeypatch, lock_held=True, seconds=2.0), (
         "scan thread blocked behind the drain thread's recovery pass"
@@ -234,18 +197,6 @@ def _health_seen_during_second_scan(tmp_path, monkeypatch, first_error: str) -> 
     return health
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/task_reconciler.py:2251 the in-progress "
-        "record is written with last_error '' (and no reconcile_deferred_streak) "
-        "so for the whole next scan (181 s of every 211 s measured) "
-        "reconciler_health (2458) in any other process reports ok:true although "
-        "the previous scan failed; a loop failing every scan looks healthy to "
-        "the manager that asks"
-    ),
-)
 def test_in_progress_record_keeps_the_failure_of_the_previous_scan(tmp_path, monkeypatch):
     health = _health_seen_during_second_scan(tmp_path, monkeypatch, "registry locked")
     assert health["durable_last_scan"]["scan_in_progress"] is True
@@ -291,17 +242,6 @@ def _health_with_registered_service(tmp_path, monkeypatch, scan_started_ago: flo
         thread.join(5)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/task_reconciler.py:2513 reconciler_health "
-        "returns {**service.health(), **durable}; health() derives ok only from "
-        "thread liveness and last_error, so a scan hung in one phase for an hour "
-        "(durable_scan_stale true) still answers ok:true to the manager gate, "
-        "repo_policy and the dashboard, and nobody learns finalization stopped"
-    ),
-)
 def test_registered_service_with_an_hour_old_scan_is_not_ok(tmp_path, monkeypatch):
     health = _health_with_registered_service(tmp_path, monkeypatch, scan_started_ago=3600.0)
     assert health["running"] is True
@@ -361,17 +301,6 @@ def _cards_read_by_one_resume_pass(tmp_path: Path, monkeypatch) -> list[str]:
     return inspected
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/task_reconciler.py:1739-1746 _deferred_launch_task_ids "
-        "lists every task that EVER had a launch_deferred event, including episodes "
-        "that ended relaunched, so _resume_deferred_launches (1767-1776, called by "
-        "operational_retry_relaunch every scan) reads up to 256 finished cards per "
-        "idle scan for ever: 10 finished episodes cost 10 extra card reads, 0 needed"
-    ),
-)
 def test_resume_pass_reads_only_cards_whose_episode_is_still_open(tmp_path, monkeypatch):
     _deferral_store(tmp_path, monkeypatch, closed=10)
     assert _cards_read_by_one_resume_pass(tmp_path, monkeypatch) == ["OPEN_1"]
@@ -475,3 +404,60 @@ def test_idle_scan_rewrites_the_status_file_once_per_phase(tmp_path, monkeypatch
     # one announce, one write per phase, one completion record
     assert len(writes) == len(_EXPECTED_PHASES) + 2
     assert tr.read_status(tmp_path)["scan_in_progress"] is False
+
+
+def test_loop_survives_arbitrary_failures_and_scans_again_once_cleared(tmp_path, monkeypatch):
+    svc = _service(tmp_path, monkeypatch)
+    svc._stop_event = threading.Event()  # real waits: the backoff and stop() are what is measured
+    monkeypatch.setattr(tr, "AUTHORITY_RETRY_SECONDS", 0.05)
+    cause = {"present": True}
+    failures: set[str] = set()
+    reported: set[str] = set()
+    scans: list[int] = []
+    real_lock = tr.single_instance_lock
+    real_write = tr.write_status
+
+    def _lock(path):
+        # An arbitrary failure while the lock folder is created, first attempt only.
+        if cause["present"] and "lock" not in failures:
+            failures.add("lock")
+            raise RuntimeError("lock folder unavailable")
+        return real_lock(path)
+
+    def _write(repo, payload):
+        # An arbitrary failure from the scan loop's status write while the cause lasts.
+        if cause["present"] and payload.get("scan_in_progress") is True:
+            failures.add("status")
+            raise RuntimeError("status write refused")
+        real_write(repo, payload)
+
+    def _scan(*_a, **_k):
+        scans.append(1)
+        return {"scanned_at": "t"}
+
+    monkeypatch.setattr(tr, "single_instance_lock", _lock)
+    monkeypatch.setattr(tr, "write_status", _write)
+    monkeypatch.setattr(tr, "run_scan", _scan)
+
+    def _wait_for(predicate) -> bool:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            error = svc._last_acquisition_error
+            if error.startswith("RuntimeError:"):
+                reported.add(error)
+            if predicate():
+                return True
+            time.sleep(0.001)
+        return False
+
+    thread = threading.Thread(target=svc._loop, daemon=True)
+    svc._thread = thread
+    thread.start()
+    assert _wait_for(lambda: failures == {"lock", "status"})
+    assert _wait_for(lambda: len(reported) >= 2)
+    assert thread.is_alive()
+    cause["present"] = False
+    assert _wait_for(lambda: bool(scans))
+    svc.stop(timeout=5)
+    assert not thread.is_alive()
+    assert {"RuntimeError:lock folder unavailable", "RuntimeError:status write refused"} <= reported

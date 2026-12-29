@@ -262,7 +262,12 @@ def single_instance_lock(lock_path: Path):
     ``os.stat`` supplies a real volume serial and file index on Windows too.
     """
     lock_path = Path(lock_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as exc:
+        raise ReconcilerLockUnsafe(
+            f"reconciler_lock_unsafe:{lock_path.parent}:{exc}"
+        ) from exc
     parent_identity = _directory_identity(lock_path.parent)
     parent_backend = directory_descriptor_backend()
     parent_pinned = parent_backend != DIRECTORY_DESCRIPTOR_BACKEND_NONE
@@ -411,12 +416,12 @@ def write_status(repo: Path | str, payload: dict[str, Any]) -> None:
                     raise OSError(reason)
             with contextlib.suppress(OSError):
                 chmod_fd(fd, 0o600)
-            os.write(fd, json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            os.write(fd, json.dumps(record, ensure_ascii=True, sort_keys=True).encode("utf-8"))
         finally:
             os.close(fd)
         atomic_replace(tmp, target)
         tmp = None
-    except OSError:
+    except (OSError, ValueError, TypeError):  # ValueError: an unencodable text is a failed write too
         # A reconciler that cannot write its own heartbeat must still
         # reconcile; the missing record is itself reported as unknown health.
         return
@@ -499,6 +504,17 @@ def lock_is_held(lock_path: Path) -> bool:
         os.close(fd)
 
 
+def _stale_budget_seconds(record: dict[str, Any]) -> float:
+    """Age in seconds after which a durable scan record counts as stale."""
+    interval = record.get("scan_interval_seconds")
+    interval = (
+        float(interval)
+        if isinstance(interval, (int, float)) and not isinstance(interval, bool)
+        else DEFAULT_SCAN_INTERVAL_SECONDS
+    )
+    return max(MIN_STALE_SCAN_SECONDS, interval * STALE_SCAN_INTERVALS)
+
+
 def _staleness(record: dict[str, Any]) -> tuple[bool, float | None]:
     """Return (stale, age_seconds) for a durable scan record.
 
@@ -513,9 +529,7 @@ def _staleness(record: dict[str, Any]) -> tuple[bool, float | None]:
     if not isinstance(at, (int, float)) or isinstance(at, bool):
         return True, None
     age = max(0.0, time.time() - float(at))
-    interval = record.get("scan_interval_seconds")
-    interval = float(interval) if isinstance(interval, (int, float)) and not isinstance(interval, bool) else DEFAULT_SCAN_INTERVAL_SECONDS
-    budget = max(MIN_STALE_SCAN_SECONDS, interval * STALE_SCAN_INTERVALS)
+    budget = _stale_budget_seconds(record)
     return age > budget, age
 
 
@@ -986,21 +1000,11 @@ _REVIEW_RECOVERY_LOCK = threading.Lock()
 _last_review_recovery_monotonic = 0.0
 
 
-def _scan_review_ready_recovery(manager: Any) -> dict[str, Any]:
-    """Single-flight review recovery shared by the scan phase and drain thread."""
-    global _last_review_recovery_monotonic
-    with _REVIEW_RECOVERY_LOCK:
-        try:
-            return _scan_review_ready_recovery_unlocked(manager)
-        finally:
-            _last_review_recovery_monotonic = time.monotonic()
-
-
-def _scan_review_ready_recovery_unlocked(manager: Any) -> dict[str, Any]:
-    """Ensure missing review chains, then let the orchestrator launch."""
-    empty: dict[str, Any] = {
+def _review_recovery_empty(reason: str) -> dict[str, Any]:
+    """The review-recovery result shape with every counter at zero."""
+    return {
         "state": "skipped",
-        "reason": "no_work",
+        "reason": reason,
         "review_recovery_scanned": 0,
         "review_recovery_ensured": 0,
         "review_recovery_skipped": 0,
@@ -1011,6 +1015,28 @@ def _scan_review_ready_recovery_unlocked(manager: Any) -> dict[str, Any]:
             "state": "skipped", "reason": "no_work", "budget": 0,
         },
     }
+
+
+def _scan_review_ready_recovery(manager: Any) -> dict[str, Any]:
+    """Single-flight review recovery shared by the scan phase and drain thread.
+
+    A caller that finds a pass in flight returns at once as ``skipped`` /
+    ``in_flight``. The running pass or the next one does the work, and the
+    last-pass time is not touched, so a skip never resets the drain cadence.
+    """
+    global _last_review_recovery_monotonic
+    if not _REVIEW_RECOVERY_LOCK.acquire(blocking=False):
+        return _review_recovery_empty("in_flight")
+    try:
+        return _scan_review_ready_recovery_unlocked(manager)
+    finally:
+        _last_review_recovery_monotonic = time.monotonic()
+        _REVIEW_RECOVERY_LOCK.release()
+
+
+def _scan_review_ready_recovery_unlocked(manager: Any) -> dict[str, Any]:
+    """Ensure missing review chains, then let the orchestrator launch."""
+    empty = _review_recovery_empty("no_work")
     try:
         review_db = review_orchestrator.canonical_review_db(manager)
         if review_db is None:
@@ -1732,14 +1758,23 @@ def _deferred_launch_history(repo: Path, task_id: str) -> dict[str, Any]:
 
 
 def _deferred_launch_task_ids(repo: Path) -> list[str]:
-    """Tasks with a recorded ``launch_deferred`` event, most recent first, bounded."""
+    """Tasks whose newest operational retry event is ``launch_deferred``, most recent first, bounded."""
     _readiness, db_path = task_store._require_ready(repo)
     conn = task_store._connect(db_path, readonly=True)
     try:
         rows = conn.execute(
-            "SELECT task_id FROM task_events WHERE event=? AND payload_json LIKE ? "
-            "GROUP BY task_id ORDER BY MAX(event_id) DESC LIMIT ?",
-            (OPERATIONAL_RETRY_EVENT, '%"launch_deferred"%', OPERATIONAL_RETRY_CLASSIFY_LIMIT * 4),
+            "SELECT newest.task_id FROM task_events AS newest "
+            "WHERE newest.event = ? AND newest.event_id = ("
+            "SELECT MAX(latest.event_id) FROM task_events AS latest "
+            "WHERE latest.task_id = newest.task_id AND latest.event = ?) "
+            "AND newest.payload_json LIKE ? "
+            "ORDER BY newest.event_id DESC LIMIT ?",
+            (
+                OPERATIONAL_RETRY_EVENT,
+                OPERATIONAL_RETRY_EVENT,
+                '%"launch_deferred"%',
+                OPERATIONAL_RETRY_CLASSIFY_LIMIT * 4,
+            ),
         ).fetchall()
     finally:
         conn.close()
@@ -2148,6 +2183,19 @@ class ReconcilerService:
                     self._last_acquisition_error = str(exc)
                     self._acquisition_backoff_seconds = wait_seconds
                 self._stop_event.wait(wait_seconds)
+            except Exception as exc:  # noqa: BLE001 -- the authority thread must never die
+                # Any other failure (a status write, a lock folder, an encoding) is
+                # recorded and retried on the same growing backoff; stop still ends the wait.
+                wait_seconds = backoff_seconds
+                backoff_seconds = min(
+                    wait_seconds * AUTHORITY_BACKOFF_FACTOR, AUTHORITY_BACKOFF_MAX_SECONDS
+                )
+                with self._state_lock:
+                    self._authority_state = "acquisition_failed"
+                    self._authority_identity = {}
+                    self._last_acquisition_error = f"{type(exc).__name__}:{exc}"[:500]
+                    self._acquisition_backoff_seconds = wait_seconds
+                self._stop_event.wait(wait_seconds)
             finally:
                 with self._state_lock:
                     if self._authority_state == "active_owner":
@@ -2248,7 +2296,11 @@ class ReconcilerService:
                 "scan_phase_started_epoch": None,
                 "scan_interval_seconds": self.scan_interval_seconds,
                 "gc_included": include_gc,
-                "last_error": "",
+                # Carried over from the previous record: readers see the last
+                # known verdict while this scan runs.
+                "last_error": str(previous.get("last_error") or ""),
+                "reconcile_deferred": str(previous.get("reconcile_deferred") or ""),
+                "reconcile_deferred_streak": previous.get("reconcile_deferred_streak", 0),
                 # In memory only: a scan can run for a minute, and the history
                 # must stay visible while it does.
                 "phase_memory_history": list(history),
@@ -2354,6 +2406,7 @@ class ReconcilerService:
             if self.is_running():
                 return
             self._stop_event.clear()
+            self._started_epoch = time.time()
             self._thread = threading.Thread(
                 target=self._loop,
                 name=f"aiworkhub-task-reconciler:{self.repo.name}",
@@ -2510,7 +2563,16 @@ def reconciler_health(repo: Path | str) -> dict[str, Any]:
             "startup_error": str(record.get("startup_error") or ""),
             **durable,
         }
-    return {**service.health(), **durable}
+    health = service.health()
+    # A registered service whose durable scan is stale while the service itself has
+    # run past the window is not ok: its thread can be alive while a scan hangs.
+    # A service with no recorded start time is treated as long-running (fail closed).
+    started = getattr(service, "_started_epoch", None)
+    running_for = time.time() - started if isinstance(started, (int, float)) else None
+    if record and stale and (running_for is None or running_for > _stale_budget_seconds(record)):
+        health["ok"] = False
+        health["last_error"] = health["last_error"] or "reconciler_durable_scan_stale"
+    return {**health, **durable}
 
 
 def _install_stop_handler(
@@ -2555,6 +2617,8 @@ def run_daemon(
         lambda result: print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
     )
     lock_path = root / LOCK_REL_PATH
+    # Held-lock standby retries grow to AUTHORITY_STANDBY_MAX_SECONDS, as in _loop.
+    standby_seconds = AUTHORITY_RETRY_SECONDS
     try:
         while not service._stop_event.is_set():
             with service._state_lock:
@@ -2577,7 +2641,12 @@ def run_daemon(
                     service._authority_state = "standby"
                     service._authority_identity = {}
                     service._last_acquisition_error = str(exc)
-                service._stop_event.wait(AUTHORITY_RETRY_SECONDS)
+                with service._state_lock:
+                    service._acquisition_backoff_seconds = standby_seconds
+                service._stop_event.wait(standby_seconds)
+                standby_seconds = min(
+                    standby_seconds * AUTHORITY_BACKOFF_FACTOR, AUTHORITY_STANDBY_MAX_SECONDS
+                )
             except ReconcilerLockUnsafe as exc:
                 error = str(exc)
                 with service._state_lock:
