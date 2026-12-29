@@ -231,17 +231,6 @@ def test_control_a_busy_turn_lock_is_retried_at_the_fast_poll_and_the_cap_setup_
     assert (status["queued"], status["turns_this_hour"], status["in_flight"]) == (1, 1, 0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop_wake.py:301-303 once the hourly cap is spent with a wake still "
-        "queued, _next_wait_seconds returns the 0.2 s retry poll although nothing can start for up to an hour; "
-        "_run calls the real claim (a write connection, seed scan and rebind) five times a second for that "
-        "hour, where a failed-turn park already waits the idle poll "
-        "(caller: manager_loop_service.py:1498 builds WakeConsumer with retry_poll_seconds=0.2)"
-    ),
-)
 def test_a_wake_queued_behind_the_hourly_cap_is_not_polled_at_the_fast_retry():
     capped = _queued_consumer(cap=1, turn_starts=True)
 
@@ -283,22 +272,25 @@ def test_control_a_fresh_watcher_heartbeat_is_a_live_lease(tmp_path):
     assert manager_mailbox.watcher_lease_live(root, "opencode", SESSION) is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_mailbox.py:383-390 _heartbeat_provider reads the watcher heartbeat "
-        "without the PermissionError retry that tool_guard_hook._heartbeat_live has for the same file, so one "
-        "Windows sharing violation during the watcher's 2 s os.replace makes a live watcher look absent: "
-        "health reports wake_path_missing and mailbox_notice tells the manager to poll "
-        "(caller: manager_mailbox._subscription from server_ext2.with_mailbox_notice on every manager reply)"
-    ),
-)
 def test_one_sharing_violation_does_not_make_a_live_watcher_lease_absent(tmp_path, monkeypatch):
     root = _live_heartbeat(tmp_path)
     _one_sharing_violation(monkeypatch)
 
     assert manager_mailbox.watcher_lease_live(root, "claude", SESSION) is True
+
+
+def test_a_heartbeat_whose_every_open_is_denied_is_no_lease(tmp_path, monkeypatch):
+    root = _live_heartbeat(tmp_path)
+    attempts = {"n": 0}
+
+    def always_denied(_file, *_args, **_kwargs):
+        attempts["n"] += 1
+        raise PermissionError(13, "The process cannot access the file (sharing violation)")
+
+    monkeypatch.setattr(manager_mailbox, "open", always_denied, raising=False)
+
+    assert manager_mailbox.watcher_lease_live(root, "claude", SESSION) is False
+    assert attempts["n"] == tool_guard_hook._HEARTBEAT_OPEN_ATTEMPTS
 
 
 # --- 5. manager_mailbox: the wake-path notice is sent once per change (control only) ---

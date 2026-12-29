@@ -381,8 +381,19 @@ def _heartbeat_provider(path: Path) -> str | None:
     """The ``provider`` a heartbeat names, else ``None`` (unreadable or none)."""
 
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read(tool_guard_hook._HEARTBEAT_MAX_BYTES + 1)
+        raw = b""
+        for attempt in range(tool_guard_hook._HEARTBEAT_OPEN_ATTEMPTS):
+            try:
+                with open(path, "rb") as handle:
+                    raw = handle.read(tool_guard_hook._HEARTBEAT_MAX_BYTES + 1)
+                break
+            except PermissionError:
+                # Windows: an open racing the watcher's os.replace is a transient
+                # sharing violation. Retry only this error, bounded exactly as
+                # tool_guard_hook._heartbeat_live does; a spent bound falls through.
+                if attempt + 1 >= tool_guard_hook._HEARTBEAT_OPEN_ATTEMPTS:
+                    raise
+                time.sleep(tool_guard_hook._HEARTBEAT_OPEN_RETRY_SECONDS)
         if len(raw) > tool_guard_hook._HEARTBEAT_MAX_BYTES:
             return None
         data = json.loads(raw.decode("utf-8"))
