@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import threading
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -77,10 +78,84 @@ _MEMORY_LOCK = threading.Lock()
 
 
 def clear_process_import_records() -> None:
-    """Drop the process-local import-record LRU (tests and diagnostics)."""
+    """Drop the process-local import-record LRUs (tests and diagnostics)."""
 
     with _MEMORY_LOCK:
         _MEMORY_RECORDS.clear()
+    clear_dynamic_import_records()
+
+
+# NF-2026-03376: a module with a module-level importlib / import_module binding
+# is never kept in the record store above (its dynamic-import scan needs the
+# statements), so it was parsed and walked completely on every call.  Its
+# scan input -- ``(import_specs, stdlib_tops, statements, facts)`` -- is a pure
+# function of the file bytes, so it is kept here by their sha256, in process
+# memory ONLY (never in the on-disk record store).  ``statements`` is a compact
+# copy of the module body: exactly what the scan reads and nothing else (see
+# ``_compact_statement``), so no tree and no function body is retained.
+# Entries are never mutated after they are stored; the scan only reads them.
+_DYNAMIC_MAX_ENTRIES = 256
+_DYNAMIC_RECORDS: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
+_DYNAMIC_LOCK = threading.Lock()
+_NAMED_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def clear_dynamic_import_records() -> None:
+    """Drop the process-local dynamic-import scan LRU (tests and diagnostics)."""
+
+    with _DYNAMIC_LOCK:
+        _DYNAMIC_RECORDS.clear()
+
+
+def _dynamic_get(digest: str) -> tuple[Any, ...] | None:
+    with _DYNAMIC_LOCK:
+        record = _DYNAMIC_RECORDS.get(digest)
+        if record is not None:
+            _DYNAMIC_RECORDS.move_to_end(digest)
+        return record
+
+
+def _lru_put(
+    records: OrderedDict[str, Any],
+    lock: threading.Lock,
+    key: str,
+    value: Any,
+    limit: int,
+) -> None:
+    """The one bounded-LRU insert both process-local record caches use."""
+
+    with lock:
+        records[key] = value
+        records.move_to_end(key)
+        while len(records) > limit:
+            records.popitem(last=False)
+
+
+def _compact_statement(statement: ast.stmt) -> ast.stmt:
+    """The part of a module-level statement the dynamic-import scan reads.
+
+    The scan reads: names and aliases of ``Import``/``ImportFrom``; the name of
+    a function or class; the ``value`` (a ``Call`` or ``Name``, for ``Expr``,
+    ``Assign`` and ``AnnAssign``) plus their targets; the ``test`` and whether
+    there is an ``else`` for an ``If``; and only the node type for any other
+    statement.  Everything else (bodies, decorators, large literals) is dropped.
+    """
+    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        return statement
+    if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign)):
+        value = statement.value
+        if value is None or isinstance(value, (ast.Call, ast.Name)):
+            return statement
+        thinned = copy.copy(statement)  # shallow: the original tree is untouched
+        thinned.value = ast.Constant(value=None)
+        return thinned
+    stub: Any = type(statement).__new__(type(statement))
+    if isinstance(statement, _NAMED_DEFINITIONS):
+        stub.name = statement.name
+    elif isinstance(statement, ast.If):
+        stub.test = statement.test
+        stub.orelse = [ast.Pass()] if statement.orelse else []
+    return stub
 
 
 def _import_spec(node: ast.Import | ast.ImportFrom) -> list[Any]:
@@ -160,11 +235,7 @@ class _ImportRecordStore:
         self._pending: dict[str, tuple[list[Any], list[str]]] = {}
 
     def _remember(self, digest: str, record: tuple[list[Any], list[str]]) -> None:
-        with _MEMORY_LOCK:
-            _MEMORY_RECORDS[digest] = record
-            _MEMORY_RECORDS.move_to_end(digest)
-            while len(_MEMORY_RECORDS) > _CACHE_MAX_ENTRIES:
-                _MEMORY_RECORDS.popitem(last=False)
+        _lru_put(_MEMORY_RECORDS, _MEMORY_LOCK, digest, record, _CACHE_MAX_ENTRIES)
 
     def get(self, digest: str) -> tuple[list[Any], list[str]] | None:
         if not self._enabled:
@@ -584,7 +655,13 @@ def resolve_local_python_imports(
         tree: ast.Module | None = None
         import_specs: list[Any]
         stdlib_tops: list[str]
-        if cached is None:
+        # NF-2026-03376: a module with an importlib binding replays from memory.
+        replayed = (
+            _dynamic_get(digest) if cached is None and use_cache else None
+        )
+        if replayed is not None:
+            import_specs, stdlib_tops = replayed[0], replayed[1]
+        elif cached is None:
             import_specs, stdlib_tops = [], []
             try:
                 tree = ast.parse(data, filename=relative)
@@ -752,20 +829,25 @@ def resolve_local_python_imports(
         # importlib/import_module binding can set importlib_ok/import_module_ok
         # (every other use is gated on those flags); only such modules pay for
         # the full walk, and each of their nodes is still visited once.
-        statement_facts: list[_StatementFacts] = []
-        if tree is not None:
+        statement_facts: Sequence[_StatementFacts] = []
+        body: Sequence[ast.stmt] = ()
+        if replayed is not None:
+            body, statement_facts = replayed[2], replayed[3]
+        elif tree is not None:
+            body = tree.body
             needs_facts = any(
                 importlib_binding(statement) is not None
                 or import_module_binding(statement) is not None
                 for statement in tree.body
             )
             import_nodes: list[ast.Import | ast.ImportFrom] = []
-            statement_facts = [_StatementFacts() for _ in tree.body]
+            walked_facts = [_StatementFacts() for _ in tree.body]
+            statement_facts = walked_facts
             queue: deque[tuple[ast.AST, _StatementFacts | None]] = deque(
                 (
                     child,
-                    statement_facts[index]
-                    if needs_facts and index < len(statement_facts)
+                    walked_facts[index]
+                    if needs_facts and index < len(walked_facts)
                     else None,
                 )
                 for index, child in enumerate(ast.iter_child_nodes(tree))
@@ -789,6 +871,21 @@ def resolve_local_python_imports(
             stdlib_tops = _stdlib_candidate_tops(tree)
             if not needs_facts:
                 store.put(digest, (import_specs, stdlib_tops))
+            elif use_cache:
+                for walked in walked_facts:
+                    walked.stored_names = frozenset(walked.stored_names)
+                _lru_put(
+                    _DYNAMIC_RECORDS,
+                    _DYNAMIC_LOCK,
+                    digest,
+                    (
+                        import_specs,
+                        stdlib_tops,
+                        tuple(_compact_statement(item) for item in tree.body),
+                        tuple(walked_facts),
+                    ),
+                    _DYNAMIC_MAX_ENTRIES,
+                )
 
         # Ordinary imports retain their existing transitive closure behavior.
         for spec in import_specs:
@@ -825,9 +922,7 @@ def resolve_local_python_imports(
 
         # Dynamic imports are intentionally limited to direct canonical calls in
         # module-level statements, evaluated after an unaliased importlib import.
-        for statement, facts in zip(
-            tree.body if tree is not None else (), statement_facts
-        ):
+        for statement, facts in zip(body, statement_facts):
             if isinstance(statement, ast.ImportFrom) and any(
                 alias.name == "*" for alias in statement.names
             ):
@@ -987,7 +1082,7 @@ def resolve_local_python_imports(
                 package_ok = False
                 getattr_ok = False
                 stdlib_bindings.clear()
-        if tree is None:
+        if tree is None and replayed is None:
             # Cached record (no importlib binding): the dynamic scan above could
             # only probe stdlib-named top-level imports, in source order.
             for top_level_name in stdlib_tops:

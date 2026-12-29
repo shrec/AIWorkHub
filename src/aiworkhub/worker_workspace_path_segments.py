@@ -30,9 +30,13 @@ wide content scan -- and the candidate count is bounded by ``MAX_SEED_FILES``.
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"})
 CODE_SUFFIXES = JS_SUFFIXES | frozenset({".py", ".pyi"})
@@ -55,6 +59,25 @@ _JS_REGEX_PRECEDING_WORDS = frozenset(
     }
 )
 _DRIVE = re.compile(r"^[A-Za-z]:")
+
+# NF-2026-03376: what a source text spells (its segment runs and the names its
+# local helpers come from) is a pure function of that text, so it is kept by
+# the sha256 of the text -- one key space per flavour.  Only the small derived
+# tuples are retained, never a parse tree or the text itself.  Existence,
+# containment and tracked-file checks stay outside the cache.  The LRU is
+# process-local, lock-guarded and bounded; a changed file hashes differently
+# and therefore always misses.
+_SEGMENT_CACHE_MAX_ENTRIES = 1024
+_SEGMENT_CACHE: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
+_SEGMENT_CACHE_LOCK = threading.Lock()
+_UNPARSEABLE: tuple[Any, ...] = ()  # a Python text that does not parse
+
+
+def clear_path_segment_cache() -> None:
+    """Drop the process-local segment-fact LRU (tests and diagnostics)."""
+
+    with _SEGMENT_CACHE_LOCK:
+        _SEGMENT_CACHE.clear()
 
 
 def _literal_tail(nodes: list[ast.expr]) -> tuple[str, ...]:
@@ -335,17 +358,22 @@ def _read_source(repo: Path, relative: str) -> str | None:
         return None
 
 
-def _python_local_helpers(repo: Path, relative: str, tree: ast.AST) -> list[str]:
-    """Same-directory modules a pytest module imports (``from helper import x``)."""
-    directory = PurePosixPath(relative).parent
+def _python_import_names(tree: ast.AST) -> tuple[str, ...]:
+    """Sorted top-level module names a Python tree imports (same-directory candidates)."""
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and node.level in (0, 1):
             names.add(node.module.split(".")[0])
+    return tuple(sorted(names))
+
+
+def _python_local_helpers(repo: Path, relative: str, names: Iterable[str]) -> list[str]:
+    """Same-directory modules a pytest module imports (``from helper import x``)."""
+    directory = PurePosixPath(relative).parent
     helpers: list[str] = []
-    for name in sorted(names):
+    for name in names:
         if not name.isidentifier():
             continue
         helper = (directory / f"{name}.py").as_posix()
@@ -353,6 +381,35 @@ def _python_local_helpers(repo: Path, relative: str, tree: ast.AST) -> list[str]
         if helper != relative and path.is_file() and not path.is_symlink():
             helpers.append(helper)
     return helpers
+
+
+def _segment_facts(flavour: str, text: str) -> tuple[Any, ...] | None:
+    """``(runs, names-or-requires)`` of ``text``; ``None`` when Python does not parse."""
+    key = (flavour, hashlib.sha256(text.encode("utf-8")).hexdigest())
+    with _SEGMENT_CACHE_LOCK:
+        hit = _SEGMENT_CACHE.get(key)
+        if hit is not None:
+            _SEGMENT_CACHE.move_to_end(key)
+            return hit or None
+    facts: tuple[Any, ...]
+    if flavour == "py":
+        try:
+            tree = ast.parse(text)
+        except RecursionError:
+            return None  # depends on the interpreter's stack, never cached
+        except (SyntaxError, ValueError):
+            facts = _UNPARSEABLE
+        else:
+            facts = (tuple(python_segment_runs(tree)), _python_import_names(tree))
+    else:
+        tokens = js_tokens(text)
+        facts = (tuple(js_segment_runs(tokens)), tuple(_js_relative_requires(tokens)))
+    with _SEGMENT_CACHE_LOCK:
+        _SEGMENT_CACHE[key] = facts
+        _SEGMENT_CACHE.move_to_end(key)
+        while len(_SEGMENT_CACHE) > _SEGMENT_CACHE_MAX_ENTRIES:
+            _SEGMENT_CACHE.popitem(last=False)
+    return facts or None
 
 
 def _js_local_helpers(repo: Path, relative: str, specs: Iterable[str]) -> list[str]:
@@ -419,23 +476,17 @@ def joined_path_segment_support(
                 package_roots.add(root)
         if text is None:
             continue
-        runs: list[tuple[str, ...]]
+        facts = _segment_facts("py" if suffix == ".py" else "js", text)
+        if facts is None:
+            continue
+        runs: Iterable[tuple[str, ...]] = facts[0]
         helpers: list[str]
-        if suffix == ".py":
-            try:
-                tree = ast.parse(text)
-            except (RecursionError, SyntaxError, ValueError):
-                continue
-            runs = python_segment_runs(tree)
-            helpers = _python_local_helpers(repo, relative, tree) if follow_helpers else []
+        if not follow_helpers:
+            helpers = []
+        elif suffix == ".py":
+            helpers = _python_local_helpers(repo, relative, facts[1])
         else:
-            tokens = js_tokens(text)
-            runs = js_segment_runs(tokens)
-            helpers = (
-                _js_local_helpers(repo, relative, _js_relative_requires(tokens))
-                if follow_helpers
-                else []
-            )
+            helpers = _js_local_helpers(repo, relative, facts[1])
         for helper in helpers:
             candidates.add(helper)
             pending.append((helper, False))

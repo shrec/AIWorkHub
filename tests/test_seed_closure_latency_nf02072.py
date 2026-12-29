@@ -91,7 +91,9 @@ def test_warm_run_parses_only_modules_that_bind_importlib(
     assert len(parsed) == len(EXPECTED)
     parsed.clear()
     closure.resolve_local_python_imports(tmp_path, SEEDS)
-    assert parsed == [DYNAMIC]
+    # NF-2026-03376: the importlib-binding module replays from the process-local
+    # dynamic-import cache too, so an unchanged warm run parses nothing.
+    assert parsed == []
 
 
 def test_uncached_run_never_consults_or_fills_the_cache(
