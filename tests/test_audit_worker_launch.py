@@ -253,18 +253,6 @@ def _request_metadata(writes: list[tuple[Path, Any]]) -> dict[str, Any] | None:
 # --- defect 1 (high): a failure after the spawn leaves the worker running ----
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/process_launcher_launch_isolated.py:2305-2387 and "
-        "2427-2623: a failure after the supervisor spawn (ledger append, live row, "
-        "monitor thread) reaches the handler, which marks the claimed card "
-        "launch_failed and deletes the workspace but never terminates the spawned "
-        "supervisor nor drops its _live entry; a worker keeps running on a released "
-        "card (caller ProcessManager._launch_isolated <- aiworkhub_agent_launch_task)"
-    ),
-)
 def test_failed_running_event_after_spawn_terminates_the_spawned_supervisor(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -293,19 +281,6 @@ def test_control_unknown_supervisor_identity_after_spawn_terminates_it(
 # --- defect 2 (medium): prompt and runtime built from a card the claim replaced
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/process_launcher_launch_isolated.py:1896-1903 "
-        "with 1431-1444 and 2034-2036: the claim swaps in the card committed by "
-        "claim_start_exact, but the worker MCP runtime, workspace and prompt were "
-        "built from the card read before the claim; a card amended during the ~20 s "
-        "preparation gets a worker bounded by the old allowed_writes while request.json "
-        "records the new ones (caller ProcessManager._launch_isolated <- "
-        "aiworkhub_agent_launch_task)"
-    ),
-)
 def test_request_metadata_records_the_scope_the_worker_runtime_was_built_with(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -334,18 +309,6 @@ def test_control_request_metadata_matches_the_worker_runtime_when_the_card_is_un
 # --- defect 3 (low): the failure handler claims again after the claim failed ---
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_launch_isolated.py:2543-2554: when "
-        "claim_start_exact itself was refused, the handler calls claim_start_exact a "
-        "second time (a second write transaction that cannot win) and appends its "
-        "refusal to the reason, so the stored cause reads claim_start_failed:X:"
-        "launch_failure_claim_failed:X (caller ProcessManager._launch_isolated <- "
-        "aiworkhub_agent_launch_task)"
-    ),
-)
 def test_refused_claim_is_not_retried_by_the_failure_handler(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

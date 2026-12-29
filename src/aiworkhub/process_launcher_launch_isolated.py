@@ -814,6 +814,11 @@ def launch_isolated(
     bridge_request: _BridgeRequestT | None = None
     residual_contract_manifest: list[dict[str, Any]] = []
     claimed = False
+    # NF-2026-03358: the refused claim is never retried by the failure handler,
+    # and a supervisor spawned before a later failure is ended by it.
+    claim_refused = False
+    process = None
+    live = None
     provider_env: dict[str, str] | None = None
     kilo_auth_source: _PathT | None = None
     kilo_auth_evidence: dict[str, Any] | None = None
@@ -1889,6 +1894,7 @@ def launch_isolated(
                     self.repo, task_id, runner, topic, request_id=request_id
                 )
                 if not claim.get("ok"):
+                    claim_refused = True
                     raise LaunchRejected(
                         "claim_start_failed:"
                         + str(claim.get("stderr") or claim.get("stdout") or "")[:300]
@@ -1905,6 +1911,17 @@ def launch_isolated(
                 if isinstance(receipt, Mapping):
                     card[_toolchain_authority.RECEIPT_CARD_KEY] = dict(receipt)
                 claimed = True
+                # NF-2026-03358: the runtime and prompt were built from the card
+                # read before the claim; an amended scope is never started.
+                amended_fields = [
+                    field
+                    for field in ("allowed_writes", "required_outputs", "validation")
+                    if field in card and card[field] != preflight_card.get(field)
+                ]
+                if amended_fields:
+                    raise LaunchRejected(
+                        "card_amended_during_launch:" + ",".join(amended_fields)
+                    )
 
             prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
             # NF-2026-01159: one encoder decides the prompt bytes.  NF-2026-01354:
@@ -2311,6 +2328,7 @@ def launch_isolated(
                 start_ticks = _pid_start_ticks(process.pid)
             if start_ticks is None:
                 _terminate_process_group(process.pid, grace_seconds=5.0)
+                process = None  # already ended: the failure handler must not repeat it
                 raise LaunchRejected("supervisor_pid_identity_unavailable")
             if reserved_request_id is not None and not (
                 self._reviewer_attach_provider_identity(
@@ -2323,6 +2341,7 @@ def launch_isolated(
                 # this exact request/task/packet binding: this spawn is the
                 # loser and must never become live or durable.
                 _terminate_process_group(process.pid, grace_seconds=5.0)
+                process = None
                 raise _ReviewerReservationTerminalized(reserved_request_id)
             live = _LiveProcess(
                 request_id=request_id,
@@ -2464,6 +2483,21 @@ def launch_isolated(
             # so record the phase and raising frame; the str(exc) prefix the
             # failure classifier keys on is kept.
             reason = f"{exception_text_with_site(exc)} launch_phase={launch_phase}"
+        if reserved_request_id is None and process is not None:
+            # NF-2026-03358: a failure after the spawn ends the supervisor and
+            # drops its live row before the workspace is released; a failing
+            # termination is appended after the original cause.
+            try:
+                _terminate_process_group(process.pid, grace_seconds=5.0)
+            except Exception as terminate_exc:  # noqa: BLE001 - cause stays first
+                reason += (
+                    ":supervisor_terminate_failed:"
+                    f"{type(terminate_exc).__name__}:{terminate_exc}"
+                )[:200]
+        if live is not None:
+            with self._lock:
+                if self._live.get(request_id) is live:
+                    del self._live[request_id]
         if (
             reserved_request_id is None
             and isinstance(exc, LaunchRejected)
@@ -2537,6 +2571,7 @@ def launch_isolated(
         if (
             admission_receipt is None
             and not claimed
+            and not claim_refused
             and workspace is not None
             and request_id
         ):
