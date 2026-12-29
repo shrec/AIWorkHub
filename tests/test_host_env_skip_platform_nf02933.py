@@ -370,3 +370,72 @@ SKIPPED [1] {TEST_FILE}:11: {REASON}
     assert audit.HOST_PLATFORM_SKIPS not in result["host_commands"][0]
     assert "known_unknown" not in record
     assert record["failed"] == [TEST_FILE]
+
+
+# --------------------------- NF-2026-03337: a fixture skip reported at the test's def line
+
+FIXTURE_DECORATOR = "@pytest.fixture(autouse=True)"
+FIXTURE_SKIP = f'        pytest.skip("{REASON}")'
+
+
+def _fixture_source(*, decorator: str = FIXTURE_DECORATOR, body: str = FIXTURE_SKIP, tests: str = "") -> str:
+    return (
+        "import os\nimport pytest\n\n\n"
+        f"{decorator}\ndef _gate():\n    if os.name == 'nt':\n{body}\n\n\n"
+        f"def test_old():\n    assert True\n{tests}"
+    )
+
+
+def _fixture_verdict(tmp_path, candidate_text, base_text, location):
+    _write(_candidate(tmp_path), candidate_text)
+    _write(tmp_path / "base", base_text)
+    return audit.is_preexisting_platform_skip(
+        location, REASON, {TEST_FILE}, _candidate(tmp_path), tmp_path / "base"
+    )
+
+
+OLD_DEF_LOCATION = f"{TEST_FILE}:11"
+EDITED_TEST = "\n\ndef test_edited():\n    assert True\n"
+
+
+def test_old_fixture_skip_at_the_def_line_is_preexisting_when_another_test_is_edited(tmp_path):
+    base = _fixture_source()
+    assert base.splitlines()[10].startswith("def test_old")
+    assert _fixture_verdict(tmp_path, _fixture_source(tests=EDITED_TEST), base, OLD_DEF_LOCATION)
+
+
+def test_fixture_skip_at_a_def_line_new_in_the_candidate_is_not_preexisting(tmp_path):
+    base = _fixture_source()
+    candidate = _fixture_source(tests=EDITED_TEST)
+    new_line = candidate.splitlines().index("def test_edited():") + 1
+    assert not _fixture_verdict(tmp_path, candidate, base, f"{TEST_FILE}:{new_line}")
+
+
+def test_fixture_skip_with_a_changed_fixture_body_is_not_preexisting(tmp_path):
+    changed = FIXTURE_SKIP + "  # changed"
+    candidate = _fixture_source(body=changed, tests=EDITED_TEST)
+    assert not _fixture_verdict(tmp_path, candidate, _fixture_source(), OLD_DEF_LOCATION)
+
+
+@pytest.mark.parametrize("decorator", [FIXTURE_DECORATOR, '@pytest.fixture(scope="session")'])
+def test_fixture_skip_with_a_changed_fixture_decorator_is_not_preexisting(tmp_path, decorator):
+    base = _fixture_source(decorator="@pytest.fixture")
+    candidate = _fixture_source(decorator=decorator, tests=EDITED_TEST)
+    assert not _fixture_verdict(tmp_path, candidate, base, OLD_DEF_LOCATION)
+
+
+def test_fixture_skip_with_a_second_skip_statement_of_the_same_reason_is_not_preexisting(tmp_path):
+    second = f'\n\ndef test_second():\n    pytest.skip("{REASON}")\n'
+    candidate = _fixture_source(tests=second)
+    assert not _fixture_verdict(tmp_path, candidate, _fixture_source(), OLD_DEF_LOCATION)
+
+
+def test_fixture_skip_whose_reason_is_in_no_skip_statement_is_not_preexisting(tmp_path):
+    body = "        return None"
+    candidate = _fixture_source(body=body, tests=EDITED_TEST)
+    assert not _fixture_verdict(tmp_path, candidate, _fixture_source(body=body), OLD_DEF_LOCATION)
+
+
+def test_fixture_skip_in_a_file_with_a_syntax_error_is_not_preexisting(tmp_path):
+    candidate = _fixture_source(tests="\n\ndef broken(:\n")
+    assert not _fixture_verdict(tmp_path, candidate, _fixture_source(), OLD_DEF_LOCATION)

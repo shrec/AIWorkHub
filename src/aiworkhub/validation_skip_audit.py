@@ -386,6 +386,46 @@ def _reason_in_statement(reason: str, block: list[bytes], *, literals: bool = Tr
     return literals and any(reason in run for run in _literal_runs(block))
 
 
+_DEF_TEST_LINE = re.compile(rb"^[ \t]*(?:async[ \t]+)?def[ \t]+test")
+
+
+def _fixture_skip_is_preexisting(
+    reason: str, number: int, candidate: list[bytes], base: list[bytes]
+) -> bool:
+    """NF-2026-03337: a skip a fixture raised, reported at the test's own ``def`` line.
+
+    Fail closed: every unknown (syntax error, undecodable file, no or several
+    skip statements, a module-level statement) answers ``False``.
+    """
+    line = candidate[number - 1]
+    if _DEF_TEST_LINE.match(line) is None:
+        return False
+    copies = base.count(line)
+    if copies < 1 or candidate.count(line) > copies:
+        return False
+    hits: list[int] = []
+    for index in range(len(candidate)):
+        span = skip_statement_span(candidate, index + 1)
+        if span is not None and _reason_in_statement(reason, candidate[index : index + span]):
+            hits.append(index + 1)
+    if len(hits) != 1:
+        return False
+    try:
+        tree = ast.parse(b"\n".join(candidate))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+        end = node.end_lineno
+        if end is None or not start <= hits[0] <= end:
+            continue
+        block = candidate[start - 1 : end]
+        return _block_count(base, block) == 1 and _block_count(candidate, block) == 1
+    return False
+
+
 def is_preexisting_platform_skip(
     location: str,
     reason: str,
@@ -411,6 +451,11 @@ def is_preexisting_platform_skip(
     bounded statement instead: the reason appears anywhere inside it, the
     statement occurs byte-identically (as a contiguous run) in the base, and the
     candidate holds no more copies of it than the base.
+    NF-2026-03337: newer pytest reports a skip a fixture raised at the test's own
+    ``def test`` line; such a line (present in the base, no more copies in the
+    candidate) is pre-existing when exactly one skip statement of the candidate
+    holds the reason and the whole top-level function or class containing it,
+    decorators included, is byte-identical (one copy) in the base and candidate.
     An unknown base or candidate, an absent, unreadable or oversized file, a
     module-level location, a line out of range or a line the candidate added,
     copied or changed is never pre-existing (fail closed: the host stage fails it).
@@ -441,7 +486,7 @@ def is_preexisting_platform_skip(
         return block_copies >= 1 and _block_count(candidate, block) <= block_copies
     line = candidate[number - 1]
     if not _reason_in_statement(reason, [line], literals=span is not None):
-        return False
+        return _fixture_skip_is_preexisting(reason, number, candidate, base)
     copies = base.count(line)
     return copies >= 1 and candidate.count(line) <= copies
 
