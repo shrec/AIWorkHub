@@ -131,8 +131,8 @@ def test_failing_row_is_never_rewritten() -> None:
 
 
 def test_rs_injected_once_and_only_for_pytest() -> None:
-    assert audit.with_skip_report("-p no:cacheprovider") == "-p no:cacheprovider -rs"
-    assert audit.with_skip_report("-p no:cacheprovider -rs") == "-p no:cacheprovider -rs"
+    assert audit.argv_with_skip_report(["pytest", "-rxX"]) == ["pytest", "-rxXs"]
+    assert audit.argv_with_skip_report(["pytest", "-rs"]) == ["pytest", "-rs"]
     assert ww._is_pytest_validation_command(["python", "-m", "pytest", "-q"])
     for non_pytest in (["python", "-m", "ruff", "check", "."], ["git", "status"]):
         assert not ww._is_pytest_validation_command(non_pytest)
@@ -155,7 +155,8 @@ def _fake_pytest(reason: str, launched: list[dict]):
         report = [a for a in [*addopts, *argv] if a.startswith("-r") and len(a) > 2]
         launched.append({"argv": list(argv), "addopts": addopts})
         lines = ["s", ""]
-        if report and report[-1] != "-rN":
+        letters = report[-1][2:].rpartition("N")[2] if report else ""  # -r is a store option
+        if set(letters) & set("saA") and "--no-summary" not in argv:
             lines += ["=== short test summary info ===", _SKIP_LINE.format(reason=reason)]
         lines.append("1 skipped in 0.01s")
         return subprocess.CompletedProcess(argv, 0, "\n".join(lines) + "\n", "")
@@ -216,7 +217,7 @@ def test_run_validations_suppressed_summary_is_unreadable_not_green(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     row = _run_lane(
-        monkeypatch, tmp_path, "inside the sandbox lane", _PYTEST.replace("-q", "-q -rN")
+        monkeypatch, tmp_path, "inside the sandbox lane", _PYTEST.replace("-q", "-q --no-summary")
     )
     assert row["returncode"] is None
     assert row[audit.VALIDATION_ENV_SKIPPED] is True

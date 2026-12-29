@@ -85,6 +85,27 @@ def routed_fields(row: Mapping[str, Any] | None) -> dict[str, Any]:
     return {key: row[key] for key in ROUTED_FIELDS if row.get(key)}
 
 
+def withheld_fields(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The receipt fields of a green row withheld as an environment skip; ``{}`` otherwise.
+
+    NF-2026-03338: such a row ran to completion (``returncode`` is ``None`` only
+    because the audit withheld the green), so it is a ``validation_environment``
+    outcome with its counts and output tail, never a launch failure.
+    """
+    if not isinstance(row, Mapping) or row.get(validation_skip_audit.VALIDATION_ENV_SKIPPED) is not True:
+        return {}
+    return {
+        "failure_class": "validation_environment",
+        "reason": str(row.get("infrastructure") or "")[:MAX_REASON_CHARS],
+        "pytest_returncode": row.get("pytest_returncode"),
+        "pytest_outcomes": row.get("pytest_outcomes"),
+        validation_skip_audit.ENV_SKIP_ROUTE_WITHHELD_REASON: row.get(
+            validation_skip_audit.ENV_SKIP_ROUTE_WITHHELD_REASON
+        ),
+        "diagnostic_tail": str(row.get("stdout_tail") or "")[-2000:],
+    }
+
+
 def unavailable(reason: str) -> dict[str, Any]:
     """The advisory state of a worker-time run that judged nothing."""
     return {"state": UNAVAILABLE, "reason": str(reason)[:MAX_REASON_CHARS]}

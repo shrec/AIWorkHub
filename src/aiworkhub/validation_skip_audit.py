@@ -11,9 +11,13 @@ The audit is classification only and never executes anything.  Skip reasons
 are authored by the candidate's tests, so the verdict can only ever *withhold*
 a green; it names no trusted authority and cannot launch a host run.
 
-Fail closed: the lane injects ``-rs`` through ``PYTEST_ADDOPTS`` but a declared
-``-r<chars>`` / ``--no-summary`` on the command line wins over it.  The skipped
-count pytest printed in its final summary line must therefore be fully
+The lane injects ``-rs`` through ``PYTEST_ADDOPTS``, but pytest's ``-r`` is a
+store option, so a declared ``-r<chars>`` on the command line wins over it.
+``argv_with_skip_report`` therefore adds the letter ``s`` to the last declared
+``-r`` of a pytest argv, keeping the letters the card wrote.
+
+Fail closed: ``--no-summary`` or a suppressed report can still hide the reasons.
+The skipped count pytest printed in its final summary line must be fully
 accounted for by parsed ``SKIPPED`` lines, otherwise the reasons are unreadable
 and the row is withheld as environmental (``skip_reasons_unreadable``).
 """
@@ -24,7 +28,7 @@ import ast
 import posixpath
 import re
 import tokenize
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
@@ -73,17 +77,32 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 _SKIP_PREFIX = "SKIPPED ["
 
 
-def with_skip_report(addopts: str) -> str:
-    """Return *addopts* with ``-rs`` appended unless it is already requested.
+def argv_with_skip_report(argv: Sequence[str]) -> list[str]:
+    """*argv* with the skip letter ``s`` added to its last declared pytest ``-r``.
 
-    The lane applies this ONLY to pytest invocations it runs (the caller gates
-    on its pytest-command predicate); a non-pytest command never sees it.
-    ``-rs`` makes pytest print the ``SKIPPED [n] path:line: reason`` lines the
-    audit needs even when the declared command did not ask for them.
+    Unchanged when no ``-r`` is declared (``PYTEST_ADDOPTS`` ``-rs`` covers that)
+    or when the letters after the last ``N`` already hold ``s``, ``a`` or ``A``.
+    Both ``-rxX`` and ``-r xX`` are edited in place; tokens after ``--`` are
+    never read or touched.  Pytest reads the letters in order, so ``-rN`` ->
+    ``-rNs`` reports skips again.
     """
-    if SKIP_REPORT_FLAG in addopts.split():
-        return addopts
-    return f"{addopts} {SKIP_REPORT_FLAG}".strip()
+    out = list(argv)
+    last: tuple[int, bool] | None = None  # (index of the letters token, separate form)
+    for index, token in enumerate(out):
+        if token == "--":
+            break
+        if token == "-r" and index + 1 < len(out) and out[index + 1] != "--":
+            last = (index + 1, True)
+        elif token.startswith("-r") and len(token) > 2:
+            last = (index, False)
+    if last is None:
+        return out
+    position, separate = last
+    letters = out[position] if separate else out[position][2:]
+    if set(letters.rpartition("N")[2]) & set("saA"):
+        return out
+    out[position] += SKIP_REPORT_FLAG[-1]
+    return out
 
 
 def is_environment_reason(reason: str) -> bool:

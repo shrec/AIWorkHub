@@ -12132,8 +12132,10 @@ def run_validations(
                 pytest_root = resolve_trusted_pytest_runtime_root()
                 effective_components = (str(pytest_root),) + pythonpath_components
                 xdist_row = (workspace.path, cd_relative, _RUN_VALIDATIONS_PYTEST_ADDOPTS)
+                from .validation_skip_audit import argv_with_skip_report  # NF-2026-03338
+
                 tokens = runtime_temp.pytest_basetemp_argv(  # NF-2026-02004: short basetemp
-                    _normalize_pytest_validation_argv(tokens, *xdist_row),
+                    argv_with_skip_report(_normalize_pytest_validation_argv(tokens, *xdist_row)),
                     scratch_dir if selected_backend == WINDOWS_APPCONTAINER_BACKEND else None,
                 )
                 if selected_backend == WINDOWS_APPCONTAINER_BACKEND:

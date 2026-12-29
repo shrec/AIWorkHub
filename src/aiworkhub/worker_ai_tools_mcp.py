@@ -12336,10 +12336,12 @@ def _contained_validation_receipt(
 
     timed_out = bool(row is not None and row.get("timed_out"))
     if row is None or (row.get("returncode") is None and not timed_out):
+        from .worker_host_env_skip import withheld_fields  # NF-2026-03338
+        withheld = withheld_fields(row)  # an env-skip row ran: no spawn diagnosis
         reason = str((row or {}).get("launch_error_message") or failure)
         diagnosis: dict[str, Any] | None = None
         violation = reason
-        if row is not None:
+        if row is not None and not withheld:
             head = (row.get("declared_argv") or row.get("argv") or [""])[0]
             diagnosis = _validation_spawn_diagnosis(str(head), reason)
             violation = f"{diagnosis['reason']}:{reason}"
@@ -12348,8 +12350,7 @@ def _contained_validation_receipt(
             tool="validation_command",
             ok=False,
             cache_hit=False,
-            hit_count=0,
-            bytes_returned=0,
+            hit_count=0, bytes_returned=0,
             violation=violation[:160],
             authority_source="worker_advisory",
             authority_state="validation_unresolved" if row is None else "validation_spawn_failed",
@@ -12363,10 +12364,9 @@ def _contained_validation_receipt(
             "failure_class": "tool_unavailable",
             "reason": reason[:300],
             "unchanged_since_last_run": False,
+            **withheld,
         }
-        if diagnosis is not None:
-            failed["spawn_diagnosis"] = diagnosis
-        return failed
+        return {**failed, "spawn_diagnosis": diagnosis} if diagnosis is not None else failed
     stdout = str(row.get("stdout_tail") or "")
     stderr = str(row.get("stderr_tail") or "")
     text = stdout + ("\n" if stdout and stderr and not stdout.endswith("\n") else "") + stderr

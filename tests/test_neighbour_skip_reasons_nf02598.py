@@ -41,7 +41,7 @@ def test_minted_command_prints_every_skip_reason_under_the_lane_addopts(tmp_path
     (tmp_path / "test_x.py").write_text(_TEST, encoding="utf-8")
     argv = neighbours.neighbour_command(["test_x.py"], serial=True, tree=tmp_path).split()
     assert argv[:3] == ["python", "-m", "pytest"]
-    env = {**os.environ, "PYTEST_ADDOPTS": validation_skip_audit.with_skip_report("")}
+    env = {**os.environ, "PYTEST_ADDOPTS": validation_skip_audit.SKIP_REPORT_FLAG}
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *argv[3:]],
         cwd=tmp_path,
