@@ -294,6 +294,10 @@ def test_a_declared_structural_pin_is_a_neighbour_of_its_module(
 
 def test_an_unrelated_change_triggers_no_structural_pin(tmp_path: Path) -> None:
     for rule in neighbours.CONTRACT_TIER_RULES:
+        # source_inventory is package-wide and fires on this src path by design; its own
+        # test (test_source_inventory_tier_nf03371) pins it, so it is left out here.
+        if rule.rule == "source_inventory":
+            continue
         for test in rule.tests:
             _write(tmp_path, test, "")
     selection = neighbours._contract_tier(

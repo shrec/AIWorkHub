@@ -8,7 +8,6 @@ test forks real OS processes and fails if the lease is not observed by both.
 
 from __future__ import annotations
 
-import ast
 import json
 import multiprocessing as mp
 import os
@@ -348,43 +347,6 @@ def test_lease_removes_the_database_is_locked_class(tmp_path: Path, leased: bool
         # stops failing, the scenario no longer reproduces contention and the
         # leased assertion above would be proving nothing.
         assert locked > 0, "baseline scenario no longer reproduces contention"
-
-
-def test_leased_connection_wrapper_is_defined_once_and_used_by_consumers() -> None:
-    root = Path(__file__).resolve().parents[1] / "src" / "aiworkhub"
-    definitions: list[str] = []
-    factories: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        rel = path.relative_to(root).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == "_LeasedConnection":
-                definitions.append(rel)
-            if not isinstance(node, ast.Call):
-                continue
-            for kw in node.keywords:
-                if kw.arg != "factory":
-                    continue
-                value = kw.value
-                if (
-                    isinstance(value, ast.Attribute)
-                    and value.attr == "_LeasedConnection"
-                    and isinstance(value.value, ast.Name)
-                    and value.value.id == "db_writer"
-                ):
-                    factories.append(rel)
-    assert definitions == ["db_writer.py"]
-    # ``task_store.py`` joined this list with NF-2026-00846: its ``_connect`` is
-    # the one write-capable opener every direct caller reaches (task_engine's
-    # settlement paths, learning_commit_store, process_launcher_accept_review),
-    # so leasing it there is what removed the last unserialized writers.
-    assert factories == [
-        "callback_store.py",
-        "core.py",
-        "review_lifecycle.py",
-        "review_orchestrator.py",
-        "task_store.py",
-    ]
 
 
 def test_leased_connection_retains_lease_until_idempotent_close(tmp_path: Path) -> None:

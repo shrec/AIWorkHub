@@ -42,6 +42,11 @@ def _on_disk(root: Path, *paths: str, text: str = "") -> None:
 
 def _all_rule_tests(root: Path) -> None:
     for rule in neighbours.CONTRACT_TIER_RULES:
+        # source_inventory fires on every src/aiworkhub path; its guards are pinned by
+        # test_source_inventory_tier_nf03371, so these fixtures leave them off disk, and a
+        # static tree_inventory rule whose test is absent adds nothing (accept_neighbour_tests).
+        if rule.rule == "source_inventory":
+            continue
         _on_disk(root, *rule.tests)
 
 

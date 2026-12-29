@@ -85,6 +85,12 @@ class ContractTierRule:
     trigger: str
     paths: tuple[str, ...]
     tests: tuple[str, ...]
+    # NF-2026-03371: False keeps the rule out of contract_tier_drift, the accept-time drift
+    # that feeds accept_revalidation._select and union_run_reuse. Only a rule whose paths
+    # are package-wide sets it: the guards run on the candidate of every accept that changes
+    # the package, so a clash of two accepted changes shows at the next one, and the
+    # validated receipt reuse stays.
+    drift: bool = True
 
 
 CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
@@ -197,6 +203,29 @@ CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
             "tests/test_accept_neighbour_non_python_nf02298.py",
             "tests/test_neighbour_selection_gap_nf02881.py",
         ),
+    ),
+    # NF-2026-03371: the package-walking guards read every src/aiworkhub/*.py module as data
+    # and have no import edge to any of them, so a change to any module runs them. Appended
+    # last: every earlier rule selects exactly what it did before.
+    ContractTierRule(
+        "source_inventory",
+        TIER_TRIGGER_TREE_INVENTORY,
+        ("src/aiworkhub/*.py",),
+        (
+            "tests/test_source_inventory_guards.py",
+            "tests/test_ctypes_structures_module_scope_nf02348.py",
+            "tests/test_file_replace_rule_nf03194.py",
+            "tests/test_manager_host_launch_plan.py",
+            "tests/test_module_size_ratchet.py",
+            "tests/test_no_sandbox_drive_nf01023.py",
+            "tests/test_no_select_select_fd_ceiling_nf02687.py",
+            "tests/test_orphan_symbol_decisions.py",
+            "tests/test_package_gate_surface_nf01216.py",
+            "tests/test_provider_registry_rm00082.py",
+            "tests/test_repo_policy.py",
+            "tests/test_sparse_seed_tool_guard_nf01886.py",
+        ),
+        drift=False,
     ),
 )
 # NF-2026-01947: a test that loads a changed module by path ("<stem>.py") has no

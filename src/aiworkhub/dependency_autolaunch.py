@@ -828,6 +828,21 @@ def _called_name(call: ast.Call) -> str:
     return getattr(func, "attr", "")
 
 
+def _may_declare_denial(
+    source: str,
+    exception_names: set[str],
+    decision_functions: set[str],
+) -> bool:
+    """NF-2026-03371: can this module mint a denial reason, judged from its plain text?
+
+    A raise is matched by its called name, an identifier (``_called_name``), and a
+    decision by its function's name, so a module whose text holds none of those names
+    yields no finding. The test is a necessary condition only: a substring hit admits
+    the module to the parse, which then decides, so no finding is ever dropped.
+    """
+    return bool(decision_functions) or any(name in source for name in exception_names)
+
+
 def discover_launch_denial_reasons(
     package_root: Path | str,
 ) -> dict[str, tuple[str, ...]]:
@@ -839,15 +854,27 @@ def discover_launch_denial_reasons(
         found.setdefault(token, []).append(f"{path.name}:{lineno}")
 
     for path in sorted(root.rglob("*.py")):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError):
-            continue
         exception_names = {
             name
             for pattern, name in LAUNCH_DENIAL_RAISE_PRODUCERS
             if fnmatch.fnmatch(path.name, pattern)
         }
+        decision_functions = {
+            function
+            for module, function in LAUNCH_DENIAL_DECISION_PRODUCERS
+            if module == path.name
+        }
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        # NF-2026-03371: a module that cannot mint a reason is never parsed.
+        if not _may_declare_denial(source, exception_names, decision_functions):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
         if exception_names:
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Raise):
@@ -860,11 +887,6 @@ def discover_launch_denial_reasons(
                 token = _reason_token(head) if head else None
                 if token:
                     record(token, path, node.lineno)
-        decision_functions = {
-            function
-            for module, function in LAUNCH_DENIAL_DECISION_PRODUCERS
-            if module == path.name
-        }
         if not decision_functions:
             continue
         for function in ast.walk(tree):
@@ -891,11 +913,14 @@ def discover_launch_denial_reasons(
     return {token: tuple(sites) for token, sites in sorted(found.items())}
 
 
-def unclassified_denial_reasons(package_root: Path | str) -> dict[str, tuple[str, ...]]:
-    """Return discovered reasons this module neither claims nor disclaims."""
+def unclassified_among(
+    discovered: dict[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """NF-2026-03371: the reasons of one ``discover_launch_denial_reasons`` result that
+    this module neither claims nor disclaims, so a caller scans the package once."""
     return {
         token: sites
-        for token, sites in discover_launch_denial_reasons(package_root).items()
+        for token, sites in discovered.items()
         if token not in DETERMINISTIC_DENIAL_REASONS
         and token not in TRANSIENT_DENIAL_REASONS
         and not any(
@@ -903,6 +928,11 @@ def unclassified_denial_reasons(package_root: Path | str) -> dict[str, tuple[str
             for family in DETERMINISTIC_DENIAL_FAMILIES
         )
     }
+
+
+def unclassified_denial_reasons(package_root: Path | str) -> dict[str, tuple[str, ...]]:
+    """Return discovered reasons this module neither claims nor disclaims."""
+    return unclassified_among(discover_launch_denial_reasons(package_root))
 
 
 def _hold_from_row(row: sqlite3.Row) -> dict[str, Any]:

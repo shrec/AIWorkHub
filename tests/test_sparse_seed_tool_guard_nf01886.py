@@ -65,20 +65,42 @@ def test_sparse_seed_closure_includes_tool_guard_hook(tmp_path: Path) -> None:
     assert _HOOK in seeded
 
 
+def _sibling_reads(package: Path) -> tuple[dict[str, str], int]:
+    """``src/aiworkhub/<name>`` -> the module reading it, and how many modules read any.
+
+    NF-2026-03371: the call names ``with_name``, so a module whose text lacks it is never
+    parsed; a module that has it is parsed and judged exactly as before.
+    """
+    reads: dict[str, str] = {}
+    scanned = 0
+    for source in sorted(package.glob("*.py")):
+        text = source.read_text(encoding="utf-8")
+        if "with_name" not in text:
+            continue
+        names = _file_with_name_literals(ast.parse(text, filename=str(source)))
+        scanned += bool(names)
+        for name in names:
+            reads[f"src/aiworkhub/{name}"] = source.name
+    return reads, scanned
+
+
 def test_every_with_name_sibling_read_in_the_package_is_seeded() -> None:
     support = set(worker_workspace._VALIDATION_WORKER_PACKAGE_SUPPORT)
     reached = support | set(
         worker_workspace._resolve_local_python_imports(_REPO_ROOT, tuple(sorted(support)))
     )
-    unseeded: dict[str, str] = {}
-    scanned = 0
-    for source in sorted(_PACKAGE.glob("*.py")):
-        names = _file_with_name_literals(
-            ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-        )
-        scanned += bool(names)
-        for name in names:
-            if f"src/aiworkhub/{name}" not in reached:
-                unseeded[f"src/aiworkhub/{name}"] = source.name
+    reads, scanned = _sibling_reads(_PACKAGE)
     assert scanned, "the with_name scan found no sibling reads at all"
+    unseeded = {name: source for name, source in reads.items() if name not in reached}
     assert not unseeded
+
+
+def test_planted_with_name_sibling_read_is_found(tmp_path: Path) -> None:
+    (tmp_path / "reader.py").write_text(
+        "from pathlib import Path\nSIB = Path(__file__).with_name('planted_sibling.py')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "plain.py").write_text("VALUE = 1\n", encoding="utf-8")
+    reads, scanned = _sibling_reads(tmp_path)
+    assert reads == {"src/aiworkhub/planted_sibling.py": "reader.py"}
+    assert scanned == 1

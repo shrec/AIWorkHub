@@ -419,14 +419,3 @@ def test_lane_c_accepted_artifact_cleanup_is_retired() -> None:
     ]
     assert retired == []
     assert not [name for name in storage_retention.__all__ if "artifact" in name.lower()]
-
-
-def test_no_source_module_still_references_lane_c() -> None:
-    package = Path(storage_retention.__file__).resolve().parent
-    offenders = [
-        path.relative_to(package).as_posix()
-        for path in sorted(package.rglob("*.py"))
-        for needle in ("cleanup_accepted_artifacts", "_artifact_gc")
-        if needle in path.read_text(encoding="utf-8")
-    ]
-    assert offenders == []

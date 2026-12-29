@@ -412,37 +412,6 @@ def _expire_transient_holds(repo: Path) -> None:
     conn.close()
 
 
-def test_every_launch_denial_reason_in_the_codebase_is_classified():
-    """Anti-drift: a new launch-denial reason must be claimed or disclaimed.
-
-    A hand-maintained tuple fell 1.7% behind production because nothing failed
-    when a new reason appeared.  This enumerates the declared producers from
-    source, so an unclassified denial is visible instead of silently absent.
-    """
-    package_root = SRC / "aiworkhub"
-    discovered = autolaunch.discover_launch_denial_reasons(package_root)
-    # Guard against a vacuous pass: a renamed producer must not turn this test
-    # into an assertion over an empty scan.
-    assert len(discovered) > 90, f"denial scan collapsed to {len(discovered)} reasons"
-    for anchor in (
-        "collision_guard_failed",
-        "runner_adapter_mismatch",
-        "quality_review_binding_required",
-        "card_scoped_identity_mismatch",
-        "validation_only_replay_predecessor_mismatch",
-    ):
-        assert anchor in discovered, f"{anchor} not discovered by the producer scan"
-
-    unclassified = autolaunch.unclassified_denial_reasons(package_root)
-    assert unclassified == {}, (
-        "launch-denial reasons the dependency registry neither claims as "
-        "deterministic nor disclaims as transient: "
-        + ", ".join(
-            f"{reason} ({'; '.join(sites)})" for reason, sites in unclassified.items()
-        )
-    )
-
-
 def test_measured_production_denials_classify_as_proven_at_their_raise_sites():
     for reason, count, expected in MEASURED_PRODUCTION_DENIALS:
         assert autolaunch.classify_denial(reason) == expected, (

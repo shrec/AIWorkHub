@@ -398,7 +398,7 @@ def test_catalogue_argv_matches_the_declared_validation_commands():
         "-q",
         "tests/test_module_size_ratchet.py",
         "tests/test_declared_invariants.py",
-        "tests/test_aiworkhub_dependency_autolaunch_b905_v7.py"
+        "tests/test_source_inventory_guards.py"
         "::test_every_launch_denial_reason_in_the_codebase_is_classified",
     )
 
@@ -1621,7 +1621,7 @@ def test_the_package_gate_is_withheld_when_the_tests_it_names_are_absent(
     assert withheld["aiworkhub.validation.package_gate_pytest"] == [
         "path_absent:tests/test_module_size_ratchet.py",
         "path_absent:tests/test_declared_invariants.py",
-        "path_absent:tests/test_aiworkhub_dependency_autolaunch_b905_v7.py",
+        "path_absent:tests/test_source_inventory_guards.py",
     ]
     assert "aiworkhub.validation.package_gate_pytest" in {
         recipe.id for recipe in present_plan["selected"]

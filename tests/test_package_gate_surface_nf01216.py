@@ -120,7 +120,7 @@ def test_a_non_surface_package_card_gets_exactly_the_package_gate():
 _RATCHET = "tests/test_module_size_ratchet.py"
 _INVARIANTS = "tests/test_declared_invariants.py"
 _DENIAL_NODE = (
-    "tests/test_aiworkhub_dependency_autolaunch_b905_v7.py"
+    "tests/test_source_inventory_guards.py"
     "::test_every_launch_denial_reason_in_the_codebase_is_classified"
 )
 

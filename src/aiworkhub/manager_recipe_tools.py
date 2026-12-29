@@ -1216,9 +1216,10 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
     #   targets are read from that tuple, so this recipe cannot drift from the
     #   gate; it has no parameters and its argv is entirely literal tokens.
     #   2.0.0: the gate gained the launch-denial classification node.
+    #   3.0.0: that node moved to test_source_inventory_guards.py (NF-2026-03371).
     tr.Recipe(
         id="aiworkhub.validation.package_gate_pytest",
-        version="2.0.0",
+        version="3.0.0",
         purpose=(
             "Run the repository gates any src/aiworkhub/ change trips. "
             "task_templates._package_gate_commands over "

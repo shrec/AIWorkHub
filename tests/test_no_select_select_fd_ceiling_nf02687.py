@@ -13,7 +13,11 @@ SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "aiworkhub"
 
 
 def _violations(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    text = path.read_text(encoding="utf-8")
+    # NF-2026-03371: both forms name ``select`` in the text, so a module without it is not parsed.
+    if "select" not in text:
+        return []
+    tree = ast.parse(text, filename=str(path))
     found: list[str] = []
     for node in ast.walk(tree):
         if (
@@ -43,3 +47,9 @@ def test_no_select_select_call_in_src() -> None:
         "select.select has an FD_SETSIZE (1024) ceiling; use "
         "aiworkhub.fd_readiness.wait_readable instead:\n" + "\n".join(offenders)
     )
+
+
+def test_planted_select_call_is_found(tmp_path: Path) -> None:
+    planted = tmp_path / "planted.py"
+    planted.write_text("import select\nselect.select([], [], [], 0)\n", encoding="utf-8")
+    assert _violations(planted) == [f"{planted}:2: select.select(...)"]

@@ -121,11 +121,18 @@ def test_cli_manager_backend_defaults_to_the_manager_command(tmp_path):
     assert backend._plan_builder is runtime_adapters.build_manager_command
 
 
-def test_build_manager_command_is_referenced_only_by_its_two_modules():
-    allowed = {"runtime_adapters.py", "manager_loop_backends.py"}
-    package_dir = Path(runtime_adapters.__file__).parent
+def _referencing_modules(package_dir: Path) -> set[str]:
+    """The modules in ``package_dir`` whose code names ``build_manager_command``.
+
+    NF-2026-03371: an identifier is spelled out in the text, so a module without that
+    text is never parsed; a module that has it is judged by its identifiers as before.
+    """
+    found: set[str] = set()
     for path in sorted(package_dir.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if "build_manager_command" not in text:
+            continue
+        tree = ast.parse(text)
         identifiers = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -133,4 +140,20 @@ def test_build_manager_command_is_referenced_only_by_its_two_modules():
             elif isinstance(node, ast.Attribute):
                 identifiers.add(node.attr)
         if "build_manager_command" in identifiers:
-            assert path.name in allowed
+            found.add(path.name)
+    return found
+
+
+def test_build_manager_command_is_referenced_only_by_its_two_modules():
+    allowed = {"runtime_adapters.py", "manager_loop_backends.py"}
+    package_dir = Path(runtime_adapters.__file__).parent
+    for name in sorted(_referencing_modules(package_dir)):
+        assert name in allowed
+
+
+def test_planted_manager_command_reference_is_found(tmp_path):
+    (tmp_path / "stray.py").write_text(
+        "from x import build_manager_command\nbuild_manager_command('a')\n", encoding="utf-8"
+    )
+    (tmp_path / "plain.py").write_text("VALUE = 1\n", encoding="utf-8")
+    assert _referencing_modules(tmp_path) == {"stray.py"}

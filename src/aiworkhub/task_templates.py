@@ -1106,14 +1106,14 @@ def _looks_like_test_path(path: str) -> bool:
 # its own tests had passed.
 #
 # NF-2026-01216: the launch-denial classification gate is one node of
-# test_aiworkhub_dependency_autolaunch_b905_v7.py; it imports only
-# aiworkhub.dependency_autolaunch and scans src/aiworkhub, so a new
+# test_source_inventory_guards.py (NF-2026-03371); that file imports only
+# aiworkhub modules and scans src/aiworkhub, so a new
 # unclassified denial reason fails the card that adds it, not main.
 PACKAGE_ROOT = "src/aiworkhub/"
 PACKAGE_GATE_TESTS: tuple[str, ...] = (
     "tests/test_module_size_ratchet.py",
     "tests/test_declared_invariants.py",
-    "tests/test_aiworkhub_dependency_autolaunch_b905_v7.py"
+    "tests/test_source_inventory_guards.py"
     "::test_every_launch_denial_reason_in_the_codebase_is_classified",
 )
 

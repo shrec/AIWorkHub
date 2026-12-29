@@ -105,19 +105,45 @@ def test_rule_flags_per_call_structure_and_allows_cached_function() -> None:
     assert _structure_classes_in_function_bodies(module_scope) == []
 
 
-def test_no_structure_or_union_defined_inside_a_function_body() -> None:
+def _structure_offenders(files: list[Path], root: Path) -> list[str]:
+    """``rel:line (name)`` for each Structure/Union defined inside a function body.
+
+    NF-2026-03371: every base this rule matches contains ``Structure`` or ``Union``, so a
+    module whose text holds neither cannot offend and is never parsed.
+    """
     offenders: list[str] = []
-    files = sorted(SRC_ROOT.rglob("*.py"))
-    assert files, f"no source files found under {SRC_ROOT}"
     for path in files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "Structure" not in text and "Union" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
+        rel = path.relative_to(root).as_posix()
         for lineno, name in _structure_classes_in_function_bodies(tree):
             offenders.append(f"{rel}:{lineno} ({name})")
+    return offenders
+
+
+def test_no_structure_or_union_defined_inside_a_function_body() -> None:
+    files = sorted(SRC_ROOT.rglob("*.py"))
+    assert files, f"no source files found under {SRC_ROOT}"
+    offenders = _structure_offenders(files, REPO_ROOT)
     assert not offenders, (
         "ctypes Structure/Union defined inside a function body (hoist it to module scope; "
         "only functions decorated with lru_cache/cache are exempt): " + ", ".join(offenders)
     )
+
+
+def test_planted_structure_in_a_function_body_is_found(tmp_path: Path) -> None:
+    planted = tmp_path / "planted.py"
+    planted.write_text(
+        "import ctypes\n"
+        "def helper():\n"
+        "    class S(ctypes.Structure):\n"
+        "        _fields_ = []\n"
+        "    return S\n",
+        encoding="utf-8",
+    )
+    assert _structure_offenders([planted], tmp_path) == ["planted.py:3 (S)"]
 
 
 def _structure_type_count() -> int:

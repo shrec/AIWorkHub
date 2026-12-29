@@ -34,7 +34,11 @@ _CLEANUP_FUNCTIONS = {"reclaim_sandbox_drive_leases", "_cleanup_kernel32"}
 def _define_dos_device_uses(path: Path) -> list[tuple[str, int, str, ast.AST]]:
     """Every ``*.DefineDosDeviceW`` attribute in ``path``: (file, line,
     enclosing function, the node's parent call or the attribute itself)."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    text = path.read_text(encoding="utf-8")
+    # NF-2026-03371: both forms name the attribute, so a module without its text is not parsed.
+    if "DefineDosDeviceW" not in text:
+        return []
+    tree = ast.parse(text, filename=str(path))
     uses: list[tuple[str, int, str, ast.AST]] = []
 
     def visit(node: ast.AST, function: str) -> None:
@@ -54,6 +58,16 @@ def _define_dos_device_uses(path: Path) -> list[tuple[str, int, str, ast.AST]]:
 
     visit(tree, "<module>")
     return uses
+
+
+def test_planted_define_dos_device_is_found(tmp_path: Path) -> None:
+    planted = tmp_path / "planted.py"
+    planted.write_text(
+        "import ctypes\nctypes.windll.kernel32.DefineDosDeviceW(0, 'Z:', 'x')\n",
+        encoding="utf-8",
+    )
+    found = {(file, line, function) for file, line, function, _node in _define_dos_device_uses(planted)}
+    assert ("planted.py", 2, "<module>") in found
 
 
 def test_no_production_module_defines_a_dos_device_except_the_cleanup_pop():

@@ -668,6 +668,8 @@ def contract_tier_drift(
     declared = declared_tier_rules(repo_root) if repo_root is not None else ()
     hits: dict[str, tuple[str, ...]] = {}
     for rule in CONTRACT_TIER_RULES + declared:
+        if not rule.drift:  # NF-2026-03371: package-wide guards stay out of the drift (see ContractTierRule.drift)
+            continue
         if rule.trigger in (TIER_TRIGGER_CHANGED, TIER_TRIGGER_NEW_RELATIVE_IMPORT):
             touched = [path for path in changed if path in rule.paths or path in rule.tests]
         elif rule.trigger == TIER_TRIGGER_ADDED_TEST:
