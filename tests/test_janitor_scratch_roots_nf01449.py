@@ -36,6 +36,17 @@ def _counts(result: dict) -> dict:
     return {key: result[key] for key in ("ok", "removed", "bytes", "errors")}
 
 
+@pytest.fixture(autouse=True)
+def _deep_walk_follows_injected_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The whole-tree walk (NF-2026-03380) would read the freshly written real files;
+    # these tests inject ages through _janitor_mtime, so the walk follows that age.
+    monkeypatch.setattr(
+        storage_retention,
+        "_scratch_tree_mtime",
+        lambda path: (storage_retention._janitor_mtime(path), True),
+    )
+
+
 def _stub_non_scratch_steps(monkeypatch) -> None:
     """Stub the six pre-existing janitor steps so only ``scratch`` is live."""
     monkeypatch.setattr(storage_retention, "_janitor_worktrees", lambda root: {"gc_scanned": 0})

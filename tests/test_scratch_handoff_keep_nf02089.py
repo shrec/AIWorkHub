@@ -34,6 +34,17 @@ _HOUR = 3600.0
 _SESSION_ID = "seat-nf02089-old"
 
 
+@pytest.fixture(autouse=True)
+def _deep_walk_follows_injected_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The whole-tree walk (NF-2026-03380) would read the freshly written real files;
+    # these tests inject ages through _janitor_mtime, so the walk follows that age.
+    monkeypatch.setattr(
+        storage_retention,
+        "_scratch_tree_mtime",
+        lambda path: (storage_retention._janitor_mtime(path), True),
+    )
+
+
 def _repo(tmp_path: Path) -> Path:
     root = (tmp_path / "repo").resolve()
     (root / ".aiworkhub").mkdir(parents=True)

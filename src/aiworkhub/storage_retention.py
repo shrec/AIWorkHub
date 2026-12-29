@@ -2613,6 +2613,26 @@ def _janitor_mtime(path: Path) -> float:
     return newest
 
 
+def _scratch_tree_mtime(path: Path) -> tuple[float, bool]:
+    """Newest mtime of the whole tree under ``path``, and whether it was walked fully.
+
+    ``_janitor_mtime`` sees only the folder and its direct children; this adds
+    the newest regular file below them (:func:`_walk_files_bounded`). The bool is
+    ``False`` when the walk was cut at ``_BASE_PIN_SCAN_MAX_ENTRIES`` or an entry
+    could not be read: an incomplete walk proves nothing about age.
+    """
+    newest = _janitor_mtime(path)
+    if not path.is_dir():
+        return newest, True
+    state: dict[str, Any] = {"errors": [], "scan_truncated": False}
+    for entry in _walk_files_bounded(path, state):
+        try:
+            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+        except OSError as exc:
+            state["errors"].append(f"stat_failed:{entry.name}:{_errno_code(exc)}")
+    return newest, not state["scan_truncated"] and not state["errors"]
+
+
 def _janitor_parallel(
     items: list[Path], action: Callable[[Path], Any]
 ) -> list[tuple[Path, str]]:
@@ -3765,7 +3785,11 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
     read-only leftover instead of leaving it behind.  A candidate that fails
     the pre-deletion re-check is kept and not counted as removed.  The result
     lists every removal (``removals``: path, session id, age, reason) and every
-    dead seat kept because it is still referenced (``kept_referenced``).
+    dead seat kept because it is still referenced (``kept_referenced``).  A
+    candidate is judged by its whole-tree age (:func:`_scratch_tree_mtime`) only
+    once its shallow age says it is old enough; a whole-tree walk that is cut or
+    unreadable keeps it and lists it under ``kept_unverified`` (path, reason).
+    Compat rebuildable output keeps its shallow age, since it can exceed the bound.
     """
     import fnmatch
 
@@ -3800,6 +3824,8 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
                 if entry.is_dir() and not entry.is_symlink()
             )
 
+    # Compat rebuildable output: judged by its shallow age only (see below).
+    compat_paths: set[Path] = set()
     runtime_dir = root / CANONICAL_RUNTIME_RELATIVE_PATH
     expected_runtime_dir = aiworkhub_dir / "runtime"
     if (
@@ -3815,13 +3841,34 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
                     for pattern in _SCRATCH_RUNTIME_NAME_PATTERNS
                 ):
                     candidates.append((entry, expected_runtime_dir))
-        candidates.extend(_compat_workspace_candidates(runtime_dir, expected_runtime_dir))
+        compat = _compat_workspace_candidates(runtime_dir, expected_runtime_dir)
+        compat_paths.update(path for path, _parent in compat)
+        candidates.extend(compat)
 
     selected: list[tuple[Path, Path]] = []
     # candidate -> (session_id, age_seconds, reason) for the sweep report.
     removal_info: dict[Path, tuple[str | None, int, str]] = {}
     kept_referenced: list[dict[str, Any]] = []
+    kept_unverified: list[dict[str, Any]] = []
+    # Compat rebuildable output (``compat_paths``) keeps its shallow age only.
     dead_seat_grace = _scratch_dead_seat_grace_seconds(root)
+
+    def _deep_old_enough(candidate: Path, limit: float) -> bool:
+        """Whole-tree age check, run only for a candidate the shallow age judged old.
+
+        An incomplete walk proves nothing, so the candidate is kept and listed under
+        ``kept_unverified``; a tree that cannot be stat'ed is kept too.
+        """
+        if candidate in compat_paths:
+            return True
+        try:
+            tree_mtime, complete = _scratch_tree_mtime(candidate)
+        except OSError:
+            return False
+        if not complete:
+            kept_unverified.append({"path": str(candidate), "reason": "tree_walk_incomplete"})
+            return False
+        return now - tree_mtime > limit
     for candidate, expected_parent in candidates:
         if candidate.is_symlink() or candidate.is_junction():
             continue
@@ -3844,7 +3891,7 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
         ):
             # NF-2026-02029: an ended manager seat's scratch is reclaimed early,
             # NF-2026-02089: but only once nothing durable still points at it.
-            if age > dead_seat_grace:
+            if age > dead_seat_grace and _deep_old_enough(candidate, dead_seat_grace):
                 seat_ids = _scratch_seat_ids(candidate, manifest)
                 references = _scratch_seat_references(root, seat_ids)
                 if references:
@@ -3867,6 +3914,8 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
         if age <= _SCRATCH_MAX_AGE_SECONDS:
             continue
         if manifest is not None and runtime_temp.request_alive(root, manifest):
+            continue
+        if not _deep_old_enough(candidate, _SCRATCH_MAX_AGE_SECONDS):
             continue
         selected.append((candidate, expected_parent))
         # Opencode caches, artifacts and plain scratch dirs are not sessions.
@@ -3924,6 +3973,7 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
         "errors": errors,
         "removals": removals,
         "kept_referenced": kept_referenced[:_SCRATCH_REPORT_LIMIT],
+        "kept_unverified": kept_unverified[:_SCRATCH_REPORT_LIMIT],
     }
 
 
@@ -3940,6 +3990,10 @@ def _quarantine_card_statuses(repo_root: Path, task_ids: set[str]) -> dict[str, 
     One read-only, bounded query per chunk of ids; a card absent from the
     result is unknown.  ``None`` (unreadable store) makes the caller keep every
     entry: an unreadable lifecycle is never treated as closed.
+
+    Status is read from ``status`` and ``archived_at`` only, exactly as
+    task_store_compaction._protected_lineage calls canonical_status: a
+    ``worker_status`` of 'done' must not make a card in review count as finished.
     """
     if not task_ids:
         return {}
@@ -3952,12 +4006,14 @@ def _quarantine_card_statuses(repo_root: Path, task_ids: set[str]) -> dict[str, 
             for start in range(0, len(ids), _TASK_STATUS_QUERY_CHUNK):
                 chunk = ids[start : start + _TASK_STATUS_QUERY_CHUNK]
                 rows = conn.execute(
-                    "SELECT task_id, status, worker_status, archived_at FROM tasks "
+                    "SELECT task_id, status, archived_at FROM tasks "
                     f"WHERE task_id IN ({', '.join('?' for _ in chunk)})",
                     chunk,
                 )
                 for row in rows:
-                    statuses[str(row["task_id"])] = task_store.canonical_status(dict(row))
+                    statuses[str(row["task_id"])] = task_store.canonical_status(
+                        {"status": row["status"], "archived_at": row["archived_at"]}
+                    )
         finally:
             conn.close()
     except (task_store.TaskStoreError, sqlite3.Error, OSError):
@@ -4627,12 +4683,16 @@ def _janitor_base_pins(
     worktree root (``worktree_base``, else the running janitor sweep's root,
     :func:`_janitor_sweep_scope`) it also walks that root for stranded homes
     (:func:`_reclaim_stranded_base_pins`, reported under ``stranded``); a
-    direct call with no root walks nothing beyond the process log.
+    direct call with no root walks nothing beyond the process log. A missing
+    process log still runs the stranded pass when a root is known (the request
+    projection is then empty), but never the candidate-overlay sweep below: a
+    request with no events counts as finished there.
     """
     from . import process_launcher  # local import: cycle-safe
 
     manager = process_launcher.ProcessManager(repo=root)
-    if not manager.process_log_path.exists():
+    log_present = manager.process_log_path.exists()
+    if not log_present and worktree_base is None and _janitor_sweep_scope()[0] is None:
         return _reclaim_terminal_base_pins(
             {}, terminal_states=frozenset(), active=set(), protected={},
             verified=True, process_dead=lambda _e: False,
@@ -4712,6 +4772,8 @@ def _janitor_base_pins(
             result["ok"] = False
     # Only past the process-log check: a request with no events counts as
     # finished, so sweeping without a log would delete every overlay.
+    if not log_present:
+        return result
     try:
         from . import manager_ai_tools  # local import: cycle-safe
 

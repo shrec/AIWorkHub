@@ -88,18 +88,6 @@ def _set_owner_dead(monkeypatch: pytest.MonkeyPatch) -> None:
 # --- 1. scratch: a write below the first level is invisible to the age ----------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/storage_retention.py:3788 (age from _janitor_mtime, "
-        "src/aiworkhub/storage_retention.py:2605-2613 sees the dir and its direct children only): "
-        "a break-glass/nf*/release*-build dir under .aiworkhub/runtime that a manager keeps "
-        "editing in place two levels down looks 48h idle and is deleted whole with its "
-        "uncommitted work; production caller: _janitor_scratch, step 'scratch' of "
-        "_run_repository_cleanup"
-    ),
-)
 def test_runtime_scratch_dir_edited_two_levels_down_is_not_idle(repo: Path) -> None:
     top = repo / ".aiworkhub" / "runtime" / "breakglass-fix1"
     writer = _tree(top, nested=True)
@@ -124,18 +112,6 @@ def test_runtime_scratch_dir_edited_in_a_direct_child_is_not_idle(repo: Path) ->
 # --- 2. scratch: the dead-seat grace has the same blind spot --------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/storage_retention.py:3801 (dead-seat grace measured with "
-        "_janitor_mtime, src/aiworkhub/storage_retention.py:2605): a .scratch/<session_id> whose "
-        "stamp pid died (the stamp names the MCP server process, written once per process by "
-        "core._stamp_seat_scratch_once) but whose seat still edits a file two levels down is "
-        "reclaimed after 72h of shallow idleness, with the seat's work; production caller: "
-        "_janitor_scratch, step 'scratch' of _run_repository_cleanup"
-    ),
-)
 def test_dead_stamped_seat_edited_two_levels_down_keeps_its_scratch(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,19 +205,6 @@ def _point_store_at(monkeypatch: pytest.MonkeyPatch, db: Path) -> None:
     monkeypatch.setattr(storage_retention.task_store, "canonical_db_path", lambda _root: db)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/storage_retention.py:3914 (task_store.canonical_status "
-        "returns 'finished' for worker_status='done' before it reads status='review', "
-        "src/aiworkhub/task_store.py:1730; task_store_compaction.py:432-449 documents and "
-        "avoids exactly this): the integrity-failed review workspace of a card still awaiting "
-        "the manager's review is expired after 48h, so the bytes the manager must diff against "
-        "the sealed hashes are gone; production caller: _janitor_review_quarantine, step "
-        "'review_quarantine' of _run_repository_cleanup"
-    ),
-)
 def test_quarantine_of_a_card_in_review_with_finished_worker_is_kept(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -378,17 +341,6 @@ def _wire_log(
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/storage_retention.py:4589 (early return when the process "
-        "log file is absent skips _reclaim_stranded_base_pins, :4647-4660): a repository whose "
-        "log was removed keeps the ~1 GB Source Graph pin of every worker tree this repository "
-        "owns for ever, the very strand NF-2026-02725 set out to release; production caller: "
-        "_janitor_base_pins, step 'base_pins' of _run_repository_cleanup"
-    ),
-)
 def test_stranded_pin_is_reclaimed_when_the_process_log_is_absent(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -464,3 +416,63 @@ def test_compaction_stamp_dated_in_the_future_leaves_the_pass_due(
     )
 
     assert terminal_log_retention.daily_pass_due(repo, name) is True
+
+
+# --- 6. NF-2026-03380: whole-tree age, compat exception, absent process log ------
+
+
+def test_scratch_tree_whose_walk_is_cut_is_kept_and_listed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    top = repo / ".aiworkhub" / "runtime" / "breakglass-cut"
+    writer = _tree(top, nested=True)
+    monkeypatch.setattr(storage_retention, "_BASE_PIN_SCAN_MAX_ENTRIES", 1)
+    now = _split_age(top, writer, storage_retention._SCRATCH_MAX_AGE_SECONDS)
+
+    result = storage_retention._janitor_scratch(repo, now)
+
+    assert top.is_dir()
+    assert result["removed"] == 0
+    assert [entry["path"] for entry in result["kept_unverified"]] == [str(top)]
+
+
+def test_compat_node_modules_past_the_walk_bound_is_still_reclaimed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modules = repo / ".aiworkhub" / "runtime" / "opencode-compat-1" / "source" / "node_modules"
+    for index in range(3):
+        (modules / f"pkg{index}").mkdir(parents=True)
+        (modules / f"pkg{index}" / "index.js").write_bytes(b"x")
+    monkeypatch.setattr(storage_retention, "_BASE_PIN_SCAN_MAX_ENTRIES", 1)
+
+    result = storage_retention._janitor_scratch(repo, time.time() + 30 * _DAY)
+
+    assert not modules.exists()
+    assert result["kept_unverified"] == []
+
+
+def test_absent_process_log_runs_the_stranded_pass_and_skips_the_overlay_sweep(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub import manager_ai_tools
+
+    common = (tmp_path / "repo-git").resolve()
+    request_dir = _seed_tree(repo, _rid(7), common)
+    _wire_log(monkeypatch, tmp_path / "absent-process.jsonl", {}, common)
+    swept: list[object] = []
+    monkeypatch.setattr(
+        manager_ai_tools,
+        "_sweep_candidate_overlays",
+        lambda *args, **kwargs: swept.append(args) or 0,
+    )
+    aged = (
+        storage_retention._stranded_home_mtime(request_dir, request_dir / "home")
+        + storage_retention.JANITOR_MIN_AGE_SECONDS
+        + 1
+    )
+
+    result = storage_retention._janitor_base_pins(repo, _base(repo), aged)
+
+    assert _pins(request_dir) == []
+    assert swept == []
+    assert "candidate_overlays_removed" not in result
