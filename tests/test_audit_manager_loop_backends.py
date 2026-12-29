@@ -193,18 +193,6 @@ def test_control_a_provider_that_exits_without_a_terminal_event_is_reported_by_i
     assert "PROVIDER-CRASHED-REASON" in details[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop_backends.py:1366 the turn loop waits only for "
-        "stdout EOF and never looks at process.poll(): a provider that crashes (non-zero exit, "
-        "no terminal event) while a grandchild still holds its stdout stalls the Manager Chat "
-        "turn for the whole silence window (default 3600 s) and is then reported as "
-        "manager_turn_timeout, losing the exit code and the stderr cause; caller "
-        "manager_loop.py:2312 backend.send(message) -> CliManagerBackend._run_turn"
-    ),
-)
 def test_a_provider_that_exited_while_a_grandchild_holds_stdout_is_reported_by_its_exit(
     tmp_path: Path,
 ):
@@ -232,18 +220,6 @@ def test_control_a_short_stderr_keeps_its_last_line_in_the_error_text(tmp_path: 
     assert "ENDMARK_QWERTY" in _stderr_failure_detail(tmp_path, 300)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop_backends.py:1489 the error text of a non-zero "
-        "exit takes the LAST characters of outcome['provider_message'], which "
-        "classify_provider_outcome (runtime_adapters.py:3846) already cut to the FIRST 1000 "
-        "characters of stderr: a provider that dies with a long stderr (traceback, stack dump) "
-        "loses its final cause line, so the Manager Chat user sees the middle of the dump; "
-        "caller manager_loop.py:2312 backend.send(message) -> CliManagerBackend._run_turn"
-    ),
-)
 def test_a_long_stderr_keeps_its_last_line_in_the_error_text(tmp_path: Path):
     detail = _stderr_failure_detail(tmp_path, 1500)
 
@@ -285,29 +261,24 @@ def test_control_a_dropped_stream_releases_the_turns_job_handle(
     assert provider.children[0].poll() is not None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_loop_backends.py:1443 a turn that ends on a clean EOF "
-        "with an exit code skips _end_process, and the only code that closes the Job handle "
-        "bound at :817 (platform_io.terminate_windows_job via _end_process :906-914) never "
-        "runs: every successful Windows Manager Chat turn leaks one kernel Job handle in the "
-        "long-lived dashboard process; caller manager_loop.py:2312 backend.send(message) -> "
-        "CliManagerBackend._run_turn"
-    ),
-)
 def test_a_cleanly_ended_turn_releases_its_job_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     provider, ended = _job_turn_provider(tmp_path, lines=[_message("ok"), _COMPLETED])
     _patch_job_end(monkeypatch, ended)
+    tree_kills: list[int] = []
+
+    def _tree_kill(pid: int, **options: Any) -> bool:
+        tree_kills.append(pid)
+        return True
+
+    monkeypatch.setattr(mlb.platform_io, "terminate_process_tree", _tree_kill)
 
     events = _run(provider, timeout_seconds=30.0)
 
     assert _kinds(events) == ["assistant_text", "turn_end"]
-    carried = getattr(provider.children[0], mlb._TURN_JOB_ATTR, _SENTINEL_JOB)
-    assert ended == [_SENTINEL_JOB] or carried != _SENTINEL_JOB, "the job handle is still open"
+    assert ended == [_SENTINEL_JOB], "the job handle is closed exactly once"
+    assert tree_kills == [], "a clean end never ends the ppid tree (NF-2026-02423)"
 
 
 # --- sound read-path branches no existing test covers ---------------------------------------

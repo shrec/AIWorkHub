@@ -81,6 +81,10 @@ CLOSE_GRACE_SECONDS = 1.0
 # The stdout lines read ahead of the turn; a full queue back-pressures the reader.
 MAX_PENDING_LINES = 1024
 _PUMP_FULL_RECHECK_SECONDS = 0.1
+# NF-2026-03367: a turn checks its CLI this often. Once the CLI exited with no end event,
+# what is already queued gets this exit grace, then the turn ends as an exit.
+_PROVIDER_POLL_SECONDS = 0.2
+_PROVIDER_EXIT_GRACE_SECONDS = 1.0
 # The ``error`` detail of a turn ended by close() (the loop records it as turn_stopped).
 TURN_STOPPED_DETAIL = "manager_turn_stopped"
 # NF-2026-03172: a claude manager turn takes stream-json input on stdin, and the CLI echoes
@@ -887,6 +891,23 @@ def _native_tree_kill_only(*_args: Any, **_kwargs: Any) -> Any:
     raise OSError("manager_cli_root_exited")
 
 
+def _release_turn_job(process: Any, *, grace_seconds: float | None = None) -> bool:
+    """End the turn's Job once; False when the turn carries none (NF-2026-02423).
+
+    The one place a turn's Job handle is closed. Its 0 marker means ended, so a later
+    teardown never falls back to the ppid tree kill that reaches a breakaway supervisor.
+    """
+    job = getattr(process, _TURN_JOB_ATTR, None)
+    if job is None:
+        return False
+    setattr(process, _TURN_JOB_ATTR, 0)
+    if job:
+        if grace_seconds is not None and 0 < grace_seconds < float("inf"):
+            _reap(process, timeout=grace_seconds)  # let the root exit on its own first
+        platform_io.terminate_windows_job(job)
+    return True
+
+
 def _end_process(process: Any, *, grace_seconds: float | None = None) -> None:
     """The one teardown every turn ending uses: end one CLI process tree, then reap.
 
@@ -903,16 +924,7 @@ def _end_process(process: Any, *, grace_seconds: float | None = None) -> None:
     """
     if process is None:
         return
-    job = getattr(process, _TURN_JOB_ATTR, None)
-    if job is not None:
-        # 0 marks the job ended: the handle is closed exactly once, and a later
-        # teardown never falls back to the ppid tree kill that reaches the supervisor.
-        setattr(process, _TURN_JOB_ATTR, 0)
-        if job:
-            if grace_seconds is not None and 0 < grace_seconds < float("inf"):
-                _reap(process, timeout=grace_seconds)  # let the root exit on its own first
-            platform_io.terminate_windows_job(job)
-    else:
+    if not _release_turn_job(process, grace_seconds=grace_seconds):
         pid = getattr(process, "pid", None)
         if isinstance(pid, int) and pid > 0:
             options: dict[str, Any] = {} if grace_seconds is None else {"timeout": grace_seconds}
@@ -1355,25 +1367,37 @@ class CliManagerBackend:
         provisional: dict[str, Any] | None = None
         streamed = False
         # Why reading stopped: eof, expired (silence), lingered (past the exit grace
-        # after the terminal event), cancelled (close()), or dropped (the consumer left).
+        # after the terminal event), exited (the root exited with no end event; see
+        # below), cancelled (close()), or dropped (the consumer left).
         ending = "dropped"
         deadline = time.monotonic() + self.timeout_seconds
+        # NF-2026-03367: a grandchild holding stdout must not hold a turn whose root exited.
+        exited = False
         try:
             while True:
                 if control.cancelled.is_set():
                     ending = "cancelled"
                     break
+                if not ended and not exited and process.poll() is not None:
+                    exited = True
+                    deadline = time.monotonic() + _PROVIDER_EXIT_GRACE_SECONDS
+                if exited and not ended and time.monotonic() >= deadline:
+                    ending = "exited"
+                    break
+                slice_wait = min(max(0.0, deadline - time.monotonic()), _PROVIDER_POLL_SECONDS)
                 try:
-                    raw = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                    raw = lines.get(timeout=slice_wait)
                 except queue.Empty:
-                    ending = "lingered" if ended else "expired"
+                    if time.monotonic() < deadline:
+                        continue
+                    ending = "lingered" if ended else ("exited" if exited else "expired")
                     break
                 if raw is _LINES_END:
                     ending = "cancelled" if control.cancelled.is_set() else "eof"
                     break
                 if raw is _TURN_WAKE:
                     continue
-                if not ended:
+                if not ended and not exited:
                     # A silence window until the terminal event; after it only the exit grace.
                     deadline = time.monotonic() + self.timeout_seconds
                 event = _decode(raw)
@@ -1448,6 +1472,9 @@ class CliManagerBackend:
                 code = _reap(process, timeout=wait)
                 if code == -1 and ended:
                     ending = "lingered"
+                elif code != -1:
+                    # NF-2026-02423: a clean EOF ends only the turn's Job, never the ppid tree.
+                    _release_turn_job(process)
             if ending == "cancelled":
                 code = _reap(process)  # close() already ended this same tree; never twice
             elif ending != "eof" or code == -1:
@@ -1455,7 +1482,7 @@ class CliManagerBackend:
                 _end_process(process, grace_seconds=grace)
                 code = _reap(process)
             stderr = tail.text()
-        if provisional is not None and not ended and ending in ("eof", "expired"):
+        if provisional is not None and not ended and ending in ("eof", "exited", "expired"):
             # NF-2026-02424: the turn closed holding only its provisional result, so
             # that result is its one terminal (a non-zero exit still replaces it).
             held = _with_carried(provisional, carried)
@@ -1467,7 +1494,7 @@ class CliManagerBackend:
             yield _turn_error("stopped", TURN_STOPPED_DETAIL)
             return
         if (
-            code != 0 and not streamed and ending == "eof" and not retried
+            code != 0 and not streamed and ending in ("eof", "exited") and not retried
             and identity is not None and "--thinking-display" in argv
             and "unknown option" in stderr.lower() and "--thinking-display" in stderr
         ):
@@ -1485,8 +1512,8 @@ class CliManagerBackend:
         elif code != 0:
             outcome = runtime_adapters.classify_provider_outcome(exit_code=code, stderr=stderr)
             reason = str(outcome.get("reason") or f"exit_code={code}")
-            # NF-2026-01232: with no provider error line, its stderr is its own text.
-            said = str(outcome.get("provider_message") or "").strip()
+            # NF-2026-01232 / NF-2026-03367: the error text ends with the last stderr line.
+            said = stderr.strip()
             room = MAX_ERROR_DETAIL_CHARS - len(reason) - 2
             yield _turn_error(
                 str(outcome.get("outcome") or "worker_failed"),
