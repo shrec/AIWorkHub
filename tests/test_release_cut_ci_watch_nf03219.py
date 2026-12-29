@@ -217,6 +217,26 @@ def test_an_unreadable_release_is_unavailable() -> None:
     assert result["verdict"] == "unavailable" and result["reason"] == "why"
 
 
+def test_a_single_unreadable_answer_does_not_end_the_watch() -> None:
+    hang = {"unavailable": "gh_timeout", "ref": SHA}
+    release = Releases("unavailable", watcher.RELEASE_PUBLISHED)
+
+    result = _follow(Script(_pending(), hang, _pending(), hang, _green()), release, Clock(), bound=600.0)
+
+    assert result["verdict"] == "green" and result["polls"] == 6
+    assert result["progress"][1].startswith("unreadable (gh_timeout); poll 2")
+    assert result["progress"][4].startswith("unreadable (why); poll 5")
+
+
+def test_a_lasting_unreadable_state_is_unavailable_and_a_missing_gh_at_once() -> None:
+    lasting = _follow(Script({"unavailable": "gh_timeout"}), None, Clock(), bound=6000.0)
+    missing = _follow(Script({"unavailable": "gh_not_found"}), None, Clock(), bound=6000.0)
+
+    assert (lasting["verdict"], lasting["reason"]) == ("unavailable", "gh_timeout")
+    assert lasting["polls"] == watcher.FOLLOW_UNREADABLE_POLLS
+    assert (missing["verdict"], missing["polls"]) == ("unavailable", 1)
+
+
 # -- the step inside a cut ---------------------------------------------------------------
 
 

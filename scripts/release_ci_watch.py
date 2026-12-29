@@ -406,6 +406,10 @@ RELEASE_UNAVAILABLE = "unavailable"
 # What collect answers while the commit's runs are not settled; no_runs is a push whose
 # runs GitHub has not registered yet, so it is polled on, never reported as green.
 FOLLOW_UNSETTLED_STATES = ("pending", "no_runs")
+# One read that timed out ended a cut's whole watch while its CI was still running
+# (0.13.61), so only this many unreadable polls in a row are an unavailable state.
+FOLLOW_UNREADABLE_POLLS = 5
+FOLLOW_GH_MISSING = "gh_not_found"  # no later poll can answer
 
 Collect = Callable[[str], dict[str, Any]]
 ReleaseProbe = Callable[[], tuple[str, str]]
@@ -440,8 +444,9 @@ def follow(
     ``red`` (``failures`` name workflow, job, step and excerpt), ``unsettled`` (the bound
     ended first; ``last`` names what was still awaited), ``unavailable`` (``reason``: the
     state cannot be read, which is a skip, never a pass) or ``unknown_state`` (an answer
-    outside the recipe's vocabulary, never read as green). pending, no_runs and a green
-    run whose Release is not yet published are polled again. The first poll always runs;
+    outside the recipe's vocabulary, never read as green). pending, no_runs, a green
+    run whose Release is not yet published and fewer than FOLLOW_UNREADABLE_POLLS
+    unreadable answers in a row are polled again. The first poll always runs;
     the poll count is also capped by the bound, so a frozen clock cannot loop forever.
     NF-2026-03197: with ``release`` None a green CI is green on its own -- the release cut
     tags only then, and its release-watch step asks for the Release (follow_release).
@@ -449,35 +454,42 @@ def follow(
 
     deadline = clock() + bound_seconds
     max_polls = math.ceil(bound_seconds / poll_seconds) + 1
-    polls = 0
+    polls = unreadable = 0
     while True:
         polls += 1
+        problem = ""
         try:
             payload = collect(ref)
         except Exception as exc:  # the recipe never raises; a bug is a named unavailable
             return _followed("unavailable", polls, {}, reason=f"collector_error:{type(exc).__name__}")
         if not isinstance(payload, dict):
             return _followed("unavailable", polls, {}, reason="collector_bad_payload")
-        if "unavailable" in payload:
-            return _followed("unavailable", polls, payload, reason=str(payload["unavailable"]))
         state = payload.get("state")
-        if state == "red":
+        if "unavailable" in payload:
+            problem = str(payload["unavailable"])
+        elif state == "red":
             return _followed("red", polls, payload)
-        if state == "green":
+        elif state == "green":
             if release is None:
                 return _followed("green", polls, payload)
             released, detail = release()
             if released == RELEASE_PUBLISHED:
                 return _followed("green", polls, payload, release=released)
             if released == RELEASE_UNAVAILABLE:
-                return _followed("unavailable", polls, payload, reason=detail or "release_unreadable")
+                problem = detail or "release_unreadable"
             last = f"CI green, GitHub Release {released}"
         elif state in FOLLOW_UNSETTLED_STATES:
             last = f"CI {state}"
         else:
             return _followed("unknown_state", polls, payload, reason=repr(state))
+        unreadable = unreadable + 1 if problem else 0
         remaining = deadline - clock()
-        if remaining <= 0 or polls >= max_polls:
+        ended = remaining <= 0 or polls >= max_polls
+        if problem:
+            if ended or unreadable >= FOLLOW_UNREADABLE_POLLS or problem == FOLLOW_GH_MISSING:
+                return _followed("unavailable", polls, payload, reason=problem)
+            last = f"unreadable ({problem})"
+        if ended:
             return _followed("unsettled", polls, payload, last=last)
         pause = min(poll_seconds, remaining)
         progress(f"{last}; poll {polls}, next in {pause:g}s")
