@@ -294,7 +294,8 @@ def failed_rows(path: Path, start: datetime, end: datetime) -> Iterator[tuple[st
 
     Rotated files then the live one, oldest first, within the byte budget
     ``read_call_counts`` uses. A line without ``"ok":false`` is skipped before it is
-    parsed; a failed row without a valid ``error`` (an older version wrote none) is
+    parsed. A failed row without the ``error`` field is skipped: a version before 0.13.62
+    wrote it, and nobody can tell what failed. A row with an invalid ``error`` is
     ``unnamed``. A rotated file older than ``start`` is not opened. OSError propagates.
     """
     budget = [READ_MAX_BYTES]
@@ -310,7 +311,7 @@ def failed_rows(path: Path, start: datetime, end: datetime) -> Iterator[tuple[st
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(row, dict) or row.get("ok") is not False:
+                if not isinstance(row, dict) or row.get("ok") is not False or "error" not in row:
                     continue
                 stamp, tool = _parse_ts(row.get("ts")), row.get("tool")
                 if stamp is None or not isinstance(tool, str) or not start <= stamp < end:

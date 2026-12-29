@@ -271,7 +271,6 @@ def test_failed_rows_yields_only_failures_inside_the_window(tmp_path: Path) -> N
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert list(meter.failed_rows(path, start, end)) == [
         ("a", "worker_busy", 7),
-        ("a", "unnamed", 3),
         ("a", "unnamed", 1),
         ("a", "bad_ms", 0),
     ]

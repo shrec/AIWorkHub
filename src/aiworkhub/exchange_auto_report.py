@@ -68,8 +68,9 @@ def _seconds(value: Any) -> int | float | None:
 
 
 def _report(tool: str, error: str, occurrences: int, window_seconds: Any, lost_seconds: Any) -> dict[str, Any]:
+    named = error != mcp_call_meter.UNNAMED_ERROR
     return {
-        "title": f"{tool} fails with {error}",
+        "title": f"{tool} fails with {error}" if named else f"{tool} fails and its reply does not name the error",
         "tool": tool,
         "kind": KIND,
         "severity": "medium",

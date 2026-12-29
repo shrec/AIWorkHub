@@ -199,11 +199,19 @@ def test_below_five_occurrences_and_only_the_top_ten_are_reported(live: Live, tm
     assert not any("task_few" in title for title in titles)
 
 
-def test_a_row_without_error_from_an_older_version_counts_as_unnamed(live: Live, tmp_path: Path) -> None:
+def test_rows_of_an_older_version_name_no_error_and_are_not_reported(live: Live, tmp_path: Path) -> None:
+    # The first report after an update looks back at rows that an older version wrote.
     repo = _repo(tmp_path, "repo", live)
-    _append(repo, _many(T0 - HOUR, "aiworkhub_task_a", None, 5))
+    _append(repo, _many(T0 - HOUR, "aiworkhub_task_a", None, 50) + _many(T0 - HOUR, "aiworkhub_task_b", "worker_busy", 5))
     assert exchange_auto_report.run(repo, now=T0)["sent"] == 1
-    assert live.problems()[0]["title"] == "aiworkhub_task_a fails with unnamed"
+    assert [problem["title"] for problem in live.problems()] == ["aiworkhub_task_b fails with worker_busy"]
+
+
+def test_a_reply_without_a_usable_error_name_gets_a_readable_title(live: Live, tmp_path: Path) -> None:
+    repo = _repo(tmp_path, "repo", live)
+    _append(repo, _many(T0 - HOUR, "aiworkhub_task_a", mcp_call_meter.UNNAMED_ERROR, 5))
+    assert exchange_auto_report.run(repo, now=T0)["sent"] == 1
+    assert live.problems()[0]["title"] == "aiworkhub_task_a fails and its reply does not name the error"
 
 
 def test_the_window_is_at_most_seven_days(live: Live, tmp_path: Path) -> None:
