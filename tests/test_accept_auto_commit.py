@@ -12,6 +12,8 @@ import ast
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -556,3 +558,74 @@ def test_declared_records_on_crlf_lines_are_each_declared(repo):
 
     assert commit["state"] == "committed", commit
     assert _resolves(repo) == ["NF-2026-00001", "NF-2026-00002"]
+
+
+def _commit_now(repo: Path, snapshot: Any) -> dict[str, Any]:
+    return accept_commit.commit_promoted(
+        snapshot,
+        {"ok": True, "promoted_paths": list(PROMOTED)},
+        CARD,
+        task_id=TASK_ID,
+        request_id=REQUEST_ID,
+        commit_message=None,
+    )
+
+
+def test_a_lock_that_disappears_is_waited_out_and_the_commit_lands(repo):
+    snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
+    _promote(repo)
+    lock = repo / ".git" / "index.lock"
+    lock.write_bytes(b"")
+
+    def release() -> None:
+        time.sleep(0.3)
+        lock.unlink()
+
+    thread = threading.Thread(target=release)
+    thread.start()
+    try:
+        commit = _commit_now(repo, snapshot)
+    finally:
+        thread.join()
+
+    assert commit["state"] == "committed", commit
+    assert _committed_paths(repo) == sorted(PROMOTED)
+
+
+def test_a_lock_that_stays_fails_git_add_with_gits_text_after_the_bounded_wait(repo, monkeypatch):
+    monkeypatch.setattr(accept_commit, "GIT_LOCK_WAIT_SECONDS", 0.5)
+    snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
+    _promote(repo)
+    lock = repo / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    before = _head(repo)
+
+    commit = _commit_now(repo, snapshot)
+
+    assert commit["state"] == "failed", commit
+    assert commit["reason"] == "git_add_failed", commit
+    assert "Unable to create" in commit["stderr_tail"], commit
+    assert "index.lock" in commit["stderr_tail"], commit
+    assert _head(repo) == before
+    assert lock.exists()
+
+
+def test_a_failing_step_with_another_cause_runs_exactly_once(repo, monkeypatch):
+    real_git = accept_commit._git
+    add_calls: list[tuple[str, ...]] = []
+
+    def fake_git(root: Path, *args: str, timeout: float | None = accept_commit.GIT_READ_TIMEOUT_SECONDS):
+        if "add" in args:
+            add_calls.append(args)
+            return subprocess.CompletedProcess(
+                ["git"], 1, b"", b"fatal: pathspec 'x' did not match any files\n"
+            )
+        return real_git(root, *args, timeout=timeout)
+
+    monkeypatch.setattr(accept_commit, "_git", fake_git)
+    commit = _accept(repo)
+
+    assert len(add_calls) == 1, add_calls
+    assert commit["state"] == "failed", commit
+    assert commit["reason"] == "git_add_failed", commit
+    assert "did not match" in commit["stderr_tail"], commit

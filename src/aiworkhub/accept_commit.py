@@ -33,6 +33,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -74,6 +75,12 @@ TRAILER_CONFIG_KEY = "aiworkhub.commitTrailer"
 TRAILER_VALUES_MAX = 64
 TRAILER_VALUE_MAX_CHARS = 2000
 GIT_READ_TIMEOUT_SECONDS = 120
+# A git step refused because another process holds .git/index.lock is repeated
+# with a growing pause, for at most GIT_LOCK_WAIT_SECONDS in total.
+GIT_LOCK_WAIT_SECONDS = 30
+GIT_LOCK_RETRY_START_SECONDS = 0.1
+GIT_LOCK_RETRY_MAX_SECONDS = 2
+_HELD_LOCK = re.compile(r"Unable to create '[^']*\.lock': File exists")
 
 _NEEDFIX_ID = re.compile(r"NF-\d{4}-\d{5}")
 # A ``Resolves:`` line whose whole content is one id; prose or backticks never match.
@@ -225,6 +232,7 @@ def _git(
 ) -> subprocess.CompletedProcess[bytes]:
     env = scrubbed_git_env()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"  # the held-lock text in stderr must not be translated
     return subprocess.run(
         ["git", "-C", str(root), *args],
         stdin=subprocess.DEVNULL,
@@ -245,10 +253,19 @@ def _failure_tail(completed: subprocess.CompletedProcess[bytes]) -> str:
 def _run_step(
     root: Path, reason: str, *args: str, timeout: float | None = GIT_READ_TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[bytes]:
-    completed = _git(root, *args, timeout=timeout)
-    if completed.returncode != 0:
-        raise _GitStepFailed(_decided(STATE_FAILED, reason, stderr=_failure_tail(completed)))
-    return completed
+    # Only a step refused on a held index lock is repeated: a refused
+    # `git commit --only` has changed nothing, and a succeeded step is never run again.
+    deadline = time.monotonic() + GIT_LOCK_WAIT_SECONDS
+    pause = GIT_LOCK_RETRY_START_SECONDS
+    while True:
+        completed = _git(root, *args, timeout=timeout)
+        if completed.returncode == 0:
+            return completed
+        stderr = _failure_tail(completed)
+        if not _HELD_LOCK.search(stderr) or time.monotonic() + pause > deadline:
+            raise _GitStepFailed(_decided(STATE_FAILED, reason, stderr=stderr))
+        time.sleep(pause)
+        pause = min(pause * 2, GIT_LOCK_RETRY_MAX_SECONDS)
 
 
 def _same_path(left: str | Path, right: str | Path) -> bool:
