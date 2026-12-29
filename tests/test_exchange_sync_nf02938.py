@@ -352,10 +352,43 @@ def test_the_thread_is_a_daemon_and_stopping_it_is_bounded(
     assert time.monotonic() - began < exchange_sync.STOP_JOIN_SECONDS + 1.0
 
 
+@pytest.mark.parametrize(
+    ("reply", "next_after"),
+    [
+        ({"ok": False, "error": "exchange_unreachable"}, exchange_sync.EXCHANGE_SYNC_RETRY_SECONDS),
+        ({"ok": False, "error": "exchange_timeout"}, exchange_sync.EXCHANGE_SYNC_RETRY_SECONDS),
+        ({"ok": False, "error": "exchange_http_401"}, exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS),
+        ({"ok": True}, exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS),
+    ],
+)
+def test_only_an_unreachable_server_is_tried_again_soon(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, reply: dict[str, Any], next_after: float
+) -> None:
+    clock = [1000.0]
+    calls: list[float] = []
+
+    def fake(root: Any) -> dict[str, Any]:
+        calls.append(clock[0])
+        return reply if len(calls) == 1 else {"ok": True}
+
+    monkeypatch.setattr(exchange_client, "sync", fake)
+    monkeypatch.setattr(exchange_sync.exchange_auto_report, "run", lambda root: None)
+    monkeypatch.setattr(exchange_sync.time, "monotonic", lambda: clock[0])
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    runner = exchange_sync.ExchangeSync(repo)
+
+    for at in (0.0, next_after - 1, next_after, next_after + exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS - 1):
+        clock[0] = 1000.0 + at
+        runner._cycle()
+
+    assert calls == [1000.0, 1000.0 + next_after], "one more try, then the usual interval again"
+
+
 def test_the_production_cadence_and_the_server_starts_the_thread() -> None:
     from aiworkhub import server
 
     assert exchange_sync.EXCHANGE_SYNC_POLL_SECONDS == 30.0
+    assert exchange_sync.EXCHANGE_SYNC_RETRY_SECONDS == 60.0
     assert exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS == 600.0
     source = Path(server.__file__).read_text(encoding="utf-8")
     main = source[source.index("\ndef main() -> None:") :]

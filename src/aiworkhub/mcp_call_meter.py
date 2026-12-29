@@ -85,13 +85,13 @@ def error_name(value: Any) -> str:
 def result_error(result: Any) -> str | None:
     """``None`` for a successful result, else the failure's bounded identifier.
 
-    The first of ``error``, ``reason`` and ``code`` that is a string is cut at its first
+    The first of ``error``, ``reason``, ``code`` and ``status`` that is a string is cut at its first
     character outside letters, digits and ``_`` (so ``"code: free text"`` stores ``code``);
     it is kept only when 3..64 characters starting with a lowercase letter, else ``unnamed``.
     """
     if result_ok(result):
         return None
-    for key in ("error", "reason", "code"):
+    for key in ("error", "reason", "code", "status"):
         value = result.get(key)
         if isinstance(value, str):
             lead = _LEADING_NAME_RE.match(value)

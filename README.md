@@ -315,6 +315,7 @@ inherit the manager's launch capability.
 Highlights since 0.13.61:
 
 - **Nineteen parts of AIWorkHub were audited, and 93 defects are fixed.** Each defect was first proven by a failing test, and those tests stay in the suite.
+- **Your repositories tell AIWorkHub what goes wrong, and hear about the fix.** You run a small Exchange server on your own network. One setting joins every repository on the computer. A repeated tool failure is reported by itself, without prompts, code or paths, and the repository that reported it hears which version fixes it.
 - **The Claude hooks work in every project.** In a project without AIWorkHub in its own Python, a finished worker did not wake the manager, conversations were not stored, and nothing was restored after a compaction. No message said so.
 - **Several finished cards are accepted side by side.** The main branch is locked only while a change is copied and committed, not during the checks. An automatic accept survives a restart of the server.
 - **Workers start sooner.** The worker's copy of the repository is checked out in parallel. For 3 409 files this took 8 to 24 seconds and now mostly takes 3 to 8.

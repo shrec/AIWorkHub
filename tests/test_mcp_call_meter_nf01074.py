@@ -179,7 +179,8 @@ def test_stdlib_backend_tools_call_is_metered(tmp_path: Path) -> None:
         ({"ok": False, "error": ""}, "unnamed"),
         ({"ok": False, "error": 7, "reason": "no_such_task"}, "no_such_task"),
         ({"ok": False, "reason": "stale_lease detail", "code": "other_code"}, "stale_lease"),
-        ({"ok": False, "code": "rate_limited"}, "rate_limited"),
+        ({"ok": False, "code": "rate_limited", "status": "stale"}, "rate_limited"),
+        ({"ok": False, "status": "stale"}, "stale"),
         ({"ok": False}, "unnamed"),
     ],
 )

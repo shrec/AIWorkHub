@@ -11,6 +11,7 @@ noted by package/extension version and release tag.
 ### Highlights
 
 - **Nineteen parts of AIWorkHub were audited, and 93 defects are fixed.** Each defect was first proven by a failing test, and those tests stay in the suite.
+- **Your repositories tell AIWorkHub what goes wrong, and hear about the fix.** You run a small Exchange server on your own network. One setting joins every repository on the computer. A repeated tool failure is reported by itself, without prompts, code or paths, and the repository that reported it hears which version fixes it.
 - **The Claude hooks work in every project.** In a project without AIWorkHub in its own Python, a finished worker did not wake the manager, conversations were not stored, and nothing was restored after a compaction. No message said so.
 - **Several finished cards are accepted side by side.** The main branch is locked only while a change is copied and committed, not during the checks. An automatic accept survives a restart of the server.
 - **Workers start sooner.** The worker's copy of the repository is checked out in parallel. For 3 409 files this took 8 to 24 seconds and now mostly takes 3 to 8.
@@ -21,6 +22,12 @@ noted by package/extension version and release tag.
 
 ### Added
 
+- Exchange: the setting **Use this server for every repository on this computer** stores the server's address and key once. A repository that you open later joins by itself
+- Exchange: while the server cannot be reached, a repository tries again every minute. Before, it waited 10 minutes
+- Exchange: a repository reports repeated failures of AIWorkHub's own tools once a day. It sends the name of the tool, the name of the error, the number of failures and the lost seconds, and nothing else
+- Exchange: in the AIWorkHub repository the reported problems become NeedFix rows. When a release contains the fix, the repository that reported the problem hears the version and can confirm it
+- Exchange: the manager learns at its first contact how to report a problem and how to confirm a fix. `docs/EXCHANGE.md` is the guide for people
+- The Exchange server in this repository has new pages with a light and a dark theme, and `exchange_server/autostart.py` starts it when you sign in to Windows
 - A dependent card whose launch was refused for a passing reason is launched again when its wait is over. Before, this happened only at the next accept or server start (NF-2026-03365)
 - A denied compound command says that no part of it ran (NF-2026-03330)
 - A finished accept that is still in its follow-up steps says so, so nobody starts it a second time (NF-2026-03332)
@@ -53,6 +60,7 @@ Hooks:
 
 Accepting a card:
 
+- A card that changes a read-only file can be accepted. Before, every accept of such a card was refused
 - A server restart no longer cancels automatic accepts that had not begun yet (NF-2026-03326)
 - The commit of an accept waits when another git process holds the index. Before, the change could stay in the main tree without a commit (NF-2026-03351)
 - A finished accept whose wake could not be written is announced again (NF-2026-03352)
@@ -75,6 +83,7 @@ Starting workers:
 - After very many refusals of one card the calculation of the next wait failed, and no waiting card was started any more. Waiting behind another card is no longer counted as a failure, and an edit of a card made at the same moment is kept (NF-2026-03364)
 - A launch that fails after the worker process started ends that process. A card that was changed during its launch is not started with its old write list (NF-2026-03358)
 - A change made in the project while the worker's copy is being built is kept, and a copy that failed is cleaned up (NF-2026-03377)
+- A card whose `materialize` pattern covers a whole folder no longer copies the git-ignored files in it, such as keys and databases, into the worker's tree. They are copied only when the pattern names their place. The reply to a new card lists what was left out (NF-2026-03382)
 
 Task database and background service:
 

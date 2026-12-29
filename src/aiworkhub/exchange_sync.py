@@ -6,7 +6,9 @@ One daemon thread per MCP server process, started from ``server.main()``. Its lo
 * every ``EXCHANGE_SYNC_POLL_SECONDS`` compare client.json's stat fingerprint
   (size, mtime_ns; a missing file is off) and sync when it changed;
 * sync when ``EXCHANGE_SYNC_INTERVAL_SECONDS`` have passed since the last one, so a server
-  restarted with an empty database relearns the hub.
+  restarted with an empty database relearns the hub;
+* after a sync that could not reach the server (``exchange_client.TRANSPORT_ERRORS``) sync
+  again after ``EXCHANGE_SYNC_RETRY_SECONDS``, so hubs join soon after the server starts.
 
 Only one process per repository syncs (NF-2026-02961): a cross-process lease file
 ``.aiworkhub/runtime/exchange/sync.lease.json`` names the holder (pid, a per-instance token
@@ -16,8 +18,8 @@ pid is dead or that was not refreshed for ``LEASE_STALE_CYCLES`` poll cycles is 
 taken over. The holder releases it when its loop ends.
 
 Exchange off -- no client.json, or an empty url -- opens no socket and writes no
-``sync_status.json`` or lease. Each sync is the client's one 5 s-bounded attempt, with no
-retry loop of its own. An exception is swallowed into the status file. The thread waits on
+``sync_status.json`` or lease. Each sync is the client's one 5 s-bounded attempt. An
+exception is swallowed into the status file. The thread waits on
 an Event, so ``stop`` ends it at once, and it never touches the MCP request loop.
 """
 
@@ -37,6 +39,7 @@ from .platform_io import atomic_replace
 __all__ = [
     "EXCHANGE_SYNC_POLL_SECONDS",
     "EXCHANGE_SYNC_INTERVAL_SECONDS",
+    "EXCHANGE_SYNC_RETRY_SECONDS",
     "LEASE_NAME",
     "LEASE_STALE_CYCLES",
     "STOP_JOIN_SECONDS",
@@ -46,6 +49,7 @@ __all__ = [
 
 EXCHANGE_SYNC_POLL_SECONDS = 30.0
 EXCHANGE_SYNC_INTERVAL_SECONDS = 600.0
+EXCHANGE_SYNC_RETRY_SECONDS = 60.0
 # stop() waits this long for the thread; a sync mid-flight is bounded by the client's 5 s.
 STOP_JOIN_SECONDS = 1.0
 SYNC_FAILED = "exchange_sync_failed"
@@ -176,6 +180,7 @@ class ExchangeSync:
         self._lease = _Lease(self._repo)
         self._last_fingerprint: Fingerprint | None = None
         self._last_sync: float | None = None
+        self._unreachable = False
         tag = abs(hash(str(self._repo))) & 0xFFFF
         self._thread = threading.Thread(
             target=self._run, name=f"aiworkhub-exchange-sync-{tag:x}", daemon=True
@@ -194,18 +199,23 @@ class ExchangeSync:
             self._thread.join(STOP_JOIN_SECONDS if timeout is None else timeout)
         return not self._thread.is_alive()
 
-    def _sync_once(self) -> None:
+    def _sync_once(self) -> bool:
+        """Sync now; True when the server could not be reached, so the next try is soon."""
+
         try:
             reply = exchange_client.sync(self._repo)
         except Exception:  # noqa: BLE001 - nothing may end the thread; the status names it
             status = exchange_client._sync_status({"ok": False, "error": SYNC_FAILED})
             exchange_client._write_sync_status(self._repo, status)
-            return
-        if isinstance(reply, dict) and reply.get("ok") is True:
+            return False
+        if not isinstance(reply, dict):
+            return False
+        if reply.get("ok") is True:
             try:
                 exchange_auto_report.run(self._repo)  # the daily self-report of tool failures
             except Exception:  # noqa: BLE001 - a report fault changes neither the thread nor the status
                 pass
+        return reply.get("error") in exchange_client.TRANSPORT_ERRORS
 
     def _cycle(self) -> None:
         """One poll cycle: renew or take the lease, and sync when due and holding it."""
@@ -217,18 +227,18 @@ class ExchangeSync:
             held = False
         else:
             held = self._lease.acquire()
+        interval = EXCHANGE_SYNC_RETRY_SECONDS if self._unreachable else EXCHANGE_SYNC_INTERVAL_SECONDS
         due = (
             self._last_sync is None
             or fingerprint != self._last_fingerprint
-            or now - self._last_sync >= EXCHANGE_SYNC_INTERVAL_SECONDS
+            or now - self._last_sync >= interval
         )
         if not due or (fingerprint is not None and not held):
             return  # not due, or another process syncs: stay due so a takeover syncs at once
         # The fingerprint is taken before the sync: a hub_id the sync writes into
         # client.json shows up as one more change and one more (harmless) sync.
         self._last_fingerprint, self._last_sync = fingerprint, now
-        if fingerprint is not None:
-            self._sync_once()
+        self._unreachable = fingerprint is not None and self._sync_once()
 
     def _run(self) -> None:
         try:

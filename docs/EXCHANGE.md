@@ -50,8 +50,12 @@ box is ticked in that repository.
 `hub_id` is a random identifier made once; `label` is a short name for the hub. Neither
 is taken from a repository name or a path.
 
-**Leaving:** empty the address in that repository. Exchange is then off there: nothing
-is read, written or sent.
+**Leaving with one repository:** untick the box there and empty the address. Exchange is
+then off in that repository: nothing is read, written or sent. Emptying the address
+while the box is ticked turns Exchange off in every repository that shares the server.
+
+**The server was not running:** nothing to do. A repository tries again every minute
+until the server answers, and every 10 minutes after that.
 
 ## 4. What is sent, exactly
 

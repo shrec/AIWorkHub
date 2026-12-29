@@ -6069,8 +6069,9 @@ def aiworkhub_task_create(
     materialize: typing.Annotated[list[str] | None, _task_create_hint(
         "Up to 64 repo-relative globs materialized (present, read-only by scope) in the sparse "
         "worker, validation and reproduction trees in addition to the declared closure, e.g. "
-        "committed configs/models/eval data. Also copies untracked and git-ignored live files, "
-        "e.g. a generated header under a build folder. Same path rules as allowed_writes; refused with "
+        "committed configs/models/eval data. Also copies untracked live files; a git-ignored one only "
+        "when the entry names its folder or file, e.g. build/generated/**. "
+        "Same path rules as allowed_writes; refused with "
         "materialize_invalid:<reason>:<value> when absolute, containing .. or .git, or too many. "
         "Writes stay limited to allowed_writes; forbidden paths are never materialized. Omit for none.",
         [["configs/**"]],
