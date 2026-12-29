@@ -31,7 +31,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import exchange_client, manager_route_probe
+from . import exchange_auto_report, exchange_client, manager_route_probe
 from .platform_io import atomic_replace
 
 __all__ = [
@@ -196,10 +196,16 @@ class ExchangeSync:
 
     def _sync_once(self) -> None:
         try:
-            exchange_client.sync(self._repo)
+            reply = exchange_client.sync(self._repo)
         except Exception:  # noqa: BLE001 - nothing may end the thread; the status names it
             status = exchange_client._sync_status({"ok": False, "error": SYNC_FAILED})
             exchange_client._write_sync_status(self._repo, status)
+            return
+        if isinstance(reply, dict) and reply.get("ok") is True:
+            try:
+                exchange_auto_report.run(self._repo)  # the daily self-report of tool failures
+            except Exception:  # noqa: BLE001 - a report fault changes neither the thread nor the status
+                pass
 
     def _cycle(self) -> None:
         """One poll cycle: renew or take the lease, and sync when due and holding it."""

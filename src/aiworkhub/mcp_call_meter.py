@@ -2,7 +2,9 @@
 
 One JSON row per ``tools/call`` is appended to a bounded rotating file under
 ``.aiworkhub/runtime/mcp_call_meter/``: tool name, surface, ok/error and
-duration. Argument and result values are never recorded. Recording is
+duration; a failed call's row also carries ``error``, one bounded identifier (letters,
+digits and underscores, 3..64 characters, or ``unnamed``). Argument and result values
+are still never recorded, only that identifier. Recording is
 append-only and best effort: ``record_call`` never raises and never waits on
 another thread, so a metering fault cannot fail or slow a tool call. Both MCP
 backends in ``server.py`` (the stdlib stdio one and the SDK one) call it.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -36,6 +39,13 @@ ROTATED_FILES = 3
 READ_MAX_BYTES = MAX_FILE_BYTES * (1 + ROTATED_FILES)
 _MAX_NAME_CHARS = 160
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
+# A failed row's ``error``: this shape alone, never free text.
+UNNAMED_ERROR = "unnamed"
+_ERROR_RE = re.compile(r"[A-Za-z0-9_]{3,64}")
+_LEADING_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+_FAILED_MARK = '"ok":false'
+# A rotated file whose mtime is older than a window's start holds no row of it.
+_MTIME_SLACK_SECONDS = 2.0
 
 _ROTATE_LOCK = threading.Lock()
 _MARKED: list[str] = []  # the one marker path this process already ensured
@@ -67,8 +77,36 @@ def result_ok(result: Any) -> bool:
     return not (isinstance(result, dict) and result.get("ok") is False)
 
 
+def error_name(value: Any) -> str:
+    """``value`` when it is a bounded identifier (3..64 of letters, digits, ``_``), else ``unnamed``."""
+    return value if isinstance(value, str) and _ERROR_RE.fullmatch(value) else UNNAMED_ERROR
+
+
+def result_error(result: Any) -> str | None:
+    """``None`` for a successful result, else the failure's bounded identifier.
+
+    The first of ``error``, ``reason`` and ``code`` that is a string is cut at its first
+    character outside letters, digits and ``_`` (so ``"code: free text"`` stores ``code``);
+    it is kept only when 3..64 characters starting with a lowercase letter, else ``unnamed``.
+    """
+    if result_ok(result):
+        return None
+    for key in ("error", "reason", "code"):
+        value = result.get(key)
+        if isinstance(value, str):
+            lead = _LEADING_NAME_RE.match(value)
+            name = lead.group(0) if lead else ""
+            return error_name(name) if name[:1].islower() else UNNAMED_ERROR
+    return UNNAMED_ERROR
+
+
 def _rotated(path: Path, index: int) -> Path:
     return path.with_name(f"{path.name}.{index}")
+
+
+def meter_files(path: Path) -> list[Path]:
+    """The rotated files and the live one, oldest first; a listed file may not exist."""
+    return [_rotated(path, index) for index in range(ROTATED_FILES, 0, -1)] + [path]
 
 
 def _marker(path: Path) -> Path:
@@ -121,11 +159,14 @@ def _append(path: Path, line: bytes) -> int:
         os.close(descriptor)
 
 
-def record_call(tool: Any, surface: Any, ok: bool, started: float, *, path: Path | None = None) -> None:
+def record_call(
+    tool: Any, surface: Any, ok: bool, started: float, *, path: Path | None = None, error: Any = None
+) -> None:
     """Append one row for a finished call; never raises, never blocks on a peer.
 
     ``started`` is the ``time.monotonic()`` reading taken before the tool ran.
-    Only the tool name, surface, outcome and duration are written.
+    Only the tool name, surface, outcome and duration are written, plus for a failed
+    call ``error``: one bounded identifier (``result_error`` or an exception's type name).
     """
     try:
         target = path if path is not None else meter_path()
@@ -139,6 +180,8 @@ def record_call(tool: Any, surface: Any, ok: bool, started: float, *, path: Path
             "ok": bool(ok),
             "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
         }
+        if not ok and error is not None:
+            row["error"] = error_name(error)
         line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
         _ensure_marker(target, now.strftime("%Y-%m-%d"))
         if _append(target, line) > MAX_FILE_BYTES:
@@ -202,7 +245,7 @@ def read_call_counts(
     except OSError as exc:
         status.update(state="unreadable", error=type(exc).__name__)
         return counts, status
-    files = [_rotated(path, index) for index in range(ROTATED_FILES, 0, -1)] + [path]
+    files = meter_files(path)
     known = set(wanted)
     in_window: dict[str, int] = {}
     since = now - timedelta(days=window_days)
@@ -244,3 +287,38 @@ def read_call_counts(
     status["coverage_days"] = max(0, min(window_days, (now - first_day).days + 1))
     status["retained_since"] = oldest.strftime("%Y-%m-%dT%H:%M:%SZ") if oldest else None
     return {name: in_window.get(name, 0) for name in wanted}, status
+
+
+def failed_rows(path: Path, start: datetime, end: datetime) -> Iterator[tuple[str, str, int]]:
+    """``(tool, error, duration_ms)`` of every failed row with ``start <= ts < end``.
+
+    Rotated files then the live one, oldest first, within the byte budget
+    ``read_call_counts`` uses. A line without ``"ok":false`` is skipped before it is
+    parsed; a failed row without a valid ``error`` (an older version wrote none) is
+    ``unnamed``. A rotated file older than ``start`` is not opened. OSError propagates.
+    """
+    budget = [READ_MAX_BYTES]
+    floor = start.timestamp() - _MTIME_SLACK_SECONDS
+    for file in meter_files(path):
+        try:
+            if not file.is_file() or file.stat().st_mtime < floor:
+                continue
+            for line in _rows(file, budget):
+                if _FAILED_MARK not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("ok") is not False:
+                    continue
+                stamp, tool = _parse_ts(row.get("ts")), row.get("tool")
+                if stamp is None or not isinstance(tool, str) or not start <= stamp < end:
+                    continue
+                millis = row.get("duration_ms")
+                millis = millis if isinstance(millis, int) and not isinstance(millis, bool) else 0
+                yield tool, error_name(row.get("error")), max(0, millis)
+        except FileNotFoundError:
+            continue  # rotated away between the listing and the open
+        except OverflowError:
+            return

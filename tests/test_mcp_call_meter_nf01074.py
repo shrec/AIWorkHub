@@ -162,3 +162,116 @@ def test_stdlib_backend_tools_call_is_metered(tmp_path: Path) -> None:
     rows = _rows(path)
     assert [(r["tool"], r["surface"], r["ok"]) for r in rows] == [(_TOOL, "all", True), (_TOOL, "all", False)]
     assert "secret" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"ok": True, "error": "ignored"}, None),
+        ("not a mapping", None),
+        ({"ok": False, "error": "worker_busy"}, "worker_busy"),
+        ({"ok": False, "error": "disk_full: C:\\vault\\secret.txt"}, "disk_full"),
+        ({"ok": False, "error": "Something broke badly"}, "unnamed"),
+        ({"ok": False, "error": "Disk_full"}, "unnamed"),
+        ({"ok": False, "error": "ab"}, "unnamed"),
+        ({"ok": False, "error": "a" * 65}, "unnamed"),
+        ({"ok": False, "error": "a" * 64}, "a" * 64),
+        ({"ok": False, "error": ""}, "unnamed"),
+        ({"ok": False, "error": 7, "reason": "no_such_task"}, "no_such_task"),
+        ({"ok": False, "reason": "stale_lease detail", "code": "other_code"}, "stale_lease"),
+        ({"ok": False, "code": "rate_limited"}, "rate_limited"),
+        ({"ok": False}, "unnamed"),
+    ],
+)
+def test_result_error_is_a_bounded_identifier_or_unnamed(result, expected) -> None:
+    assert meter.result_error(result) == expected
+
+
+def test_a_failed_row_carries_the_error_and_a_successful_row_keeps_todays_keys(tmp_path: Path) -> None:
+    path = tmp_path / "calls.jsonl"
+    meter.record_call(_TOOL, "manager", True, time.monotonic(), path=path, error="ignored_on_success")
+    meter.record_call(_TOOL, "manager", False, time.monotonic(), path=path, error="worker_busy")
+    meter.record_call(_TOOL, "manager", False, time.monotonic(), path=path, error="free text with C:\\a path")
+    meter.record_call(_TOOL, "manager", False, time.monotonic(), path=path)
+    ok, named, free, bare = _rows(path)
+    assert set(ok) == {"ts", "tool", "surface", "ok", "duration_ms"}
+    assert named["error"] == "worker_busy" and free["error"] == "unnamed" and "error" not in bare
+    assert set(named) == set(ok) | {"error"}
+
+
+def test_sdk_path_records_the_identifier_and_no_text(tmp_path: Path, monkeypatch) -> None:
+    from aiworkhub import server
+
+    path = tmp_path / "calls.jsonl"
+    monkeypatch.setenv(meter.METER_PATH_ENV, str(path))
+    monkeypatch.setenv("AIWORKHUB_MCP_SURFACE", "all")
+    results = [
+        {"ok": False, "error": "disk_full: C:\\vault\\secret.txt"},
+        {"ok": False, "error": "Free text secret"},
+    ]
+    for result in results:
+        server._heap_managed_sdk_call(_TOOL, lambda value=result: value, (), {})
+
+    def boom() -> None:
+        raise RuntimeError("failure-secret")
+
+    with pytest.raises(RuntimeError):
+        server._heap_managed_sdk_call(_TOOL, boom, (), {})
+    assert [row["error"] for row in _rows(path)] == ["disk_full", "unnamed", "RuntimeError"]
+    assert "secret" not in path.read_text(encoding="utf-8")
+
+
+def test_stdlib_backend_records_missing_arguments_exceptions_and_results(tmp_path: Path) -> None:
+    path = tmp_path / "calls.jsonl"
+    script = (
+        "from aiworkhub import server\n"
+        "assert not server._MCP_SDK_AVAILABLE\n"
+        "def needs_value(value):\n"
+        "    return {'ok': True}\n"
+        "def raises():\n"
+        "    raise KeyError('failure-secret')\n"
+        "def refuses():\n"
+        "    return {'ok': False, 'error': 'gone_missing: C:\\\\secret\\\\path'}\n"
+        f"tool = {_TOOL!r}\n"
+        "for func in (needs_value, raises, refuses):\n"
+        "    reply = server._stdio_tools_call({tool: func}, {'name': tool, 'arguments': {}})\n"
+        "    assert reply.get('isError') is True or func is refuses, reply\n"
+    )
+    inherited = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(_SRC), *inherited]),
+        AIWORKHUB_MCP_STDIO_BACKEND="stdlib",
+        AIWORKHUB_MCP_SURFACE="all",
+        AIWORKHUB_ALLOW_WRITES="0",
+    )
+    env[meter.METER_PATH_ENV] = str(path)
+    timeout = 30 * max(1, min(os.cpu_count() or 1, 16))
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=timeout)
+    assert result.returncode == 0, result.stderr
+    assert [row["error"] for row in _rows(path)] == ["missing_required_arguments", "KeyError", "gone_missing"]
+    assert "secret" not in path.read_text(encoding="utf-8")
+
+
+def test_failed_rows_yields_only_failures_inside_the_window(tmp_path: Path) -> None:
+    path = tmp_path / "calls.jsonl"
+    start = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 3, 2, tzinfo=timezone.utc)
+    lines = [
+        '{"ts":"2026-02-28T23:59:59Z","tool":"a","surface":"m","ok":false,"duration_ms":5,"error":"too_early"}',
+        '{"ts":"2026-03-01T00:00:00Z","tool":"a","surface":"m","ok":false,"duration_ms":7,"error":"worker_busy"}',
+        '{"ts":"2026-03-01T05:00:00Z","tool":"a","surface":"m","ok":false,"duration_ms":3}',
+        '{"ts":"2026-03-01T06:00:00Z","tool":"a","surface":"m","ok":true,"duration_ms":3}',
+        '{"ts":"2026-03-01T07:00:00Z","tool":"a","surface":"m","ok":false,"duration_ms":1,"error":"Free text"}',
+        '{"ts":"2026-03-01T08:00:00Z","tool":"a","surface":"m","ok":false,"duration_ms":"x","error":"bad_ms"}',
+        "not json but has \"ok\":false in it",
+        '{"ts":"2026-03-02T00:00:00Z","tool":"a","surface":"m","ok":false,"duration_ms":9,"error":"at_the_end"}',
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert list(meter.failed_rows(path, start, end)) == [
+        ("a", "worker_busy", 7),
+        ("a", "unnamed", 3),
+        ("a", "unnamed", 1),
+        ("a", "bad_ms", 0),
+    ]
+    assert list(meter.failed_rows(tmp_path / "missing.jsonl", start, end)) == []
