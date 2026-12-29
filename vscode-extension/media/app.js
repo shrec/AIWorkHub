@@ -6778,11 +6778,12 @@ function renderSettings(payload, options = {}) {
     row.append(copy, controls);
     sections.features.append(row);
   }
-  // NF-2026-02935: the Exchange server is a per-repository setting too.
-  // extension.js attaches the bound repository's own
-  // .aiworkhub/runtime/exchange/client.json url and label, and only whether it
-  // holds a token -- never the token -- and writes only that file. Every value
-  // is set through .value or textContent, never parsed as markup.
+  // NF-2026-02935: the Exchange server is a per-repository setting too, or one for
+  // the whole computer. extension.js attaches the bound repository's label, whether
+  // it shares this computer's server (`shared`), the url of the file in use and only
+  // whether that file holds a token -- never the token -- and writes only those
+  // files. Every value is set through .value, .checked or textContent, never parsed
+  // as markup.
   const exchange = payload.exchange && typeof payload.exchange === "object" ? payload.exchange : null;
   if (exchange) {
     const bound = exchange.repository_bound === true;
@@ -6793,11 +6794,13 @@ function renderSettings(payload, options = {}) {
     copy.append(
       createElement("strong", "", "Exchange server"),
       createElement("small", "", bound
-        ? "This repository's AIWorkHub Exchange server, kept in its git-ignored .aiworkhub/runtime/exchange/client.json. An empty URL turns the exchange off; an empty label uses hub- and the hub id."
-        : "Initialize AIWorkHub in this repository to set its Exchange server: the URL, label and API key live in the repository's own .aiworkhub."),
+        ? "Ticked, the URL and API key are kept once for this computer; unticked, this repository keeps its own in its git-ignored .aiworkhub/runtime/exchange/client.json. An empty URL turns the exchange off; an empty label uses hub- and the hub id."
+        : "Initialize AIWorkHub in this repository to set its Exchange server: the label lives in the repository's own .aiworkhub, the URL and API key there or once for this computer."),
     );
     if (fileError) {
-      copy.append(createElement("small", "", `client.json could not be read (${fileError}); nothing is saved until it is repaired.`));
+      copy.append(createElement("small", "", fileError.startsWith("machine_")
+        ? `The Exchange file for this computer (.aiworkhub/exchange/client.json in your home folder) could not be read (${fileError}); nothing is saved until it is repaired.`
+        : `client.json could not be read (${fileError}); nothing is saved until it is repaired.`));
     }
     const controls = createElement("span", "settings-copy");
     const urlInput = document.createElement("input");
@@ -6814,6 +6817,13 @@ function renderSettings(payload, options = {}) {
     labelInput.maxLength = 64;
     labelInput.placeholder = "Hub label (optional)";
     labelInput.setAttribute("aria-label", "Exchange hub label");
+    // A real labelled checkbox: the label wraps the input, so its text names it.
+    const sharedLabel = createElement("label", "");
+    const sharedInput = document.createElement("input");
+    sharedInput.type = "checkbox";
+    sharedInput.dataset.exchangeShared = "true";
+    sharedInput.checked = exchange.shared === true;
+    sharedLabel.append(sharedInput, createElement("span", "", "Use this server for every repository on this computer"));
     const save = createElement("button", "secondary-button", "Save");
     save.type = "button";
     save.dataset.exchangeSave = "true";
@@ -6823,8 +6833,8 @@ function renderSettings(payload, options = {}) {
     const setToken = createElement("button", "secondary-button", "Set API key");
     setToken.type = "button";
     setToken.dataset.exchangeSetToken = "true";
-    for (const control of [urlInput, labelInput, save, setToken]) control.disabled = !bound;
-    controls.append(urlInput, labelInput, save, tokenState, setToken);
+    for (const control of [urlInput, labelInput, sharedInput, save, setToken]) control.disabled = !bound;
+    controls.append(urlInput, labelInput, sharedLabel, save, tokenState, setToken);
     // NF-2026-02938: the client's own last hello+pull outcome ({ok, at, error}); nothing
     // is shown while no status exists.
     const syncStatus = exchange.sync && typeof exchange.sync === "object" ? exchange.sync : null;
@@ -10793,18 +10803,21 @@ elements.settingsList.addEventListener("change", (event) => {
 
 elements.settingsList.addEventListener("click", (event) => {
   // NF-2026-02935: the Exchange server block posts only these two fixed
-  // messages. extension.js validates them and writes the bound repository's
-  // client.json; the token is typed into VS Code's masked prompt, never here.
+  // messages. extension.js validates them (`shared` must be a boolean) and writes the
+  // bound repository's client.json and, when shared, this computer's; the token is
+  // typed into VS Code's masked prompt, never here.
   const exchangeSave = event.target.closest("[data-exchange-save]");
   if (exchangeSave) {
     const row = exchangeSave.closest("[data-exchange-settings]");
     const urlInput = row ? row.querySelector("[data-exchange-url]") : null;
     const labelInput = row ? row.querySelector("[data-exchange-label]") : null;
-    if (urlInput && labelInput && !exchangeSave.disabled) {
+    const sharedInput = row ? row.querySelector("[data-exchange-shared]") : null;
+    if (urlInput && labelInput && sharedInput && !exchangeSave.disabled) {
       vscode.postMessage({
         type: "updateExchangeSettings",
         server_url: String(urlInput.value || "").trim(),
         label: String(labelInput.value || "").trim(),
+        shared: sharedInput.checked === true,
       });
     }
     return;

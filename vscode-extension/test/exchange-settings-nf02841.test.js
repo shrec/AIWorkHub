@@ -60,11 +60,28 @@ const {
   restrictExchangeFileAcl,
   setExchangeAclStepForTest,
   EXCHANGE_DIR_PARTS,
+  EXCHANGE_MACHINE_DIR_PARTS,
+  EXCHANGE_SHARED_KEY,
   EXCHANGE_CLIENT_FILE_NAME,
   EXCHANGE_CLIENT_FILE_MODE,
   EXCHANGE_CLIENT_MAX_BYTES,
   EXCHANGE_ACL_TIMEOUT_MS,
 } = extensionModule.__testInternals;
+
+// The machine file lives under os.homedir() (USERPROFILE on Windows, HOME elsewhere,
+// read at call time): point both at a folder of this file's own for the whole file and
+// restore them when the process ends, so no test here reads or writes the real home.
+const HOME_SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "nf02841-home-"));
+const REAL_HOME = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+process.env.HOME = HOME_SANDBOX;
+process.env.USERPROFILE = HOME_SANDBOX;
+process.on("exit", () => {
+  for (const [key, value] of Object.entries(REAL_HOME)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(HOME_SANDBOX, { recursive: true, force: true });
+});
 
 // The one table of URL and token cases, and the client file's vocabulary; the Python
 // client's test asserts both as well.
@@ -310,6 +327,12 @@ test("the client file vocabulary is the Python client's, as the shared fixture r
   assert.strictEqual(EXCHANGE_CLIENT_FILE_MODE, vocabulary.file_mode);
   assert.strictEqual(EXCHANGE_CLIENT_FILE_MODE, 0o600);
   assert.strictEqual(EXCHANGE_ACL_TIMEOUT_MS, vocabulary.acl_timeout_seconds * 1000);
+  // One machine file per computer, <home>/.aiworkhub/exchange/client.json, and the key
+  // that makes a repository use it.
+  assert.strictEqual(EXCHANGE_SHARED_KEY, vocabulary.shared_key);
+  assert.deepStrictEqual([...EXCHANGE_MACHINE_DIR_PARTS], vocabulary.machine_dir_parts);
+  assert.strictEqual(EXCHANGE_SHARED_KEY, "shared");
+  assert.deepStrictEqual([...EXCHANGE_MACHINE_DIR_PARTS], [".aiworkhub", "exchange"]);
 });
 
 test("a failing owner-only step writes no token and leaves no temp file, on every platform", { skip: REALPATH_LANE_SKIP }, async () => {
@@ -388,3 +411,95 @@ test(
     });
   },
 );
+
+// ── The machine file and the shared key: the same writer, another folder. ──
+const MACHINE_TOKEN = `nf02841-${"c4".repeat(16)}`;
+const machineFile = (home) => path.join(home, ...EXCHANGE_MACHINE_DIR_PARTS, EXCHANGE_CLIENT_FILE_NAME);
+const writeMachine = (home, updates) => writeExchangeClientConfig(home, updates, EXCHANGE_MACHINE_DIR_PARTS);
+const readMachine = (home) => JSON.parse(fs.readFileSync(machineFile(home), "utf8"));
+
+test("the machine file is written under the home folder: url and token, owner-only, other keys kept, no .aiworkhub needed", { skip: WRITE_LANE_SKIP }, async () => {
+  await withRepo(async (home) => {
+    assert.ok(!fs.existsSync(path.join(home, ".aiworkhub")), "the home folder starts without .aiworkhub");
+    assert.strictEqual(writeMachine(home, { url: "", token: "" }), "skipped");
+    assert.ok(!fs.existsSync(path.join(home, ".aiworkhub")), "nothing to store creates nothing");
+    assert.strictEqual(writeMachine(home, { url: SERVER_URL, token: TOKEN }), "written");
+    assert.deepStrictEqual(readMachine(home), { url: SERVER_URL, token: TOKEN });
+    if (POSIX) assert.strictEqual(fs.statSync(machineFile(home)).mode & 0o777, 0o600);
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(machineFile(home))), ["client.json"], "the temp file was renamed into place");
+    assert.ok(!fs.existsSync(path.join(home, ".aiworkhub", "runtime")), "the machine folder is not the repository's");
+    // Other keys survive a write, and an unchanged write rewrites nothing.
+    fs.writeFileSync(machineFile(home), JSON.stringify({ url: SERVER_URL, token: TOKEN, note: 1 }));
+    assert.strictEqual(writeMachine(home, { url: "https://other-exchange:8443/hub" }), "written");
+    assert.deepStrictEqual(readMachine(home), { url: "https://other-exchange:8443/hub", token: TOKEN, note: 1 });
+    assert.strictEqual(writeMachine(home, { url: "https://other-exchange:8443/hub" }), "unchanged");
+    // A machine file keeps whatever it holds under "shared": it is only a repository's key.
+    fs.writeFileSync(machineFile(home), JSON.stringify({ url: SERVER_URL, shared: "yes" }));
+    assert.strictEqual(writeMachine(home, { token: MACHINE_TOKEN }), "written");
+    assert.deepStrictEqual(readMachine(home), { url: SERVER_URL, shared: "yes", token: MACHINE_TOKEN });
+  }, { initialized: false });
+});
+
+test("the machine file's values are checked like a repository's, and no home folder is a named refusal", async () => {
+  await withRepo(async (home) => {
+    assert.strictEqual(writeMachine(home, { url: "ftp://exchange-host" }), "invalid_url");
+    assert.strictEqual(writeMachine(home, { token: "too short" }), "invalid_token");
+    assert.strictEqual(writeMachine(home, { shared: "yes" }), "invalid_shared");
+    assert.strictEqual(writeMachine("", { url: SERVER_URL }), "machine_unavailable");
+    assert.ok(!fs.existsSync(path.join(home, ".aiworkhub")), "a refused value creates nothing");
+  }, { initialized: false });
+});
+
+test("a damaged machine file is left alone and reported by cause", { skip: REALPATH_LANE_SKIP }, async () => {
+  await withRepo(async (home) => {
+    fs.mkdirSync(path.dirname(machineFile(home)), { recursive: true });
+    for (const [damaged, result] of [["{not json", "existing_invalid_json"], ["[1]", "existing_not_an_object"]]) {
+      fs.writeFileSync(machineFile(home), damaged);
+      assert.strictEqual(writeMachine(home, { url: SERVER_URL }), result);
+      assert.strictEqual(fs.readFileSync(machineFile(home), "utf8"), damaged, "never overwritten");
+    }
+  }, { initialized: false });
+});
+
+test("a link in place of the machine folder is never written through", async (t) => {
+  await withRepo(async (home) => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nf02841-outside-"));
+    try {
+      const link = path.join(home, ".aiworkhub");
+      try {
+        fs.symlinkSync(outside, link, "junction");
+      } catch (err) {
+        t.skip(`sandbox_capability_denied:symlink:${err && err.code}`);
+        return;
+      }
+      if (!fs.lstatSync(link).isSymbolicLink() && fs.realpathSync(link) === path.resolve(link)) {
+        t.skip("sandbox_capability_denied:link_not_visible");
+        return;
+      }
+      assert.strictEqual(writeMachine(home, { url: SERVER_URL, token: TOKEN }), "unsafe_path");
+      assert.deepStrictEqual(fs.readdirSync(outside), [], "nothing lands at the link's target");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  }, { initialized: false });
+});
+
+test("a repository's shared key is a boolean: written as given, a non-boolean refused, an explicit off written", { skip: WRITE_LANE_SKIP }, async () => {
+  await withRepo(async (root) => {
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: "yes" }), "invalid_shared");
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: 1 }), "invalid_shared");
+    assert.ok(!fs.existsSync(path.join(root, ".aiworkhub", "runtime")), "a refused value creates nothing");
+    // shared:false is a value, so an explicit off is written even with nothing else.
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: false, url: "", label: "" }), "written");
+    assert.deepStrictEqual(readClient(root), { shared: false, url: "", label: "" });
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: true }), "written");
+    assert.deepStrictEqual(readClient(root), { shared: true, url: "", label: "" });
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: true }), "unchanged");
+    // A file whose shared key is not a boolean is left alone, whatever is written to it.
+    const original = JSON.stringify({ url: SERVER_URL, shared: "yes", hub_id: HUB_ID });
+    writeClient(root, original);
+    assert.strictEqual(writeExchangeClientConfig(root, { label: "lab" }), "existing_invalid_shared");
+    assert.strictEqual(writeExchangeClientConfig(root, { shared: true }), "existing_invalid_shared");
+    assert.strictEqual(fs.readFileSync(clientFile(root), "utf8"), original, "never overwritten");
+  });
+});

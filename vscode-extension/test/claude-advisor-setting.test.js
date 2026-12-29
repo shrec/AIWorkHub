@@ -89,6 +89,24 @@ assert.ok(
   rebindSeed > rebindStart && rebindSeed < ext.indexOf("getDashboardClient();", rebindStart),
   "the initialize rebind must seed the freshly initialized repository",
 );
+// A repository without an exchange client.json joins this computer's server at all
+// three bind sites, right after the advisor seed -- and not on a configuration change.
+const JOIN_CALL = "joinSharedExchange(activeRepoIdentity);";
+assert.strictEqual(ext.split(JOIN_CALL).length - 1, 3, "joinSharedExchange is called at exactly the three bind sites");
+const activateSeed = activateBody.indexOf("seedClaudeAdvisorSetting(activeRepoIdentity);", bindStart);
+const activateJoin = activateBody.indexOf(JOIN_CALL, bindStart);
+assert.ok(activateJoin > activateSeed && activateSeed > bindStart, "activation joins right after its seed");
+const switchJoin = ext.indexOf(JOIN_CALL, switchStart);
+assert.ok(
+  switchJoin > switchSeed && switchJoin < ext.indexOf("\n}\n", switchStart),
+  "a repository switch joins the newly bound repository right after its seed",
+);
+const rebindJoin = ext.indexOf(JOIN_CALL, rebindStart);
+assert.ok(
+  rebindJoin > rebindSeed && rebindJoin < ext.indexOf("getDashboardClient();", rebindStart),
+  "the initialize rebind joins the freshly initialized repository right after its seed",
+);
+assert.ok(!handlerBody.includes("joinSharedExchange"), "a configuration change never joins");
 // NF-2026-02935: neither the initialize rebind nor the configuration listener syncs
 // exchange settings any more -- a repository's exchange client.json is written only
 // by the dashboard's Exchange server block and the token command.
@@ -122,6 +140,20 @@ assert.ok(writerBody.includes(': "write_failed";'), "an unrecognized error code 
 // ── 3. Behaviour: the VS Code setting fails closed and only seeds a repository
 //      with no file yet; the reader judges a file the way every claude_cli
 //      worker launch does; nothing bootstraps an uninitialized repository. ──
+// The exchange block reads this computer's file under os.homedir(): point both
+// variables at a folder of this test's own and restore them when the process ends, so
+// nothing here reads or writes the real home folder.
+const homeSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-advisor-home-"));
+const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+process.env.HOME = homeSandbox;
+process.env.USERPROFILE = homeSandbox;
+process.on("exit", () => {
+  for (const [key, value] of Object.entries(realHome)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(homeSandbox, { recursive: true, force: true });
+});
 const vscodeStub = {};
 const extensionPath = path.join(root, "extension.js");
 const internals = (() => {
@@ -380,6 +412,7 @@ assert.strictEqual(typeof pushSettings, "function");
       label: "",
       token_stored: false,
       repository_bound: true,
+      shared: true,
       sync: null,
     });
     assert.ok(

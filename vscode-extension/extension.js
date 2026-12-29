@@ -12127,18 +12127,28 @@ function claudeAdvisorConfigurationChanged(event) {
 }
 
 // NF-2026-02935 (NF-2026-02841's client file): the LAN exchange client reads
-// <repo>/.aiworkhub/runtime/exchange/client.json = {url, label, token, hub_id},
-// git-ignored with the rest of .aiworkhub/runtime. That file is the only home of
-// a repository's exchange url, label and token, so every repository keeps its
-// own: the dashboard's Exchange server block edits the bound repository's url
-// and label, and AIWorkHub: Set Exchange Server API Key writes its token. Nothing
-// lives in VS Code settings.json or SecretStorage. hub_id belongs to the Python
-// client; every write keeps it and every other key the file holds. An empty url
-// turns the exchange off.
+// <repo>/.aiworkhub/runtime/exchange/client.json = {url, label, token, hub_id, shared},
+// git-ignored with the rest of .aiworkhub/runtime. Unless that file says "shared": true
+// it is the only home of a repository's exchange url and token, so the repository keeps
+// its own; the dashboard's Exchange server block edits them and the label, and AIWorkHub:
+// Set Exchange Server API Key writes the token. Nothing lives in VS Code settings.json
+// or SecretStorage. hub_id belongs to the Python client; every write keeps it and every
+// other key the file holds. An empty url turns the exchange off.
+// One server per computer: <os.homedir()>/.aiworkhub/exchange/client.json = {url, token},
+// owner-only, written through the same checked directory walk, size limit and atomic
+// owner-only writer (EXCHANGE_MACHINE_DIR_PARTS under the home folder, read at use, never
+// at load). A repository whose client.json says "shared": true takes its url and token
+// from that file and keeps its own label and hub_id; "shared" absent or false is the
+// repository's own url and token. An initialized repository with no client.json joins
+// the machine server once the machine file has a usable url (joinSharedExchange), and
+// the dashboard's box starts ticked for it.
 // The Python client's file vocabulary (exchange_client.EXCHANGE_PARTS, CONFIG_NAME,
-// FILE_MODE, MAX_CONFIG_BYTES, ACL_TIMEOUT_SECONDS): tests/fixtures/
-// exchange_url_cases.json records it once and both test suites assert it.
+// FILE_MODE, MAX_CONFIG_BYTES, ACL_TIMEOUT_SECONDS, the shared key and the machine
+// folder): tests/fixtures/exchange_url_cases.json records it once and both test suites
+// assert it.
 const EXCHANGE_DIR_PARTS = Object.freeze([".aiworkhub", "runtime", "exchange"]);
+const EXCHANGE_MACHINE_DIR_PARTS = Object.freeze([".aiworkhub", "exchange"]);
+const EXCHANGE_SHARED_KEY = "shared";
 const EXCHANGE_CLIENT_FILE_NAME = "client.json";
 const EXCHANGE_CLIENT_FILE_MODE = 0o600;
 const EXCHANGE_CLIENT_MAX_BYTES = 64 * 1024;
@@ -12241,18 +12251,19 @@ function exchangeLstat(target) {
   }
 }
 
-/** The exchange directory of `root`, each component checked before it is read,
- * created or entered (mkdir would follow a planted link; libuv reports a Windows
- * junction as a symbolic link, so lstat catches both), then required to resolve
- * to realpath(root)/.aiworkhub/runtime/exchange. A component or real path that
- * cannot be examined counts as unsafe: the check fails closed -- inside the
- * AppContainer validation lane no real path resolves (EPERM), so every existing
- * exchange directory is refused there. Returns {state: "ok", dir},
+/** The exchange directory of `root` -- `parts` below it, a repository's
+ * EXCHANGE_DIR_PARTS unless the caller names EXCHANGE_MACHINE_DIR_PARTS under the
+ * home folder -- each component checked before it is read, created or entered
+ * (mkdir would follow a planted link; libuv reports a Windows junction as a symbolic
+ * link, so lstat catches both), then required to resolve to realpath(root)/<parts>.
+ * A component or real path that cannot be examined counts as unsafe: the check fails
+ * closed -- inside the AppContainer validation lane no real path resolves (EPERM), so
+ * every existing exchange directory is refused there. Returns {state: "ok", dir},
  * {state: "missing"} when `create` is false and a component is absent, or
  * {state: "unsafe"}. */
-function exchangeClientDir(root, create) {
+function exchangeClientDir(root, create, parts = EXCHANGE_DIR_PARTS) {
   let current = root;
-  for (const part of EXCHANGE_DIR_PARTS) {
+  for (const part of parts) {
     current = path.join(current, part);
     let found = exchangeLstat(current);
     if (found.missing && create) {
@@ -12271,13 +12282,70 @@ function exchangeClientDir(root, create) {
   let expected;
   let actual;
   try {
-    expected = path.join(fs.realpathSync(root), ...EXCHANGE_DIR_PARTS);
+    expected = path.join(fs.realpathSync(root), ...parts);
     actual = fs.realpathSync(current);
   } catch (_err) {
     return { state: "unsafe" };
   }
   const fold = (value) => (process.platform === "win32" ? value.toLowerCase() : value);
   return fold(actual) === fold(expected) ? { state: "ok", dir: current } : { state: "unsafe" };
+}
+
+/** The client.json under `root`/`parts` as readExchangeClientFile reports it, through
+ * exchangeClientDir's checked walk: {exists, value, dir?}, {exists: false, value: {}}
+ * when the folder or file is absent, or {exists: true, error} -- error "unsafe_path"
+ * (with unsafe: true) for a folder that fails the walk, else the reader's own cause. */
+function readExchangeClientIn(root, parts = EXCHANGE_DIR_PARTS) {
+  const found = exchangeClientDir(root, false, parts);
+  if (found.state === "unsafe") return { exists: true, error: "unsafe_path", unsafe: true };
+  if (found.state !== "ok") return { exists: false, value: {} };
+  return { ...readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME)), dir: found.dir };
+}
+
+/** Whether a repository's client.json read (readExchangeClientIn) shares this
+ * computer's server: true when there is no client.json yet (the box starts ticked) or
+ * it says shared true, false for an unreadable file or one without the key or with
+ * shared false, null when the key holds anything but a boolean. */
+function exchangeRepositoryShared(read) {
+  if (!read.exists) return true;
+  if (read.error) return false;
+  if (!Object.prototype.hasOwnProperty.call(read.value, EXCHANGE_SHARED_KEY)) return false;
+  const flag = read.value[EXCHANGE_SHARED_KEY];
+  return typeof flag === "boolean" ? flag : null;
+}
+
+/** The refusal cause of an existing file read, or null when it may be merged into:
+ * unsafe_path, existing_<cause>, or -- for a repository's file (not the machine's) --
+ * existing_invalid_shared. Never a path or the token. */
+function exchangeExistingRefusal(read, machine) {
+  if (read.unsafe) return "unsafe_path";
+  if (read.error) return `existing_${read.error}`;
+  if (!machine && exchangeRepositoryShared(read) === null) return "existing_invalid_shared";
+  return null;
+}
+
+/** A string value of a client.json object, trimmed the way the Python client trims it. */
+function exchangeText(value, key) {
+  return typeof value[key] === "string" ? value[key].trim() : "";
+}
+
+/** The home folder that holds this computer's exchange file, read at use, never at
+ * load; "" when the platform names none or names a relative one. */
+function exchangeMachineRoot() {
+  try {
+    const home = os.homedir();
+    return typeof home === "string" && path.isAbsolute(home) ? home : "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+/** This computer's client.json as readExchangeClientIn reports it; a home folder that
+ * cannot be named is {exists: true, error: "unavailable"}. */
+function readExchangeMachineFile() {
+  const home = exchangeMachineRoot();
+  if (!home) return { exists: true, error: "unavailable" };
+  return readExchangeClientIn(home, EXCHANGE_MACHINE_DIR_PARTS);
 }
 
 /** win32: icacls drops every inherited ACE of `file` and grants the current user
@@ -12353,26 +12421,30 @@ function writeExchangeClientFile(file, payload) {
   }
 }
 
-/** Merge `updates` -- any of url, label and token -- into one repository's
- * client.json. Every key the file already holds (hub_id included) is kept, and a
- * key `updates` does not name keeps its value: a url/label write never touches
- * the token, a token write never touches url or label, and an empty url turns
- * the exchange off with the token still stored. Each named value is checked
- * before anything is read or written, and a refused one writes nothing: url ""
- * or one the Python client accepts ("invalid_url"), a label exchangeLabelValid
- * accepts ("invalid_label"), token "" (removed) or one exchangeTokenValid
- * accepts ("invalid_token"). The file is written atomically, owner-only and
- * only inside a real <root>/.aiworkhub/runtime/exchange directory; none is
- * created to hold only empty values ("skipped"), and one whose parsed content
- * already equals the merged payload is not rewritten: no temp file, icacls
- * spawn, fsync or rename ("unchanged"). Returns "written", "unchanged",
- * "skipped", "not_initialized", "invalid_url", "invalid_label",
- * "invalid_token", "unsafe_path", "acl_failed:<cause>", "existing_<cause>" or an
- * fs error code -- never a path or the token. */
-function writeExchangeClientConfig(root, updates) {
-  if (!root || !fs.existsSync(path.join(root, ".aiworkhub"))) return "not_initialized";
+/** Merge `updates` -- any of url, label, token and shared -- into one client.json: a
+ * repository's, or this computer's when `parts` is EXCHANGE_MACHINE_DIR_PARTS and
+ * `root` the home folder. Every key the file already holds (hub_id included) is kept,
+ * and a key `updates` does not name keeps its value: a url/label write never touches
+ * the token, a token write never touches url or label, and an empty url turns the
+ * exchange off with the token still stored. Each named value is checked before
+ * anything is read or written, and a refused one writes nothing: url "" or one the
+ * Python client accepts ("invalid_url"), a label exchangeLabelValid accepts
+ * ("invalid_label"), token "" (removed) or one exchangeTokenValid accepts
+ * ("invalid_token"), shared a boolean ("invalid_shared"). The file is written
+ * atomically, owner-only and only inside a real exchange directory; none is created
+ * to hold only empty values ("skipped"), and one whose parsed content already equals
+ * the merged payload is not rewritten: no temp file, icacls spawn, fsync or rename
+ * ("unchanged"). A repository's file whose shared key is not a boolean is left alone
+ * ("existing_invalid_shared"). Returns "written", "unchanged", "skipped",
+ * "not_initialized" (a repository root without .aiworkhub), "machine_unavailable" (no
+ * home folder), the refusals above, "unsafe_path", "acl_failed:<cause>",
+ * "existing_<cause>" or an fs error code -- never a path or the token. */
+function writeExchangeClientConfig(root, updates, parts = EXCHANGE_DIR_PARTS) {
+  const machine = parts === EXCHANGE_MACHINE_DIR_PARTS;
+  if (!root) return machine ? "machine_unavailable" : "not_initialized";
+  if (!machine && !fs.existsSync(path.join(root, ".aiworkhub"))) return "not_initialized";
   const values = {};
-  for (const key of ["url", "label", "token"]) {
+  for (const key of ["url", "label", "token", EXCHANGE_SHARED_KEY]) {
     if (updates && Object.prototype.hasOwnProperty.call(updates, key) && updates[key] !== undefined) {
       values[key] = updates[key];
     }
@@ -12380,18 +12452,16 @@ function writeExchangeClientConfig(root, updates) {
   if ("url" in values && values.url !== "" && !exchangeUrlUsable(values.url)) return "invalid_url";
   if ("label" in values && !exchangeLabelValid(values.label)) return "invalid_label";
   if ("token" in values && values.token !== "" && !exchangeTokenValid(values.token)) return "invalid_token";
+  if (EXCHANGE_SHARED_KEY in values && typeof values[EXCHANGE_SHARED_KEY] !== "boolean") return "invalid_shared";
   try {
-    const found = exchangeClientDir(root, false);
-    if (found.state === "unsafe") return "unsafe_path";
-    const existing = found.state === "ok"
-      ? readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME))
-      : { exists: false, value: {} };
-    if (existing.error) return `existing_${existing.error}`;
+    const existing = readExchangeClientIn(root, parts);
+    const refusal = exchangeExistingRefusal(existing, machine);
+    if (refusal) return refusal;
     if (!existing.exists && Object.values(values).every((value) => value === "")) return "skipped";
     // The spread keeps the file's key order, so equal content serializes equal.
     const payload = { ...existing.value, ...values };
     if (existing.exists && JSON.stringify(payload) === JSON.stringify(existing.value)) return "unchanged";
-    const target = exchangeClientDir(root, true);
+    const target = exchangeClientDir(root, true, parts);
     if (target.state !== "ok") return "unsafe_path";
     return writeExchangeClientFile(path.join(target.dir, EXCHANGE_CLIENT_FILE_NAME), payload);
   } catch (err) {
@@ -12399,15 +12469,79 @@ function writeExchangeClientConfig(root, updates) {
   }
 }
 
+/** Called right after each repository bind (the dashboard initialize rebind, a
+ * repository switch, activation): an initialized repository WITHOUT a client.json,
+ * while this computer's file holds a usable non-empty url, gets exactly
+ * {"shared": true}, so it uses the one server without a hand step. An existing
+ * client.json -- valid, malformed, shared false or with its own url --, an unsafe
+ * folder, an uninitialized repository and an absent, unreadable or url-less machine
+ * file are all left alone. Returns "joined", "kept" (a client.json or an unsafe folder
+ * is there), "off" (nothing usable to join), "uninitialized" or the writer's refusal;
+ * never throws; one debugTrace carries the result only. */
+function joinSharedExchange(repoIdentity) {
+  let result = "uninitialized";
+  try {
+    const root = initializedRepositoryRoot(repoIdentity);
+    if (root) {
+      if (readExchangeClientIn(root).exists) {
+        result = "kept";
+      } else {
+        const machine = readExchangeMachineFile();
+        if (machine.error || !exchangeUrlUsable(exchangeText(machine.value, "url"))) {
+          result = "off";
+        } else {
+          const written = writeExchangeClientConfig(root, { [EXCHANGE_SHARED_KEY]: true });
+          result = written === "written" ? "joined" : written;
+        }
+      }
+    }
+  } catch (err) {
+    result = exchangeErrorCode(err);
+  }
+  debugTrace("exchange_client.join_shared", { result });
+  return result;
+}
+
+/** The dashboard Save of one initialized repository (updateExchangeSettings has
+ * already validated `url`, `label` and `shared`). Unticked: the repository's file
+ * gets shared false, the url and the label -- its own token is kept, this computer's
+ * file is not touched and its token never copied; an empty url is written too, so
+ * the repository stays off. Ticked: this computer's file gets the url (its other keys
+ * kept; the repository's own token moves over when that file has none), then the
+ * repository's file gets shared true, the label and url and token ""; nothing entered
+ * and no file anywhere creates nothing ("skipped"). A repository file or machine file
+ * that cannot be read is refused first, writing nothing (machine_<cause> for the
+ * machine file). Returns the writer's answer for the last file written or the first
+ * refusal -- never a path or the token. */
+function saveExchangeSettings(root, url, label, shared) {
+  if (!shared) return writeExchangeClientConfig(root, { [EXCHANGE_SHARED_KEY]: false, url, label });
+  const own = readExchangeClientIn(root);
+  const refusal = exchangeExistingRefusal(own, false);
+  if (refusal) return refusal;
+  const machine = readExchangeMachineFile();
+  if (machine.error) return `machine_${machine.error}`;
+  if (!own.exists && !machine.exists && url === "" && label === "") return "skipped";
+  const machineUpdates = { url };
+  const ownToken = own.exists ? exchangeText(own.value, "token") : "";
+  if (ownToken !== "" && exchangeText(machine.value, "token") === "") machineUpdates.token = ownToken;
+  const stored = writeExchangeClientConfig(exchangeMachineRoot(), machineUpdates, EXCHANGE_MACHINE_DIR_PARTS);
+  if (!EXCHANGE_WRITE_OK.includes(stored)) return stored;
+  return writeExchangeClientConfig(root, { [EXCHANGE_SHARED_KEY]: true, label, url: "", token: "" });
+}
+
 /** The bound repository's exchange settings as the dashboard may see them:
- * {server_url, label, token_stored, repository_bound}, read from its own
- * client.json through the writer's checked directory walk and reader and
- * stripped the way the Python client strips them. The token never leaves this
- * function -- token_stored only says whether the file holds one. Nothing bound,
- * or an uninitialized repository, is repository_bound false (B850). A
- * client.json that cannot be read adds file_error (unsafe_path or
- * existing_<cause>, the writer's own refusal) and shows empty values, which the
- * writer then refuses to overwrite. */
+ * {server_url, label, token_stored, repository_bound, shared, sync}, read through the
+ * writer's checked directory walk and reader and stripped the way the Python client
+ * strips them. `shared` is true when the repository's client.json says shared true or
+ * the repository has none yet (the box starts ticked); then server_url and
+ * token_stored come from this computer's file and only label and sync from the
+ * repository. The token never leaves this function -- token_stored only says whether
+ * the file in use holds one. Nothing bound, or an uninitialized repository, is
+ * repository_bound false (B850). A client.json that cannot be read adds file_error
+ * (unsafe_path or existing_<cause>, the writer's own refusal; existing_invalid_shared
+ * for a shared that is not a boolean) and shows empty values, which the writer then
+ * refuses to overwrite; this computer's file that cannot be read adds
+ * machine_<cause>. Never a path. */
 // NF-2026-02938: src/aiworkhub/exchange_client.py's sync() writes its last outcome to
 // sync_status.json = {ok, at, error, pulled, new} beside client.json. The dashboard gets
 // {ok, at, error} only -- read bounded and lstat-checked exactly like client.json, with
@@ -12426,23 +12560,28 @@ function readExchangeSyncStatus(dir) {
 }
 
 function exchangeDashboardSettings(repoIdentity) {
-  const settings = { server_url: "", label: "", token_stored: false, repository_bound: false, sync: null };
+  const settings = {
+    server_url: "", label: "", token_stored: false, repository_bound: false, shared: false, sync: null,
+  };
   const root = initializedRepositoryRoot(repoIdentity);
   if (!root) return settings;
   settings.repository_bound = true;
-  const found = exchangeClientDir(root, false);
-  if (found.state === "unsafe") return { ...settings, file_error: "unsafe_path" };
-  if (found.state !== "ok") return settings;
-  const existing = readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME));
-  if (existing.error) return { ...settings, file_error: `existing_${existing.error}` };
-  const text = (key) => (typeof existing.value[key] === "string" ? existing.value[key].trim() : "");
-  return {
+  const own = readExchangeClientIn(root);
+  if (own.error) return { ...settings, file_error: own.unsafe ? "unsafe_path" : `existing_${own.error}` };
+  const shared = exchangeRepositoryShared(own);
+  if (shared === null) return { ...settings, file_error: "existing_invalid_shared" };
+  const common = {
     ...settings,
-    server_url: text("url"),
-    label: text("label"),
-    token_stored: text("token") !== "",
-    sync: readExchangeSyncStatus(found.dir),
+    label: exchangeText(own.value, "label"),
+    shared,
+    sync: own.dir ? readExchangeSyncStatus(own.dir) : null,
   };
+  if (!shared) {
+    return { ...common, server_url: exchangeText(own.value, "url"), token_stored: exchangeText(own.value, "token") !== "" };
+  }
+  const machine = readExchangeMachineFile();
+  if (machine.error) return { ...common, file_error: `machine_${machine.error}` };
+  return { ...common, server_url: exchangeText(machine.value, "url"), token_stored: exchangeText(machine.value, "token") !== "" };
 }
 
 // NF-2026-02953: the workspace checkout row. worker_checkout and validation_checkout
@@ -12552,13 +12691,15 @@ function checkoutDashboardSettings(repoIdentity) {
 }
 
 /** aiworkhub.exchangeSetToken, also the dashboard's "Set API key": ask for the
- * token (masked) and write it into the BOUND repository's client.json, its only
- * home -- never VS Code SecretStorage; an empty entry removes it. url, label,
- * hub_id and every other key the file holds are kept, and a token may be
- * stored before any url. Nothing bound, or an uninitialized repository, is
- * refused before the prompt and nothing is written (B850). Returns "stored",
- * "removed", "cancelled", "repository_uninitialized" or the writer's refusal
- * code -- never the token. */
+ * token (masked) and write it into the file in use -- this computer's client.json
+ * when the bound repository shares it (exchangeRepositoryShared, as the dashboard
+ * shows it), else the repository's own -- its only home, never VS Code SecretStorage;
+ * an empty entry removes it. The prompt and the status text say which of the two.
+ * url, label, hub_id and every other key the file holds are kept, and a token may be
+ * stored before any url. Nothing bound, or an uninitialized repository, is refused
+ * before the prompt and nothing is written (B850). Returns "stored", "removed",
+ * "cancelled", "repository_uninitialized" or the writer's refusal code -- never the
+ * token. */
 async function setExchangeTokenCommand() {
   const root = initializedRepositoryRoot(activeRepoIdentity);
   if (!root) {
@@ -12567,9 +12708,13 @@ async function setExchangeTokenCommand() {
     );
     return "repository_uninitialized";
   }
+  const shared = exchangeRepositoryShared(readExchangeClientIn(root)) === true;
+  const scope = shared ? "this computer" : "this repository";
   const entered = await vscode.window.showInputBox({
     title: "AIWorkHub: Set Exchange Server API Key",
-    prompt: "Paste this repository's Exchange server API key. Leave it empty to remove the stored API key.",
+    prompt: shared
+      ? "Paste the Exchange server API key for this computer, used by every repository that shares its server. Leave it empty to remove the stored API key."
+      : "Paste this repository's Exchange server API key. Leave it empty to remove the stored API key.",
     password: true,
     ignoreFocusOut: true,
     validateInput: (value) => {
@@ -12580,14 +12725,16 @@ async function setExchangeTokenCommand() {
   if (entered === undefined) return "cancelled";
   const token = String(entered).trim();
   // The repository resolved before the prompt is the one the token was asked for.
-  const result = writeExchangeClientConfig(root, { token });
+  const result = shared
+    ? writeExchangeClientConfig(exchangeMachineRoot(), { token }, EXCHANGE_MACHINE_DIR_PARTS)
+    : writeExchangeClientConfig(root, { token });
   debugTrace("exchange_client.token_update", { result });
   if (!EXCHANGE_WRITE_OK.includes(result)) {
     vscode.window.showErrorMessage(`AIWorkHub: the Exchange API key was not stored (${result}).`);
     return result;
   }
   vscode.window.setStatusBarMessage(
-    token ? "AIWorkHub: Exchange API key stored for this repository." : "AIWorkHub: Exchange API key removed for this repository.",
+    token ? `AIWorkHub: Exchange API key stored for ${scope}.` : `AIWorkHub: Exchange API key removed for ${scope}.`,
     3000,
   );
   return token ? "stored" : "removed";
@@ -14675,25 +14822,27 @@ async function updateManagerChatSettings(view, sessionLimit, dayLimit, rotateAt,
   view.postMessage({ type: OUTBOUND_TYPES.notification, message: "Manager Chat budget saved for this repository" });
 }
 
-/** Dashboard Settings → the bound repository's exchange client.json url and
- * label (NF-2026-02935): never configuration.update, never SecretStorage. The
- * url must be "" (the exchange off) or an address the Python client accepts
- * (exchangeUrlUsable) and the label at most 64 characters with no control
- * character (exchangeLabelValid); anything else, a non-string included, is
- * refused as invalid_exchange_settings_update before any file is touched.
- * Nothing bound, or an uninitialized repository, is refused as
- * repository_uninitialized (B850), never bootstrapped. The token, hub_id and
- * every other key client.json holds are kept. `options` is forwarded to
- * pushSettings (options.client binds a test client). */
-async function updateExchangeSettings(view, serverUrl, label, options = {}) {
+/** Dashboard Settings → the bound repository's exchange settings (NF-2026-02935):
+ * never configuration.update, never SecretStorage. The url must be "" (the
+ * exchange off) or an address the Python client accepts (exchangeUrlUsable), the
+ * label at most 64 characters with no control character (exchangeLabelValid) and
+ * `shared` a boolean; anything else, a non-string url or label or a non-boolean
+ * `shared` included, is refused as invalid_exchange_settings_update before any file
+ * is touched. Ticked, the url goes to this computer's file and the repository keeps
+ * label and the shared flag; unticked, the repository keeps its own url and label
+ * (saveExchangeSettings). Nothing bound, or an uninitialized repository, is refused
+ * as repository_uninitialized (B850), never bootstrapped. Every token, hub_id and
+ * other key a file holds is kept. `options` is forwarded to pushSettings
+ * (options.client binds a test client). */
+async function updateExchangeSettings(view, serverUrl, label, shared, options = {}) {
   const url = typeof serverUrl === "string" ? serverUrl.trim() : null;
   const name = typeof label === "string" ? label.trim() : null;
-  if (url === null || (url !== "" && !exchangeUrlUsable(url)) || !exchangeLabelValid(name)) {
+  if (typeof shared !== "boolean" || url === null || (url !== "" && !exchangeUrlUsable(url)) || !exchangeLabelValid(name)) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_exchange_settings_update" });
     return;
   }
   const root = initializedRepositoryRoot(activeRepoIdentity);
-  const result = root ? writeExchangeClientConfig(root, { url, label: name }) : "repository_uninitialized";
+  const result = root ? saveExchangeSettings(root, url, name, shared) : "repository_uninitialized";
   debugTrace("exchange_client.settings_update", { result });
   if (!EXCHANGE_WRITE_OK.includes(result)) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: `exchange_settings_update_failed: ${result}` });
@@ -14701,9 +14850,10 @@ async function updateExchangeSettings(view, serverUrl, label, options = {}) {
     return;
   }
   await pushSettings(view, options);
+  const scope = shared ? "for every repository on this computer that shares it" : "for this repository";
   view.postMessage({
     type: OUTBOUND_TYPES.notification,
-    message: url ? "Exchange server saved for this repository" : "Exchange turned off for this repository",
+    message: url ? `Exchange server saved ${scope}` : `Exchange turned off ${scope}`,
   });
 }
 
@@ -15384,6 +15534,7 @@ async function pushInitializeStorage(view) {
     // the VS Code setting unless it already has its own, so a freshly
     // initialized repository's next claude_cli worker sees it, no reload.
     seedClaudeAdvisorSetting(activeRepoIdentity);
+    joinSharedExchange(activeRepoIdentity);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     if (vscodeLmBridgeHost) {
       await vscodeLmBridgeHost.start(activeRepoIdentity);
@@ -15918,7 +16069,7 @@ function handleInboundMessage(view, message) {
       updateManagerChatSettings(view, message.session_limit_usd, message.day_limit_usd, message.rotate_at_tokens);
       break;
     case "updateExchangeSettings":
-      updateExchangeSettings(view, message.server_url, message.label);
+      updateExchangeSettings(view, message.server_url, message.label, message.shared);
       break;
     case "updateCheckoutSettings":
       updateCheckoutSettings(view, message.worker_checkout, message.validation_checkout);
@@ -19196,6 +19347,7 @@ async function selectRepositoryCommand() {
   activeRepoIdentity = { ...selectedRepo, label: activeRepoLabel };
   bindSystemLogRepository(selectedRepo.root);
   seedClaudeAdvisorSetting(activeRepoIdentity);
+  joinSharedExchange(activeRepoIdentity);
   if (vscodeLmBridgeHost) {
     await vscodeLmBridgeHost.start(activeRepoIdentity);
   }
@@ -19283,6 +19435,7 @@ async function activate(context) {
     bindSystemLogRepository(repo.root);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     seedClaudeAdvisorSetting(activeRepoIdentity);
+    joinSharedExchange(activeRepoIdentity);
     debugTrace("activation.repository_bind.end", { repo_id: repo.repoId });
   } catch (err) {
     debugTrace("activation.repository_bind.error", debugErrorFields(err));
@@ -19503,9 +19656,10 @@ module.exports = {
     initializedRepositoryRoot, writeExchangeClientConfig, exchangeDashboardSettings,
     updateExchangeSettings, exchangeSetTokenFromDashboard, setExchangeTokenCommand,
     exchangeUrlUsable, exchangeTokenValid, exchangeLabelValid,
-    restrictExchangeFileAcl,
+    restrictExchangeFileAcl, joinSharedExchange,
     EXCHANGE_DIR_PARTS, EXCHANGE_CLIENT_FILE_NAME, EXCHANGE_CLIENT_FILE_MODE,
     EXCHANGE_CLIENT_MAX_BYTES, EXCHANGE_ACL_TIMEOUT_MS,
+    EXCHANGE_MACHINE_DIR_PARTS, EXCHANGE_SHARED_KEY,
     setExchangeAclStepForTest: (step) => {
       const previous = exchangeAclStep;
       exchangeAclStep = step;

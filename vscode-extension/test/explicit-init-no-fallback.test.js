@@ -72,7 +72,7 @@ function assertNoDirectoryOnlyStorageReady(source) {
   // is a link/junction or not a directory. That refusal is link safety, not
   // storage readiness, so this exact boundary may hold its one directory check.
   const exchanges = [...source.matchAll(
-    /^function exchangeClientDir\(root, create\) \{[\s\S]*?\r?\n\}\r?\n/gm,
+    /^function exchangeClientDir\(root, create, parts = EXCHANGE_DIR_PARTS\) \{[\s\S]*?\r?\n\}\r?\n/gm,
   )];
   assert.strictEqual(exchanges.length, 1, "exact exchange function boundary required");
   const exchange = exchanges[0][0];
@@ -103,11 +103,11 @@ assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(
   "function getActiveRepositoryRoot(context) {",
   "function getActiveRepositoryRoot(context) { fs.statSync(context).isDirectory();",
 )), /directory_only_storage_ready/);
-assert.ok(ext.includes("function exchangeClientDir(root, create) {"),
+assert.ok(ext.includes("function exchangeClientDir(root, create, parts = EXCHANGE_DIR_PARTS) {"),
   "mutation must modify the verified exchange boundary");
 assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(
-  "function exchangeClientDir(root, create) {",
-  "function exchangeClientDir(root, create) { fs.statSync(root).isDirectory();",
+  "function exchangeClientDir(root, create, parts = EXCHANGE_DIR_PARTS) {",
+  "function exchangeClientDir(root, create, parts = EXCHANGE_DIR_PARTS) { fs.statSync(root).isDirectory();",
 )), /exchange exception permits exactly one/);
 for (const [before, after] of [
   ["!parent.isDirectory() || ", ""],
@@ -182,10 +182,10 @@ assertAbsent(
   "the initialize handler must not write exchange settings",
 );
 for (const signature of [
-  "function writeExchangeClientConfig(root, updates) {",
+  "function writeExchangeClientConfig(root, updates, parts = EXCHANGE_DIR_PARTS) {",
   "function exchangeDashboardSettings(repoIdentity) {",
   "async function setExchangeTokenCommand() {",
-  "async function updateExchangeSettings(view, serverUrl, label, options = {}) {",
+  "async function updateExchangeSettings(view, serverUrl, label, shared, options = {}) {",
   "async function exchangeSetTokenFromDashboard(view, options = {}) {",
 ]) {
   const start = ext.indexOf(signature);
