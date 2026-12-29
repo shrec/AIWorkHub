@@ -5252,55 +5252,6 @@ def _required_output_glob_matches(workspace_path: Path, pattern: str) -> list[st
     return sorted(set(matches))
 
 
-def _validation_only_replay_evidence(
-    authorization: dict[str, Any] | None,
-    relative: str,
-    raw_sha256: str | None,
-    *,
-    task_id: str,
-    actor: str,
-    predecessor_request_id: str,
-    claim_epoch: int | None,
-) -> dict[str, Any] | None:
-    """Return evidence only for an exact, single-episode replay authorization."""
-    if not isinstance(authorization, dict):
-        return None
-    if authorization.get("one_episode_binding") is not True:
-        return None
-    if not task_id or str(authorization.get("task_id") or "") != task_id:
-        return None
-    if not actor or str(authorization.get("actor") or "") != actor:
-        return None
-    if not predecessor_request_id or str(
-        authorization.get("predecessor_request_id") or ""
-    ) != predecessor_request_id:
-        return None
-    if claim_epoch is None:
-        return None
-    try:
-        authorized_epoch = int(authorization.get("next_claim_epoch"))
-    except (TypeError, ValueError):
-        return None
-    if authorized_epoch != int(claim_epoch):
-        return None
-    pinned_hashes = authorization.get("changed_path_hashes")
-    if not isinstance(pinned_hashes, dict):
-        return None
-    pinned_hash = pinned_hashes.get(relative)
-    if not pinned_hash or not raw_sha256 or pinned_hash != raw_sha256:
-        return None
-    return {
-        "schema_id": "aiworkhub.validation_only_replay_evidence.v1",
-        "path": relative,
-        "sha256": raw_sha256,
-        "task_id": task_id,
-        "actor": actor,
-        "predecessor_request_id": predecessor_request_id,
-        "claim_epoch": int(claim_epoch),
-        "authorized_at": authorization.get("authorized_at"),
-    }
-
-
 def validate_required_outputs(
     workspace: WorkerWorkspace,
     required_outputs: Iterable[str],
@@ -5516,7 +5467,9 @@ def validate_required_outputs(
                 if relative not in unchanged_allowed:
                     if relative in workspace.inherited_rework_paths:
                         raw_sha256 = hashlib.sha256(target.read_bytes()).hexdigest()
-                        replay_evidence = _validation_only_replay_evidence(
+                        from .validation_replay_policy import replay_evidence_for_path
+
+                        replay_evidence = replay_evidence_for_path(
                             replay_authorization,
                             relative,
                             raw_sha256,
