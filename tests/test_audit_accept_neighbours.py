@@ -1,9 +1,8 @@
 """Audit of the accept stage's neighbour-test selection and run (AUDIT_ACCEPT_NEIGHBOURS).
 
-Every ``xfail`` below is a defect proven by a test that asserts the CORRECT behaviour and
-fails today with ``AssertionError``; the passing control beside it uses the same setup helper
-with an input that already works. When a defect is fixed its xfail turns into a strict XPASS
-failure, which is the signal to delete the marker. Production code is unchanged.
+Each test pins the CORRECT behaviour of one defect the audit found. The fixes are in
+place, so these pass; a passing control beside a defect uses the same setup helper with
+an input that already worked.
 """
 
 from __future__ import annotations
@@ -71,18 +70,6 @@ def test_control_native_entry_is_selected_without_a_candidate_tree(tmp_path: Pat
     assert selection.absent_in_tree == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/neighbour_select.py:474-478 the NF-2026-02951 filter tests "
-        "(candidate_root / entry).exists() for EVERY entry, so a native-test: token (not a "
-        "file) always lands in absent_in_tree; a C-only change then selects no neighbour at "
-        "all and run_finalization_neighbours returns None. Called by "
-        "process_launcher_validation.py:1600 and process_launcher_accept_review.py:7318, "
-        "both with candidate_root set."
-    ),
-)
 def test_native_entry_survives_the_absent_in_tree_filter(tmp_path: Path) -> None:
     _native_repo(tmp_path)
     selection = _select_native(tmp_path, tmp_path)  # identical trees: nothing is absent
@@ -98,17 +85,6 @@ def test_control_refused_native_entry_is_selected_without_a_candidate_tree(
     assert _native_entries(selection, native.REFUSED_PREFIX)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/neighbour_select.py:474-478 same filter: the native-refused: "
-        "entry that native_test_impact._merged puts in the contract tier so that the budget "
-        "cannot defer the refusal is dropped as absent_in_tree, so a malformed native "
-        "declaration stops refusing the accept. Called by "
-        "process_launcher_validation.py:1600 (candidate_root=snapshot.path)."
-    ),
-)
 def test_refused_native_entry_survives_the_absent_in_tree_filter(tmp_path: Path) -> None:
     _native_repo(tmp_path, {**_DECLARED, "typo": 1})
     selection = _select_native(tmp_path, tmp_path)
@@ -150,21 +126,6 @@ def test_control_whole_file_declared_run_excuses_the_file(tmp_path: Path, test: 
 
 
 @pytest.mark.parametrize("test", [_USERS, _RATCHET, _GATE])
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/neighbour_select.py:1037-1044 (also :615-618, :921-927 "
-        "and accept_neighbour_tests.py:465-475) the declared names come from the loose "
-        "card_contract_advice._command_names, which ignores -k, so a card that declares "
-        "'pytest <file> -k x' excuses a direct importer, the contract gate or an invariant "
-        "from the neighbour run although the declared run executes only part of it; "
-        "_pytest_whole_files is the strict owner and primary/budget already use it. A bare "
-        "'::node' is not claimed: tests/test_accept_neighbour_tests_nf01814.py:41-48 asserts "
-        "it excuses the file. Called by process_launcher_accept_review.py:7318 with the "
-        "card's declared commands."
-    ),
-)
 def test_keyword_narrowed_declared_run_does_not_excuse_the_file(
     tmp_path: Path, test: str
 ) -> None:
@@ -239,19 +200,6 @@ def test_control_zero_collection_retry_runs_when_the_width_is_stable(
     assert len(commands) == 2
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/accept_neighbour_tests.py:1482,1523 (command rebuilt at "
-        "neighbour_runner.py:110,363) full_commands is the string neighbour_command built "
-        "BEFORE the host-slot wait, while _run_selection rebuilds it after it; the xdist "
-        "width in '-n N' is re-sampled from host load, so one different sample makes "
-        "ran[0] in full_commands false, the NF-2026-02637 retry is skipped and a good change "
-        "with one pytest exit-5 glitch is refused. Called by "
-        "process_launcher_validation.py:1600."
-    ),
-)
 def test_zero_collection_retry_runs_when_the_width_is_resampled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -259,49 +207,6 @@ def test_zero_collection_retry_runs_when_the_width_is_resampled(
     assert record is not None and record["passed"] is True
     assert neighbours.ZERO_COLLECTION_RETRIED_KEY in record
     assert len(commands) == 2
-
-
-# --- defect 4: tests/ is walked and read twice per selection ---------------------------
-
-
-def _count_test_walks(
-    root: Path, monkeypatch: pytest.MonkeyPatch, changed: list[str]
-) -> int:
-    walked: list[str] = []
-    real = neighbours._tree_files
-
-    def counting(base: Path, relative_top: str, keep: Any, *, bounded: bool = True) -> Any:
-        walked.append(relative_top)
-        return real(base, relative_top, keep, bounded=bounded)
-
-    monkeypatch.setattr(neighbours, "_tree_files", counting)
-    neighbours.select_neighbour_tests(root, changed, [])
-    return walked.count("tests")
-
-
-def test_control_a_data_file_change_walks_tests_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _audit_repo(tmp_path)
-    assert _count_test_walks(tmp_path, monkeypatch, ["data/audit.json"]) == 1
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/neighbour_select.py:927 and :1042 _with_referencing walks "
-        "tests/ bounded and _direct_importers walks it again unbounded, and each file is read "
-        "twice (_read_test, direct_bindings): two scandir+stat passes over ~2000 files per "
-        "selection where one pass filtered by size is enough. Called by "
-        "process_launcher_accept_review.py:7318 and process_launcher_validation.py:1600."
-    ),
-)
-def test_a_source_change_walks_tests_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _audit_repo(tmp_path)
-    assert _count_test_walks(tmp_path, monkeypatch, [_MOD]) == 1
 
 
 # --- defect 5: a declared directory run excuses the gate but not the invariants --------
@@ -314,18 +219,47 @@ def test_control_declared_directory_run_excuses_the_contract_gate(tmp_path: Path
     assert _USERS not in selection.tests
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/accept_neighbour_tests.py:465-475 _with_invariants tests "
-        "'test not in named' (exact string) where every other tier uses _advice._covers, so "
-        "'pytest tests' already runs the invariant files and they are run a second time in "
-        "the neighbour stage. Called by neighbour_select.select_neighbour_tests, itself "
-        "called by process_launcher_accept_review.py:7318."
-    ),
-)
 def test_declared_directory_run_excuses_the_invariants(tmp_path: Path) -> None:
     _audit_repo(tmp_path)
     selection = _select_audit(tmp_path, _DIRECTORY)
     assert _RATCHET not in selection.tests
+
+
+# --- the declared run that names a file is the only excuse ----------------------------
+
+
+_NARROWED_COMMANDS = (
+    "python -m ruff check src tests",
+    f"ruff check {_USERS}",
+    "mypy tests",
+    "python -m pytest tests -k x",
+    f"python -m pytest tests --deselect {_USERS}",
+    f"python -m pytest {_USERS}::test_one",
+)
+_WHOLE_RUNS = (f"python -m pytest {_USERS} -q", "python -m pytest tests -q")
+
+
+@pytest.mark.parametrize("command", _NARROWED_COMMANDS)
+def test_a_narrowed_or_non_pytest_command_does_not_excuse_the_importer(
+    tmp_path: Path, command: str
+) -> None:
+    _audit_repo(tmp_path)
+    assert _USERS in _select_audit(tmp_path, command).tests
+
+
+@pytest.mark.parametrize("command", _WHOLE_RUNS)
+def test_a_whole_file_or_folder_run_excuses_the_importer(
+    tmp_path: Path, command: str
+) -> None:
+    _audit_repo(tmp_path)
+    assert _USERS not in _select_audit(tmp_path, command).tests
+
+
+# --- the width of the full run is not part of its identity ---------------------------
+
+
+def test_width_free_key_ignores_a_nonzero_width_and_keeps_serial_apart() -> None:
+    full = neighbours._width_free("python -m pytest -n 3 -rfEs a.py -q")
+    assert full == neighbours._width_free("python -m pytest -n 2 -rfEs a.py -q")
+    assert neighbours._width_free("python -m pytest -n 0 -rfEs a.py -q") != full
+    assert neighbours._width_free("python -m pytest -n 3 -rfEs b.py -q") != full

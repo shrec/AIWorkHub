@@ -462,16 +462,12 @@ def _with_invariants(
 ) -> NeighbourSelection:
     if selection.limit == 0 or not _production_paths(changed_paths):
         return selection
-    named = set(
-        _advice._command_names(
-            command for command in declared_commands if isinstance(command, str)
-        )
-    )
+    named = _pytest_whole_files(declared_commands)
     present = set(selection.tests)
     invariant = tuple(
         test
         for test in INVARIANT_TESTS
-        if test not in named and test not in present and (root / test).is_file()
+        if not _advice._covers(named, test) and test not in present and (root / test).is_file()
     )
     if not invariant:
         return selection
@@ -555,9 +551,7 @@ def _contract_tier(
     changed = sorted({_advice._normalize_path(path) for path in changed_paths} - {""})
     if not changed:
         return selection
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
+    named = _pytest_whole_files(declared_commands)
     # NF-2026-02698: the repository's declared rules follow the static table. A malformed
     # declaration is named in ``contract_tier_reason`` and never narrows the static rules.
     declared: tuple[ContractTierRule, ...] = ()
@@ -1004,32 +998,6 @@ def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]
     return authority
 
 
-# NF-2026-02914: a post-accept sweep of thousands of node ids built a pytest argv the
-# runner echoed whole into its refusal reason. The argfile form passes the same tests as
-# ``@<path>`` (pytest reads one argument per line); the path is one argv-safe token,
-# relative to the run's cwd (the tree), like the config pin.
-_ARGFILE_PATH = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*")
-
-
-def argfile_command(command: str, tests: Sequence[str], argfile: str) -> str | None:
-    """``command`` with its test list passed through ``@argfile``; ``None`` when it cannot be.
-
-    ``command`` must be :func:`neighbour_command`'s own output for ``tests`` (any
-    width): it ends with the space-joined ``tests`` and `` -q``, and exactly that
-    tail becomes ``@<argfile> -q`` -- every option before it is kept byte for byte. A
-    command of any other shape, an empty selection or an ``argfile`` that is not one
-    relative argv-safe token yields ``None`` (the caller runs the command unchanged).
-    """
-    if not tests or not isinstance(command, str) or not _ARGFILE_PATH.fullmatch(argfile):
-        return None
-    if ".." in argfile.split("/"):
-        return None
-    suffix = " " + " ".join(tests) + " -q"
-    if not command.endswith(suffix):
-        return None
-    return f"{command[: -len(suffix)]} @{argfile} -q"
-
-
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE.sub("", text)
 
@@ -1337,6 +1305,16 @@ ZERO_COLLECTION_EXIT = 5
 ZERO_COLLECTION_RETRIED_KEY = "zero_collection_retried"
 
 
+# NF-2026-03341: the xdist width of a full run is sampled from host load, so the full
+# selection's command is compared with a non-zero ``-n N`` width ignored. ``-n 0`` (serial)
+# keeps its width: a serial rerun is never the full run.
+_NONZERO_WIDTH = re.compile(r" -n [1-9][0-9]* ")
+
+
+def _width_free(command: str) -> str:
+    return _NONZERO_WIDTH.sub(" -n <N> ", command, count=1)
+
+
 def _zero_collection_row(
     exc: BaseException | None, rows: Sequence[Mapping[str, Any]], selection: NeighbourSelection
 ) -> dict[str, Any] | None:
@@ -1479,7 +1457,9 @@ def run_finalization_neighbours(
     # candidate attempt itself, so it runs in the slot _run_selection already holds.
     retry_state: dict[str, Any] = {"retried": False, "record": {}}
     # NF-2026-02637: the full selection's own command (NF-2026-02740: never recorded here).
-    full_commands = {neighbour_command(selection.tests, tree=_tree_root(workspace))}
+    full_commands = {
+        _width_free(neighbour_command(selection.tests, tree=_tree_root(workspace)))
+    }
 
     # NF-2026-02952: what a sparse validation tree did (closure added, expanded to full);
     # the canonical-HEAD base tree's own notes sit under ``base_validation_tree``.
@@ -1520,7 +1500,10 @@ def run_finalization_neighbours(
         # Only the full selection's own command is retried (a node rerun keeps its
         # verdict as it was).
         ran = list(authority.get("validation") or ())
-        full = len(ran) == 1 and ran[0] in full_commands and not retry_state["retried"]
+        full = (
+            len(ran) == 1 and _width_free(ran[0]) in full_commands
+            and not retry_state["retried"]
+        )
         zero = _zero_collection_row(cause, rows, selection) if full else None
         if zero is None:
             if cause is not None:

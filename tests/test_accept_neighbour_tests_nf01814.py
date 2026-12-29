@@ -43,9 +43,17 @@ def test_tests_the_declared_validation_names_are_not_selected_twice(tmp_path: Pa
     selection = neighbours.select_neighbour_tests(
         tmp_path,
         [ENGINE],
-        ["python -m pytest tests/test_a.py::test_ok -q", "python -m pytest tests/sub -q"],
+        ["python -m pytest tests/test_a.py -q", "python -m pytest tests/sub -q"],
     )
     assert selection.tests == ("tests/test_b.py",)
+
+
+def test_a_single_declared_node_excuses_nothing(tmp_path: Path) -> None:
+    _importers_on_disk(tmp_path, "tests/test_a.py")
+    selection = neighbours.select_neighbour_tests(
+        tmp_path, [ENGINE], ["python -m pytest tests/test_a.py::test_ok -q"]
+    )
+    assert "tests/test_a.py" in selection.tests
 
 
 def test_the_ceiling_is_twelve_and_limit_zero_disables_the_selection(tmp_path: Path) -> None:

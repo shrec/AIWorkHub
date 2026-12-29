@@ -471,7 +471,13 @@ def select_neighbour_tests(
         root = Path(candidate_root)
         kept: list[str] = []
         absent: list[str] = []
+        from .accept_neighbour_tests import _native
+
         for entry in selection.tests:
+            # A native-test: / native-refused: entry names no file: it is kept whatever is on disk.
+            if _native.is_native_entry(entry):
+                kept.append(entry)
+                continue
             file_part = str(entry).split("::", 1)[0]
             (kept if (root / file_part).exists() else absent).append(entry)
         if absent:
@@ -612,9 +618,9 @@ def _with_contract_gates(
     )
     if not surface:
         return selection
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
+    from .accept_neighbour_tests import _pytest_whole_files
+
+    named = _pytest_whole_files(declared_commands)
     if _advice._covers(named, CONTRACT_GATE_TEST):
         return selection
     if not (root / CONTRACT_GATE_TEST).is_file():
@@ -918,9 +924,9 @@ def _with_referencing(
     ]
     if not stems and not extra and not production:
         return selection
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
+    from .accept_neighbour_tests import _pytest_whole_files
+
+    named = _pytest_whole_files(declared_commands)
     present = set(selection.tests)
     # NF-2026-02777: held and invariant tests are scanned too, for pins only.
     scanned = [
@@ -1034,9 +1040,9 @@ def _direct_importers(
     modules = _direct.changed_modules(production)
     if not modules:
         return (), 0, ""
-    named = _advice._command_names(
-        command for command in declared_commands if isinstance(command, str)
-    )
+    from .accept_neighbour_tests import _pytest_whole_files
+
+    named = _pytest_whole_files(declared_commands)
     candidates = [
         (test, path)
         for test, path in _collected_tests(root, bounded=False)
