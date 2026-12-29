@@ -14,9 +14,11 @@ description or any other prose, and nothing here calls a model:
    provenance and attribution can never drift into two answers. The commit is
    identified from *every* promoted path (that is what the receipt seals); only
    the non-test ones are then examined for blame.
-2. ``git diff base_oid..fix_commit -- <path>`` names the pre-image lines the fix
-   deleted or modified, and ``git blame`` at ``base_oid`` names the commit each
-   of those lines came from.
+2. ``git diff <parent>..fix_commit -- <path>`` names the pre-image lines the fix
+   deleted or modified, and ``git blame`` at ``<parent>`` names the commit each
+   of those lines came from. ``<parent>`` is the landing commit's first parent
+   (``base_oid`` when that cannot be resolved): changes other cards made between
+   ``base_oid`` and the landing are not this fix's deletions (NF-2026-03366).
 3. A blamed commit is explained by an accepted receipt when that receipt
    promoted the same path and its own first canonical holding commit IS the
    blamed commit. Identity, never resemblance.
@@ -215,6 +217,43 @@ def descendant_commits(repo: Path, base_oid: str) -> list[str] | None:
     ]
 
 
+#: Most paths one ``git ls-tree`` command line names (Windows command-line limit).
+LS_TREE_MAX_PATHS = 500
+_REGULAR_FILE_MODES = (b"100644", b"100755")
+
+
+def _ls_tree_blob_ids(
+    listing: bytes, paths: Sequence[str],
+) -> dict[str, str | None] | None:
+    """Blob id per requested path from one ``ls-tree -z`` listing.
+
+    Only a regular file (mode 100644 or 100755, type blob) has a blob id; a path
+    that is absent, a tree, a link or a submodule maps to ``None``. ``None`` for
+    the whole listing when an entry is malformed, repeated, or names a path that
+    was not asked for: the caller then uses the per-lookup form.
+    """
+    wanted = {path.encode("utf-8"): path for path in paths}
+    ids: dict[str, str | None] = {path: None for path in paths}
+    seen: set[bytes] = set()
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, name = entry.partition(b"\t")
+        parts = meta.split(b" ", 2)
+        if not sep or len(parts) != 3 or name not in wanted or name in seen:
+            return None
+        seen.add(name)
+        mode, kind, blob = parts
+        if (
+            kind == b"blob"
+            and mode in _REGULAR_FILE_MODES
+            and 40 <= len(blob) <= 64
+            and set(blob) <= _HEX_DIGITS
+        ):
+            ids[wanted[name]] = blob.decode("ascii")
+    return ids
+
+
 def commit_path_sha256(repo: Path, commit: str, path: str) -> str | None:
     """sha256 of ``path``'s blob in ``commit``'s tree, or ``None`` if it is not one.
 
@@ -229,17 +268,8 @@ def commit_path_sha256(repo: Path, commit: str, path: str) -> str | None:
     )
     if rc != 0 or not listing:
         return None
-    entries = [entry for entry in listing.split(b"\0") if entry]
-    if len(entries) != 1:
-        return None
-    meta, sep, name = entries[0].partition(b"\t")
-    if not sep or name != path.encode("utf-8"):
-        return None
-    parts = meta.split(b" ", 2)
-    if len(parts) != 3:
-        return None
-    mode, kind, _object = parts
-    if kind != b"blob" or mode not in (b"100644", b"100755"):
+    blob_ids = _ls_tree_blob_ids(listing, [path])
+    if blob_ids is None or blob_ids[path] is None:
         return None
     rc, blob = git_run(repo, "cat-file", "blob", f"{commit}:{path}")
     if rc != 0:
@@ -615,14 +645,34 @@ def is_test_path(relative: str) -> bool:
     return stem.startswith("test_") or stem.endswith("_test")
 
 
+def _landing_base(repo: Path, fix_commit: str, base_oid: str) -> str:
+    """The revision a landing commit's own change is measured against.
+
+    The first parent of ``fix_commit``. A card lands on a newer main, so lines
+    other cards wrote between ``base_oid`` and the landing are not lines this fix
+    deleted; diffing and blaming against ``base_oid`` would name them. Falls back
+    to ``base_oid`` when the parent cannot be resolved (a root commit or an
+    unreadable history).
+    """
+    if not safe_git_oid(fix_commit):
+        return base_oid
+    rc, out = git_run(repo, "rev-parse", "--verify", f"{fix_commit}^1")
+    if rc != 0:
+        return base_oid
+    parent = out.decode("ascii", "replace").strip()
+    return parent if safe_git_oid(parent) else base_oid
+
+
 def deleted_preimage_ranges(
     repo: Path, base_oid: str, fix_commit: str, path: str
 ) -> list[tuple[int, int]] | None:
-    """Inclusive ``base_oid`` line ranges the fix deleted or modified in ``path``.
+    """Inclusive line ranges of ``base_oid`` the fix deleted or modified in ``path``.
 
-    A hunk's pre-image count is zero for a pure insertion, so a fix that only
-    added lines yields no ranges at all -- which is exactly the evidence that
-    nothing was overwritten and nobody is to blame. ``None`` on any git failure.
+    ``base_oid`` is the revision the diff starts from: the landing commit's first
+    parent (see :func:`_landing_base`). A hunk's pre-image count is zero for a
+    pure insertion, so a fix that only added lines yields no ranges at all -- which
+    is exactly the evidence that nothing was overwritten and nobody is to blame.
+    ``None`` on any git failure.
     """
     if not safe_git_oid(base_oid) or not safe_git_oid(fix_commit):
         return None
@@ -646,32 +696,46 @@ def deleted_preimage_ranges(
     return ranges
 
 
-def blamed_commits(
-    repo: Path, rev: str, path: str, start: int, end: int
-) -> list[str] | None:
-    """The commit each of ``path``'s lines ``start..end`` came from, at ``rev``.
+#: Most ``-L`` ranges one ``git blame`` command line carries (NF-2026-03366);
+#: a file with more changed hunks is blamed in chunks of this many.
+BLAME_MAX_RANGES = 500
 
-    One entry per line, so a caller counts lines rather than distinct commits.
-    ``None`` on any git failure.
+
+def blamed_commits(
+    repo: Path, rev: str, path: str, ranges: Sequence[tuple[int, int]],
+) -> list[str] | None:
+    """The commit each of ``path``'s lines in ``ranges`` came from, at ``rev``.
+
+    ``ranges`` are inclusive line ranges of one path. Every range is its own
+    ``-L`` option of ONE ``git blame --line-porcelain`` per :data:`BLAME_MAX_RANGES`
+    ranges. Git answers each line once, so the result has one entry per blamed
+    line and a caller counts lines per commit. An empty list starts no process.
+    ``None`` on any git failure or malformed range.
     """
+    if not ranges:
+        return []
     if not safe_git_oid(rev) or not safe_repo_relative_path(path):
         return None
-    if start < 1 or end < start:
-        return None
-    rc, out = git_run(
-        repo, "blame", "--line-porcelain", "-L", f"{start},{end}", rev, "--", path,
-    )
-    if rc != 0:
+    if any(start < 1 or end < start for start, end in ranges):
         return None
     commits: list[str] = []
-    for raw in out.decode("utf-8", "replace").splitlines():
-        # Content lines are tab-prefixed in porcelain output, so a line of source
-        # that happens to look like a header can never be read as one.
-        if raw.startswith("\t"):
-            continue
-        match = _BLAME_HEADER_RE.match(raw)
-        if match is not None:
-            commits.append(match.group(1))
+    for offset in range(0, len(ranges), BLAME_MAX_RANGES):
+        options: list[str] = []
+        for start, end in ranges[offset:offset + BLAME_MAX_RANGES]:
+            options += ["-L", f"{start},{end}"]
+        rc, out = git_run(
+            repo, "blame", "--line-porcelain", *options, rev, "--", path,
+        )
+        if rc != 0:
+            return None
+        for raw in out.decode("utf-8", "replace").splitlines():
+            # Content lines are tab-prefixed in porcelain output, so a line of source
+            # that happens to look like a header can never be read as one.
+            if raw.startswith("\t"):
+                continue
+            match = _BLAME_HEADER_RE.match(raw)
+            if match is not None:
+                commits.append(match.group(1))
     return commits
 
 
@@ -791,6 +855,34 @@ class AcceptedCatalog:
         if len(self._path_sha) < MAX_PATH_SHA_MEMO:
             self._path_sha[key] = digest
         return digest
+
+    def _prime_path_shas(self, commit: str, paths: Sequence[str]) -> None:
+        """Memoize the not-yet-memoized ``paths`` at ``commit``: one ls-tree, at most one batch read.
+
+        Answers are exactly :func:`commit_path_sha256`'s. A failed listing or read
+        stores nothing, so :meth:`path_sha256` answers those paths per lookup.
+        """
+        todo = [path for path in dict.fromkeys(paths) if (commit, path) not in self._path_sha]
+        if not todo or len(todo) > LS_TREE_MAX_PATHS:
+            return
+        if not safe_git_oid(commit) or not all(safe_repo_relative_path(p) for p in todo):
+            return
+        rc, listing = git_run(self._repo, "ls-tree", "--full-tree", "-z", commit, "--", *todo)
+        if rc != 0:
+            return
+        blob_ids = _ls_tree_blob_ids(listing, todo)
+        if blob_ids is None:
+            return
+        digests = _batch_blob_sha256(
+            self._repo, [blob for blob in blob_ids.values() if blob is not None], self._blob_sha,
+        )
+        if digests is None:
+            return
+        self.path_sha_misses += len(todo)
+        for path in todo:
+            blob = blob_ids[path]
+            if len(self._path_sha) < MAX_PATH_SHA_MEMO:
+                self._path_sha[(commit, path)] = None if blob is None else digests[blob]
 
     def use_walk_store(self, walk_store: HoldingWalkStore | None) -> None:
         """Persist holding-commit walk progress through ``walk_store`` from now on."""
@@ -926,10 +1018,16 @@ class AcceptedCatalog:
         git read, which ``path_sha256`` cannot tell apart -- and no other path
         already refuted the card. Callers that only branch on truth treat
         ``None`` like ``False``.
+
+        NF-2026-03366: the promoted paths not yet memoized are read first with one
+        ls-tree and at most one batch read (:meth:`_prime_path_shas`), so a card of
+        N paths costs two git processes here, not one per path. The answers are the
+        per-path ones either way.
         """
         expected = card.changed_path_hashes
         if {*card.promoted_paths} != {*expected}:
             return False
+        self._prime_path_shas(commit, card.promoted_paths)
         unread = False
         for promoted in card.promoted_paths:
             digest = self.path_sha256(commit, promoted)
@@ -1142,6 +1240,12 @@ def attribute_needfix(
     card's receipt is what names the commit to diff. Every other shape returns
     an ``unknown`` reason and writes nothing.
 
+    The lines counted are the ones the landing commit itself deleted: the diff and
+    the blame both start at its first parent (``base_oid`` when that parent cannot
+    be resolved), so another card's change between ``base_oid`` and the landing is
+    never blamed on this fix. Each distinct blamed commit is asked about once and
+    carries its line count (NF-2026-03366).
+
     Re-running is a no-op. The second run recomputes the identical identity,
     ``update_needfix`` sees the stored cause already equals it, and no write
     happens (``written`` is False while ``caused_by`` still reports the cause).
@@ -1199,42 +1303,50 @@ def attribute_needfix(
     # the path is absent at the commit): they forbid the write-once verdict.
     undecided = 0
     blamed_seen: set[str] = set()
+    diff_base = _landing_base(repo, fix_commit, fix.base_oid)
     for path in subject:
         if _expired():
             raise BudgetExceeded(needfix_id)
-        ranges = deleted_preimage_ranges(repo, fix.base_oid, fix_commit, path)
+        ranges = deleted_preimage_ranges(repo, diff_base, fix_commit, path)
         if ranges is None:
             return _attribution(
                 needfix_id, repository_id, UNKNOWN_GIT_UNAVAILABLE,
                 fix_task_id=fix_task_id, fix_commit=fix_commit,
             )
-        for start, end in ranges:
+        preimage_lines += sum(end - start + 1 for start, end in ranges)
+        if not ranges:
+            continue
+        if _expired():
+            raise BudgetExceeded(needfix_id)
+        # One blame per file: every changed range is its own -L of that one call.
+        blamed = blamed_commits(repo, diff_base, path, ranges)
+        if blamed is None:
+            return _attribution(
+                needfix_id, repository_id, UNKNOWN_GIT_UNAVAILABLE,
+                fix_task_id=fix_task_id, fix_commit=fix_commit,
+            )
+        # One question per distinct commit; its line count is what the per-line
+        # loop added one line at a time.
+        lines_by_commit: dict[str, int] = {}
+        for commit in blamed:
+            lines_by_commit[commit] = lines_by_commit.get(commit, 0) + 1
+        for commit, lines in lines_by_commit.items():
+            # explaining_card can walk a candidate's history (git per commit
+            # on a memo miss), so the budget is re-checked per distinct commit
+            # and reaches that walk too (NF-2026-02342).
             if _expired():
                 raise BudgetExceeded(needfix_id)
-            preimage_lines += end - start + 1
-            blamed = blamed_commits(repo, fix.base_oid, path, start, end)
-            if blamed is None:
-                return _attribution(
-                    needfix_id, repository_id, UNKNOWN_GIT_UNAVAILABLE,
-                    fix_task_id=fix_task_id, fix_commit=fix_commit,
-                )
-            for commit in blamed:
-                # explaining_card can walk a candidate's history (git per commit
-                # on a memo miss), so the budget is re-checked per blamed line
-                # and reaches that walk too (NF-2026-02342).
-                if _expired():
-                    raise BudgetExceeded(needfix_id)
-                undecided_before = index.undecided_lookups
-                cause = index.explaining_card(
-                    path, commit, exclude=fix.key, deadline=deadline,
-                )
-                blamed_seen.add(commit)
-                if cause is None:
-                    unexplained += 1
-                    if index.undecided_lookups != undecided_before:
-                        undecided += 1
-                else:
-                    counts[cause.key] = counts.get(cause.key, 0) + 1
+            undecided_before = index.undecided_lookups
+            cause = index.explaining_card(
+                path, commit, exclude=fix.key, deadline=deadline,
+            )
+            blamed_seen.add(commit)
+            if cause is None:
+                unexplained += lines
+                if index.undecided_lookups != undecided_before:
+                    undecided += lines
+            else:
+                counts[cause.key] = counts.get(cause.key, 0) + lines
 
     measured: dict[str, Any] = {
         "fix_task_id": fix_task_id,

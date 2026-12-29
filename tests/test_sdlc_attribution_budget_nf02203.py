@@ -175,11 +175,11 @@ def git_spies(monkeypatch):
         spent.holding.append(tuple(hashes.values()))
         return (FIX_COMMIT if "h-fix" in hashes.values() else CAUSE_COMMIT), ""
 
-    def blamed_commits(_repo, _rev, _path, start, end):
+    def blamed_commits(_repo, _rev, _path, ranges):
         spent.blame += 1
         if spent.clock is not None:
             spent.clock.now += spent.blame_cost  # one slow git blame
-        return [CAUSE_COMMIT] * (end - start + 1)
+        return [CAUSE_COMMIT] * sum(end - start + 1 for start, end in ranges)
 
     monkeypatch.setattr(sdlc_attribution, "first_holding_commit", first_holding_commit)
     monkeypatch.setattr(sdlc_attribution, "commit_path_sha256", lambda *_a: "h-cause")
