@@ -170,3 +170,11 @@ def test_a_successful_accept_is_untouched():
     )
 
     assert accept(SimpleNamespace(repo=Path(".")), _REQUEST, "T") == {"ok": True}
+
+
+def test_node_reason_keeps_a_bracketed_parametrize_id_whole():
+    from aiworkhub.neighbour_evidence import _node_reasons
+
+    node = "tests/x.py::test_a[a - b]"
+    row = {"pytest_failure_digest": {"failures": [{"test": node, "message": "boom"}]}}
+    assert _node_reasons([row], [node]) == {node: "boom"}

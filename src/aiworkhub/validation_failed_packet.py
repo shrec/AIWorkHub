@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import core, task_store
+from .validation_output_distill import _parse_node_line
 
 SCHEMA_ID = "aiworkhub.validation_failed_packet.v1"
 MAX_PACKET_BYTES = 4096
@@ -105,7 +106,11 @@ def _failed_tests_nodeids(row: dict[str, Any]) -> list[str]:
             if text == prefix or text.startswith(prefix + " "):
                 text = text[len(prefix):]
                 break
-        _add_nodeid(found, text.partition(" - ")[0])
+        plain = text.partition(" - ")[0].strip()
+        parsed = _parse_node_line("FAILED " + text.lstrip()) if plain else None
+        if parsed and len(parsed) > len(plain) and parsed.startswith(plain):
+            plain = parsed
+        _add_nodeid(found, plain)
     return found
 
 

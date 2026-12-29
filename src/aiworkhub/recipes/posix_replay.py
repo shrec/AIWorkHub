@@ -39,6 +39,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..platform_io import is_macos, is_windows
+from ..validation_output_distill import _parse_node_line
 from ._common import emit
 
 SCHEMA_ID = "aiworkhub.posix_replay.v1"
@@ -161,13 +162,27 @@ def parse_summary(text: str) -> dict[str, Any]:
     return {**counts, "found": False}
 
 
+def _summary_node(line: str) -> str:
+    """Node id of one ``FAILED``/``ERROR`` summary line.
+
+    A plain cut at `` - `` is wrong inside a ``[...]`` parametrize id; the bracket-aware
+    parser keeps it whole. It is used only when it extends the plain cut, so a path that
+    holds a space keeps today's result.
+    """
+    plain = line.split(" ", 1)[1].split(" - ", 1)[0].strip()
+    parsed = _parse_node_line(line)
+    if parsed and len(parsed) > len(plain) and parsed.startswith(plain):
+        return parsed
+    return plain
+
+
 def parse_failing(text: str) -> list[str]:
     """Node ids from the ``FAILED``/``ERROR`` short-summary lines, capped."""
     found: list[str] = []
     for line in text.splitlines():
         if not line.startswith(("FAILED ", "ERROR ")):
             continue
-        node = line.split(" ", 1)[1].split(" - ", 1)[0].strip()
+        node = _summary_node(line)
         if node and node not in found:
             found.append(node[:MAX_FAILING_ID_CHARS])
         if len(found) >= MAX_FAILING_TESTS:

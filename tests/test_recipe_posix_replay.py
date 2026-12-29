@@ -506,3 +506,22 @@ def test_replay_resolves_the_named_repo_never_the_current_directory(
     assert payload["commit_sha"] == sha
     assert payload["temp_removed"] is True
     assert list(scratch_root.iterdir()) == []
+
+
+def test_parse_failing_keeps_a_bracketed_parametrize_id_whole() -> None:
+    text = "\n".join(
+        [
+            "FAILED tests/x.py::test_a[a - b] - boom",
+            "ERROR tests/x.py::test_c[x - y - z] - boom",
+            "FAILED tests/x.py::test_plain - boom",
+            "FAILED tests/x.py::test_cut[a - ",
+            "FAILED tests/my dir/x.py::test_d - boom",
+        ]
+    )
+    assert pr.parse_failing(text) == [
+        "tests/x.py::test_a[a - b]",
+        "tests/x.py::test_c[x - y - z]",
+        "tests/x.py::test_plain",
+        "tests/x.py::test_cut[a",
+        "tests/my dir/x.py::test_d",
+    ]

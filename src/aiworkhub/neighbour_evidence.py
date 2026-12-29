@@ -156,8 +156,14 @@ def _node_reasons(rows: Iterable[Mapping[str, Any]], nodes: Sequence[str]) -> di
                 offer(match.group(1), text[match.start() :].split("\n", 1)[0].strip())
     reasons: dict[str, str] = {}
     for node in wanted:
-        head, sep, message = lines.get(node, "").partition(" - ")
-        reason = (message if sep else head).strip()
+        line = lines.get(node, "")
+        body = line.split(" ", 1)[1] if line.startswith(("FAILED ", "ERROR ")) else ""
+        if body == node or body.startswith(node + " "):
+            body = body[len(node) :]
+        else:
+            body = line
+        _, sep, message = body.partition(" - ")
+        reason = (message if sep else line).strip()
         if reason:
             reasons[node] = reason[:_NODE_REASON_CHARS]
     return reasons

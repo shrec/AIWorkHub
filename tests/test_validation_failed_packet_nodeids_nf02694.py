@@ -98,3 +98,20 @@ def test_build_reason_names_digest_ids() -> None:
     }
     reason = validation_auto_rework.build_reason(_packet(row), "sig", 1)
     assert "failing tests: tests/t.py::test_a, tests/t.py::test_b" in reason
+
+
+def test_failed_tests_keep_a_bracketed_parametrize_id_whole() -> None:
+    row = {
+        "failed_tests": [
+            "FAILED tests/x.py::test_a[a - b] - boom",
+            "  ERROR tests/x.py::test_c[x - y] - boom",
+            "tests/x.py::test_plain - boom",
+            "FAILED tests/x.py::test_cut[a - ",
+        ]
+    }
+    assert validation_failed_packet._failed_tests_nodeids(row) == [
+        "tests/x.py::test_a[a - b]",
+        "tests/x.py::test_c[x - y]",
+        "tests/x.py::test_plain",
+        "tests/x.py::test_cut[a",
+    ]
