@@ -40,6 +40,7 @@ from . import (
     host_job,
     host_validation_stage,
     process_launcher,
+    process_launcher_accept_review,
     process_identity,
     review_lifecycle,
     review_orchestrator,
@@ -822,6 +823,54 @@ def _accept_jobs(root: Path) -> dict[str, Any]:
     return _listing(ids)
 
 
+def _accepts_in_flight(observer: _LedgerObserver) -> dict[str, Any]:
+    # Every accept_review call writes one marker: the automatic lane and the
+    # blocking call alike. Markers are named *.json; events.jsonl and .lock are
+    # bookkeeping and never match. A holder proven dead is not listed; an
+    # unreadable marker is named by its stem, because unknown is never safe.
+    base = Path(observer.process_dir) / process_launcher_accept_review._ACCEPT_IN_FLIGHT_DIRNAME
+    try:
+        entries = sorted(base.iterdir())
+    except FileNotFoundError:
+        entries = []
+    ids: list[str] = []
+    for path in entries:
+        if path.suffix != ".json":
+            continue
+        state, marker = process_launcher_accept_review._read_accept_marker(path)
+        if state == "absent":
+            continue
+        if state != "present":
+            ids.append(path.stem)
+            continue
+        with process_launcher_accept_review._ACCEPT_IN_FLIGHT_GUARD:
+            held_here = path.stem in process_launcher_accept_review._ACCEPT_IN_FLIGHT_HELD
+        holder = process_launcher_accept_review._accept_marker_holder(
+            marker, held_here=held_here
+        )
+        if holder != "dead":
+            ids.append(str(marker.get("task_id") or path.stem))
+    return _listing(ids)
+
+
+def _finalizing(row: Mapping[str, Any]) -> bool:
+    # The supervisor status is read only for a row that can be pending
+    # finalization: the ledger holds thousands of finished requests. The
+    # judgment itself is process_launcher.finalizer_liveness, as in
+    # ProcessManager._liveness_snapshot.
+    state = row.get("state")
+    if (
+        state not in process_launcher.FINALIZATION_PENDING_STATES
+        and state not in process_launcher.TAKEOVER_FINALIZATION_ROW_STATES
+    ):
+        return False
+    raw = row.get("supervisor_status_path")
+    if not raw:
+        return False
+    status = process_launcher.read_supervisor_status(Path(str(raw)))
+    return bool(process_launcher.finalizer_liveness(row, status))
+
+
 def _worker_running(row: Mapping[str, Any]) -> bool:
     if (
         row.get("topic") == _REVIEWER_TOPIC
@@ -846,7 +895,7 @@ def _host_jobs(root: Path) -> dict[str, Any]:
 
 
 def safe_to_reload(root: str | Path) -> dict[str, Any]:
-    """Read-only: what a restart would kill now. Never raises.
+    """Read-only: what a restart would kill now, by section. Never raises.
 
     ``safe`` is true only when every section was read and is empty; a section
     that cannot be read carries its error and ``count: null``.
@@ -855,18 +904,26 @@ def safe_to_reload(root: str | Path) -> dict[str, Any]:
     ledger: dict[str, Mapping[str, Any]] | None = None
     observer: _LedgerObserver | None = None
 
-    def _rows(wanted: Callable[[_LedgerObserver, Mapping[str, Any]], bool]) -> dict[str, Any]:
-        nonlocal ledger, observer
-        if observer is None or ledger is None:
+    def _ledger_observer() -> _LedgerObserver:
+        nonlocal observer
+        if observer is None:
             observer = _LedgerObserver(repo)
+        return observer
+
+    def _rows(wanted: Callable[[_LedgerObserver, Mapping[str, Any]], bool]) -> dict[str, Any]:
+        nonlocal ledger
+        reader = _ledger_observer()
+        if ledger is None:
             ledger = (
-                dict(observer._latest_by_request()) if observer.process_log_path.is_file() else {}
+                dict(reader._latest_by_request()) if reader.process_log_path.is_file() else {}
             )
-        return _listing([rid for rid, row in ledger.items() if wanted(observer, row)])
+        return _listing([rid for rid, row in ledger.items() if wanted(reader, row)])
 
     readers: dict[str, Callable[[], dict[str, Any]]] = {
         "accept_jobs": lambda: _accept_jobs(repo),
-        "workers": lambda: _rows(lambda _observer, row: _worker_running(row)),
+        "accepts_in_flight": lambda: _accepts_in_flight(_ledger_observer()),
+        "workers": lambda: _rows(lambda _reader, row: _worker_running(row)),
+        "finalizations": lambda: _rows(lambda _reader, row: _finalizing(row)),
         "reviewers": lambda: _rows(
             lambda reader, row: row.get("topic") == _REVIEWER_TOPIC
             and reader._reviewer_event_live(row)

@@ -22,6 +22,7 @@ from aiworkhub import (
     process_event_ledger,
     process_identity,
     process_launcher,
+    process_launcher_accept_review,
     restart_recovery,
     review_lifecycle,
     review_orchestrator,
@@ -582,7 +583,10 @@ def test_idle_repository_is_safe_and_dead_processes_do_not_count(repo: Path) -> 
     reply = restart_recovery.safe_to_reload(repo)
     assert reply["safe"] is True, reply
     assert all(
-        reply[name]["count"] == 0 for name in ("accept_jobs", "workers", "reviewers", "host_jobs")
+        reply[name]["count"] == 0
+        for name in (
+            "accept_jobs", "accepts_in_flight", "workers", "finalizations", "reviewers", "host_jobs",
+        )
     )
 
 
@@ -722,3 +726,134 @@ def test_an_unreadable_chain_falls_through_to_the_ledger_checks(
     launcher = _Launcher(repo)
     _run(repo, launcher)
     assert [launch["lens"] for launch in launcher.reviewers] == ["security"]
+
+
+# --- accepts and finalizations a restart would kill --------------------------
+
+
+def _accept_key(task_id: str) -> str:
+    return process_launcher_accept_review._accept_in_flight_key(task_id, "f" * 32)
+
+
+def _accept_marker(task_id: str, pid: int, ticks: int | None) -> dict[str, Any]:
+    return {
+        "schema_id": process_launcher_accept_review.ACCEPT_IN_FLIGHT_SCHEMA_ID,
+        "task_id": task_id, "request_id": "f" * 32, "pid": pid, "pid_start_ticks": ticks,
+        "started_at": "2026-12-01T00:00:00+00:00", "phase": "claimed",
+        "updated_at": "2026-12-01T00:00:00+00:00",
+    }
+
+
+def _accept_marker_file(repo: Path, stem: str, body: bytes | dict[str, Any]) -> Path:
+    directory = Path(restart_recovery._LedgerObserver(repo).process_dir)
+    directory = directory / process_launcher_accept_review._ACCEPT_IN_FLIGHT_DIRNAME
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{stem}.json"
+    path.write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
+    return path
+
+
+def test_accept_held_by_another_live_process_is_listed_and_not_safe(repo: Path) -> None:
+    parent = os.getppid()
+    ticks = process_identity._pid_start_ticks(parent)
+    _accept_marker_file(repo, _accept_key("PARENT_ACCEPT"), _accept_marker("PARENT_ACCEPT", parent, ticks))
+    reply = restart_recovery.safe_to_reload(repo)
+    assert reply["accepts_in_flight"]["ids"] == ["PARENT_ACCEPT"]
+    assert reply["safe"] is False
+
+
+def test_accept_marker_is_listed_only_while_its_holder_is_live(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = process_launcher_accept_review._ACCEPT_IN_FLIGHT_HELD
+    _accept_marker_file(repo, _accept_key("REUSED_PID"), _accept_marker("REUSED_PID", LIVE_PID, 1))
+    own = _accept_key("OWN_ACCEPT")
+    _accept_marker_file(repo, own, _accept_marker("OWN_ACCEPT", LIVE_PID, LIVE_TICKS))
+    assert restart_recovery.safe_to_reload(repo)["accepts_in_flight"]["ids"] == []
+    monkeypatch.setitem(held, own, {"task_id": "OWN_ACCEPT"})
+    assert restart_recovery.safe_to_reload(repo)["accepts_in_flight"]["ids"] == ["OWN_ACCEPT"]
+
+
+def test_unreadable_accept_marker_is_named_by_stem_and_bookkeeping_is_not_a_marker(
+    repo: Path,
+) -> None:
+    stem = _accept_key("BAD_ACCEPT")
+    path = _accept_marker_file(repo, stem, b"{not json")
+    (path.parent / process_launcher_accept_review._ACCEPT_IN_FLIGHT_EVENTS_NAME).write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (path.parent / process_launcher_accept_review._ACCEPT_IN_FLIGHT_LOCK_NAME).write_bytes(b"")
+    reply = restart_recovery.safe_to_reload(repo)
+    assert reply["accepts_in_flight"]["ids"] == [stem]
+    assert reply["safe"] is False
+
+
+def _status_file(root: Path, name: str, payload: dict[str, Any]) -> str:
+    path = root / name
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as handle:
+        json.dump(payload, handle)
+    return str(path)
+
+
+def _finalizing_row(
+    root: Path, name: str, *, request_id: str, task_id: str, state: str = "finalizing",
+    ticks: int = LIVE_TICKS, beat: float | None = None, topic: str = "work",
+) -> None:
+    section = {
+        "pid": LIVE_PID, "pid_start_ticks": ticks,
+        "heartbeat_at_epoch": time.time() if beat is None else beat,
+    }
+    status = {
+        "state": "exited", "exit_code": 0,
+        process_launcher.FINALIZER_STATUS_SECTION: section,
+    }
+    path = _status_file(root, f"{name}.json", status)
+    _append(
+        root, request_id=request_id, task_id=task_id, runner="worker_runner", topic=topic,
+        adapter_id="claude_cli", model="opus", state=state, pid=LIVE_PID, pid_start_ticks=1,
+        timeout_seconds=600, supervisor_status_path=path,
+    )
+
+
+def test_exited_worker_with_a_live_finalizer_is_listed_and_stale_or_dead_ones_are_not(
+    repo: Path,
+) -> None:
+    _finalizing_row(repo, "fresh", request_id="1" * 32, task_id="FIN_FRESH")
+    _finalizing_row(repo, "stale", request_id="2" * 32, task_id="FIN_STALE", beat=time.time() - 10**6)
+    _finalizing_row(repo, "dead", request_id="3" * 32, task_id="FIN_DEAD", ticks=1)
+    reply = restart_recovery.safe_to_reload(repo)
+    assert reply["finalizations"]["ids"] == ["1" * 32]
+    assert reply["safe"] is False
+
+
+def test_reviewer_with_a_live_finalizer_is_listed(repo: Path) -> None:
+    _finalizing_row(
+        repo, "reviewer", request_id="4" * 32, task_id=REVIEWER, state="running",
+        topic="quality_review",
+    )
+    assert restart_recovery.safe_to_reload(repo)["finalizations"]["ids"] == ["4" * 32]
+
+
+def test_supervisor_status_is_read_only_for_rows_that_can_be_pending(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finished = sorted(process_launcher.TERMINAL_PROCESS_STATES)[0]
+    done = _status_file(repo, "done.json", {"state": "exited", "exit_code": 0})
+    for number in range(40):
+        _append(
+            repo, request_id=f"{number:032x}", task_id=f"DONE_{number}", runner="worker_runner",
+            topic="work", adapter_id="claude_cli", model="opus", state=finished,
+            pid=LIVE_PID, pid_start_ticks=1, timeout_seconds=600, supervisor_status_path=done,
+        )
+    _finalizing_row(repo, "pending", request_id="a" * 32, task_id="PENDING")
+    reads: list[str] = []
+    real = process_launcher.read_supervisor_status
+
+    def _counting(path: Path) -> dict[str, Any]:
+        reads.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(process_launcher, "read_supervisor_status", _counting)
+    reply = restart_recovery.safe_to_reload(repo)
+    assert len(reads) == 1, reads
+    assert reply["finalizations"]["ids"] == ["a" * 32]

@@ -3194,8 +3194,8 @@ def aiworkhub_manager_resource_status(resource: str = "") -> dict[str, Any]:
     entry's priority and wait time, from the runtime database; ``host_slots``
     adds the host heavy-slot holders and queued waiters with their priority
     class (accept > rerun > finalization) and wait start. ``safe_to_reload``
-    lists the accept jobs, workers, reviewers and host jobs a restart would
-    kill now; ``safe`` is true only when all four are readable and empty.
+    lists every section a restart would kill now; ``safe`` is true only when
+    every section is readable and empty.
 
     Args:
         resource: Hub resource name, e.g. cpu_heavy; empty returns every known resource.
