@@ -204,12 +204,15 @@ bounded viewers in the dashboard.
 - Read-only and launch-disabled by default.
 - Repository-specific state, route identity and audit trail.
 - No AIWorkHub telemetry upload of prompts, source, credentials or memories.
+- Nothing is sent anywhere unless you join your own Exchange server; see the
+  [Exchange guide](https://github.com/shrec/AIWorkHub/blob/main/docs/EXCHANGE.md).
 
 ## Documentation
 
 [Getting Started](https://github.com/shrec/AIWorkHub/blob/main/docs/GETTING_STARTED.md) ·
 [Architecture](https://github.com/shrec/AIWorkHub/blob/main/docs/ARCHITECTURE.md) ·
 [Source Graph](https://github.com/shrec/AIWorkHub/blob/main/docs/SOURCE_GRAPH.md) ·
+[Exchange](https://github.com/shrec/AIWorkHub/blob/main/docs/EXCHANGE.md) ·
 [Security Policy](https://github.com/shrec/AIWorkHub/blob/main/SECURITY.md) ·
 [Changelog](https://github.com/shrec/AIWorkHub/blob/main/vscode-extension/CHANGELOG.md)
 

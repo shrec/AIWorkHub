@@ -1,5 +1,8 @@
 # AIWorkHub Exchange server
 
+For the client side (joining your repositories and what is sent), see the
+[Exchange guide](../docs/EXCHANGE.md).
+
 A small, standalone server where several AIWorkHub hubs report the problems they hit.
 Reports with the same signature are merged into one problem, problems are ranked by
 measured cost, and each hub can confirm per version whether a fix worked.

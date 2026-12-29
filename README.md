@@ -201,7 +201,7 @@ flowchart LR
 - ✅ **Claude Code wake-up** — `aiworkhub_claude_callback_wait` / `_ack` long-poll; `manager_callback_watch --follow` streams callbacks.
 - ✅ **Manager mailbox** — an inbox-only manager, such as a Codex sidebar chat, reads its callbacks from a manager inbox.
 - ✅ **WorkHub Mail** — hubs exchange reports and threaded receipts, with an opt-in LAN transport and pairing.
-- ✅ **AIWorkHub Exchange** — a small self-hosted server in this repository where several hubs share problems and confirmed fixes, ranked by measured cost.
+- ✅ **[AIWorkHub Exchange](docs/EXCHANGE.md)** — a small self-hosted server in this repository where several hubs share problems and confirmed fixes, ranked by measured cost.
 
 ### VS Code dashboard
 - ✅ **Dashboard** — Activity Bar launcher and editor-tab dashboard over the repository's own MCP stdio session; no HTTP port. A modern full-width view is one click away from the classic one.
@@ -332,6 +332,7 @@ Highlights since 0.13.61:
 | [Source Graph](docs/SOURCE_GRAPH.md) | Index, query modes and semantic edit |
 | [Manager Context Graph](docs/CONTEXT_GRAPH.md) | Opt-in manager conversation evidence |
 | [Callbacks](docs/CALLBACKS.md) | Callback delivery per client |
+| [Exchange](docs/EXCHANGE.md) | Joining a computer's repositories to your own Exchange server |
 | [Review and accept](docs/REVIEW_AND_ACCEPT.md) | How a worker candidate becomes canonical code |
 | [Benchmarks](docs/BENCHMARKS.md) | Measured benefits and their limits |
 | [Publishing](docs/PUBLISHING.md) | Release channels and owner setup |

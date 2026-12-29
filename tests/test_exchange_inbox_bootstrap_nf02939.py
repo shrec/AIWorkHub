@@ -347,3 +347,117 @@ def test_bootstrap_without_a_verified_route_never_reads_the_ambient_inbox(
     reply = _bootstrap(True, verified=False)
 
     assert reply["ok"] is True and "exchange_inbox" not in reply
+
+
+# -- first-contact teaching block ("exchange") ---------------------------------------------
+
+_SECRET_URL = "http://exchange-secret-host.invalid:9"
+_SECRET_LABEL = "label-zz9-private"
+_SECRET_HUB_ID = "hubid-zz9-private"
+
+
+def _teach_configure(root: Path) -> None:
+    config = {"url": _SECRET_URL, "label": _SECRET_LABEL, "token": TOKEN, "hub_id": _SECRET_HUB_ID}
+    (_exchange_dir(root) / exchange_client.CONFIG_NAME).write_text(json.dumps(config), "utf-8")
+
+
+def test_exchange_block_is_taught_once_exchange_is_on(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    from aiworkhub import agent_tool_instructions
+
+    _teach_configure(tmp_path)
+    monkeypatch.setattr(agent_tool_instructions, "aiworkhub_source_repo", lambda _root: False)
+    block = _bootstrap(True, route_repo=tmp_path)["exchange"]
+
+    assert block == {
+        "state": "on",
+        "report": server._EXCHANGE_TEACHING_REPORT,
+        "confirm": server._EXCHANGE_TEACHING_CONFIRM,
+    }
+    encoded = json.dumps(block)
+    assert len(encoded.encode("utf-8")) <= 700
+    for secret in (_SECRET_URL, "exchange-secret-host", TOKEN, _SECRET_HUB_ID, _SECRET_LABEL):
+        assert secret not in encoded
+    assert "aiworkhub_manager_exchange_push" in block["report"]
+    assert "aiworkhub_manager_exchange_confirm" in block["confirm"]
+
+
+def test_exchange_block_in_the_source_repository_imports_instead_of_confirming(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    from aiworkhub import agent_tool_instructions
+
+    _teach_configure(tmp_path)
+    monkeypatch.setattr(agent_tool_instructions, "aiworkhub_source_repo", lambda _root: True)
+    block = _bootstrap(True, route_repo=tmp_path)["exchange"]
+
+    assert block == {
+        "state": "on",
+        "report": server._EXCHANGE_TEACHING_REPORT,
+        "import": server._EXCHANGE_TEACHING_IMPORT,
+    }
+    assert len(json.dumps(block).encode("utf-8")) <= 700
+
+
+@pytest.mark.parametrize("kwargs", ({}, {"include_diagnostics": True}))
+def test_exchange_block_is_absent_when_the_contract_is_suppressed(
+    tmp_path: Path, _bootstrap, kwargs
+) -> None:
+    _teach_configure(tmp_path)
+    reply = _bootstrap(False, route_repo=tmp_path, **kwargs)
+    assert "exchange" not in reply
+
+
+def test_exchange_block_is_absent_without_exchange_and_the_rest_is_unchanged(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    monkeypatch.setattr(exchange_client, "inbox_summary", lambda *_a, **_k: None)
+    off = _bootstrap(True, route_repo=tmp_path)
+    assert "exchange" not in off
+
+    _teach_configure(tmp_path)
+    on = _bootstrap(True, route_repo=tmp_path)
+    on.pop("exchange")
+    assert json.dumps(on, sort_keys=True) == json.dumps(off, sort_keys=True)
+
+
+def test_exchange_block_is_absent_for_an_empty_url(tmp_path: Path, _bootstrap) -> None:
+    _configure(tmp_path, url="")
+    assert "exchange" not in _bootstrap(True, route_repo=tmp_path)
+
+
+def test_exchange_block_is_absent_without_a_verified_route(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    _teach_configure(tmp_path)
+    monkeypatch.setattr(server.core, "repo_root", lambda: tmp_path)
+    assert "exchange" not in _bootstrap(True, verified=False)
+
+
+def test_exchange_block_is_absent_when_the_seat_is_refused(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    _teach_configure(tmp_path)
+    monkeypatch.setattr(
+        server, "_manager_write_root", lambda *_a, **_k: (None, {"ok": False, "error": "seat"})
+    )
+    assert "exchange" not in _bootstrap(True, route_repo=tmp_path)
+
+
+def test_an_exception_building_the_exchange_block_leaves_bootstrap_intact(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    _teach_configure(tmp_path)
+    monkeypatch.setattr(exchange_client, "inbox_summary", lambda *_a, **_k: None)
+    baseline = _bootstrap(True, route_repo=tmp_path)
+    baseline.pop("exchange")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("config exploded")
+
+    monkeypatch.setattr(exchange_client, "load_config", boom)
+    reply = _bootstrap(True, route_repo=tmp_path)
+
+    assert reply["ok"] is True and "exchange" not in reply
+    assert json.dumps(reply, sort_keys=True) == json.dumps(baseline, sort_keys=True)

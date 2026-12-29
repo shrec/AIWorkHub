@@ -2870,6 +2870,11 @@ def aiworkhub_manager_bootstrap(
         full_reply["tool_profile"] = tool_profile
         if exchange_inbox is not None:
             full_reply["exchange_inbox"] = exchange_inbox
+        # Only a reply that delivers the contract teaches the exchange; a suppressed one
+        # (even with diagnostics) stays byte-identical to what it was without Exchange.
+        exchange = _bootstrap_exchange_teaching() if reply.get("contract_delivered") else None
+        if exchange is not None:
+            full_reply["exchange"] = exchange
         return _with_bootstrap_provider_quota(full_reply)
     compact = dict(reply)
     if "task_hygiene" in compact:
@@ -2915,6 +2920,52 @@ def _bootstrap_exchange_inbox() -> dict[str, Any] | None:
         if refusal is not None or root is None:
             return None
         return exchange_client.inbox_summary(root)
+    except Exception:
+        return None
+
+
+# One place for the first-contact Exchange texts; the whole block stays under 700 bytes as JSON.
+# None of them carries the address, token, hub id or label.
+_EXCHANGE_TEACHING_REPORT = (
+    "when AIWorkHub itself (a tool, a worker, a gate, the extension) fails or costs time in this "
+    "repository, send it once with aiworkhub_manager_exchange_push; measured numbers when you "
+    "have them; no file paths and no project, person or repository names; repeated tool "
+    "failures are reported automatically"
+)
+_EXCHANGE_TEACHING_CONFIRM = (
+    "a problem listed in exchange_inbox as fixed: check it here on this version, then "
+    "aiworkhub_manager_exchange_confirm"
+)
+_EXCHANGE_TEACHING_IMPORT = (
+    "problems from other hubs arrive as captured NeedFix rows by themselves; triage them like "
+    "any other row"
+)
+
+
+def _bootstrap_exchange_teaching() -> dict[str, str] | None:
+    """The first-contact ``exchange`` block, else None (then the reply has no such key).
+
+    Present only when Exchange is on for the verified route's repository (``load_config``
+    returns an ExchangeConfig) and this seat may use the exchange tools (the same
+    ``_manager_write_root(..., writing=False)`` resolution as the inbox). The AIWorkHub
+    source repository gets ``import`` where every other repository gets ``confirm``.
+    Never raises: any failure reads as no block.
+    """
+
+    try:
+        from . import agent_tool_instructions, exchange_client
+
+        root, refusal = _manager_write_root("exchange_write_off_seat", writing=False)
+        if refusal is not None or root is None:
+            return None
+        if not isinstance(exchange_client.load_config(root), exchange_client.ExchangeConfig):
+            return None
+        block = {"state": "on", "report": _EXCHANGE_TEACHING_REPORT}
+        if agent_tool_instructions.aiworkhub_source_repo(root):
+            block["import"] = _EXCHANGE_TEACHING_IMPORT
+        else:
+            block["confirm"] = _EXCHANGE_TEACHING_CONFIRM
+        return block
     except Exception:
         return None
 
