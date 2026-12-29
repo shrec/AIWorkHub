@@ -380,7 +380,9 @@ def pinned_workforce_cap():
     # Session scope: a test's monkeypatch.undo() restores this pin instead of dropping it.
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("AIWORKHUB_MAX_PROCESSES", "8")
+        _SESSION_PINS["AIWORKHUB_MAX_PROCESSES"] = "8"
         yield
+    _SESSION_PINS.pop("AIWORKHUB_MAX_PROCESSES", None)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -395,13 +397,88 @@ def git_ceiling_at_basetemp(tmp_path_factory: pytest.TempPathFactory):
         os.environ["GIT_CEILING_DIRECTORIES"] = basetemp + os.pathsep + previous
     else:
         os.environ["GIT_CEILING_DIRECTORIES"] = basetemp
+    _SESSION_PINS["GIT_CEILING_DIRECTORIES"] = os.environ["GIT_CEILING_DIRECTORIES"]
     try:
         yield
     finally:
+        _SESSION_PINS.pop("GIT_CEILING_DIRECTORIES", None)
         if previous is None:
             os.environ.pop("GIT_CEILING_DIRECTORIES", None)
         else:
             os.environ["GIT_CEILING_DIRECTORIES"] = previous
+
+
+# NF-2026-03324: a test that leaves one of these changed would break every later test of
+# its xdist worker. Checked after each test's complete teardown, so every function fixture
+# (monkeypatch included) is already undone. While the session lives, the session pins above
+# are the expected values; the last test's teardown undoes the session fixtures themselves,
+# so the session-owned names are not checked there.
+_GUARDED_ENV = (
+    "AIWORKHUB_HOST_HEAVY_SLOT_HELD",
+    "AIWORKHUB_TOOLCHAINS_FILE",
+    "AIWORKHUB_MAX_PROCESSES",
+    "GIT_CEILING_DIRECTORIES",
+)
+_SESSION_OWNED_ENV = frozenset({"AIWORKHUB_MAX_PROCESSES", "GIT_CEILING_DIRECTORIES"})
+_SESSION_PINS: dict[str, str] = {}
+_ENV_BEFORE_KEY = pytest.StashKey[dict]()
+
+
+def _env_snapshot() -> dict:
+    return {name: os.environ.get(name) for name in _GUARDED_ENV}
+
+
+def _env_leaks(before: dict, nextitem: pytest.Item | None) -> list:
+    leaks = []
+    for name in _GUARDED_ENV:
+        if name in _SESSION_OWNED_ENV and name not in _SESSION_PINS and nextitem is None:
+            continue  # the last teardown undoes the session fixtures; that is not a test's leak
+        expected = _SESSION_PINS.get(name, before[name])
+        current = os.environ.get(name)
+        if current != expected:
+            leaks.append((name, expected, current))
+    return leaks
+
+
+def _env_restore(leaks: list) -> None:
+    for name, expected, _current in leaks:
+        if expected is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = expected
+
+
+def _env_text(value: str | None) -> str:
+    return "<unset>" if value is None else repr(value)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item):
+    item.stash[_ENV_BEFORE_KEY] = _env_snapshot()
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    before = item.stash.get(_ENV_BEFORE_KEY, None)
+    try:
+        result = yield
+    except BaseException:
+        # The teardown error is the report; restore silently so later tests see the forced values.
+        if before is not None:
+            _env_restore(_env_leaks(before, nextitem))
+        raise
+    if before is None:
+        pytest.fail("environment guard: no setup snapshot exists for this test", pytrace=False)
+    leaks = _env_leaks(before, nextitem)
+    if not leaks:
+        return result
+    _env_restore(leaks)
+    detail = "; ".join(
+        f"{name} was {_env_text(expected)} before and is {_env_text(current)} after"
+        for name, expected, current in leaks
+    )
+    pytest.fail(f"test left a forced environment variable changed (restored): {detail}", pytrace=False)
 
 
 def is_beneath(path: os.PathLike[str] | str, root: os.PathLike[str] | str) -> bool:
