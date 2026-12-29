@@ -1071,6 +1071,22 @@ def test_sideband_registry_file_mode_is_owner_only(harness):
     assert os.name == "nt" or mode == 0o600
 
 
+@pytest.mark.parametrize("failure", [PermissionError("sharing violation"), ValueError("too large")])
+def test_extension_traffic_outlives_a_failed_ownership_record(harness, monkeypatch, failure):
+    """The registry is auxiliary: a write another process blocks for a moment
+    must not end the extension->child pump, which would hang the Codex session."""
+    def refuse(path, descriptor):
+        raise failure
+
+    with monkeypatch.context() as patched:
+        patched.setattr(app_server_mux, "_write_registry_descriptor", refuse)
+        harness.send_as_extension({"id": 7, "method": "thread/resume", "params": {"threadId": "thread-a"}})
+        assert harness.recv_as_extension()["id"] == 7
+    assert harness.mux.owned_thread_ids == ("thread-a",)
+    harness.mux._write_registry()
+    assert json.loads(harness.mux.registry_path.read_text(encoding="utf-8"))["owned_thread_ids"] == ["thread-a"]
+
+
 def test_sideband_directory_mode_is_owner_only(harness):
     mode = stat.S_IMODE(os.stat(harness.sideband_dir).st_mode)
     assert harness.sideband_dir.is_dir()

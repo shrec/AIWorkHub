@@ -83,6 +83,7 @@ Task database and background service:
 - The background thread that finishes cards survives an unexpected error, and its health report shows a scan that hangs or failed (NF-2026-03370)
 - A lost callback is announced again, and a wake that must wait for its hourly limit waits without repeated attempts (NF-2026-03339, NF-2026-03340)
 - Every MCP call gets an answer, also when the reply cannot be encoded or a request is nested very deeply. Such a call could stay without an answer or end the server's read loop (NF-2026-03357)
+- The Codex chat in VS Code no longer hangs when AIWorkHub cannot write its small record of the open thread for a moment, for example while a virus scanner holds the file
 
 Manager Chat:
 

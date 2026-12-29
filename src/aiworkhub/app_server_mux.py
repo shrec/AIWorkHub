@@ -1787,7 +1787,10 @@ class AppServerMux:
                 self._manager_context = {}
             self._active_thread_id = thread_id
             self._active_thread_observed_at = time.time()
-        self._write_registry()
+        # Raising here would end the extension->child pump, and with it the
+        # Codex session it carries; the heartbeat writes the record again.
+        with contextlib.suppress(OSError, ValueError):
+            self._write_registry()
 
     def _observe_child_message(self, raw_line: bytes) -> None:
         if self._transcript_capture is None and len(raw_line) > SIDEBAND_REGISTRY_MAX_BYTES:
