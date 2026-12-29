@@ -1114,10 +1114,15 @@ def ensure_attempt_table(conn: sqlite3.Connection) -> None:
 
 
 def read_attempt(conn: sqlite3.Connection, chain_id: int) -> Attempt | None:
-    ensure_attempt_table(conn)
+    """The chain's attempt row, by reads alone: a watcher calls this on ``mode=ro``.
+
+    A table made before ``begun_at`` existed answers what the upgrade in
+    :func:`ensure_attempt_table` would store: its rows count as begun.
+    """
+    begun = "begun_at" if _has_begun_column(conn) else "COALESCE(NULLIF(started_at, ''), 'legacy')"
     row = conn.execute(
         "SELECT chain_id, task_id, request_id, state, owner, outcome_json, declined_recorded, "
-        "owner_pid, owner_start_ticks, started_at, begun_at FROM auto_accept_lane_attempts "
+        f"owner_pid, owner_start_ticks, started_at, {begun} FROM auto_accept_lane_attempts "
         "WHERE chain_id=?",
         (int(chain_id),),
     ).fetchone()
@@ -1453,6 +1458,7 @@ def settle(
     whatever it says, so an attempt started before the lane was switched off
     is finished before any manager callback.
     """
+    ensure_attempt_table(conn)
     attempt = read_attempt(conn, chain_id)
     if attempt is None:
         if not enabled:

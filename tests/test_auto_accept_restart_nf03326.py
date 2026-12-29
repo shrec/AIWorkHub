@@ -215,16 +215,25 @@ def test_table_made_before_the_column_gains_it_and_its_rows_count_as_begun(
     finally:
         conn.close()
 
-    first = _row(lane, 7)
-    assert first.begun_at == started
-    assert _row(lane, 7) == first  # a second ensure changes nothing
-    conn = sqlite3.connect(lane.db_path)
+    def begun_columns() -> int:
+        conn = sqlite3.connect(lane.db_path)
+        try:
+            assert auto_accept_lane.attempted_chain_ids(conn) == {7, 8}
+            rows = conn.execute("PRAGMA table_info(auto_accept_lane_attempts)").fetchall()
+        finally:
+            conn.close()
+        return [row[1] for row in rows].count("begun_at")
+
+    # The callback watcher reads the not yet upgraded table on a read-only connection.
+    _probe(monkeypatch, process_identity.PidIdentityVerdict.MATCH)
+    reader = sqlite3.connect(f"{Path(lane.db_path).resolve().as_uri()}?mode=ro", uri=True)
     try:
-        assert auto_accept_lane.attempted_chain_ids(conn) == {7, 8}
-        columns = [row[1] for row in conn.execute("PRAGMA table_info(auto_accept_lane_attempts)")]
+        first = auto_accept_lane.read_attempt(reader, 7)
+        assert auto_accept_lane.attempt_may_run(reader, 7, _iso())
     finally:
-        conn.close()
-    assert columns.count("begun_at") == 1
+        reader.close()
+    assert first is not None and first.begun_at == started
+    assert begun_columns() == 0  # reading upgrades nothing
 
     # A pre-upgrade row of a dead owner has an unknown begin state: never re-run.
     _probe(monkeypatch, process_identity.PidIdentityVerdict.MISMATCH)
@@ -234,6 +243,8 @@ def test_table_made_before_the_column_gains_it_and_its_rows_count_as_begun(
     assert decision.outcome["reasons"] == [auto_accept_lane.REASON_INTERRUPTED]
     assert not lane.runner.tracking(8)
     assert lane.accept_calls == 0
+    assert begun_columns() == 1  # the writer upgraded it, with the same answer for old rows
+    assert _row(lane, 7) == first
 
 
 def test_unwritable_begin_mark_never_calls_accept_through_the_runner(
