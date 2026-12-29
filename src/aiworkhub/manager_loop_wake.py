@@ -550,15 +550,37 @@ def default_callback_source(
         active_id = origin()
         if not active_id:
             return None
+        # NF-2026-03368: this runs once a second per open repository, almost
+        # always with nothing to do. Decide on a read-only connection first and
+        # take the write lease (below, unchanged) only when a step of this
+        # claim could change something; a failed read runs the write path.
+        if provider is None:
+            family = callback_store.MANAGER_CHAT_PROVIDER
+            seat = seated()
+            gate: dict[str, Any] = {
+                "mirror": True, "rebind": seat, "stamps": True, "include_seed": True,
+            }
+        else:
+            family = str(provider).strip().lower()
+            if not family:
+                return None
+            seat = False
+            gate = {"rebind": True, "skip_live_origins": True}
+        if not callback_store.callback_poll_write_reason(
+            lambda: _canonical_connect(readonly=True),
+            provider=family,
+            origin_thread_id=active_id,
+            **gate,
+        ):
+            return None
         conn = _canonical_connect()
         try:
             if provider is None:
-                family = callback_store.MANAGER_CHAT_PROVIDER
                 callback_store.mirror_pending_to_manager_chat(conn, active_id)
                 callback_store.seed_missing_review_callbacks(
                     conn, provider=family, origin_thread_id=active_id,
                 )
-                if seated():
+                if seat:
                     callback_store.rebind_pending_callbacks(
                         conn, provider=family, origin_thread_id=active_id,
                     )
@@ -570,24 +592,19 @@ def default_callback_source(
                 )
                 claimed_family = family if batch else ""
             else:
-                family = str(provider).strip().lower()
-                claimed_family = ""
-                batch = None
-                if family:
-                    # NF-2026-03254: a polling seat adopts only origins that
-                    # have not waited within the live window.
-                    callback_store.rebind_pending_callbacks(
-                        conn, provider=family, origin_thread_id=active_id,
-                        skip_live_origins=True,
-                    )
-                    batch = callback_store.claim_pending_callback_batch(
-                        conn,
-                        lease_seconds=max(CALLBACK_LEASE_SECONDS, lease_seconds),
-                        provider=family,
-                        origin_thread_id=active_id,
-                    )
-                    if batch:
-                        claimed_family = family
+                # NF-2026-03254: a polling seat adopts only origins that have
+                # not waited within the live window.
+                callback_store.rebind_pending_callbacks(
+                    conn, provider=family, origin_thread_id=active_id,
+                    skip_live_origins=True,
+                )
+                batch = callback_store.claim_pending_callback_batch(
+                    conn,
+                    lease_seconds=max(CALLBACK_LEASE_SECONDS, lease_seconds),
+                    provider=family,
+                    origin_thread_id=active_id,
+                )
+                claimed_family = family if batch else ""
         finally:
             conn.close()
         if not batch:

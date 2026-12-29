@@ -242,6 +242,23 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
         is not None
     )
 
+# The columns ``_ensure_callback_outbox_table`` adds to an older database. One
+# definition: the migration and ``callback_poll_write_reason`` (the read-only
+# "is the schema already current" check, NF-2026-03368) both read this tuple.
+_CALLBACK_OUTBOX_MIGRATED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("provider", "TEXT NOT NULL DEFAULT ''"),
+    ("episode_id", "TEXT NOT NULL DEFAULT '0'"),
+    ("event_id", "TEXT NOT NULL DEFAULT ''"),
+    ("request_id", "TEXT NOT NULL DEFAULT ''"),
+    ("batch_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("recovery_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_error", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_id", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_expires_at", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
 def _ensure_callback_outbox_table(conn: sqlite3.Connection) -> None:
     """Idempotent, fail-closed migration: create/upgrade callback_outbox.
 
@@ -274,18 +291,7 @@ def _ensure_callback_outbox_table(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
-    for column, ddl in (
-        ("provider", "TEXT NOT NULL DEFAULT ''"),
-        ("episode_id", "TEXT NOT NULL DEFAULT '0'"),
-        ("event_id", "TEXT NOT NULL DEFAULT ''"),
-        ("request_id", "TEXT NOT NULL DEFAULT ''"),
-        ("batch_id", "TEXT NOT NULL DEFAULT ''"),
-        ("attempts", "INTEGER NOT NULL DEFAULT 0"),
-        ("recovery_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("last_error", "TEXT NOT NULL DEFAULT ''"),
-        ("lease_id", "TEXT NOT NULL DEFAULT ''"),
-        ("lease_expires_at", "TEXT NOT NULL DEFAULT ''"),
-    ):
+    for column, ddl in _CALLBACK_OUTBOX_MIGRATED_COLUMNS:
         if not _column_exists(conn, "callback_outbox", column):
             try:
                 conn.execute(f"ALTER TABLE callback_outbox ADD COLUMN {column} {ddl}")
@@ -303,6 +309,27 @@ def _ensure_callback_outbox_table(conn: sqlite3.Connection) -> None:
     conn.execute(task_store.CALLBACK_OUTBOX_STATE_INDEX_SQL)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_callback_outbox_batch_id ON callback_outbox(batch_id)")
     conn.commit()
+
+
+# The columns ``_ensure_callback_batches_table`` adds to an older database
+# (shared with ``callback_poll_write_reason``, like the outbox tuple above).
+_CALLBACK_BATCHES_MIGRATED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("provider", "TEXT NOT NULL DEFAULT ''"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_error", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_id", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_expires_at", "TEXT NOT NULL DEFAULT ''"),
+    ("member_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("not_before_at", "TEXT NOT NULL DEFAULT ''"),
+    ("hard_failure_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_failure_kind", "TEXT NOT NULL DEFAULT ''"),
+    # NF-2026-01201: the lease ``_reclaim_expired_batches`` cleared, kept
+    # so a late ack can be told apart from a foreign/superseded one.
+    ("expired_lease_id", "TEXT NOT NULL DEFAULT ''"),
+    # NF-2026-02703: why a decision settled this delivered batch (empty
+    # for an ordinary ack), so a late explicit ack is ``already_settled``.
+    ("settled_reason", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
@@ -334,23 +361,7 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
-    for column, ddl in (
-        ("provider", "TEXT NOT NULL DEFAULT ''"),
-        ("attempts", "INTEGER NOT NULL DEFAULT 0"),
-        ("last_error", "TEXT NOT NULL DEFAULT ''"),
-        ("lease_id", "TEXT NOT NULL DEFAULT ''"),
-        ("lease_expires_at", "TEXT NOT NULL DEFAULT ''"),
-        ("member_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("not_before_at", "TEXT NOT NULL DEFAULT ''"),
-        ("hard_failure_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("last_failure_kind", "TEXT NOT NULL DEFAULT ''"),
-        # NF-2026-01201: the lease ``_reclaim_expired_batches`` cleared, kept
-        # so a late ack can be told apart from a foreign/superseded one.
-        ("expired_lease_id", "TEXT NOT NULL DEFAULT ''"),
-        # NF-2026-02703: why a decision settled this delivered batch (empty
-        # for an ordinary ack), so a late explicit ack is ``already_settled``.
-        ("settled_reason", "TEXT NOT NULL DEFAULT ''"),
-    ):
+    for column, ddl in _CALLBACK_BATCHES_MIGRATED_COLUMNS:
         if not _column_exists(conn, "callback_batches", column):
             try:
                 conn.execute(f"ALTER TABLE callback_batches ADD COLUMN {column} {ddl}")
@@ -901,6 +912,23 @@ def manager_chat_callback_route(
     return route_provider, route_origin
 
 
+def _mirror_candidate_rows(conn: sqlite3.Connection, session_id: str) -> list[Any]:
+    """Pending lane rows of the cards ``session_id`` launched (the mirror's input).
+
+    The one selection ``mirror_pending_to_manager_chat`` moves and
+    ``callback_poll_write_reason`` only counts (NF-2026-03368). Read-only; a
+    database error is raised, never read as "nothing to mirror"."""
+    rows = conn.execute(
+        "SELECT outbox_id, task_id, transition, episode_id, event_id, request_id "
+        f"FROM callback_outbox WHERE state='pending' AND provider IN ({_LANE_PROVIDER_PLACEHOLDERS})",
+        _LANE_PROVIDERS,
+    ).fetchall()
+    return [
+        row for row in rows
+        if _manager_chat_owner_session(conn, _row_value(row, "task_id", 1)) == session_id
+    ]
+
+
 def mirror_pending_to_manager_chat(conn: sqlite3.Connection, session_id: str) -> int:
     """Move still-pending Codex/Claude/Copilot rows of this session's own cards onto it.
 
@@ -916,18 +944,12 @@ def mirror_pending_to_manager_chat(conn: sqlite3.Connection, session_id: str) ->
         return 0
     _ensure_callback_outbox_table(conn)
     try:
-        rows = conn.execute(
-            "SELECT outbox_id, task_id, transition, episode_id, event_id, request_id "
-            f"FROM callback_outbox WHERE state='pending' AND provider IN ({_LANE_PROVIDER_PLACEHOLDERS})",
-            _LANE_PROVIDERS,
-        ).fetchall()
+        rows = _mirror_candidate_rows(conn, session_id)
     except sqlite3.Error:
         return 0
     copied = 0
     for row in rows:
         task_id = _row_value(row, "task_id", 1)
-        if _manager_chat_owner_session(conn, task_id) != session_id:
-            continue
         transition = _row_value(row, "transition", 2)
         episode_id = _row_value(row, "episode_id", 3)
         if enqueue_callback(
@@ -4083,6 +4105,133 @@ def _peek_seed_eligible_members(
         if len(members) >= max(1, int(max_members)):
             break
     return members
+
+
+# NF-2026-03368: an idle poll must not take the task database write lease. A
+# poll that stamps the seat's liveness refreshes the stamp once it is older than
+# this fraction of ROUTE_LIVE_WINDOW. Other seats read the stamp as this seat's
+# liveness (NF-2026-03254), so it stays well inside the window (3 min 45 s of 15).
+ROUTE_SEEN_REFRESH_FRACTION = 0.25
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """The column names of ``table`` (empty when it does not exist). Read-only."""
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _callback_schema_gap(
+    conn: sqlite3.Connection, *, needs_stamp_table: bool, needs_tasks_origin: bool,
+) -> str:
+    """Why the write path still has tables or columns to create, '' when none.
+
+    Looks at exactly what ``_ensure_callback_outbox_table``,
+    ``_ensure_callback_batches_table``, ``_ensure_callback_route_seen_table``
+    and ``_ensure_tasks_origin_thread_column`` would add. Never creates one."""
+    for table, migrated in (
+        ("callback_outbox", _CALLBACK_OUTBOX_MIGRATED_COLUMNS),
+        ("callback_batches", _CALLBACK_BATCHES_MIGRATED_COLUMNS),
+    ):
+        have = _table_columns(conn, table)
+        if not have:
+            return "tables_missing"
+        if any(column not in have for column, _ddl in migrated):
+            return "columns_missing"
+    if needs_stamp_table and not _table_exists(conn, "callback_route_seen"):
+        return "tables_missing"
+    if needs_tasks_origin and "origin_thread_id" not in _table_columns(conn, "tasks"):
+        return "columns_missing"
+    return ""
+
+
+def _poll_write_reason(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    origin_thread_id: str,
+    mirror: bool,
+    rebind: bool,
+    skip_live_origins: bool,
+    stamps: bool,
+    include_seed: bool,
+) -> str:
+    provider = str(provider or "").strip().lower()
+    origin_thread_id = str(origin_thread_id or "").strip()
+    if not provider or not origin_thread_id:
+        return "invalid_route"
+    stamping = stamps and provider in CALLBACK_MANAGER_PROVIDERS
+    gap = _callback_schema_gap(
+        conn,
+        needs_stamp_table=stamping or (rebind and skip_live_origins),
+        needs_tasks_origin=include_seed,
+    )
+    if gap:
+        return gap
+    if stamping:
+        seen_at = _route_origin_last_seen(conn, provider, origin_thread_id, readonly=True)
+        if seen_at is None:
+            return "stamp_missing"
+        age = datetime.now(timezone.utc) - seen_at
+        if age < timedelta(0) or age >= ROUTE_LIVE_WINDOW * ROUTE_SEEN_REFRESH_FRACTION:
+            return "stamp_stale"
+    if mirror and _MANAGER_CHAT_SESSION_RE.fullmatch(origin_thread_id):
+        if _mirror_candidate_rows(conn, origin_thread_id):
+            return "lane_row_to_mirror"
+    if rebind and _rebind_candidate_rows(conn, provider, origin_thread_id, skip_live_origins):
+        return "row_to_rebind"
+    batch = peek_claimable_callback(
+        conn, provider=provider, origin_thread_id=origin_thread_id, include_seed=include_seed,
+    )
+    # A pending quota event comes back with no members: the claim never takes
+    # it (callback_wait_with_quota_events does), so it is not a reason to write.
+    if batch and batch.get("members"):
+        return "seed_eligible" if batch.get("seed_pending") else "claimable"
+    return ""
+
+
+def callback_poll_write_reason(
+    connect: Callable[[], sqlite3.Connection],
+    *,
+    provider: str,
+    origin_thread_id: str,
+    mirror: bool = False,
+    rebind: bool = False,
+    skip_live_origins: bool = False,
+    stamps: bool = False,
+    include_seed: bool = False,
+) -> str:
+    """Why a poll must take the write lease and run the full claim; '' = it may stay read-only.
+
+    NF-2026-03368. The one read-only decision ``manager_loop_wake`` and
+    ``manager_callback_wait`` ask before their write connection. The flags say
+    which steps the caller's write path runs, so only those can count as work:
+    ``mirror`` (Manager Chat lane rows), ``rebind``/``skip_live_origins``,
+    ``stamps`` (the seed refreshes this seat's liveness stamp) and
+    ``include_seed`` (the seed runs). It is built from the predicates those
+    steps use (``_mirror_candidate_rows``, ``_rebind_candidate_rows``,
+    ``_route_origin_last_seen``, ``peek_claimable_callback``), never copies.
+
+    ``connect`` opens a read-only connection; the decision never writes,
+    creates or migrates anything. Any failure (the open, a read) fails open as
+    ``read_failed``: today's full claim runs and a wake is never skipped."""
+    try:
+        conn = connect()
+    except Exception:  # noqa: BLE001 -- fail open: the write path decides
+        return "read_failed"
+    try:
+        return _poll_write_reason(
+            conn,
+            provider=provider,
+            origin_thread_id=origin_thread_id,
+            mirror=mirror,
+            rebind=rebind,
+            skip_live_origins=skip_live_origins,
+            stamps=stamps,
+            include_seed=include_seed,
+        )
+    except Exception:  # noqa: BLE001 -- fail open: a failed read never skips a wake
+        return "read_failed"
+    finally:
+        _close_db_quietly(conn)
 
 
 def release_deferred_review_wake(

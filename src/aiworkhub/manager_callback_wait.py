@@ -807,6 +807,23 @@ def route_callback_wait(
         # acknowledge succeeded, so a retry after a write lease timeout never
         # acknowledges twice and never drops the acknowledgement.
         nonlocal ack_pending, ack_result
+        # NF-2026-03368: an idle poll (every CALLBACK_WAIT_WATCH_POLL_SECONDS)
+        # stays on a read-only connection; the write lease below is taken only
+        # when the seed, stamp, rebind or claim could change something, and
+        # always for a pending acknowledgement or a failed read.
+        if not ack_pending:
+            from . import callback_store
+
+            if not callback_store.callback_poll_write_reason(
+                lambda: core._canonical_connect(readonly=True),
+                provider=provider,
+                origin_thread_id=session_id,
+                rebind=True,
+                skip_live_origins=True,
+                stamps=True,
+                include_seed=True,
+            ):
+                return None
         conn = core._canonical_connect()
         try:
             # The seed stamps this seat's liveness first; the rebind then
