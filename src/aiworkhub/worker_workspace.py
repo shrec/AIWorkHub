@@ -781,6 +781,15 @@ def _terminate_git_process_tree(process: subprocess.Popen[str]) -> bool:
     return process.poll() is not None
 
 
+def _checkout_workers() -> int:
+    """Return git's ``checkout.workers``: cores minus 2 headroom, within 1..8.
+
+    On a slow disk the file writes dominate a launch; eight writers measured
+    about 3x faster than one, and more were not measured.
+    """
+    return max(1, min(8, (os.cpu_count() or 1) - 2))
+
+
 def _git_environment() -> dict[str, str]:
     """Return a noninteractive Git environment without ambient redirection."""
     env = {
@@ -792,10 +801,13 @@ def _git_environment() -> dict[str, str]:
     # NF-2026-01794: Windows git defaults to ``core.longpaths=false`` and the
     # nested union validation sandbox pushes worktree paths past MAX_PATH
     # ("Filename too long"). The scrub above already dropped any inherited
-    # ``GIT_CONFIG_*``, so this single injected entry cannot double-count.
-    env["GIT_CONFIG_COUNT"] = "1"
+    # ``GIT_CONFIG_*``, so the two injected entries cannot double-count.
+    # Entry 1 (NF-2026-03375) lets checkout write a large tree in parallel.
+    env["GIT_CONFIG_COUNT"] = "2"
     env["GIT_CONFIG_KEY_0"] = "core.longpaths"
     env["GIT_CONFIG_VALUE_0"] = "true"
+    env["GIT_CONFIG_KEY_1"] = "checkout.workers"
+    env["GIT_CONFIG_VALUE_1"] = str(_checkout_workers())
     from .workspace_prepare import validation_git_env  # NF-2026-03280: staged objects
     return {**env, **validation_git_env()}
 
