@@ -731,17 +731,64 @@ _WAL_RETRY_BACKOFF_S = 0.05
 
 
 def _set_journal_mode_wal(conn: sqlite3.Connection) -> None:
-    """Set WAL, retrying the bounded lock window. Same shape as callback_store."""
+    conn.execute("PRAGMA journal_mode=WAL")
+
+
+def _open_leased_wal(
+    path: Path,
+    *,
+    isolation_level: str | None,
+    busy_timeout_ms: int,
+    factory: type[sqlite3.Connection],
+    wal_error: Callable[[sqlite3.OperationalError, bool], Exception] | None = None,
+) -> sqlite3.Connection:
+    """Lease, connect, busy_timeout and WAL: the one opener ``callback_store.open_db`` shares.
+
+    The lease is NOT held while a lock retry sleeps: a locked WAL pragma closes
+    that attempt's connection and gives the lease back, sleeps, then leases,
+    connects and sets the pragmas again (a lease the calling thread already
+    holds is re-entrant and stays). ``wal_error(exc, locked)`` lets a caller
+    replace the error the WAL step raises; the retry count and backoff are shared.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(_WAL_RETRY_COUNT):
+        stack = ExitStack()
+        stack.enter_context(db_writer.write_lease(path))
+        conn: sqlite3.Connection | None = None
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
-                raise
-            if attempt == _WAL_RETRY_COUNT - 1:
-                raise
-            time.sleep(_WAL_RETRY_BACKOFF_S * (attempt + 1))
+            conn = sqlite3.connect(
+                str(path),
+                timeout=5.0,
+                isolation_level=isolation_level,
+                factory=factory,
+            )
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            try:
+                _set_journal_mode_wal(conn)
+                conn._lease_stack = stack  # type: ignore[attr-defined]
+                return conn
+            except sqlite3.OperationalError as exc:
+                locked = "locked" in str(exc).lower()
+                if not locked or attempt == _WAL_RETRY_COUNT - 1:
+                    if wal_error is not None:
+                        raise wal_error(exc, locked) from None
+                    raise
+        except BaseException:
+            _release_failed_open(conn, stack)
+            raise
+        _release_failed_open(conn, stack)
+        time.sleep(_WAL_RETRY_BACKOFF_S * (attempt + 1))
+    raise AssertionError("unreachable: the last WAL attempt returns or raises")
+
+
+def _release_failed_open(conn: sqlite3.Connection | None, stack: ExitStack) -> None:
+    """Close a failed attempt's connection, then give its lease back."""
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 -- cleanup must not mask the cause
+            pass
+    stack.close()
 
 
 def _connect(
@@ -794,36 +841,25 @@ def _connect(
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.row_factory = sqlite3.Row
         return conn
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stack = ExitStack()
-    stack.enter_context(db_writer.write_lease(path))
-    leased: sqlite3.Connection | None = None
+    leased = _open_leased_wal(
+        path,
+        isolation_level=None if explicit_txn else "",
+        busy_timeout_ms=bounded_busy,
+        factory=db_writer._LeasedConnection,
+    )
     try:
-        leased = sqlite3.connect(
-            str(path),
-            timeout=5.0,
-            isolation_level=None if explicit_txn else "",
-            factory=db_writer._LeasedConnection,
-        )
-        leased.execute(f"PRAGMA busy_timeout={bounded_busy}")
-        _set_journal_mode_wal(leased)
         leased.execute("PRAGMA synchronous=NORMAL")
         leased.execute("PRAGMA temp_store=MEMORY")
         leased.row_factory = sqlite3.Row
-        leased._lease_stack = stack  # type: ignore[attr-defined]
         if ensure_indexes:
             _ensure_additive_indexes_once(leased, path, restore_busy_ms=bounded_busy)
         return leased
     except BaseException:
-        # Release in the reverse order of acquisition. ``close()`` is a no-op
-        # for the lease until ``_lease_stack`` is set, and ``ExitStack.close``
-        # is idempotent, so this is correct whichever statement failed.
-        if leased is not None:
-            try:
-                leased.close()
-            except Exception:  # noqa: BLE001 -- cleanup must not mask the cause
-                pass
-        stack.close()
+        # ``close()`` gives the lease back through ``_lease_stack``.
+        try:
+            leased.close()
+        except Exception:  # noqa: BLE001 -- cleanup must not mask the cause
+            pass
         raise
 
 

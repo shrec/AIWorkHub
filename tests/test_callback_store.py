@@ -120,7 +120,9 @@ def test_open_db_wal_lock_exhaustion_retries_then_closes_without_leaking(tmp_pat
 
     assert conn.executed.count("PRAGMA journal_mode=WAL") == 5
     assert sleeps == [0.05, 0.1, 0.15000000000000002, 0.2]
-    assert conn.close_count == 1
+    # Every failed attempt closes its own connection before the retry sleep
+    # (the lease is given back there), so five attempts close five times.
+    assert conn.close_count == 5
 
 
 def test_open_db_non_lock_wal_failure_closes_immediately_without_leaking(tmp_path, monkeypatch):

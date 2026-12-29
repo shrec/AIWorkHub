@@ -74,7 +74,17 @@ def test_sqlite_connect_only_inside_leased_factories() -> None:
             assert _enclosing_function(tree, node) == owner, (
                 f"{filename}:{node.lineno} sqlite3.connect bypasses {owner}"
             )
-        assert "write_lease" in text
+        if filename == "callback_store.py":
+            # NF-2026-03374: open_db delegates connect + lease to the one shared
+            # opener in task_store, so the lease is owned there, not in this file.
+            assert "_open_leased_wal" in text
+            store_text = (root / "task_store.py").read_text(encoding="utf-8")
+            store_tree = ast.parse(store_text)
+            connects = [n for n in ast.walk(store_tree) if _is_sqlite_connect(n)]
+            assert any(_enclosing_function(store_tree, n) == "_open_leased_wal" for n in connects)
+            assert "db_writer.write_lease" in store_text
+        else:
+            assert "write_lease" in text
 
 
 

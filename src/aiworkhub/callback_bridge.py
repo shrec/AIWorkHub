@@ -52,6 +52,7 @@ import os
 import queue
 import re
 import socket as _socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -64,6 +65,7 @@ from typing import Any, Mapping
 from . import callback_store
 from . import db_writer
 from . import repository_state
+from . import sqlite_readonly
 from .fd_readiness import wait_readable
 from .app_server_mux import (
     SIDEBAND_REQUEST_DEADLINE_SECONDS as DEFAULT_SIDEBAND_TIMEOUT,
@@ -1829,17 +1831,50 @@ class CallbackBridge:
         atomic_replace(tmp, self._state_path)
 
     # --- health ---
-    def health(self) -> dict[str, Any]:
-        conn = self._conn()
+    def _read_only_health(self) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+        """The health counters through a read-only open, or None for today's path.
+
+        Health only reads, so once the schema is ready and the file exists it
+        must not queue on the write lease or run a migration. A failed open, a
+        degraded (immutable) open or a failed read returns None and the caller
+        takes the write connection exactly as before."""
+        if not self._schema_ready or not self._db_path.is_file():
+            return None
         try:
-            stats = self._callback_store.callback_outbox_stats(conn)
-            sideband_owner_freshness = (
+            conn = sqlite_readonly.connect_readonly(self._db_path)
+        except Exception:  # noqa: BLE001 -- fail over to the write path
+            return None
+        try:
+            if sqlite_readonly.fallback_mode(conn):
+                return None
+            conn.row_factory = sqlite3.Row
+            stats = self._callback_store.callback_outbox_stats(conn, readonly=True)
+            freshness = (
                 self._sideband_owner_freshness_status(conn)
                 if self._transport == "sideband"
                 else None
             )
+            return stats, freshness
+        except Exception:  # noqa: BLE001 -- fail over to the write path
+            return None
         finally:
             conn.close()
+
+    def health(self) -> dict[str, Any]:
+        read_only = self._read_only_health()
+        if read_only is not None:
+            stats, sideband_owner_freshness = read_only
+        else:
+            conn = self._conn()
+            try:
+                stats = self._callback_store.callback_outbox_stats(conn)
+                sideband_owner_freshness = (
+                    self._sideband_owner_freshness_status(conn)
+                    if self._transport == "sideband"
+                    else None
+                )
+            finally:
+                conn.close()
         state = self._read_state()
         stats["bridge"] = "callback_bridge_v1"
         stats["startup_recovered_batch_count"] = self._startup_recovered_batch_count

@@ -298,17 +298,6 @@ def _lease_state_at_each_sleep(
     return held_at_sleep
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low task_store.py:744 _set_journal_mode_wal sleeps 0.05+0.10+0.15+0.20 s "
-        "between PRAGMA journal_mode=WAL retries inside task_store._connect, which "
-        "took the lease at :799: every other writer on the host waits out the backoff "
-        "and the five busy_timeout windows of the retries; "
-        "caller=task_engine.py:116"
-    ),
-)
 def test_task_store_wal_retry_sleeps_without_the_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,17 +328,6 @@ def test_task_store_open_without_lock_retry_never_sleeps_control(
     assert _lease_is_held_elsewhere(db) is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low callback_store.py:219 open_db sleeps 0.05+0.10+0.15+0.20 s between "
-        "PRAGMA journal_mode=WAL retries after taking the lease at :203, so every "
-        "other task-DB writer waits out the backoff of an opener whose lock is held "
-        "by something that is not even queued on the lease; "
-        "caller=core.py:3011"
-    ),
-)
 def test_callback_store_wal_retry_sleeps_without_the_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -468,3 +446,45 @@ def test_uncontended_lease_pays_one_holder_write_and_one_unlink_and_never_reads_
             pass
 
     assert counts == {"replace": 5, "clear": 5, "read": 0, "sites": 5}
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-03374: a lock that never clears still ends with the lease given back
+# ---------------------------------------------------------------------------
+def test_exhausted_wal_lock_gives_the_lease_back_in_both_openers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "tasking" / "task_queue.sqlite"
+    monkeypatch.setattr(db_writer, "_LeasedConnection", _flaky_wal_connection(99))
+    held_at_sleep = _lease_state_at_each_sleep(monkeypatch, db)
+
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        task_store._connect(db, ensure_indexes=False)
+    assert _lease_is_held_elsewhere(db) is False
+
+    monkeypatch.setattr(db_writer, "_LeasedConnection", _flaky_wal_connection(99))
+    with pytest.raises(callback_store.CallbackStoreError) as raised:
+        callback_store.open_db(db)
+    assert raised.value.reason == "wal_lock_retry_exhausted"
+    assert _lease_is_held_elsewhere(db) is False
+
+    assert held_at_sleep == [False] * 8  # four sleeps per opener, never leased
+
+
+def test_bridge_health_answers_while_another_thread_holds_the_lease(
+    tmp_path: Path,
+) -> None:
+    from aiworkhub.callback_bridge import CallbackBridge
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert task_store.initialize_repository(repo)["ok"]
+    db = task_store.canonical_db_path(repo)
+    bridge = CallbackBridge(repo=repo, db_path=db, state_path=repo / "state.json")
+    expected = bridge.health()  # first call readies the schema on the write path
+
+    finished, outcome = _run_while_lease_held(db, bridge.health)
+
+    assert finished, "health queued behind an unrelated writer"
+    assert outcome.get("value") == expected
+    assert _lease_is_held_elsewhere(db) is False

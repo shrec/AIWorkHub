@@ -153,7 +153,6 @@ _WAL_CATEGORY = "callback_store_wal_setup"
 _WAL_LOCK_EXHAUSTED_REASON = "wal_lock_retry_exhausted"
 _WAL_OPERATION_FAILED_REASON = "wal_operation_failed"
 _NOT_READY_CATEGORY = "callback_store_not_ready"
-_WAL_RETRY_COUNT = 5
 
 
 def _sanitize_error_category(value: object) -> str:
@@ -197,34 +196,33 @@ def resolve_db_path(repo: str | Path) -> Path:
     return Path(readiness.canonical_db)
 
 
+def _wal_setup_error(exc: sqlite3.OperationalError, locked: bool) -> CallbackStoreError:
+    """The bounded error ``open_db`` raises for a failed WAL pragma (never driver text)."""
+    return CallbackStoreError(
+        _WAL_CATEGORY, _WAL_LOCK_EXHAUSTED_REASON if locked else _WAL_OPERATION_FAILED_REASON
+    )
+
+
 def open_db(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stack = ExitStack()
-    stack.enter_context(db_writer.write_lease(path))
+    # The shared opener leases, connects and sets WAL; a locked pragma retries
+    # WITHOUT holding the lease through the backoff sleep.
     conn: sqlite3.Connection | None = None
     try:
         try:
-            conn = sqlite3.connect(str(path), timeout=5.0, factory=db_writer._LeasedConnection)
+            conn = task_store._open_leased_wal(
+                path,
+                isolation_level="",
+                busy_timeout_ms=5000,
+                factory=db_writer._LeasedConnection,
+                wal_error=_wal_setup_error,
+            )
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
-            for attempt in range(_WAL_RETRY_COUNT):
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower():
-                        raise CallbackStoreError(_WAL_CATEGORY, _WAL_OPERATION_FAILED_REASON) from None
-                    if attempt == _WAL_RETRY_COUNT - 1:
-                        raise CallbackStoreError(_WAL_CATEGORY, _WAL_LOCK_EXHAUSTED_REASON) from None
-                    time.sleep(0.05 * (attempt + 1))
             conn.execute("PRAGMA synchronous=NORMAL")
         except sqlite3.OperationalError:
             raise CallbackStoreError(_WAL_CATEGORY, _WAL_OPERATION_FAILED_REASON) from None
-        conn._lease_stack = stack  # type: ignore[attr-defined]
         return conn
     except Exception:
         _close_db_quietly(conn)
-        stack.close()
         raise
 
 
@@ -538,8 +536,9 @@ def task_count(conn: sqlite3.Connection) -> int:
     return int(row["n"])
 
 
-def origin_thread_bound_count(conn: sqlite3.Connection) -> int:
-    _ensure_tasks_origin_thread_column(conn)
+def origin_thread_bound_count(conn: sqlite3.Connection, *, migrate: bool = True) -> int:
+    if migrate:
+        _ensure_tasks_origin_thread_column(conn)
     row = conn.execute(
         "SELECT COUNT(*) AS n FROM tasks WHERE origin_thread_id IS NOT NULL AND origin_thread_id != ''"
     ).fetchone()
@@ -4479,11 +4478,13 @@ def recover_dead_letter_row(conn: sqlite3.Connection, outbox_id: int) -> tuple[b
     return True, "superseded"
 
 
-def callback_batch_stats(conn: sqlite3.Connection) -> dict:
+def callback_batch_stats(conn: sqlite3.Connection, *, readonly: bool = False) -> dict:
     """Redacted-safe batch-level health: per-state batch counts, current
     inflight batch size, oldest pending batch age, and a bounded non-secret
-    last error -- never a full origin_thread_id or callback payload text."""
-    _ensure_callback_batches_table(conn)
+    last error -- never a full origin_thread_id or callback payload text.
+    ``readonly`` skips the schema migration so a read-only connection works."""
+    if not readonly:
+        _ensure_callback_batches_table(conn)
     counts = {state: 0 for state in CALLBACK_BATCH_STATES}
     for row in conn.execute("SELECT state, COUNT(*) AS n FROM callback_batches GROUP BY state"):
         if row["state"] in counts:
@@ -4524,12 +4525,14 @@ def callback_batch_stats(conn: sqlite3.Connection) -> dict:
     }
 
 
-def callback_outbox_stats(conn: sqlite3.Connection) -> dict:
+def callback_outbox_stats(conn: sqlite3.Connection, *, readonly: bool = False) -> dict:
     """Redacted-safe outbox health: bound/unbound task counts, per-state
     outbox counts, last delivery, and last dead-letter -- never a full
-    origin_thread_id, only a short trailing suffix elsewhere."""
-    _ensure_callback_outbox_table(conn)
-    _ensure_tasks_origin_thread_column(conn)
+    origin_thread_id, only a short trailing suffix elsewhere. ``readonly``
+    skips the schema migrations so a read-only connection works."""
+    if not readonly:
+        _ensure_callback_outbox_table(conn)
+        _ensure_tasks_origin_thread_column(conn)
     counts = {state: 0 for state in CALLBACK_OUTBOX_STATES}
     for row in conn.execute("SELECT state, COUNT(*) AS n FROM callback_outbox GROUP BY state"):
         if row["state"] in counts:
@@ -4542,7 +4545,7 @@ def callback_outbox_stats(conn: sqlite3.Connection) -> dict:
         "SELECT task_id, transition, updated_at, last_error FROM callback_outbox "
         "WHERE state='dead_letter' ORDER BY updated_at DESC LIMIT 1"
     ).fetchone()
-    bound_task_count = origin_thread_bound_count(conn)
+    bound_task_count = origin_thread_bound_count(conn, migrate=not readonly)
     total_task_count = task_count(conn)
     # NF-2026-00843: backlog truth per provider -- how many pending rows, how
     # old, how many are only repeat copies of a wake already on that route.
@@ -4580,7 +4583,7 @@ def callback_outbox_stats(conn: sqlite3.Connection) -> dict:
         "last_dead_letter_transition": last_dead_letter["transition"] if last_dead_letter else "",
         "last_dead_letter_at": last_dead_letter["updated_at"] if last_dead_letter else "",
         "last_dead_letter_error": (last_dead_letter["last_error"] or "")[:300] if last_dead_letter else "",
-        "batches": callback_batch_stats(conn),
+        "batches": callback_batch_stats(conn, readonly=readonly),
     }
 
 
