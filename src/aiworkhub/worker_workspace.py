@@ -54,6 +54,7 @@ if __package__:
     from .closure_probe_scope import shared_closure_probes
     from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, annotate_starvation, attach_starvation, bind_row_limits, clear_row_limits, row_cpu_starved, run_watched, timeout_reason_detail, wait_appcontainer_watched
     from . import validation_private_tmp as _private_tmp  # NF-2026-02672
+    from . import exec_probe  # NF-2026-03331
 else:
     slotted = shared_closure_probes = lambda max_wait_seconds=0, **_options: lambda fn: fn
     try:  # script mode: the file's own dir is on sys.path unless loaded bare
@@ -419,7 +420,7 @@ VALIDATION_EXEC_SCRATCH_ROOT_ENV = "AIWORKHUB_VALIDATION_EXEC_SCRATCH_ROOT"
 _DEFAULT_EXEC_SCRATCH_ROOTS: tuple[Path, ...] = runtime_temp.NO_REPO_EXEC_SCRATCH_ROOTS
 SANDBOX_VALIDATION_EXEC_SCRATCH = "/validation-exec-scratch"
 _EXEC_SCRATCH_NAME_PREFIX = "aiworkhub_validation_exec_"
-_EXEC_PROBE_SCRIPT = b"#!/bin/sh\nexit 0\n"
+_EXEC_PROBE_SCRIPT = exec_probe.EXEC_PROBE_SCRIPT if __package__ else b"#!/bin/sh\nexit 0\n"
 
 # B328: AITools/taskdb.py's DEFAULT_DB resolves relative to its own
 # ``__file__``. Inside an isolated git worktree that file is the WORKTREE's
@@ -5957,86 +5958,12 @@ def _exec_scratch_candidate_roots() -> tuple[Path, ...]:
 
 
 def _probe_exec_capable_dir(directory: Path) -> bool:
-    """Best-effort, self-cleaning probe: can a regular file placed directly in
-    *directory* actually be executed? Returns False (never raises) for any
-    reason a candidate scratch root is unusable -- missing, not a directory,
-    full, or genuinely mounted noexec. A noexec mount surfaces here as
-    ``PermissionError`` (EACCES) from the kernel's own exec(2) check, which is
-    exactly the B751 rc=126 failure mode, reproduced deliberately and safely
-    against a disposable probe file instead of the worker's real payload.
+    """Best-effort, self-cleaning probe: can a file placed directly in
+    *directory* be executed? Two tries, 5 s then 30 s (a slow disk is no
+    noexec mount). Never raises; the work and the named cause live in
+    ``exec_probe`` (NF-2026-03331).
     """
-    if directory.is_symlink() or not directory.is_dir():
-        return False
-    windows = sys.platform == "win32"
-    suffix = ".exe" if windows else ""
-    # Short name: the AppContainer union2 scratch already sits near MAX_PATH and
-    # CreateProcess refuses a longer image path (WinError 206 -> ``noexec``).
-    # The directory is freshly and exclusively created, so 8 hex chars suffice.
-    probe_path = directory / f".xp{uuid.uuid4().hex[:8]}{suffix}"
-    if windows:
-        comspec = os.environ.get("COMSPEC", "").strip()
-        if not comspec:
-            return False
-        try:
-            probe_payload = Path(comspec).read_bytes()
-        except OSError:
-            return False
-    else:
-        probe_payload = _EXEC_PROBE_SCRIPT
-    try:
-        # The executable bit is requested directly on the atomic O_CREAT --
-        # never via a separate chmod(2)/fchmod(2) follow-up call. This keeps
-        # the probe itself usable even where chmod-family syscalls are denied
-        # (e.g. this exact code running nested under its own
-        # ``_apply_metadata_seccomp`` deny-list) and closes the TOCTOU window
-        # a create-then-chmod sequence would otherwise leave open.
-        # ``O_BINARY`` is mandatory on Windows.  Without it, writing a native
-        # executable through ``os.write`` performs CRLF translation and
-        # silently corrupts the private COMSPEC copy used by the probe.
-        fd = os.open(
-            probe_path,
-            os.O_CREAT
-            | os.O_EXCL
-            | os.O_WRONLY
-            | getattr(os, "O_BINARY", 0),
-            0o700,
-        )
-    except OSError:
-        return False
-    try:
-        try:
-            os.write(fd, probe_payload)
-        finally:
-            os.close(fd)
-        if windows:
-            # Execute a private copy from the candidate itself. Invoking the
-            # original COMSPEC on a .cmd file would only prove that cmd.exe
-            # can *read* the directory, not that Windows policy permits a
-            # native validation artifact located there to execute.
-            argv = [str(probe_path), "/d", "/c", "exit 0"]
-            probe_env = {
-                "COMSPEC": comspec,
-                "PATH": os.environ.get("PATH", ""),
-                "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
-            }
-        else:
-            argv = [str(probe_path)]
-            probe_env = {"PATH": "/usr/bin:/bin"}
-        result = subprocess.run(
-            argv,
-            cwd=str(directory),
-            env=probe_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-            shell=False,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    finally:
-        probe_path.unlink(missing_ok=True)
+    return exec_probe.probe_with_retry(directory)
 
 
 def _probe_metadata_capable_dir(directory: Path) -> bool:
@@ -6269,7 +6196,7 @@ def provision_validation_exec_scratch(
         except OSError:
             pass
         if not _probe_exec_capable_dir(scratch_dir):
-            tried.append(f"{root}:noexec")
+            tried.append(f"{root}:noexec{exec_probe.take_cause(scratch_dir)}")
             shutil.rmtree(scratch_dir, ignore_errors=True)
             continue
         if not _probe_metadata_capable_dir(scratch_dir):

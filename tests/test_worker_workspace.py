@@ -1183,6 +1183,7 @@ def test_package_runtime_temp_loader_rejects_missing_private_support_without_top
         "validation_compiler_cache.py",  # NF-2026-02097
         "cachedir_tag.py",  # NF-2026-02631
         "validation_private_tmp.py",  # NF-2026-02672
+        "exec_probe.py",  # NF-2026-03331: worker_workspace imports it at module load
         "worker_workspace.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
