@@ -21,6 +21,9 @@ from aiworkhub import (
 EARLY = "2026-01-01T00:00:00+00:00"
 LATE = "2026-02-01T00:00:00+00:00"
 LATER = "2026-03-01T00:00:00+00:00"
+# NF-2026-03385: a sibling counts only when it does the same work (objective and
+# allowed_writes); the topic alone is a wave label and proves nothing.
+WORK = {"objective": "Fix the wave defect.", "allowed_writes": ["src/a.py"]}
 RANKED = ["archive", "supersede", "replay", "relaunch", "keep"]
 AUTHORITY_FLAGS = {
     "runtime_authority": False,
@@ -93,10 +96,10 @@ def _delta(monkeypatch, verified):
 def _mixed_cards():
     return [
         _card("needfix-NF-2026-00010", topic="t1", terminal_substatus="worker_failed"),
-        _card("D-old", topic="t2", terminal_substatus="timed_out"),
-        _card("D-new", topic="t2", status="finished", created_at=LATE),
-        _card("S-old", topic="t3", terminal_substatus="cancelled"),
-        _card("S-new", topic="t3", status="pending", created_at=LATE),
+        _card("D-old", topic="t2", terminal_substatus="timed_out", **WORK),
+        _card("D-new", topic="t2", status="finished", created_at=LATE, **WORK),
+        _card("S-old", topic="t3", terminal_substatus="exited", **WORK),
+        _card("S-new", topic="t3", status="pending", created_at=LATE, **WORK),
         _card("R-1", topic="t4", terminal_substatus="worker_failed",
               rework_predecessor={"task_id": "P-1"}),
         _card("L-2", topic="t5", terminal_substatus="launch_failed"),
@@ -173,8 +176,8 @@ def test_open_or_missing_needfix_does_not_archive(tmp_path, state):
 @pytest.mark.parametrize("sibling_status", ["finished", "archived"])
 def test_archive_when_a_later_same_topic_card_is_done(tmp_path, sibling_status):
     cards = [
-        _card("T-old", terminal_substatus="worker_failed"),
-        _card("T-new", status=sibling_status, created_at=LATE),
+        _card("T-old", terminal_substatus="worker_failed", **WORK),
+        _card("T-new", status=sibling_status, created_at=LATE, **WORK),
     ]
     result = _triage(tmp_path, cards)
     row = _row(result, "T-old")
@@ -196,25 +199,29 @@ def test_archive_when_a_later_same_topic_card_is_done(tmp_path, sibling_status):
         {"status": "blocked"},
         {"created_at": "not-a-timestamp"},
         {"created_at": "2026-02-01T00:00:00"},
+        {"objective": "Another objective entirely."},
+        {"allowed_writes": ["src/other.py"]},
+        {"objective": "", "allowed_writes": []},
     ],
     ids=[
         "same-instant", "older", "other-topic", "no-topic",
         "superseded", "also-blocked", "unparseable-time", "naive-vs-aware-time",
+        "other-objective", "other-allowed-writes", "names-no-work",
     ],
 )
 def test_siblings_that_do_not_prove_a_later_outcome_are_ignored(tmp_path, sibling):
     cards = [
-        _card("T-old", terminal_substatus="worker_failed"),
-        _card("T-other", **{"status": "finished", "created_at": LATE, **sibling}),
+        _card("T-old", terminal_substatus="worker_failed", **WORK),
+        _card("T-other", **{**WORK, "status": "finished", "created_at": LATE, **sibling}),
     ]
     assert _row(_triage(tmp_path, cards), "T-old")["recommendation"] == "relaunch"
 
 
 @pytest.mark.parametrize("sibling_status", ["pending", "processing", "review"])
-def test_supersede_when_a_later_same_topic_card_is_live(tmp_path, sibling_status):
+def test_supersede_when_a_later_card_doing_the_same_work_is_live(tmp_path, sibling_status):
     cards = [
-        _card("T-old", terminal_substatus="worker_failed"),
-        _card("T-new", status=sibling_status, created_at=LATE),
+        _card("T-old", terminal_substatus="exited", **WORK),
+        _card("T-new", status=sibling_status, created_at=LATE, **WORK),
     ]
     row = _row(_triage(tmp_path, cards), "T-old")
 
@@ -225,10 +232,10 @@ def test_supersede_when_a_later_same_topic_card_is_live(tmp_path, sibling_status
 
 def test_the_earliest_later_sibling_is_named_and_ties_break_on_task_id(tmp_path):
     cards = [
-        _card("T-old", terminal_substatus="worker_failed"),
-        _card("T-z", status="pending", created_at=LATE),
-        _card("T-a", status="pending", created_at=LATER),
-        _card("T-n", status="review", created_at=LATE),
+        _card("T-old", terminal_substatus="exited", **WORK),
+        _card("T-z", status="pending", created_at=LATE, **WORK),
+        _card("T-a", status="pending", created_at=LATER, **WORK),
+        _card("T-n", status="review", created_at=LATE, **WORK),
     ]
     row = _row(_triage(tmp_path, cards), "T-old")
     assert (row["recommendation"], row["sibling_task_id"]) == ("supersede", "T-n")
@@ -321,7 +328,10 @@ def test_keep_when_no_substatus_is_recorded(tmp_path, recorded):
         ("resolved", "finished", "pending", True, "worker_failed", "archive"),
         ("resolved", None, "pending", True, "worker_failed", "archive"),
         (None, "archived", "processing", True, "worker_failed", "archive"),
-        (None, None, "review", True, "worker_failed", "supersede"),
+        (None, None, "review", True, "exited", "supersede"),
+        # An operational end state is decided before the live-sibling rule.
+        (None, None, "review", True, "worker_failed", "replay"),
+        (None, None, "review", False, "worker_failed", "relaunch"),
         (None, None, None, True, "worker_failed", "replay"),
         (None, None, None, False, "worker_failed", "relaunch"),
         (None, None, None, False, "exited", "keep"),
@@ -334,12 +344,14 @@ def test_first_rule_wins_when_several_apply(
     _delta(monkeypatch, verified)
     task_id = "needfix-NF-2026-00007"
     cards = [
-        _card(task_id, terminal_substatus=substatus, rework_predecessor={"task_id": "T-pred"})
+        _card(
+            task_id, terminal_substatus=substatus, rework_predecessor={"task_id": "T-pred"}, **WORK,
+        )
     ]
     if closed_sibling:
-        cards.append(_card("T-closed", status=closed_sibling, created_at=LATER))
+        cards.append(_card("T-closed", status=closed_sibling, created_at=LATER, **WORK))
     if live_sibling:
-        cards.append(_card("T-live", status=live_sibling, created_at=LATE))
+        cards.append(_card("T-live", status=live_sibling, created_at=LATE, **WORK))
 
     result = _triage(tmp_path, cards, needfix=lambda needfix_id: needfix_state)
     assert _row(result, task_id)["recommendation"] == expected
@@ -347,8 +359,8 @@ def test_first_rule_wins_when_several_apply(
 
 def test_needfix_evidence_is_named_before_sibling_evidence(tmp_path):
     cards = [
-        _card("needfix-NF-2026-00008", terminal_substatus="worker_failed"),
-        _card("T-done", status="finished", created_at=LATE),
+        _card("needfix-NF-2026-00008", terminal_substatus="worker_failed", **WORK),
+        _card("T-done", status="finished", created_at=LATE, **WORK),
     ]
     row = _row(_triage(tmp_path, cards, needfix=_resolved("NF-2026-00008")), cards[0]["task_id"])
 
@@ -362,8 +374,8 @@ def test_unreadable_needfix_keeps_the_card_with_a_named_reason(tmp_path):
         raise RuntimeError("database is locked")
 
     cards = [
-        _card("needfix-NF-2026-00002", terminal_substatus="worker_failed"),
-        _card("T-live", status="pending", created_at=LATE),
+        _card("needfix-NF-2026-00002", terminal_substatus="worker_failed", **WORK),
+        _card("T-live", status="pending", created_at=LATE, **WORK),
     ]
     row = _row(_triage(tmp_path, cards, needfix=locked), "needfix-NF-2026-00002")
 
@@ -376,8 +388,8 @@ def test_a_done_sibling_still_archives_when_the_needfix_is_unreadable(tmp_path):
         raise RuntimeError("database is locked")
 
     cards = [
-        _card("needfix-NF-2026-00002", terminal_substatus="worker_failed"),
-        _card("T-done", status="finished", created_at=LATE),
+        _card("needfix-NF-2026-00002", terminal_substatus="worker_failed", **WORK),
+        _card("T-done", status="finished", created_at=LATE, **WORK),
     ]
     row = _row(_triage(tmp_path, cards, needfix=locked), "needfix-NF-2026-00002")
 
@@ -625,8 +637,7 @@ def test_each_card_gets_exactly_one_recommendation(tmp_path, monkeypatch):
     assert len(_rows(result)) == result["counts"]["blocked"] == 8
     assert sum(result["counts"]["by_recommendation"].values()) == 8
     assert result["counts"]["by_substatus"] == {
-        "cancelled": 1,
-        "exited": 1,
+        "exited": 2,
         "launch_failed": 1,
         "liveness_lost": 1,
         "timed_out": 1,
@@ -717,11 +728,20 @@ def test_input_cards_are_not_mutated(tmp_path, monkeypatch):
 
 def test_relaunch_substatuses_are_a_named_subset_of_what_the_system_writes():
     relaunch = stale_recovery.RELAUNCH_SUBSTATUSES
-    written = task_fsm.LAUNCHER_TERMINAL_SUBSTATUSES | task_fsm.MARK_TERMINAL_FAILURE_SUBSTATUSES
+    # process_lost has one writer, stale_recovery.mark_process_lost (task_store refuses it).
+    written = (
+        task_fsm.LAUNCHER_TERMINAL_SUBSTATUSES
+        | task_fsm.MARK_TERMINAL_FAILURE_SUBSTATUSES
+        | {stale_recovery.PROCESS_LOST_SUBSTATUS}
+    )
 
-    assert relaunch == {"worker_failed", "liveness_lost", "launch_failed", "timed_out", "cancelled"}
+    assert relaunch == {
+        "worker_failed", "liveness_lost", "launch_failed", "timed_out", "cancelled",
+        "process_lost", "finalize_failed",
+    }
     assert relaunch <= task_fsm.KNOWN_TERMINAL_SUBSTATUSES
     assert relaunch <= written
+    assert stale_recovery.FINALIZATION_RETRY_SUBSTATUSES <= relaunch
 
 
 def test_closed_needfix_statuses_are_a_named_subset_of_the_store_vocabulary():
@@ -753,11 +773,12 @@ def _insert(
 ):
     connection = sqlite3.connect(db)
     connection.execute(
-        "INSERT INTO tasks(task_id, topic, status, worker_status, card_json, created_at, "
-        "updated_at, archived_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks(task_id, topic, status, worker_status, objective, card_json, "
+        "created_at, updated_at, archived_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            task_id, topic, status, status, json.dumps({"task_id": task_id, **card}),
-            created_at, updated_at or created_at, archived_at,
+            task_id, topic, status, status, card.get("objective", ""),
+            json.dumps({"task_id": task_id, **card}), created_at, updated_at or created_at,
+            archived_at,
         ),
     )
     connection.commit()
@@ -785,12 +806,14 @@ def test_store_reader_classifies_every_branch_without_writing(tmp_path, store, m
     _insert(store, f"needfix-{resolved}", topic="t1", terminal_substatus="worker_failed")
     _insert(store, f"needfix-{archived}-r1", topic="t1a", terminal_substatus="timed_out")
     _insert(store, f"needfix-{still_open}", topic="t1b", terminal_substatus="worker_failed")
-    _insert(store, "D-old", topic="t2", terminal_substatus="timed_out")
-    _insert(store, "D-new", topic="t2", status="finished", created_at=LATE)
-    _insert(store, "A-old", topic="t2b", terminal_substatus="timed_out")
-    _insert(store, "A-new", topic="t2b", status="finished", created_at=LATE, archived_at=LATER)
-    _insert(store, "S-old", topic="t3", terminal_substatus="cancelled")
-    _insert(store, "S-new", topic="t3", status="pending", created_at=LATE)
+    _insert(store, "D-old", topic="t2", terminal_substatus="timed_out", **WORK)
+    _insert(store, "D-new", topic="t2", status="finished", created_at=LATE, **WORK)
+    _insert(store, "A-old", topic="t2b", terminal_substatus="timed_out", **WORK)
+    _insert(
+        store, "A-new", topic="t2b", status="finished", created_at=LATE, archived_at=LATER, **WORK,
+    )
+    _insert(store, "S-old", topic="t3", terminal_substatus="exited", **WORK)
+    _insert(store, "S-new", topic="t3", status="pending", created_at=LATE, **WORK)
     _insert(store, "R-1", topic="t4", terminal_substatus="worker_failed",
             rework_predecessor={"task_id": "P-1"})
     _insert(store, "L-1", topic="t5", terminal_substatus="liveness_lost")

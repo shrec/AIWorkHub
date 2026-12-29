@@ -6,8 +6,9 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from aiworkhub import (
     completion_inbox,
@@ -332,13 +333,26 @@ RECOMMENDATION_RANK = {
 }
 
 # Operational run failures; a named subset of task_fsm.KNOWN_TERMINAL_SUBSTATUSES, pinned by test.
+# ``process_lost`` and ``finalize_failed`` are operational too (NF-2026-03385): the worker or its
+# finalizer was lost, so a later card of the same topic says nothing about this one.
 RELAUNCH_SUBSTATUSES = frozenset({
     "worker_failed",
     "liveness_lost",
     "launch_failed",
     "timed_out",
     "cancelled",
+    "process_lost",
+    "finalize_failed",
 })
+
+# Substatuses whose first call is ``retry_finalization`` (re-run the finalizer); every other
+# operational substatus is ``retry_terminal``. ``finalize_failed`` is never an automatic retry:
+# the reconciler's own subset (``task_reconciler.OPERATIONAL_RETRY_SUBSTATUSES``) leaves it out.
+FINALIZATION_RETRY_SUBSTATUSES = frozenset({"finalize_failed"})
+
+# A ``process_lost`` card with a verified rework delta is shown as ``replay`` by the triage, but
+# the automatic retry carries that same delta, so ``relaunch_candidates`` still offers it.
+_REPLAY_RETRY_SUBSTATUSES = frozenset({"process_lost"})
 
 # NF-2026-01777: the one dead_process_reconciled episode that is purely operational.
 NEVER_STARTED_SUBSTATUS = "dead_process_reconciled"
@@ -377,11 +391,24 @@ NEEDFIX_CLOSED_STATUSES = frozenset({"resolved", "archived"})
 _SIBLING_DONE_STATUSES = ("finished", "archived")
 _SIBLING_LIVE_STATUSES = ("pending", "processing", "review")
 _STORE_SCAN_CAP = 5000
+# Full sibling cards read per call, newest first; a cut is reported in ``scan_capped`` and
+# a sibling past it counts as unreadable (``keep``), never as absent.
+_SIBLING_READ_CAP = 500
 _NEEDFIX_CARD_ID = re.compile(r"needfix-(NF-[0-9]{4}-[0-9]+)(?:-r[0-9]+)?")
 _READ_FAILURE = "_read_failure"
 
-# (created_at, task_id, canonical status) of one same-topic card.
-_Sibling = tuple[datetime | None, str, str]
+
+class _Sibling(NamedTuple):
+    """One done or live card of a topic; it counts only when it does the same work."""
+
+    created: datetime | None
+    task_id: str
+    status: str
+    topic: str
+    work: str  # ``_work_identity`` of the card, "" when it names no work
+    predecessor_task_id: str  # explicit lineage: this card's ``rework_predecessor``
+    predecessor_request_id: str
+    unreadable: str  # the named read failure, "" for a card that was read
 
 
 def _attempt(label: str, read: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, str]:
@@ -407,28 +434,77 @@ def _is_later(candidate: datetime | None, base: datetime | None) -> bool:
     return candidate > base
 
 
-def _sibling_index(cards: Iterable[Mapping[str, Any]]) -> dict[str, list[_Sibling]]:
-    index: dict[str, list[_Sibling]] = {}
+def _work_identity(card: Mapping[str, Any]) -> str:
+    """Digest of the work a card asks for (objective and allowed_writes), else ``""``.
+
+    ``task_store.card_content_identity`` is the owner of the digest, but its key set
+    also hashes task_id, runner and topic, so no two cards ever share the full
+    identity; it is applied to the two keys that say what the work is. A card that
+    names no objective or no allowed_writes has no identity and matches nothing.
+    """
+    objective = str(card.get("objective") or "").strip()
+    writes = card.get("allowed_writes")
+    if not objective or not writes:
+        return ""
+    if isinstance(writes, (list, tuple)):
+        writes = sorted(str(path) for path in writes)
+    return task_store.card_content_identity({"objective": objective, "allowed_writes": writes})
+
+
+def _sibling_index(cards: Iterable[Mapping[str, Any]]) -> list[_Sibling]:
+    index: list[_Sibling] = []
     for card in cards:
         topic = str(card.get("topic") or "")
         status = task_store.canonical_status(card)
-        if topic and status in _SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES:
-            index.setdefault(topic, []).append(
-                (_created_at(card), str(card.get("task_id") or ""), status)
-            )
+        if not topic or status not in _SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES:
+            continue
+        predecessor = card.get("rework_predecessor")
+        if not isinstance(predecessor, Mapping):
+            predecessor = {}
+        index.append(_Sibling(
+            _created_at(card),
+            str(card.get("task_id") or ""),
+            status,
+            topic,
+            _work_identity(card),
+            str(predecessor.get("task_id") or "").strip(),
+            str(predecessor.get("request_id") or "").strip(),
+            str(card.get(_READ_FAILURE) or ""),
+        ))
     return index
 
 
 def _earliest_later_sibling(
-    index: Mapping[str, list[_Sibling]], card: Mapping[str, Any], statuses: tuple[str, ...],
+    index: Iterable[_Sibling], card: Mapping[str, Any], statuses: tuple[str, ...],
+    *, unreadable: bool = False,
 ) -> _Sibling | None:
+    """The earliest later card of the card's topic that does the same work.
+
+    Same topic alone never matches: a sibling counts only with an equal
+    ``_work_identity`` or an explicit lineage (its ``rework_predecessor`` names this
+    task, or this card's launch request). ``unreadable=True`` instead answers the
+    earliest later same-topic card whose read failed, which proves nothing either way.
+    """
     task_id = str(card.get("task_id") or "")
+    topic = str(card.get("topic") or "")
+    identity = _work_identity(card)
+    request_id = str(card.get("launch_request_id") or "").strip()
     created = _created_at(card)
+
+    def same_work(sibling: _Sibling) -> bool:
+        return bool(
+            (identity and sibling.work == identity)
+            or (task_id and sibling.predecessor_task_id == task_id)
+            or (request_id and sibling.predecessor_request_id == request_id)
+        )
+
     later = [
-        sibling for sibling in index.get(str(card.get("topic") or ""), ())
-        if sibling[1] != task_id and sibling[2] in statuses and _is_later(sibling[0], created)
+        sibling for sibling in index
+        if sibling.topic == topic and sibling.task_id != task_id
+        and sibling.status in statuses and _is_later(sibling.created, created)
+        and (bool(sibling.unreadable) if unreadable else (not sibling.unreadable and same_work(sibling)))
     ]
-    return min(later, key=lambda sibling: (sibling[0], sibling[1]), default=None)
+    return min(later, key=lambda sibling: (sibling.created, sibling.task_id), default=None)
 
 
 def _needfix_id(task_id: str) -> str | None:
@@ -469,6 +545,61 @@ def _read_card(
     return card if card is not None else {**row, _READ_FAILURE: failure or "card_missing"}
 
 
+@lru_cache(maxsize=4 * _SIBLING_READ_CAP)
+def _sibling_work_fields(
+    root: Path, readiness: task_store.StorageReadiness, task_id: str, updated_at: str,
+) -> Mapping[str, Any]:
+    """What a list row lacks about a sibling's work; ``updated_at`` keys the version read.
+
+    The reconciler asks on every scan while a blocked card waits, and a full card read
+    costs about 4 ms: 500 unchanged siblings were 2 s of every 30 s scan. A failed read
+    raises, so it is never remembered.
+    """
+    card = task_store.get_task(root, task_id, readiness=readiness)
+    if card is None:
+        raise LookupError("card_missing")
+    return {key: card.get(key) for key in ("objective", "allowed_writes", "rework_predecessor")}
+
+
+def _read_sibling_cards(
+    root: Path, readiness: task_store.StorageReadiness, blocked: Iterable[Mapping[str, Any]],
+    capped: list[str],
+) -> list[Mapping[str, Any]]:
+    """The done and live cards that may have replaced a blocked card, with their work.
+
+    Topic is only the cheap pre-filter: list rows carry no allowed_writes or lineage,
+    so a candidate is a same-topic card created later than a blocked card of that
+    topic, read in full (newest first, at most ``_SIBLING_READ_CAP``) so that
+    ``_sibling_index`` can compare the work itself.
+    """
+    created_by_topic: dict[str, list[datetime | None]] = {}
+    for card in blocked:
+        topic = str(card.get("topic") or "")
+        if topic:
+            created_by_topic.setdefault(topic, []).append(_created_at(card))
+    rows: list[Mapping[str, Any]] = []
+    for status in (_SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES if created_by_topic else ()):
+        listed = task_store.list_tasks(root, status=status, limit=_STORE_SCAN_CAP)
+        if len(listed) >= _STORE_SCAN_CAP:
+            capped.append(status)
+        for row in listed:
+            bases = created_by_topic.get(str(row.get("topic") or ""), ())
+            created = _created_at(row)
+            if any(_is_later(created, base) for base in bases):
+                rows.append(row)
+    rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
+    if len(rows) > _SIBLING_READ_CAP:
+        capped.append("sibling_cards")
+    cards: list[Mapping[str, Any]] = []
+    for position, row in enumerate(rows):
+        fields, failure = (None, "sibling_read_cap") if position >= _SIBLING_READ_CAP else _attempt(
+            "card_unreadable", _sibling_work_fields, root, readiness,
+            str(row.get("task_id") or ""), str(row.get("updated_at") or ""),
+        )
+        cards.append({**row, **fields} if fields else {**row, _READ_FAILURE: failure})
+    return cards
+
+
 def _read_store(
     root: Path, topic: str | None, limit: int,
 ) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], int, list[str]]:
@@ -479,13 +610,7 @@ def _read_store(
         listed = [row for row in listed if str(row.get("topic") or "") == topic]
     chosen = listed[:limit]
     blocked = [_read_card(root, readiness, row) for row in chosen]
-    topics = {str(row.get("topic") or "") for row in chosen} - {""}
-    others: list[Mapping[str, Any]] = []
-    for status in (_SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES if topics else ()):
-        rows = task_store.list_tasks(root, status=status, limit=_STORE_SCAN_CAP)
-        if len(rows) >= _STORE_SCAN_CAP:
-            capped.append(status)
-        others.extend(row for row in rows if str(row.get("topic") or "") in topics)
+    others = _read_sibling_cards(root, readiness, blocked, capped)
     return blocked, others, len(listed), capped
 
 
@@ -505,13 +630,14 @@ def _classify_blocked(
     card: Mapping[str, Any],
     *,
     root: Path,
-    siblings: Mapping[str, list[_Sibling]],
+    siblings: Iterable[_Sibling],
     needfix_status: Callable[[str], str | None],
     relaunch_substatuses: frozenset[str] = RELAUNCH_SUBSTATUSES,
 ) -> dict[str, Any]:
     # core imports this module, so the owner of the failure-class read is imported lazily.
     from aiworkhub import core
 
+    siblings = list(siblings)
     task_id = str(card.get("task_id") or "")
     substatus = str(card.get("terminal_substatus") or "").strip() or None
     row: dict[str, Any] = {
@@ -539,12 +665,28 @@ def _classify_blocked(
         return decide("archive", f"NeedFix {needfix_id} is {closed}.")
     done = _earliest_later_sibling(siblings, card, _SIBLING_DONE_STATUSES)
     if done:
-        return decide("archive", f"Later same-topic card {done[1]} is {done[2]}.", done[1])
+        return decide(
+            "archive", f"Later card {done.task_id} doing the same work is {done.status}.",
+            done.task_id,
+        )
     if needfix_failure:
         return decide("keep", f"NeedFix status could not be read ({needfix_failure}).")
-    live = _earliest_later_sibling(siblings, card, _SIBLING_LIVE_STATUSES)
+    unread = _earliest_later_sibling(
+        siblings, card, _SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES, unreadable=True,
+    )
+    if unread:
+        return decide(
+            "keep", f"Later same-topic card {unread.task_id} could not be read ({unread.unreadable}).",
+        )
+    # An operational end state is decided before the live-sibling rule: the lost worker's
+    # work is recovered, never dropped for a live card that may be doing something else.
+    operational = substatus in relaunch_substatuses or bool(never_started_request_id(card))
+    live = None if operational else _earliest_later_sibling(siblings, card, _SIBLING_LIVE_STATUSES)
     if live:
-        return decide("supersede", f"Later same-topic card {live[1]} is {live[2]}.", live[1])
+        return decide(
+            "supersede", f"Later card {live.task_id} doing the same work is {live.status}.",
+            live.task_id,
+        )
     if card.get("rework_predecessor"):
         verified, delta_failure = _attempt(
             "rework_delta_unreadable", _sealed_delta, root, card["rework_predecessor"],
@@ -554,7 +696,13 @@ def _classify_blocked(
         if delta_failure:
             return decide("keep", f"Rework delta could not be verified ({delta_failure}).")
     if substatus in relaunch_substatuses:
-        return decide("relaunch", f"terminal_substatus {substatus} is an operational failure.")
+        first_call = (
+            "retry_finalization" if substatus in FINALIZATION_RETRY_SUBSTATUSES else "retry_terminal"
+        )
+        return decide(
+            "relaunch",
+            f"terminal_substatus {substatus} is an operational failure; call {first_call} first.",
+        )
     if never_started_request_id(card):
         return decide(
             "relaunch",
@@ -656,6 +804,9 @@ def relaunch_candidates(
     (or ``blocked``, the never-started episode) are read in full, most recently
     updated first, and at most ``limit`` cards are classified.  Returns
     ``[(card, row), ...]`` for every ``relaunch`` recommendation plus bounds.
+
+    NF-2026-03385: a ``process_lost`` card the triage shows as ``replay`` (it has a
+    verified rework delta) is offered too, because the retry carries that delta.
     """
     root = Path(root)
     limit = max(1, min(int(limit), _STORE_SCAN_CAP))
@@ -665,12 +816,8 @@ def relaunch_candidates(
     matching = [row for row in listed if str(row.get("worker_status") or "") in readable_statuses]
     chosen = matching[:limit]
     cards = [_read_card(root, readiness, row) for row in chosen]
-    topics = {str(card.get("topic") or "") for card in cards} - {""}
-    others: list[Mapping[str, Any]] = []
-    for status in (_SIBLING_DONE_STATUSES + _SIBLING_LIVE_STATUSES if topics else ()):
-        rows = task_store.list_tasks(root, status=status, limit=_STORE_SCAN_CAP)
-        others.extend(row for row in rows if str(row.get("topic") or "") in topics)
-    siblings = _sibling_index(others)
+    capped: list[str] = []
+    siblings = _sibling_index(_read_sibling_cards(root, readiness, cards, capped))
     lookup = needfix_status if needfix_status is not None else _store_needfix_status(root)
     candidates: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
     for card in cards:
@@ -678,12 +825,17 @@ def relaunch_candidates(
             card, root=root, siblings=siblings, needfix_status=lookup,
             relaunch_substatuses=substatuses,
         )
-        if row["recommendation"] == "relaunch":
+        replayed = (
+            row["recommendation"] == "replay"
+            and row["terminal_substatus"] in substatuses & _REPLAY_RETRY_SUBSTATUSES
+        )
+        if row["recommendation"] == "relaunch" or replayed:
             candidates.append((card, row))
     bounds = {
         "limit": limit,
         "blocked_matching": len(matching),
         "classified": len(cards),
         "truncated": len(matching) > len(cards),
+        "scan_capped": capped,
     }
     return candidates, bounds
