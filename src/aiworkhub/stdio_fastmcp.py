@@ -309,7 +309,9 @@ def _tool_result(tools: dict[str, Any], params: Any) -> dict[str, Any]:
     name = params.get("name")
     if not isinstance(name, str) or name not in tools:
         raise ProtocolError(-32602, unknown_tool_message(name, tools))
-    arguments = params.get("arguments") or {}
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
     if not isinstance(arguments, dict):
         raise ProtocolError(-32602, "arguments_must_be_object")
     function = tools[name]
@@ -323,7 +325,7 @@ def _tool_result(tools: dict[str, Any], params: Any) -> dict[str, Any]:
     try:
         value = function(**arguments)
     except Exception as exc:  # one tool failure must not terminate the server
-        return {"content": [{"type": "text", "text": str(exc)[:2000]}], "isError": True}
+        return {"content": [{"type": "text", "text": str(exc)[:2000] or type(exc).__name__}], "isError": True}
     # NF-2026-00715: the JSON crosses the pipe once; no outputSchema is declared,
     # so structuredContent is optional and would only duplicate the text block.
     return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, default=str)}]}
@@ -421,9 +423,16 @@ def _legacy_dispatch(
 
 
 def _write(message: dict[str, Any]) -> None:
-    payload = json.dumps(
-        message, ensure_ascii=False, default=str,
-    ).encode("utf-8")
+    try:
+        payload = json.dumps(
+            message, ensure_ascii=False, default=str,
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate has no UTF-8 form; only a reply that fails to encode pays
+        # for the escaped form, so the tool's succeeded result is still delivered.
+        payload = json.dumps(
+            message, ensure_ascii=True, default=str,
+        ).encode("ascii")
     if len(payload) > MAX_RESPONSE_BYTES:
         payload = json.dumps({
             "jsonrpc": "2.0",
@@ -463,7 +472,7 @@ def _run(server_name: str, tools: dict[str, Any], *, input_schema_transform: Any
             request = json.loads(line.decode("utf-8"))
             if not isinstance(request, dict):
                 raise ValueError("object_required")
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             _write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse_error"}})
             continue
         if "id" not in request:

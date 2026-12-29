@@ -103,18 +103,6 @@ def _server_loop(
 # --- 1. server.py: a reply that cannot be encoded is lost, the call already ran ---------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/server.py:607-617,729 a tool reply holding a lone "
-        "surrogate (client sent the JSON escape \\ud800 and the tool echoed it) makes "
-        "_stdio_write_message raise UnicodeEncodeError inside dispatch_request, which "
-        "runs in an executor future: nothing catches it, so the client never gets any "
-        "answer for that id although the tool already changed state; production caller "
-        "server.main -> mcp.run -> _run_stdio_fallback_server (any tools/call)"
-    ),
-)
 def test_stdlib_server_answers_a_reply_that_cannot_be_utf8_encoded(
     stdlib_server, monkeypatch
 ) -> None:
@@ -135,17 +123,6 @@ def test_stdlib_server_answers_the_same_call_with_encodable_text(
 # --- 2. server.py: one hostile line ends the whole server ------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RecursionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/server.py:772-779 json.loads on a deeply nested line "
-        "raises RecursionError, which only (UnicodeDecodeError, JSONDecodeError) are "
-        "caught for: the read loop dies, the executor shuts down and every later request "
-        "of the session goes unanswered; production caller server.main -> mcp.run -> "
-        "_run_stdio_fallback_server reading the client's stdin"
-    ),
-)
 def test_stdlib_server_survives_a_deeply_nested_line(stdlib_server, monkeypatch) -> None:
     raw = b"[" * HOSTILE_DEPTH + b"\n" + _request(2, "ping")
     ids = _by_id(_server_loop(stdlib_server, monkeypatch, raw, {"echo": _echo}))
@@ -162,16 +139,6 @@ def test_stdlib_server_survives_a_shallow_malformed_line(stdlib_server, monkeypa
 # --- 3. stdio_fastmcp.py: the same hostile line ends every worker MCP server -----------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RecursionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/stdio_fastmcp.py:463-469 json.loads on a deeply "
-        "nested line raises RecursionError, outside the (UnicodeDecodeError, "
-        "JSONDecodeError, ValueError) guard: _run exits and the worker loses its MCP "
-        "tools mid-run; production caller FallbackFastMCP.run of every worker MCP server"
-    ),
-)
 def test_worker_loop_survives_a_deeply_nested_line(monkeypatch) -> None:
     raw = b"[" * HOSTILE_DEPTH + b"\n" + _request(2, "ping")
     assert 2 in _by_id(_worker_loop(monkeypatch, raw, {"echo": _echo}))
@@ -187,17 +154,6 @@ def test_worker_loop_survives_a_shallow_malformed_line(monkeypatch) -> None:
 # --- 4. stdio_fastmcp.py: a succeeded tool is reported as an internal error -----------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/stdio_fastmcp.py:425-427,484-495 a worker tool result "
-        "holding a lone surrogate (JSON escape \\ud800 echoed back) fails .encode('utf-8') "
-        "in _write; _run then answers internal_error:UnicodeEncodeError for a call that "
-        "already ran and changed state, so the worker retries it; production caller "
-        "FallbackFastMCP.run of the worker MCP server (semantic_edit_apply and others)"
-    ),
-)
 def test_worker_loop_reports_a_succeeded_tool_as_success(monkeypatch) -> None:
     reply = _by_id(_worker_loop(monkeypatch, _echo_call(1, LONE_SURROGATE), {"echo": _echo}))[1]
     assert "result" in reply, f"succeeded call answered {reply.get('error')}"
@@ -231,17 +187,6 @@ def _dispatch_bump(arguments: Any) -> tuple[Any, stdio_fastmcp.ProtocolError | N
         return None, exc, calls
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/stdio_fastmcp.py:312 `params.get('arguments') or {}` "
-        "turns a falsy non-object (\"\", 0, false, []) into {} and runs the tool with its "
-        "defaults, while server.py:508-512 refuses the same call with "
-        "arguments_must_be_object; a malformed worker request mutates state instead of "
-        "being refused; production caller FallbackFastMCP.run -> _dispatch tools/call"
-    ),
-)
 def test_worker_refuses_falsy_non_object_arguments() -> None:
     _, refusal, calls = _dispatch_bump("")
     assert refusal is not None and refusal.code == -32602, "empty-string arguments were accepted"
@@ -257,17 +202,6 @@ def test_worker_refuses_truthy_non_object_arguments() -> None:
 # --- 6. both transports: an exception with an empty message gives an empty error -------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/stdio_fastmcp.py:325-326 and server.py:525-527 report "
-        "str(exc)[:2000] only: a tool raising TimeoutError() (empty message; "
-        "concurrent.futures waits in launch/validation code) answers isError with an "
-        "empty text, so the manager sees a failure without any cause; production caller "
-        "both stdio loops' tools/call"
-    ),
-)
 def test_empty_message_exception_names_its_cause(stdlib_server) -> None:
     def waits() -> dict[str, Any]:
         """Raise a timeout with no message."""

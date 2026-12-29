@@ -524,7 +524,7 @@ except ModuleNotFoundError:
             result = func(**arguments)
         except Exception as exc:  # tool-level failure -> MCP error content, not a crash
             _call_meter.record_call(name, surface, False, started)
-            return {"content": [{"type": "text", "text": str(exc)[:2000]}], "isError": True}
+            return {"content": [{"type": "text", "text": str(exc)[:2000] or type(exc).__name__}], "isError": True}
         _call_meter.record_call(name, surface, _call_meter.result_ok(result), started)
         result = _with_mailbox_notice(result, manager_profile=surface == MCP_SURFACE_MANAGER)
         # NF-2026-00715: one copy per result on every surface. No outputSchema is
@@ -605,9 +605,16 @@ except ModuleNotFoundError:
         raise _StdioProtocolError(-32601, f"method_not_found:{method}")
 
     def _stdio_write_message(stream: Any, message: dict[str, Any]) -> None:
-        payload = json.dumps(
-            message, ensure_ascii=False, default=str,
-        ).encode("utf-8")
+        try:
+            payload = json.dumps(
+                message, ensure_ascii=False, default=str,
+            ).encode("utf-8")
+        except UnicodeEncodeError:
+            # A lone surrogate (a name or log text decoded with surrogateescape) has no
+            # UTF-8 form; only a reply that fails to encode pays for the escaped form.
+            payload = json.dumps(
+                message, ensure_ascii=True, default=str,
+            ).encode("ascii")
         if len(payload) > _FALLBACK_MAX_RESPONSE_BYTES:
             message = {
                 "jsonrpc": "2.0",
@@ -726,7 +733,23 @@ except ModuleNotFoundError:
                 stop.set()
                 if heartbeat is not None:
                     heartbeat.join()
-            write(outgoing)
+            try:
+                write(outgoing)
+            except Exception as exc:
+                # The call already ran: a reply that could not be written still answers its id.
+                _stdio_log(
+                    "request_failed",
+                    request_id=msg_id,
+                    method=method,
+                    error_type=type(exc).__name__,
+                )
+                write({
+                    "jsonrpc": "2.0", "id": msg_id,
+                    "error": {
+                        "code": -32603,
+                        "message": f"internal_error:{type(exc).__name__}",
+                    },
+                })
             if method == "tools/list" and "result" in outgoing:
                 # NF-2026-02053: the deferred startup sweep may begin only once
                 # the client holds its first tool listing.
@@ -771,7 +794,7 @@ except ModuleNotFoundError:
                     continue
                 try:
                     message = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                     write({
                         "jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "parse_error"},
