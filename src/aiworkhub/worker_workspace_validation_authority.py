@@ -247,6 +247,8 @@ def _validation_quality_support(
                         )
                     candidate = source_root / relative
                     _require_beneath(source_root, candidate)
+                    if not candidate.is_symlink() and not candidate.exists():
+                        continue  # deleted since its row was written: nothing to seed
                     if candidate.is_symlink() or not candidate.is_file():
                         raise WorkspaceError(
                             f"validation_worker_support_missing:{relative}"

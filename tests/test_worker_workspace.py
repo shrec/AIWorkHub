@@ -882,6 +882,28 @@ def test_missing_declared_quality_config_fails_before_worktree_launch(
         )
 
 
+def test_a_baselined_module_that_was_deleted_does_not_block_the_workspace(tmp_path: Path) -> None:
+    manifest = tmp_path / ".aiworkhub" / "config" / "development_rules.json"
+    manifest.parent.mkdir(parents=True)
+    rows = [{"path": f"src/aiworkhub/{name}.py"} for name in ("kept", "deleted")]
+    manifest.write_text(json.dumps({"os_dependency_boundary": {"baseline": rows}}), encoding="utf-8")
+    kept = tmp_path / "src" / "aiworkhub" / "kept.py"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("", encoding="utf-8")
+    declared = ["tests/test_declared_invariants.py"]
+
+    assert worker_workspace._validation_quality_support(tmp_path, declared) == (
+        ".aiworkhub/config/development_rules.json",
+        "src/aiworkhub/kept.py",
+    )
+
+    (kept.parent / "deleted.py").mkdir()
+    with pytest.raises(
+        worker_workspace.WorkspaceError, match="validation_worker_support_missing:src/aiworkhub/deleted.py"
+    ):
+        worker_workspace._validation_quality_support(tmp_path, declared)
+
+
 def test_worker_workspace_binds_platform_helpers_after_runtime_temp_closure(
     tmp_path: Path,
 ) -> None:
