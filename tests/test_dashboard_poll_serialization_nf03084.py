@@ -125,9 +125,6 @@ def _stub_snapshot_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr(
         app.core, "read_selected_coordinator_target", lambda _root: {"selected_provider": "", "targets": {}}
     )
-    monkeypatch.setattr(
-        app.shared_router, "list_known_repositories", lambda **_k: {"ok": True, "repositories": []}
-    )
     monkeypatch.setattr(app.storage_observability, "snapshot", lambda _root: {})
 
 

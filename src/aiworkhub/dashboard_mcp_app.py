@@ -42,7 +42,6 @@ from aiworkhub import (
     repo_policy,
     repo_root_scope,
     repository_bootstrap,
-    shared_router,
     skill_registry_store,
     source_graph,
     sqlite_readonly,
@@ -100,7 +99,6 @@ _COMPACT_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "manager_identity",
     "callback_delivery",
     "manager_identity_target",
-    "known_repositories",
     "server_tool",
     "authority_flags",
 )
@@ -3030,20 +3028,6 @@ def _snapshot_view_scoped(
             "dispatcher_running": False,
             "registered": False,
             "problems": [f"dispatcher_health_failed:{type(exc).__name__}"],
-        }
-    try:
-        router_root = _debug_stage("core.repo_root.router", core.repo_root)
-        snapshot["known_repositories"] = _debug_stage(
-            "shared_router.list_known_repositories",
-            lambda: shared_router.list_known_repositories(current_root=router_root, limit=32),
-        )
-    except Exception as exc:  # noqa: BLE001 -- shared router diagnostics must not break the active repo view
-        snapshot["known_repositories"] = {
-            "ok": False,
-            "schema_id": shared_router.SCHEMA_ID,
-            "error": f"shared_router_failed:{type(exc).__name__}",
-            "repositories": [],
-            "rejects": [],
         }
     try:
         target_root = _debug_stage("core.repo_root.target", core.repo_root)

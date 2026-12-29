@@ -717,9 +717,6 @@ def _stub_snapshot_sources(
     monkeypatch.setattr(core, "dispatcher_health", lambda: {"ok": True, "status": "running"})
     monkeypatch.setattr(core, "repo_root", lambda: Path("/"))
     monkeypatch.setattr(core, "read_selected_coordinator_target", lambda _root: {})
-    monkeypatch.setattr(
-        dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {}
-    )
     monkeypatch.setattr(dashboard_mcp_app.storage_observability, "snapshot", lambda _root: {})
 
 
@@ -824,12 +821,12 @@ def test_snapshot_full_keeps_every_quarantine_row_and_the_whole_contract(monkeyp
         "storage_usage",
         "manager_identity",
         "callback_delivery",
-        "known_repositories",
         "manager_identity_target",
         "server_tool",
         "authority_flags",
         "snapshot_mode",
     }
+    assert "known_repositories" not in result
 
 
 @pytest.mark.parametrize("where", ["manager_route", "manager_chat_seat"])

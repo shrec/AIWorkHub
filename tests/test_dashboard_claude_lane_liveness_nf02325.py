@@ -248,7 +248,6 @@ def _snapshot_target(monkeypatch, repo: Path, targets: dict[str, Any], manager: 
     monkeypatch.setattr(core, "manager_bootstrap", lambda: dict(manager))
     monkeypatch.setattr(core, "dispatcher_health", lambda: {"ok": True, "status": "running"})
     monkeypatch.setattr(core, "read_selected_coordinator_target", lambda _root: targets)
-    monkeypatch.setattr(dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {})
     monkeypatch.setattr(dashboard_mcp_app.storage_observability, "snapshot", lambda _root: {})
     monkeypatch.setattr(dashboard_mcp_app.cli_model_discovery, "codex_models", lambda **_kwargs: [])
     monkeypatch.setattr(dashboard_mcp_app.cli_model_discovery, "claude_models", lambda _root: [])

@@ -72,9 +72,6 @@ def hermetic_sources(monkeypatch):
     monkeypatch.setattr(core, "dispatcher_health", lambda: {"ok": True, "status": "running"})
     monkeypatch.setattr(core, "repo_root", lambda: Path("/"))
     monkeypatch.setattr(core, "read_selected_coordinator_target", lambda _root: {})
-    monkeypatch.setattr(
-        dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {}
-    )
     monkeypatch.setattr(dashboard_mcp_app.storage_observability, "snapshot", lambda _root: {})
     return state
 

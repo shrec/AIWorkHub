@@ -581,9 +581,6 @@ def test_full_snapshot_reports_an_in_progress_scan_without_sleeping(monkeypatch)
     monkeypatch.setattr(core, "dispatcher_health", lambda: {"ok": True})
     monkeypatch.setattr(core, "repo_root", lambda: Path("/"))
     monkeypatch.setattr(core, "read_selected_coordinator_target", lambda _root: {})
-    monkeypatch.setattr(
-        dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {}
-    )
     monkeypatch.setattr(dashboard_mcp_app.storage_observability, "snapshot", live_cache)
     monkeypatch.setattr(dashboard_mcp_app.time, "sleep", forbidden_sleep)
 

@@ -293,7 +293,6 @@ def test_mcp_snapshot_passes_previous_snapshot_contract(monkeypatch):
     monkeypatch.setattr(dashboard_mcp_app.dashboard, "build_snapshot", fake_build_snapshot)
     monkeypatch.setattr(dashboard_mcp_app.core, "manager_bootstrap", lambda: {})
     monkeypatch.setattr(dashboard_mcp_app.core, "dispatcher_health", lambda: {"status": "running"})
-    monkeypatch.setattr(dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {})
     monkeypatch.setattr(dashboard_mcp_app.core, "repo_root", lambda: Path("/"))
     monkeypatch.setattr(dashboard_mcp_app.core, "read_selected_coordinator_target", lambda _root: {})
     monkeypatch.setattr(dashboard_mcp_app.storage_observability, "snapshot", lambda _root: {})
@@ -338,7 +337,6 @@ def test_mcp_default_snapshot_bounds_quarantine_rows_from_the_real_builder(monke
     )
     monkeypatch.setattr(dashboard_mcp_app.core, "manager_bootstrap", lambda: {})
     monkeypatch.setattr(dashboard_mcp_app.core, "dispatcher_health", lambda: {"status": "running"})
-    monkeypatch.setattr(dashboard_mcp_app.shared_router, "list_known_repositories", lambda **_kwargs: {})
     monkeypatch.setattr(dashboard_mcp_app.core, "repo_root", lambda: Path("/"))
     monkeypatch.setattr(dashboard_mcp_app.core, "read_selected_coordinator_target", lambda _root: {})
 
