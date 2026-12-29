@@ -213,7 +213,7 @@ def load_config(repo: str | Path) -> dict[str, Any]:
     if len(raw) > CONFIG_MAX_BYTES:
         return _disabled("config_too_large")
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
         return _disabled("config_invalid_json")
     if not isinstance(data, dict):
@@ -535,7 +535,9 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     )
     # NF-2026-03200: read before the packet is built so the manager's packet carries
     # the same section; a card never returned reads nothing.
-    returned = returned_test_packet_facts(manager, task_id)
+    # The card is read once here and handed to both card sections below.
+    card = _read_card(manager, task_id)
+    returned = returned_test_packet_facts(manager, task_id, card=card)
     packet = completion_inbox.review_packet(
         request_id,
         task_id=task_id,
@@ -547,7 +549,7 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     if isinstance(packet, dict) and isinstance(reviewer_ids, list) and reviewer_ids and not reports:
         packet["reviewer_reports_unavailable"] = True
     if isinstance(packet, dict):
-        packet.update(auto_scope_packet_facts(manager, task_id))
+        packet.update(auto_scope_packet_facts(manager, task_id, card))
         packet.update(returned)
         # NF-2026-02752: carry the preview's clobber section so eligibility stays pure.
         clobber_section = recent_accept_clobber.packet_section(preview)
@@ -565,19 +567,33 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     return packet
 
 
-def auto_scope_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
+# Passed as ``card`` when the caller has not read the card: the helper reads it then.
+_UNREAD: Any = object()
+
+
+def _read_card(manager: Any, task_id: str) -> Any:
+    """The card the repo holds for ``task_id``, or None when it cannot be read."""
+    from . import task_store
+
+    try:
+        return task_store.get_task(manager.repo, task_id)
+    except Exception:  # noqa: BLE001 -- unknown history refuses in eligibility
+        return None
+
+
+def auto_scope_packet_facts(
+    manager: Any, task_id: str, card: Any = _UNREAD
+) -> dict[str, Any]:
     """The test paths validation_auto_rework amended into this card (NF-2026-02682).
 
     Read here, from the card's own amendment history, so :func:`eligibility`
     stays free of I/O; an unreadable card is recorded as unavailable, never as
-    "nothing amended".
+    "nothing amended". ``card`` is the card the caller already read, if any.
     """
-    from . import task_store, validation_auto_rework
+    from . import validation_auto_rework
 
-    try:
-        card = task_store.get_task(manager.repo, task_id)
-    except Exception:  # noqa: BLE001 -- unknown history refuses in eligibility
-        card = None
+    if card is _UNREAD:
+        card = _read_card(manager, task_id)
     if not isinstance(card, Mapping):
         return {PACKET_AUTO_SCOPE_UNAVAILABLE: True}
     paths = validation_auto_rework.auto_amended_paths(card)
@@ -588,7 +604,9 @@ def auto_scope_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
     return {PACKET_AUTO_SCOPE_TESTS: paths}
 
 
-def returned_test_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
+def returned_test_packet_facts(
+    manager: Any, task_id: str, *, card: Any = _UNREAD
+) -> dict[str, Any]:
     """The returned-test guard section for this card (NF-2026-03200).
 
     ``{}`` for a card that was never returned: nothing is read for it. Read
@@ -597,12 +615,8 @@ def returned_test_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
     unavailable and refuses; every other unknown is an ``unavailable`` section.
     The key is the one ``completion_inbox.review_packet`` takes as a keyword.
     """
-    from . import task_store
-
-    try:
-        card = task_store.get_task(manager.repo, task_id)
-    except Exception:  # noqa: BLE001 -- refused through the auto-scope fact
-        return {}
+    if card is _UNREAD:
+        card = _read_card(manager, task_id)
     if not isinstance(card, Mapping):
         return {}
     section = returned_test_guard.returned_test_section(
@@ -872,6 +886,14 @@ def interrupted_outcome(task_id: str, request_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _refused_outcome(task_id: str, request_id: str, exc: BaseException) -> dict[str, Any]:
+    """The refused attempt an exception ends an attempt in: named by its type, never a pass."""
+    return {
+        **interrupted_outcome(task_id, request_id),
+        "reasons": [f"{REASON_INTERNAL_ERROR}:{type(exc).__name__}"],
+    }
+
+
 class AutoAcceptRunner:
     """Run attempts off the review drain loop; results are collected, not pushed.
 
@@ -945,16 +967,23 @@ class AutoAcceptRunner:
         with self._lock:
             if chain not in self._reserved or chain in self._futures or chain in self._results:
                 return False
-            future = self._pool().submit(
-                run_attempt,
-                manager,
-                repo=repo,
-                task_id=task_id,
-                request_id=request_id,
-                packet_fn=self.packet_fn,
-                accept_fn=self.accept_fn,
-                begin_fn=begin,
-            )
+            try:
+                future = self._pool().submit(
+                    run_attempt,
+                    manager,
+                    repo=repo,
+                    task_id=task_id,
+                    request_id=request_id,
+                    packet_fn=self.packet_fn,
+                    accept_fn=self.accept_fn,
+                    begin_fn=begin,
+                )
+            except Exception as exc:  # noqa: BLE001 -- handed to the manager, never raised
+                # The pool could not start the attempt: it is refused here, not left reserved,
+                # so the next settle() answers manager_ready for the chain.
+                self._reserved.discard(chain)
+                self._results[chain] = _refused_outcome(task_id, request_id, exc)
+                return False
             self._reserved.discard(chain)
             self._futures[chain] = future
 
@@ -962,10 +991,7 @@ class AutoAcceptRunner:
             try:
                 result = done.result()
             except BaseException as exc:  # noqa: BLE001 -- run_attempt never raises; belt only
-                result = {
-                    **interrupted_outcome(task_id, request_id),
-                    "reasons": [f"{REASON_INTERNAL_ERROR}:{type(exc).__name__}"],
-                }
+                result = _refused_outcome(task_id, request_id, exc)
             with self._lock:
                 self._futures.pop(chain, None)
                 self._results[chain] = result
@@ -1367,15 +1393,21 @@ def enqueue_callback(
     return True
 
 
+def _attempt_table_present(conn: sqlite3.Connection) -> bool:
+    """Whether the lane's attempt table exists; read without creating it."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_accept_lane_attempts'"
+    ).fetchone()
+    return row is not None
+
+
 def attempted_chain_ids(conn: sqlite3.Connection) -> set[int]:
     """Chain ids holding an attempt row, read WITHOUT creating the lane's table.
 
     The orchestrator settles every such chain whatever the lane's switch says,
     while a disabled lane with no rows never creates or touches the table.
     """
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_accept_lane_attempts'"
-    ).fetchone() is None:
+    if not _attempt_table_present(conn):
         return set()
     return {
         int(row[0])
@@ -1410,8 +1442,11 @@ def _foreign_owner_may_run(attempt: Attempt, now: str) -> bool:
 
 
 def attempt_may_run(conn: sqlite3.Connection, chain_id: int, now: str) -> bool:
-    """Is this chain's accept attempt still running under a live owner? Read-only."""
-    if int(chain_id) not in attempted_chain_ids(conn):
+    """Is this chain's accept attempt still running under a live owner? Read-only.
+
+    One primary-key row (``chain_id`` is the table's key), never the whole table.
+    """
+    if not _attempt_table_present(conn):
         return False
     attempt = read_attempt(conn, chain_id)
     return (

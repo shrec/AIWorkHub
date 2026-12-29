@@ -57,17 +57,52 @@ def test_control_run_job_stores_result_and_callback_when_the_wake_is_queued(
     assert not (directory / hvs.RUNNING_FILE).exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RuntimeError,
-    reason=(
-        "AUDIT medium src/aiworkhub/accept_job.py:1418 deliver_outcome is not guarded: a"
-        " failing core.enqueue_decision_wake (locked callback database) escapes run_job's"
-        " thread after result.json is stored, so callback.json is never written and the"
-        " manager is never woken for the finished accept; the one caller is"
-        " accept_job._start_thread"
-    ),
-)
+def test_run_job_wakes_the_manager_once_when_the_wake_fails_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[str] = []
+    delivered: list[str] = []
+
+    def flaky(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        attempts.append("enqueue")
+        if len(attempts) == 1:
+            raise RuntimeError("database is locked")
+        delivered.append("wake")
+        return {"enqueued": True}
+
+    monkeypatch.setattr(core, "enqueue_decision_wake", flaky)
+    directory, token = _claimed_job(tmp_path)
+    accept_job.run_job(
+        directory, token, "aj-audit", REQUEST, TASK, "d" * 64,
+        lambda: {"ok": True, "accepted": True},
+        sleep_fn=lambda _seconds: None,
+    )
+    assert len(attempts) == 2
+    assert delivered == ["wake"]
+    assert hvs._read_json(directory / accept_job.CALLBACK_FILE) == {"enqueued": True}
+    assert not (directory / hvs.RUNNING_FILE).exists()
+
+
+def test_run_job_records_an_always_failing_wake_by_error_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def locked(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(core, "enqueue_decision_wake", locked)
+    directory, token = _claimed_job(tmp_path)
+    accept_job.run_job(
+        directory, token, "aj-audit", REQUEST, TASK, "d" * 64,
+        lambda: {"ok": True, "accepted": True},
+        sleep_fn=lambda _seconds: None,
+    )
+    assert hvs._read_json(directory / accept_job.CALLBACK_FILE) == {
+        "ok": False,
+        "error": "RuntimeError",
+    }
+    assert not (directory / hvs.RUNNING_FILE).exists()
+
+
 def test_run_job_records_a_failed_wake_instead_of_losing_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -137,16 +172,6 @@ def test_control_runner_that_started_its_attempt_settles_to_manager_ready(
         runner.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/auto_accept_lane.py:945 submit() leaves the chain reserved"
-        " when the pool raises, so settle() answers defer for it on every later drain pass and"
-        " the clean card never reaches the manager until the process restarts; the caller is"
-        " review_orchestrator._auto_accept_projection (runner.submit, line 4920)"
-    ),
-)
 def test_failed_submit_does_not_leave_the_chain_deferred_forever(tmp_path: Path) -> None:
     conn = _attempt_conn()
     runner = auto_accept_lane.AutoAcceptRunner(packet_fn=_never_eligible)
@@ -178,16 +203,6 @@ def test_control_load_config_reads_a_plain_utf8_opt_in(tmp_path: Path) -> None:
     assert auto_accept_lane.load_config(tmp_path)["enabled"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/auto_accept_lane.py:216 the config is decoded as plain utf-8,"
-        " so a file saved with a UTF-8 BOM (Windows PowerShell 5.1 Set-Content/Out-File,"
-        " old Notepad) reads as config_invalid_json and the owner's opt-in is ignored; the"
-        " caller is review_orchestrator.py:4830 (lane_enabled)"
-    ),
-)
 def test_load_config_accepts_a_utf8_bom(tmp_path: Path) -> None:
     _write_config(tmp_path, b"\xef\xbb\xbf" + _CONFIG_BODY)
     assert auto_accept_lane.load_config(tmp_path)["enabled"] is True
@@ -232,16 +247,6 @@ def test_control_attempt_may_run_answers_for_a_known_and_an_unknown_chain() -> N
     assert auto_accept_lane.attempt_may_run(conn, 999, _now()) is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/auto_accept_lane.py:1380 attempted_chain_ids reads EVERY chain"
-        " id of the ever-growing attempt table to answer for one chain, so each deferred"
-        " review callback costs O(rows) database work (about 100x the VM steps at 2000 rows"
-        " as at 20); the caller is callback_store._review_chain_state (line 3599)"
-    ),
-)
 def test_attempt_may_run_cost_does_not_grow_with_the_table() -> None:
     small, large = _attempt_table(20), _attempt_table(2000)
     now = _now()
@@ -301,16 +306,6 @@ def test_control_build_review_packet_carries_the_amendment_history(
     assert packet[auto_accept_lane.PACKET_AUTO_SCOPE_TESTS] == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/auto_accept_lane.py:538,550 returned_test_packet_facts and"
-        " auto_scope_packet_facts each call task_store.get_task for the same card: two card"
-        " reads per review packet where one is enough; the caller is"
-        " review_orchestrator._auto_accept_projection via AutoAcceptRunner.packet_fn"
-    ),
-)
 def test_build_review_packet_reads_the_card_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

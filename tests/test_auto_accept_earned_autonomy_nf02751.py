@@ -529,7 +529,7 @@ def _e2e_packet(monkeypatch, tmp_path: Path, *, config: Any, rows: list[Any]) ->
     monkeypatch.setattr(earned, "_class_rows", lambda repo, runner, work_kind: list(rows))
     monkeypatch.setattr(earned, "_caused_defects", lambda repo, task_ids: set())
     monkeypatch.setattr(
-        LANE, "auto_scope_packet_facts", lambda manager, task_id: {LANE.PACKET_AUTO_SCOPE_TESTS: []}
+        LANE, "auto_scope_packet_facts", lambda manager, task_id, *_a: {LANE.PACKET_AUTO_SCOPE_TESTS: []}
     )
     built = _packet("medium")
     built["risk"]["card_declared_risk_tier"] = "high"

@@ -1415,7 +1415,8 @@ def run_job(
                 "outcome": outcome,
             },
         )
-        hvs._write_json(directory / CALLBACK_FILE, deliver_outcome(task_id, request_id, job, token))
+        callback = _deliver_with_retry(task_id, request_id, job, token, sleep_fn)
+        hvs._write_json(directory / CALLBACK_FILE, callback)
     finally:
         _IN_DETACHED_JOB.reset(detached)
         hvs.release_running(directory, token)
@@ -1433,3 +1434,28 @@ def deliver_outcome(task_id: str, request_id: str, job: str, token: str) -> dict
         episode_id=callback_store.decision_outcome_episode(job, token),
         event_id=job,
     )
+
+
+# A failed wake enqueue (a locked callback database) is tried again before it is recorded:
+# the enqueue's episode id is fixed per job run, so a retry never wakes the manager twice.
+WAKE_RETRIES = 2
+WAKE_RETRY_BASE_S = 0.05
+
+
+def _deliver_with_retry(
+    task_id: str,
+    request_id: str,
+    job: str,
+    token: str,
+    sleep_fn: Callable[[float], None],
+) -> dict[str, Any]:
+    """Deliver the outcome wake; a wake that still fails is recorded by name, never raised."""
+    for attempt in range(WAKE_RETRIES):
+        try:
+            return deliver_outcome(task_id, request_id, job, token)
+        except Exception:  # noqa: BLE001 -- retried below, recorded by name when final
+            sleep_fn(WAKE_RETRY_BASE_S * (2**attempt))
+    try:
+        return deliver_outcome(task_id, request_id, job, token)
+    except Exception as exc:  # noqa: BLE001 -- recorded by name in callback.json
+        return {"ok": False, "error": type(exc).__name__}
