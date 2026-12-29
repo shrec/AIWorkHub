@@ -500,6 +500,52 @@ def _read_rows(conn: sqlite3.Connection) -> dict[str, _TaskRow]:
     return rows
 
 
+# NF-2026-03365: the tables a pass reads. A missing one is the only reason a read
+# takes the write lease, because creating it is a write.
+_SNAPSHOT_TABLES = frozenset(
+    {"tasks", "dependency_autolaunch_holds", "dependency_autolaunch_manager_holds"}
+)
+
+
+def _snapshot_from(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, _TaskRow], dict[str, dict[str, Any]], set[str]]:
+    rows = _read_rows(conn)
+    holds = _all_holds(conn)
+    manager_held = {
+        str(r[0]) for r in conn.execute("SELECT trigger_task_id FROM dependency_autolaunch_manager_holds")
+    }
+    return rows, holds, manager_held
+
+
+def _read_snapshot(db: Path) -> tuple[dict[str, _TaskRow], dict[str, dict[str, Any]], set[str]]:
+    """Task rows, hold rows and manager holds, read without the write lease.
+
+    The three reads share one deferred read transaction on a read-only
+    connection, so they see one committed state. The write lease is taken only
+    when a table read here does not exist yet; that path creates the tables as
+    before, so only a fresh store's first pass writes here.
+    """
+    conn = _read_connection(db)
+    try:
+        present = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if _SNAPSHOT_TABLES <= present:
+            conn.execute("BEGIN")
+            try:
+                return _snapshot_from(conn)
+            finally:
+                conn.rollback()
+    finally:
+        conn.close()
+    with _write_connection(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        callback_store.init_db(conn)
+        _ensure_holds_table(conn)
+        _ensure_manager_holds_table(conn)
+        conn.commit()
+        return _snapshot_from(conn)
+
+
 # NF-2026-01776: ``_read_rows`` returns live rows only, so a dependency on a
 # card that was later superseded read as missing forever and its dependents
 # never autolaunched.  An absent dependency is now followed through the
@@ -1829,6 +1875,7 @@ def reconcile(
     trigger_task_id: str = "",
     launch: LaunchFn,
     capacity: int | None = None,
+    only_task_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Launch newly-ready dependents through the canonical exact claim/start hook.
 
@@ -1837,6 +1884,10 @@ def reconcile(
     repeated accept hooks, and concurrent reconcilers therefore race on the
     canonical ``claim_start_exact`` compare-and-update instead of an auxiliary
     resolver state file.
+
+    ``only_task_ids`` (NF-2026-03365) restricts the pass to the named cards:
+    every other card is passed over before it is examined, so the periodic pass
+    can run a chosen subset through this same launch path.
     """
     root = Path(repo_root)
     db = _repo_db(root)
@@ -1883,6 +1934,8 @@ def reconcile(
     # NF-2026-03277: oldest card first (creation time, task_id as tie-break), so
     # a younger card with an earlier name never takes shared files from it.
     for child in sorted(rows.values(), key=lambda r: (r.created_at, r.task_id)):
+        if only_task_ids is not None and child.task_id not in only_task_ids:
+            continue
         deps = _depends_on(child.card)
         # NF-2026-03033: a card whose last serialization blocker was released
         # has no deps left but is still this loop's to launch -- a denied
@@ -2544,6 +2597,12 @@ def reconcile_transient_due(
     ``launch``'s signature, that relaunches a due ``quality_review`` card the
     review orchestrator does not own. ``None`` leaves every reviewer card
     skipped as before.
+
+    NF-2026-03365: a dependent a launch refused for a passing reason keeps a
+    transient hold with ``next_attempt_at``. Once that time has passed and its
+    dependencies are met, this pass retries it through ``reconcile`` on that
+    card alone. A card with no hold, a deterministic hold or a manager hold is
+    never retried here, and a pass with no due card opens no write.
     """
     from . import core
 
@@ -2562,12 +2621,7 @@ def reconcile_transient_due(
         outcome["error"] = "task_db_missing"
         return outcome
 
-    with _write_connection(db) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        callback_store.init_db(conn)
-        _ensure_holds_table(conn)
-        conn.commit()
-        rows = _read_rows(conn)
+    rows, holds, manager_held = _read_snapshot(db)
 
     now = _now()
     # NF-2026-03249: a lane release is only owed while some card is quota-parked,
@@ -2741,4 +2795,81 @@ def reconcile_transient_due(
                     "next_attempt_at": hold_state["next_attempt_at"],
                 }
             )
+    # NF-2026-03365: a dependent a launch refused for a passing reason keeps a
+    # transient hold, and nothing else retries it. This pass does, once the hold
+    # has passed, through ``reconcile`` on just those cards, so the reroute check,
+    # serialization release, claim-without-worker guard and denial bookkeeping are
+    # the ones reconcile already has. A card with no hold is never selected here.
+    waiting_due: list[str] = []
+    for child in sorted(rows.values(), key=lambda r: r.task_id):
+        hold = _waiting_hold(child, rows, holds.get(child.task_id), manager_held)
+        if hold is None:
+            continue
+        if not hold["next_attempt_at"] or hold["next_attempt_at"] > now:
+            outcome["delayed"].append(
+                {
+                    "task_id": child.task_id,
+                    "reason": "transient_backoff_hold",
+                    "next_attempt_at": hold["next_attempt_at"],
+                }
+            )
+            continue
+        waiting_due.append(child.task_id)
+    if not waiting_due:
+        return outcome
+    # The same connectivity gate as the transient loop above: one probe per pass,
+    # reached only now that a card is due.
+    if online is not None:
+        if reachable is None:
+            reachable = bool(online())
+            if not reachable:
+                outcome["network"] = "offline"
+        if not reachable:
+            outcome["delayed"].extend(
+                {"task_id": task_id, "reason": "network_unreachable"} for task_id in waiting_due
+            )
+            return outcome
+    sub = reconcile(
+        root,
+        launch=launch,
+        capacity=None if capacity is None else max(0, capacity - launched_count),
+        only_task_ids=frozenset(waiting_due),
+    )
+    for key in ("launched", "rerouted", "blocked", "delayed", "skipped", "superseded_resolved"):
+        outcome.setdefault(key, []).extend(sub.get(key, []))
+    if sub.get("storage_errors"):
+        outcome.setdefault("storage_errors", []).extend(sub["storage_errors"])
     return outcome
+
+
+def _waiting_hold(
+    child: _TaskRow,
+    rows: dict[str, _TaskRow],
+    hold: dict[str, Any] | None,
+    manager_held: set[str],
+) -> dict[str, Any] | None:
+    """The transient hold that lets the periodic pass retry ``child``, or ``None``.
+
+    Structural test only; the timing test is the caller's. Qualifies: a
+    transient hold (never deterministic) on a pending, unclaimed card that is
+    not manager-held itself, whose every ``depends_on`` is met (or whose last
+    serialization blocker a refused launch already dropped) and whose
+    ``card_updated_at`` still equals the card's ``updated_at``. A card another
+    path owns (a transient_retry budget, a quota park, a reviewer card) and a
+    card with no hold are never returned.
+    """
+    if hold is None or hold["kind"] != "transient":
+        return None
+    if _state(child) != "pending" or child.worker_status.strip().lower() not in ACTIVE_WORKER_STATUSES:
+        return None
+    if child.task_id in manager_held or child.card.get("transient_retry"):
+        return None
+    if is_quota_wait_parked(child.card) or "quality_review" in (child.topic, child.card.get("topic")):
+        return None
+    deps = _depends_on(child.card)
+    if not (deps or _serialization_released(child.card)) or hold["card_updated_at"] != child.updated_at:
+        return None
+    serialized = _serialized_behind(child.card)
+    if not all(_dependency_met(dep, rows.get(dep), serialized) for dep in deps):
+        return None
+    return hold
