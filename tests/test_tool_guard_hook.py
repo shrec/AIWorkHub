@@ -391,7 +391,7 @@ def _run(argv: list[str], project: Path, stdin: bytes) -> subprocess.CompletedPr
 def _settings_argv(command: str) -> list[str]:
     """The managed settings command, run with this interpreter as its ``python``."""
     argv = shlex.split(command)
-    assert argv[:2] == ["python", "-c"], argv
+    assert argv[:3] == ["python", "-I", "-c"], argv
     return [sys.executable, *argv[1:]]
 
 

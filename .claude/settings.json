@@ -5,7 +5,7 @@
       {
         "hooks": [
           {
-            "command": "python -c \"import os,runpy,sys;p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),'.claude','hooks','aiworkhub_tool_guard.py');sys.argv=[p,'--precompact'];os.path.isfile(p) and runpy.run_path(p,run_name='__main__')\"",
+            "command": "python -I -c \"import os,runpy,sys;r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();d=os.path.join(r,'.claude','hooks');p=os.path.join(d,'aiworkhub_tool_guard.py');c=os.path.join(r,'.aiworkhub','runtime');w=os.path.isdir(c);sys.pycache_prefix=os.path.join(c,'pycache') if w else None;sys.dont_write_bytecode=not w;sys.argv=[p,'--precompact'];os.path.isfile(p) and (sys.path.append(d),runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))\"",
             "timeout": 10,
             "type": "command"
           }
@@ -17,7 +17,7 @@
       {
         "hooks": [
           {
-            "command": "python -c \"import os,runpy,sys;p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),'.claude','hooks','aiworkhub_tool_guard.py');os.path.isfile(p) and runpy.run_path(p,run_name='__main__')\"",
+            "command": "python -I -c \"import os,runpy,sys;r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();d=os.path.join(r,'.claude','hooks');p=os.path.join(d,'aiworkhub_tool_guard.py');c=os.path.join(r,'.aiworkhub','runtime');w=os.path.isdir(c);sys.pycache_prefix=os.path.join(c,'pycache') if w else None;sys.dont_write_bytecode=not w;os.path.isfile(p) and (sys.path.append(d),runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))\"",
             "timeout": 10,
             "type": "command"
           }
@@ -29,7 +29,7 @@
       {
         "hooks": [
           {
-            "command": "python -c \"import os,runpy,sys;p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),'.claude','hooks','aiworkhub_tool_guard.py');sys.argv=[p,'--reminder'];os.path.isfile(p) and runpy.run_path(p,run_name='__main__')\"",
+            "command": "python -I -c \"import os,runpy,sys;r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();d=os.path.join(r,'.claude','hooks');p=os.path.join(d,'aiworkhub_tool_guard.py');c=os.path.join(r,'.aiworkhub','runtime');w=os.path.isdir(c);sys.pycache_prefix=os.path.join(c,'pycache') if w else None;sys.dont_write_bytecode=not w;sys.argv=[p,'--reminder'];os.path.isfile(p) and (sys.path.append(d),runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))\"",
             "timeout": 10,
             "type": "command"
           }
@@ -41,7 +41,7 @@
       {
         "hooks": [
           {
-            "command": "python -c \"import os,runpy,sys;p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),'.claude','hooks','aiworkhub_tool_guard.py');sys.argv=[p,'--stop'];os.path.isfile(p) and runpy.run_path(p,run_name='__main__')\"",
+            "command": "python -I -c \"import os,runpy,sys;r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();d=os.path.join(r,'.claude','hooks');p=os.path.join(d,'aiworkhub_tool_guard.py');c=os.path.join(r,'.aiworkhub','runtime');w=os.path.isdir(c);sys.pycache_prefix=os.path.join(c,'pycache') if w else None;sys.dont_write_bytecode=not w;sys.argv=[p,'--stop'];os.path.isfile(p) and (sys.path.append(d),runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))\"",
             "timeout": 10,
             "type": "command"
           }
@@ -53,7 +53,7 @@
           {
             "async": true,
             "asyncRewake": true,
-            "command": "python -c \"import os,runpy,sys;p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),'.claude','hooks','aiworkhub_tool_guard.py');sys.argv=[p,'--watch-wake'];os.path.isfile(p) and runpy.run_path(p,run_name='__main__')\"",
+            "command": "python -I -c \"import os,runpy,sys;r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();d=os.path.join(r,'.claude','hooks');p=os.path.join(d,'aiworkhub_tool_guard.py');c=os.path.join(r,'.aiworkhub','runtime');w=os.path.isdir(c);sys.pycache_prefix=os.path.join(c,'pycache') if w else None;sys.dont_write_bytecode=not w;sys.argv=[p,'--watch-wake'];os.path.isfile(p) and (sys.path.append(d),runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))\"",
             "timeout": 3600,
             "type": "command"
           }

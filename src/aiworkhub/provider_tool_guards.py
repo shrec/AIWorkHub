@@ -48,28 +48,53 @@ def claude_tool_guard_matcher(*, read_only: bool) -> str:
 # session resolves. ``python <missing file>`` exits 2, and 2 is the exit code
 # that BLOCKS a PreToolUse call, so the command looks the script up itself and
 # runs it only when it exists: a tree without it loses the guard, not its tools.
+#
+# NF-2026-03361: two measured defects of ``python -c ...runpy.run_path(p)``.
+# (1) ``-c`` puts the working directory first on sys.path, so a project with its
+# own json.py, shlex.py or sqlite3.py made the hook die with a traceback (no
+# guard, no Stop decision, no wake); ``-I`` removes it, and the hook folder is
+# only APPENDED to sys.path once the script is found, so it cannot shadow the
+# standard library either. (2) run_path compiled the 4 000-line script on every
+# call (220 ms); a module run reads a bytecode cache. The cache lives under
+# ``<root>/.aiworkhub/runtime/pycache`` when that folder exists; without it
+# nothing is written beside the hook or elsewhere in the project. A cache that
+# cannot be written is skipped by the import system, so it changes nothing.
+# ``alter_sys=True`` keeps what run_path did: a real ``__main__`` module and
+# ``sys.argv[0]`` = the script, with the flag still in ``sys.argv[1:]``. The
+# script's SystemExit (``--watch-wake`` exits 2 to wake the session) propagates.
+# The body holds no quote, backslash, dollar or backtick: the same text is a
+# valid argument for cmd.exe, PowerShell and POSIX shells inside double quotes.
 _TOOL_GUARD_LOCATE = (
     "import os,runpy,sys;"
-    "p=os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd(),"
-    "'.claude','hooks','aiworkhub_tool_guard.py');"
+    "r=os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd();"
+    "d=os.path.join(r,'.claude','hooks');"
+    "p=os.path.join(d,'aiworkhub_tool_guard.py');"
+    "c=os.path.join(r,'.aiworkhub','runtime');"
+    "w=os.path.isdir(c);"
+    "sys.pycache_prefix=os.path.join(c,'pycache') if w else None;"
+    "sys.dont_write_bytecode=not w;"
 )
-_TOOL_GUARD_RUN = "os.path.isfile(p) and runpy.run_path(p,run_name='__main__')"
-CLAUDE_TOOL_GUARD_COMMAND = 'python -c "' + _TOOL_GUARD_LOCATE + _TOOL_GUARD_RUN + '"'
+_TOOL_GUARD_RUN = (
+    "os.path.isfile(p) and (sys.path.append(d),"
+    "runpy.run_module('aiworkhub_tool_guard',run_name='__main__',alter_sys=True))"
+)
+_TOOL_GUARD_PYTHON = 'python -I -c "'
+CLAUDE_TOOL_GUARD_COMMAND = _TOOL_GUARD_PYTHON + _TOOL_GUARD_LOCATE + _TOOL_GUARD_RUN + '"'
 CLAUDE_TOOL_GUARD_REMINDER_COMMAND = (
-    'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--reminder'];" + _TOOL_GUARD_RUN + '"'
+    _TOOL_GUARD_PYTHON + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--reminder'];" + _TOOL_GUARD_RUN + '"'
 )
 CLAUDE_TOOL_GUARD_STOP_COMMAND = (
-    'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--stop'];" + _TOOL_GUARD_RUN + '"'
+    _TOOL_GUARD_PYTHON + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--stop'];" + _TOOL_GUARD_RUN + '"'
 )
 # NF-2026-03175: the manager's PreCompact hook, located exactly like --stop. A
 # missing script exits 0; the hook itself never exits 2 (2 would block compaction).
 CLAUDE_TOOL_GUARD_PRECOMPACT_COMMAND = (
-    'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--precompact'];" + _TOOL_GUARD_RUN + '"'
+    _TOOL_GUARD_PYTHON + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--precompact'];" + _TOOL_GUARD_RUN + '"'
 )
 # NF-2026-02706: located exactly like the --stop command. A missing script exits
 # 0 (no wake); the script's own exit 2 propagates through runpy as the wake.
 CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND = (
-    'python -c "'
+    _TOOL_GUARD_PYTHON
     + _TOOL_GUARD_LOCATE
     + f"sys.argv=[p,'{WATCH_WAKE_FLAG}'];"
     + _TOOL_GUARD_RUN
