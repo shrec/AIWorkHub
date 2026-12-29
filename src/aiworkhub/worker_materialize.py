@@ -952,6 +952,7 @@ _GLOB_CHARS = "*?["
 MATERIALIZE_UNSEEDED_MAX = 20  # NF-2026-03252: entries named in one creation reply
 MATERIALIZE_UNSEEDED_TEXT_MAX = 240
 _UNSEEDED_TRACKED_PROBE_MAX = 200  # matched paths handed to one ``git ls-files``
+_IGNORE_PROBE_NAME = ".aiworkhub-ignore-probe"  # child path asked to judge a directory
 
 
 def materialize_scratch_prefix(glob: str) -> str | None:
@@ -996,6 +997,180 @@ def materialize_scratch_owned_rows(source_root: Path, globs: Sequence[str]) -> f
                 _ww._expand_declared(source_root, [materialize_expansion_glob(source_root, glob)])
             )
     return frozenset(rows)
+
+
+def _materialize_literal_prefix(glob: str) -> str:
+    """The leading literal path of a card entry: everything before its first glob component."""
+    parts: list[str] = []
+    for part in glob.replace("\\", "/").split("/"):
+        if any(ch in part for ch in _GLOB_CHARS):
+            break
+        if part not in ("", "."):
+            parts.append(part)
+    return "" if ".." in parts else "/".join(parts)
+
+
+def _ignore_dir_scope(
+    source_root: Path, directory: str, cache: dict[str, tuple[str, bool]]
+) -> tuple[str, bool]:
+    """(nearest enclosing repository directory, lies beyond a symlink) of a relative directory.
+
+    The owner is ``""`` for the source repository itself, else the nearest
+    directory at or above ``directory`` (below the source root) that holds a
+    ``.git`` (a file for a submodule).  ``git check-ignore`` refuses a path
+    inside a submodule or beyond a symlink with exit 128, so neither is asked
+    of the outer repository.
+    """
+    if not directory:
+        return "", False
+    known = cache.get(directory)
+    if known is None:
+        owner, beyond = _ignore_dir_scope(source_root, directory.rpartition("/")[0], cache)
+        current = source_root / directory
+        known = (
+            directory if os.path.lexists(current / ".git") else owner,
+            beyond or current.is_symlink(),
+        )
+        cache[directory] = known
+    return known
+
+
+def _ignore_chain(
+    source_root: Path, path: str, cache: dict[str, tuple[str, bool]]
+) -> list[tuple[str, str]] | None:
+    """The (repository, path relative to it) questions that decide whether ``path`` is ignored.
+
+    A path inside a nested repository is asked of that repository, and the
+    nested repository's own directory of the repository above it, up to the
+    source root.  ``None`` when the path lies beyond a symlink.
+    """
+    chain: list[tuple[str, str]] = []
+    while True:
+        owner, beyond = _ignore_dir_scope(source_root, path.rpartition("/")[0], cache)
+        if beyond:
+            return None
+        chain.append((owner, path[len(owner) + 1 :] if owner else path))
+        if not owner:
+            return chain
+        path = owner
+
+
+def _git_check_ignore(source_root: Path, repo_dir: str, relatives: Sequence[str]) -> set[str]:
+    """One ``git check-ignore`` of ``relatives`` in one repository; exit 0 and 1 are answers."""
+    import subprocess  # function-local: only a card with materialize entries spawns git
+
+    from . import worker_workspace as _ww  # function-local: no import cycle
+
+    payload = b"\0".join(item.encode("utf-8", "surrogateescape") for item in relatives) + b"\0"
+    try:
+        done = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin"],
+            cwd=source_root / repo_dir if repo_dir else source_root,
+            input=payload,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _ww.WorkspaceError(f"materialize_ignore_unknown:{exc}") from exc
+    if done.returncode not in (0, 1):
+        detail = done.stderr.decode("utf-8", "replace").strip()[:200]
+        raise _ww.WorkspaceError(
+            f"materialize_ignore_unknown:{repo_dir or '.'}:exit {done.returncode}:{detail}"
+        )
+    return {
+        item.decode("utf-8", "surrogateescape") for item in done.stdout.split(b"\0") if item
+    }
+
+
+def materialize_ignore_filter(
+    source_root: Path,
+    globs: Sequence[str],
+    rows: Sequence[str],
+    *,
+    name_dirs: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Split expanded materialize ``rows`` into (seeded, git-ignored and left out) (NF-2026-03382).
+
+    A git-ignored file (untracked AND ignored; a tracked file never is) is
+    seeded only when a card entry itself names an ignored place: the entry's
+    literal path before its first glob component (all of it for an entry
+    without a glob character) is ignored or lies inside an ignored directory,
+    e.g. ``build/generated/**`` or the exact file ``srv/data/token``.  An entry
+    such as ``configs/**`` that merely covers an ignored file seeds it not.
+    Untracked files that are not ignored are seeded.  The second result maps
+    each left-out row to the name the advisory shows: its topmost ignored
+    directory with ``name_dirs`` (their ancestors join the same query), else
+    the row.
+
+    Git is asked once per repository (``git check-ignore -z --stdin``), never
+    per file, and not at all for no rows or a source root that is no git
+    repository (then every row is seeded).  A git failure inside a repository
+    raises ``WorkspaceError`` ``materialize_ignore_unknown:<detail>``.
+    """
+    from . import worker_workspace as _ww  # function-local: no import cycle
+
+    if not rows or not os.path.lexists(source_root / ".git"):
+        return list(rows), {}
+    prefixes = {glob: _materialize_literal_prefix(glob) for glob in globs}
+    # ``git check-ignore`` treats a directory that holds a tracked file as
+    # known to the index and says nothing about it, so a directory is asked
+    # through a child path that no index holds: it is ignored exactly when the
+    # directory (or something above it) is.
+    probe = f"/{_IGNORE_PROBE_NAME}"
+    wanted: dict[str, None] = dict.fromkeys(rows)
+    for prefix in prefixes.values():
+        if prefix:
+            wanted[prefix] = wanted[prefix + probe] = None
+    if name_dirs:
+        for row in rows:
+            parent = row.rpartition("/")[0]
+            while parent:
+                wanted.setdefault(parent + probe)
+                parent = parent.rpartition("/")[0]
+    cache: dict[str, tuple[str, bool]] = {}
+    chains: dict[str, list[tuple[str, str]]] = {}
+    queries: dict[str, dict[str, None]] = {}
+    for path in wanted:
+        chain = None if ".git" in path.split("/") else _ignore_chain(source_root, path, cache)
+        if chain is not None:
+            chains[path] = chain
+            for owner, relative in chain:
+                queries.setdefault(owner, {})[relative] = None
+    # Sequential on purpose: one process per repository, nearly always only the
+    # source repository itself; a nested repository is rare and its answer
+    # needs no other.
+    answers = {
+        owner: _git_check_ignore(source_root, owner, list(relatives))
+        for owner, relatives in queries.items()
+    }
+
+    def ignored(path: str) -> bool:
+        return any(rel in answers[owner] for owner, rel in chains.get(path, ()))
+
+    ignored_rows = [row for row in rows if ignored(row)]
+    if not ignored_rows:
+        return list(rows), {}
+    allowed: set[str] = set()
+    for glob, prefix in prefixes.items():
+        if prefix and (ignored(prefix) or ignored(prefix + probe)):
+            allowed.update(
+                _ww._expand_declared(source_root, [materialize_expansion_glob(source_root, glob)])
+            )
+    left_out: dict[str, str] = {}
+    for row in ignored_rows:
+        if row in allowed:
+            continue
+        parts = row.split("/")
+        left_out[row] = next(
+            (
+                top
+                for top in ("/".join(parts[:depth]) for depth in range(1, len(parts)))
+                if name_dirs and ignored(top + probe)
+            ),
+            row,
+        )
+    return [row for row in rows if row not in left_out], left_out
 
 
 def materialize_overlay_seedable(
@@ -1068,18 +1243,21 @@ def materialize_unseeded_entries(source_root: Path, globs: Sequence[str]) -> lis
     One ``<reason>:<glob>`` entry per glob, ``reason`` being ``nothing_matched``
     (no file or link on disk) or ``denied_path`` (matches exist, none seedable
     and none tracked, so neither the overlay nor the sparse checkout delivers
-    one).  Advisory only: a dependency may create the files.  Bounded to
+    one).  NF-2026-03382: a seeding glob also names what it leaves out as
+    ``git_ignored:<path>`` (the topmost ignored directory, else the ignored
+    file; see ``materialize_ignore_filter``), once per path; a glob whose only
+    matches are such files gets these entries instead of ``denied_path``.
+    Advisory only: a dependency may create the files.  Bounded to
     ``MATERIALIZE_UNSEEDED_MAX`` entries of ``MATERIALIZE_UNSEEDED_TEXT_MAX``
     characters; each glob expands alone through the launch expander, so a
     literal prefix is never a whole-repository walk.  A glob that cannot be
-    expanded is skipped, never invented into a warning.
+    expanded is skipped, and an ignore question git cannot answer adds no
+    ``git_ignored`` entry; neither is invented into a warning or raised.
     """
     from . import worker_workspace as _ww  # function-local: no import cycle
 
-    entries: list[str] = []
+    expanded: list[tuple[str, list[str], list[str]]] = []
     for glob in globs:
-        if len(entries) >= MATERIALIZE_UNSEEDED_MAX:
-            break
         try:
             rows = [
                 row
@@ -1088,16 +1266,43 @@ def materialize_unseeded_entries(source_root: Path, globs: Sequence[str]) -> lis
                 )
                 if os.path.lexists(source_root / row)
             ]
-            reason = "nothing_matched"
-            if rows:
-                scratch = frozenset(rows) if materialize_scratch_prefix(glob) else frozenset()
-                if any(
-                    materialize_overlay_seedable(source_root, row, scratch_rows=scratch)
-                    for row in rows
-                ) or _any_tracked(source_root, rows[:_UNSEEDED_TRACKED_PROBE_MAX]):
-                    continue
-                reason = "denied_path"
+            scratch = frozenset(rows) if materialize_scratch_prefix(glob) else frozenset()
+            seedable = [
+                row
+                for row in rows
+                if materialize_overlay_seedable(source_root, row, scratch_rows=scratch)
+            ]
         except (_ww.WorkspaceError, OSError, ValueError):
             continue
-        entries.append(f"{reason}:{glob}"[:MATERIALIZE_UNSEEDED_TEXT_MAX])
+        expanded.append((glob, rows, seedable))
+    try:
+        kept, left_out = materialize_ignore_filter(
+            source_root,
+            [glob for glob, _rows, _seedable in expanded],
+            sorted({row for _glob, _rows, seedable in expanded for row in seedable}),
+            name_dirs=True,
+        )
+    except (_ww.WorkspaceError, OSError, ValueError):
+        kept, left_out = [row for _g, _r, seedable in expanded for row in seedable], {}
+    kept_rows = frozenset(kept)
+    entries: list[str] = []
+
+    def add(entry: str) -> None:
+        entry = entry[:MATERIALIZE_UNSEEDED_TEXT_MAX]
+        if len(entries) < MATERIALIZE_UNSEEDED_MAX and entry not in entries:
+            entries.append(entry)
+
+    for glob, rows, seedable in expanded:
+        named = [left_out[row] for row in seedable if row in left_out]
+        reason = ""
+        if not rows:
+            reason = "nothing_matched"
+        elif not any(row in kept_rows for row in seedable) and not (
+            _any_tracked(source_root, rows[:_UNSEEDED_TRACKED_PROBE_MAX]) or named
+        ):
+            reason = "denied_path"
+        if reason:
+            add(f"{reason}:{glob}")
+        for name in named:
+            add(f"git_ignored:{name}")
     return entries

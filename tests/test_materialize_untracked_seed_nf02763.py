@@ -1,13 +1,15 @@
 """NF-2026-02763: a card's materialize globs seed untracked canonical files.
 
 Sparse checkout (``worker_materialize.checkout_policy``) only ever writes
-TRACKED files at HEAD, so an untracked or gitignored canonical file under a
+TRACKED files at HEAD, so an untracked canonical file under a
 card's ``materialize`` glob never reached the worker worktree.  The live-tree
 overlay (``_declared_workspace_seed_closure``) now also expands the card's OWN
 validated materialize globs -- never the repo default list -- so:
 
-* an untracked (and a gitignored) file under the glob is in the worktree with
-  its live bytes, and is not reported as a candidate change;
+* an untracked file under the glob is in the worktree with its live bytes, and
+  is not reported as a candidate change; a git-IGNORED file is seeded only when
+  the entry itself names an ignored place (NF-2026-03382), never because a
+  covering glob such as ``configs/**`` matches it;
 * a card whose materialize was amended to add the glob gets the file on the
   next workspace;
 * a card without materialize seeds exactly as before.
@@ -102,7 +104,7 @@ def _read(path: Path) -> str:
     return path.read_bytes().decode("utf-8")
 
 
-def test_untracked_and_gitignored_files_under_a_materialize_glob_are_seeded(
+def test_untracked_files_under_a_materialize_glob_are_seeded_ignored_ones_are_not(
     tmp_path, workspaces
 ):
     repo = _repo(tmp_path)
@@ -110,8 +112,18 @@ def test_untracked_and_gitignored_files_under_a_materialize_glob_are_seeded(
         repo, "req-nf02763-glob", _card(materialize=["configs/**"]), workspaces
     )
     assert _read(workspace.path / UNTRACKED) == UNTRACKED_TEXT
-    assert _read(workspace.path / IGNORED) == IGNORED_TEXT
+    # NF-2026-03382: ``configs/**`` merely covers the ignored file.
+    assert not (workspace.path / IGNORED).exists()
     assert _read(workspace.path / "configs/a.json") == TRACKED["configs/a.json"]
+    assert worker_workspace.changed_paths(workspace) == []
+
+
+def test_an_exact_materialize_entry_seeds_the_ignored_file_it_names(tmp_path, workspaces):
+    repo = _repo(tmp_path)
+    workspace = _create(
+        repo, "req-nf02763-exact", _card(materialize=[IGNORED]), workspaces
+    )
+    assert _read(workspace.path / IGNORED) == IGNORED_TEXT
     assert worker_workspace.changed_paths(workspace) == []
 
 

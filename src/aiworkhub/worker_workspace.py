@@ -2031,7 +2031,10 @@ def _copy_one(source: Path, destination: Path) -> None:
 
         # Copy all bytes with explicit complete-write loop
         while True:
-            data = os.read(source_fd, 65536)
+            try:
+                data = os.read(source_fd, 65536)
+            except OSError as exc:  # a file another process holds locked
+                raise WorkspaceError(f"read_source_failed:{source}:{exc}") from exc
             if not data:
                 break
             written = 0

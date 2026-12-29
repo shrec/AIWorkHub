@@ -315,13 +315,18 @@ def _declared_workspace_seed_closure(
     )
     # NF-2026-02763: sparse checkout seeds only TRACKED files at HEAD, so the
     # card's OWN materialize globs (never the repo default) also overlay their
-    # live files, untracked or gitignored included.  Only regular files inside
-    # the repository, outside bulk/secret trees, are seeded (see
-    # materialize_overlay_seedable); directories and symlinks stay the sparse
-    # checkout's job.
+    # live files, untracked ones included.  NF-2026-03382: a git-ignored file
+    # (untracked AND ignored) is overlaid only when the entry itself names an
+    # ignored place (its literal path before the first glob component is
+    # ignored or inside an ignored directory, or it is the exact file), never
+    # because a covering glob such as ``configs/**`` happens to match it; see
+    # materialize_ignore_filter.  Only regular files inside the repository,
+    # outside bulk/secret trees, are seeded (see materialize_overlay_seedable);
+    # directories and symlinks stay the sparse checkout's job.
     from .worker_materialize import (
         card_materialize_globs,
         materialize_expansion_glob,
+        materialize_ignore_filter,
         materialize_overlay_seedable,
         materialize_scratch_owned_rows,
     )
@@ -330,14 +335,18 @@ def _declared_workspace_seed_closure(
     # ``.scratch/<dir>``; every other denylisted name stays refused.
     materialize_globs = card_materialize_globs(card)
     scratch_rows = materialize_scratch_owned_rows(source_root, materialize_globs)
-    materialize_seeded = [
-        relative
-        for relative in _expand_declared(
-            source_root,
-            [materialize_expansion_glob(source_root, glob) for glob in materialize_globs],
-        )
-        if materialize_overlay_seedable(source_root, relative, scratch_rows=scratch_rows)
-    ]
+    materialize_seeded = materialize_ignore_filter(
+        source_root,
+        materialize_globs,
+        [
+            relative
+            for relative in _expand_declared(
+                source_root,
+                [materialize_expansion_glob(source_root, glob) for glob in materialize_globs],
+            )
+            if materialize_overlay_seedable(source_root, relative, scratch_rows=scratch_rows)
+        ],
+    )[0]
     declared += repo_validation_input_paths(source_root) if __package__ else []
     # NF-2026-02769: an allowed_writes GLOB is a write capability, not an
     # input.  When git can say which canonical files are tracked, the glob
