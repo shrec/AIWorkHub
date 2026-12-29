@@ -3609,7 +3609,6 @@ def create_workspace(
         raise WorkspaceError("worker_path_is_parent_worktree")
     if path.exists() or home.exists():
         raise WorkspaceError(f"workspace_exists:{request_id}")
-    path.parent.mkdir(parents=True, exist_ok=False, mode=0o700)
     provisioning_started = time.monotonic()
     provisioning_timings_ms: dict[str, float] = {}
 
@@ -3627,6 +3626,7 @@ def create_workspace(
         (time.monotonic() - phase_started) * 1000.0, 3
     )
 
+    path.parent.mkdir(parents=True, exist_ok=False, mode=0o700)  # after the closure: it has no cleanup
     try:
         phase_started = time.monotonic()
         # NF-2026-02952: never a full checkout, pinned or not; the sparse set comes first.
@@ -3783,6 +3783,24 @@ def create_workspace(
         provisioning_timings_ms["tree_baseline"] = round(
             (time.monotonic() - phase_started) * 1000.0, 3
         )
+        # parent_baseline names the bytes the worker started from: a live edit made after git
+        # placed HEAD and copy_seeds saw an equal file must reach promotion as drift, never as
+        # the baseline. Rework paths keep the predecessor's ancestor (NF-2026-01452, -01113).
+        raced = [] if pinned_base_oid is not None else sorted(
+            rel for rel, row in workspace_baseline.items()
+            if rel not in rework_seeded and row is not None and row.startswith("file:")
+            and (live := baseline.get(rel)) is not None and live.startswith("file:") and live != row
+        )
+        baseline.update({rel: workspace_baseline[rel] for rel in raced})
+        phase_started = time.monotonic()
+        from .promotion_merge import record_base_blobs
+
+        parent_baseline_blob = record_base_blobs(baseline_root, baseline)
+        if raced:  # the worker's bytes; both trees share one object store
+            parent_baseline_blob.update(record_base_blobs(path, {rel: baseline[rel] for rel in raced}))
+        provisioning_timings_ms["base_blobs"] = round((time.monotonic() - phase_started) * 1000.0, 3)
+        # A pinned rework ancestor is the predecessor's RECORDED blob (NF-2026-01452).
+        parent_baseline_blob.update(rework_baseline_blob)
         phase_started = time.monotonic()
         _credential_home(home, adapter_id, repo)
         provisioning_timings_ms["credential_home"] = round(
@@ -3802,10 +3820,6 @@ def create_workspace(
         # marker across its entire parent-write loop, so an overlapping promotion
         # is still marked here.
         _refuse_if_promotion_in_flight(repo)
-    except Exception:
-        _discard_failed_workspace(repo, path, home)
-        raise
-    try:
         phase_started = time.monotonic()
         base_oid = _isolated_worktree_base_oid(repo, path)
         if pinned_base_oid is not None and base_oid != pinned_base_oid:
@@ -3813,40 +3827,32 @@ def create_workspace(
         provisioning_timings_ms["base_oid"] = round(
             (time.monotonic() - phase_started) * 1000.0, 3
         )
-    except WorkspaceError:
+        workspace = WorkerWorkspace(
+            request_id=request_id,
+            repo=repo,
+            path=path,
+            home=home,
+            allowed_writes=allowed,
+            parent_baseline=baseline,
+            workspace_baseline=workspace_baseline,
+            tree_baseline=tree_baseline,
+            provisioning_timings_ms={
+                **provisioning_timings_ms,
+                "total": round((time.monotonic() - provisioning_started) * 1000.0, 3),
+            },
+            inherited_rework_paths=tuple(sorted(set(rework_seeded))),
+            base_oid=base_oid,
+            parent_baseline_blob=parent_baseline_blob,
+            inherited_rebased_hashes=dict(sorted(rework_rebased.items())),
+            dirty_at_seed=dirty_at_seed,
+        )
+        # Seal the exit-contract inputs the worker MCP server needs for
+        # ``aiworkhub_worker_exit_preflight``.  Advisory only; never fails a launch.
+        seal_worker_contract_packet(workspace, card)
+        return workspace
+    except Exception:
         _discard_failed_workspace(repo, path, home)
         raise
-    from .promotion_merge import record_base_blobs
-
-    phase_started = time.monotonic()
-    parent_baseline_blob = record_base_blobs(baseline_root, baseline)
-    provisioning_timings_ms["base_blobs"] = round((time.monotonic() - phase_started) * 1000.0, 3)
-    # A pinned rework ancestor is the predecessor's RECORDED blob, so it
-    # replaces the one just hashed off the live canonical file (NF-2026-01452).
-    parent_baseline_blob.update(rework_baseline_blob)
-    workspace = WorkerWorkspace(
-        request_id=request_id,
-        repo=repo,
-        path=path,
-        home=home,
-        allowed_writes=allowed,
-        parent_baseline=baseline,
-        workspace_baseline=workspace_baseline,
-        tree_baseline=tree_baseline,
-        provisioning_timings_ms={
-            **provisioning_timings_ms,
-            "total": round((time.monotonic() - provisioning_started) * 1000.0, 3),
-        },
-        inherited_rework_paths=tuple(sorted(set(rework_seeded))),
-        base_oid=base_oid,
-        parent_baseline_blob=parent_baseline_blob,
-        inherited_rebased_hashes=dict(sorted(rework_rebased.items())),
-        dirty_at_seed=dirty_at_seed,
-    )
-    # Seal the exit-contract inputs the worker MCP server needs for
-    # ``aiworkhub_worker_exit_preflight``.  Advisory only; never fails a launch.
-    seal_worker_contract_packet(workspace, card)
-    return workspace
 
 
 def rebuild_collected_rework_predecessor(

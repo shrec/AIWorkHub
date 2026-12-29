@@ -1,53 +1,17 @@
 """Audit of ``worker_workspace.create_workspace`` (AUDIT_WORKSPACE_CREATION_20261229).
 
-Every ``xfail`` is a defect proven by a test that asserts the CORRECT behaviour
-through ``create_workspace`` (the function ``process_launcher_launch_isolated``
-calls at :1360 for every worker launch) and fails today with the exception named in
-``raises``.  Each has a passing control with the same setup and a neighbouring input
-that already works.  The tests build one small git repository under ``tmp_path``,
+Each defect below is proven by a test that asserts the CORRECT behaviour through
+``create_workspace`` (the function ``process_launcher_launch_isolated`` calls for every
+worker launch) and has a passing control with the same setup and a neighbouring input
+that already worked.  The tests build one small git repository under ``tmp_path``,
 start no provider process and touch no real database.
 
 Defects, most harmful first:
 
-1. HIGH ``worker_workspace.py:3741-3744`` vs ``:3694`` (test
-   ``test_live_edit_after_checkout_becomes_the_baseline_of_bytes_the_worker_never_got``):
-   ``parent_baseline`` is hashed from the LIVE tree after git placed the HEAD bytes and
-   after ``copy_seeds`` decided the file needed no copy.  An edit of the canonical file
-   anywhere between the checkout (p50 about 15 s) and ``declared_baseline`` leaves a
-   worker that holds the old bytes with a baseline that names the new ones;
-   ``promotion_preflight`` (``worker_workspace.py:5697-5698``) then sees
-   canonical == baseline and writes the worker's file over the owner's edit.  The two
-   in-flight checks watch promotion markers only.  Fix: after ``:3770`` compare each
-   non-None ``baseline`` row with ``workspace_baseline``/``tree_baseline`` of the worker
-   file and raise ``WorkspaceError("worktree_seed_raced:<path>")`` inside the cleanup
-   block (insert before ``:3784``).
-2. MEDIUM ``worker_workspace.py:3807-3836``: ``record_base_blobs``, ``WorkerWorkspace``
-   and ``seal_worker_contract_packet`` run after the last cleanup block.  An exception
-   that ``record_base_blobs`` does not catch (its ``.encode("utf-8")`` at
-   ``promotion_merge.py:120`` raises ``UnicodeEncodeError`` for a non-UTF-8 file name
-   under an ``allowed_writes`` glob on POSIX) leaves the worktree, its git
-   registration, the home folder and the queue database.  The launcher holds no
-   ``workspace`` yet, so ``_release_launch_request_resources``
-   (``process_launcher.py:3106``) cleans nothing; a retry with the same id is refused
-   as ``workspace_exists`` (``:3599``).  Fix: widen the ``try`` of ``:3678`` to
-   ``:3836`` (merge ``:3796-3806`` into it, keep ``except`` at ``:3793-3795``).
-   Test: ``test_failure_after_the_last_cleanup_block_removes_the_workspace``.
-3. MEDIUM ``worker_workspace.py:3600-3616``: ``path.parent.mkdir`` runs before the seed
-   closure, which sits outside every ``try``.  A card whose ``read_first`` names a file
-   missing from the live tree (``workspace_required_input_missing``, raised by
-   ``worker_workspace_validation_authority.py:298``) leaves an empty ``<root>/<id>``
-   folder; the same request id (a retained reviewer reservation,
-   ``process_launcher_launch_isolated.py:936`` and ``:2606``) then crashes at
-   ``mkdir(exist_ok=False)`` with ``FileExistsError`` instead of the named
-   ``workspace_exists``.  Fix: move ``:3600`` to just before ``:3618``.
-   Test: ``test_retry_after_a_seed_closure_failure_reuses_the_request_id``.
-4. LOW ``worker_workspace.py:3810`` vs ``:3741``: ``record_base_blobs`` hashes the live
-   tree again after ``_credential_home`` (measured outlier 38.6 s) and the queue database
-   (20.8 s), so an edit in that window stores a blob that does not match
-   ``parent_baseline``.  ``promotion_merge.py:584-585`` rejects such a blob, so the cost
-   is a lost three-way merge (a ``parent_changed_since_launch`` refusal), not a lost
-   edit.  Fix: move ``:3807-3811`` to right after ``:3765``.
-   Test: ``test_blob_recorded_after_provisioning_matches_the_baseline_digest``.
+1. HIGH, fixed: ``parent_baseline`` names the worker's bytes when a live edit raced the checkout.
+2. MEDIUM, fixed: every step after the request folder exists is inside one cleanup block.
+3. MEDIUM, fixed: the request folder is made after the seed closure, so a retry reuses the id.
+4. LOW, fixed: the base blobs are recorded right after the baseline, from the bytes it names.
 
 What each step of ``create_workspace`` leaves behind when it raises:
 
@@ -209,17 +173,6 @@ def test_retry_after_a_failure_inside_the_cleanup_block_reuses_the_request_id(
         _discard(repo, request_id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=FileExistsError,
-    reason=(
-        "AUDIT medium worker_workspace.py:3600-3616 path.parent.mkdir runs before the seed "
-        "closure, which has no cleanup: a card whose read_first file is missing leaves an "
-        "empty <root>/<id> folder and a retry with the same request id (a retained "
-        "reviewer reservation, process_launcher_launch_isolated.py:936 and :1360) crashes with "
-        "FileExistsError instead of creating the workspace"
-    ),
-)
 def test_retry_after_a_seed_closure_failure_reuses_the_request_id(repo: Path) -> None:
     request_id = "R-audit-retry-closure"
     broken = _card(read_first=["read/missing.txt"])
@@ -251,18 +204,6 @@ def test_failure_inside_the_cleanup_block_removes_the_workspace(
     assert _leftovers(repo, request_id) == ([], False)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium worker_workspace.py:3807-3836 record_base_blobs, WorkerWorkspace and "
-        "seal_worker_contract_packet run after the last cleanup block: an exception from "
-        "record_base_blobs (promotion_merge.py:120 UnicodeEncodeError for a non-UTF-8 file "
-        "name) leaves the worktree, its git registration and the home folder, the launcher "
-        "(process_launcher_launch_isolated.py:1360) has no workspace to clean, and a retry "
-        "with the same request id is refused as workspace_exists"
-    ),
-)
 def test_failure_after_the_last_cleanup_block_removes_the_workspace(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -296,17 +237,6 @@ def test_live_edit_before_creation_is_the_baseline_of_the_bytes_the_worker_got(
         _discard(repo, "R-audit-baseline-control")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high worker_workspace.py:3741-3744 parent_baseline is hashed from the live "
-        "tree after git placed the HEAD bytes: an owner edit between the checkout and "
-        "declared_baseline leaves a worker holding old bytes with a baseline naming the "
-        "new ones, so promotion_preflight (:5697) sees no drift and the worker's "
-        "candidate overwrites the edit; reached from process_launcher_launch_isolated.py:1360"
-    ),
-)
 def test_live_edit_after_checkout_becomes_the_baseline_of_bytes_the_worker_never_got(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -343,17 +273,6 @@ def test_blob_recorded_without_a_late_edit_matches_the_baseline_digest(repo: Pat
         _discard(repo, "R-audit-blob-control")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low worker_workspace.py:3810 record_base_blobs hashes the live tree again "
-        "after the credential home and queue database steps (measured outliers 38.6 s and "
-        "20.8 s): an edit in that window stores a blob that does not match parent_baseline, "
-        "promotion_merge.py:584 drops it and the worker loses its three-way merge; reached "
-        "from process_launcher_launch_isolated.py:1360"
-    ),
-)
 def test_blob_recorded_after_provisioning_matches_the_baseline_digest(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -373,3 +292,25 @@ def test_blob_recorded_after_provisioning_matches_the_baseline_digest(
         assert _blob_digest(repo, workspace) == promotion_merge._parent_digest(workspace, OUT)
     finally:
         _discard(repo, "R-audit-blob-race")
+
+
+def test_raced_live_edit_is_refused_by_promotion_never_overwritten(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_id = "R-audit-preflight-race"
+    real = worker_workspace._materialize_rework_predecessor
+
+    def edit_then_continue(*args: Any, **kwargs: Any) -> Any:
+        (repo / OUT).write_bytes(b"result-v2-owner\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(worker_workspace, "_materialize_rework_predecessor", edit_then_continue)
+    workspace = _create(repo, request_id)
+    try:
+        assert _blob_digest(repo, workspace) == _worker_digest(workspace)
+        (workspace.path / OUT).write_bytes(b"result-v1-worker\n")
+        with pytest.raises(WorkspaceError, match="parent_changed_since_launch"):
+            worker_workspace.promotion_preflight(workspace, [OUT])
+        assert (repo / OUT).read_bytes() == b"result-v2-owner\n"
+    finally:
+        _discard(repo, request_id)
