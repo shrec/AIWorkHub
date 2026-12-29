@@ -2950,11 +2950,43 @@ def _remove_unattributed_worktrees(
             result["kept"] += 1
             continue
         targets.append(entry)
-    failures = _janitor_parallel(
-        targets, lambda entry: cleanup_workspace(root, entry / "worktree", entry / "home")
-    )
+    if targets:
+        # The card lineage is read only when a tree is otherwise deletable, so an
+        # idle sweep never pays for it. A tree a card still names (a pending card's
+        # unsealed rework predecessor included) is kept. Unverified lineage in a
+        # repository with a project manifest keeps every target: unknown is never
+        # deletable. Without a manifest there is no task store to name a card.
+        from .repository_state import PROJECT_MANIFEST_REL  # local import: cycle-safe
+
+        protected, verified, _pinned, _terminal, _unfinished = (
+            _janitor_protected_attempt_ids(root)
+        )
+        if not verified and (root / PROJECT_MANIFEST_REL).is_file():
+            result["kept"] += len(targets)
+            targets = []
+        else:
+            result["kept"] += sum(1 for entry in targets if entry.name in protected)
+            targets = [entry for entry in targets if entry.name not in protected]
+    held: set[Path] = set()
+    held_lock = threading.Lock()
+
+    def _delete(entry: Path) -> None:
+        try:
+            cleanup_workspace(root, entry / "worktree", entry / "home")
+        except WorkspaceError as exc:
+            if str(exc).startswith(LIVE_CANDIDATE_RETAINED_MARKER):
+                # NF-2026-03220: a card took the tree after the plan; cleanup refused
+                # before touching anything. A named keep, not a failure.
+                with held_lock:
+                    held.add(entry)
+                return
+            raise
+
+    failures = _janitor_parallel(targets, _delete)
     failed = {path for path, _error in failures}
-    result["removed"] = [entry.name for entry in targets if entry not in failed]
+    result["kept"] += len(held)
+    removed = [entry for entry in targets if entry not in failed and entry not in held]
+    result["removed"] = [entry.name for entry in removed]
     result["errors"] = [error for _path, error in failures]
     return result
 
@@ -3081,17 +3113,31 @@ def _janitor_unattributed(
         return {"skipped": "worktree_root_is_repository"}
     if root not in worktree_base.parents:
         return {"skipped": "shared_worktree_root"}
-    worktrees = _remove_unattributed_worktrees(root, worktree_base, now)
-    deleting = _remove_stale_deleting(worktree_base, now)
-    batches = _purge_retention_batches(root, worktree_base, now)
+    parts: dict[str, Any] = {}
+    failed_parts: list[str] = []
+    for part, run in (
+        ("worktrees", lambda: _remove_unattributed_worktrees(root, worktree_base, now)),
+        ("deleting", lambda: _remove_stale_deleting(worktree_base, now)),
+        ("batches", lambda: _purge_retention_batches(root, worktree_base, now)),
+    ):
+        # Each part runs on its own: an unreadable input (a locked ledger) fails
+        # only the part that reads it, and the other two still run.
+        try:
+            parts[part] = run()
+        except Exception as exc:  # noqa: BLE001 - recorded per part, never silent
+            message = f"{type(exc).__name__}: {str(exc)[:200]}"
+            parts[part] = {"error": message}
+            failed_parts.append(f"{part}: {message}")
+    worktrees, deleting, batches = parts["worktrees"], parts["deleting"], parts["batches"]
     batches_ok = batches.get("ok") is not False
-    worktree_errors = list(worktrees.get("errors") or []) + list(deleting["errors"])
+    worktree_errors = list(worktrees.get("errors") or []) + list(deleting.get("errors") or [])
+    errors = failed_parts + worktree_errors
     return {
-        "ok": not worktree_errors and batches_ok,
+        "ok": not errors and batches_ok,
         "worktrees": worktrees,
         "deleting": deleting,
         "batches": batches,
-        "errors": worktree_errors,
+        "errors": errors,
     }
 
 

@@ -1,6 +1,6 @@
 """Audit of the janitor steps that delete trees and rework records unasked.
 
-Each ``xfail(strict=True)`` test asserts the CORRECT behaviour of a function the
+Each defect test asserts the CORRECT behaviour of a function the
 sweep (``storage_retention._run_repository_cleanup``) calls and is paired with a
 passing control test built on the same setup with a neighbouring input that
 already works. Ages are injected through ``_janitor_mtime`` and ``now`` (utime is
@@ -108,17 +108,6 @@ def test_control_unattributed_keeps_the_pinned_tree_while_its_ledger_row_retains
     assert (request_dir / "worktree" / "work.txt").is_file()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high storage_retention.py:2940-2952 _remove_unattributed_worktrees never reads "
-        "the card lineage: a tree whose ledger row is gone is released after 24 h although a "
-        "pending card still pins it as rework_predecessor_retained (no sealed delta), and "
-        "cleanup_workspace's hold ignores rework_predecessor, so the card's relaunch ends in "
-        "rework_predecessor_workspace_missing; caller _run_repository_cleanup 'unattributed'"
-    ),
-)
 def test_unattributed_sweep_keeps_a_tree_a_pending_card_pins_as_rework_predecessor(
     managed: tuple[Path, Path],
 ) -> None:
@@ -147,17 +136,6 @@ def test_control_unattributed_removes_an_unheld_old_tree_and_reports_ok(
     assert not request_dir.exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low storage_retention.py:2953-2958 _remove_unattributed_worktrees records the "
-        "live-candidate hold of cleanup_workspace as a delete error, so a tree a processing "
-        "card still names makes 'unattributed' ok=False and files a janitor:unattributed:"
-        "delete_failed NeedFix every sweep (the tree steps treat it as a named keep, "
-        "NF-2026-03220); caller _run_repository_cleanup 'unattributed'"
-    ),
-)
 def test_unattributed_sweep_treats_a_live_card_hold_as_a_keep_not_an_error(
     managed: tuple[Path, Path],
 ) -> None:
@@ -194,18 +172,6 @@ def test_control_unattributed_reclaims_a_stale_deleting_entry(
     assert not entry.exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=PermissionError,
-    reason=(
-        "AUDIT low storage_retention.py:3084-3086 _janitor_unattributed runs its three "
-        "sub-steps unguarded: a ledger read refused (PermissionError, e.g. a lock held by a "
-        "scanner on Windows) aborts the step before _remove_stale_deleting and "
-        "_purge_retention_batches, which read no ledger, so .deleting leftovers and sweep "
-        "batches pile up for as long as the ledger stays unreadable; caller "
-        "_run_repository_cleanup 'unattributed'"
-    ),
-)
 def test_unreadable_ledger_does_not_stop_the_deleting_and_batch_sub_steps(
     managed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -318,3 +284,86 @@ def test_validation_step_takes_one_fresh_liveness_snapshot_per_reclaimed_union(
 
     assert result["removed_count"] == len(unions), result
     assert len(snapshots) <= len(unions) + 1
+
+
+def test_unverified_lineage_in_a_repository_with_a_manifest_keeps_an_old_tree(
+    managed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub.repository_state import PROJECT_MANIFEST_REL
+
+    repo, base = managed
+    assert (repo / PROJECT_MANIFEST_REL).is_file()
+    request_dir = _tree(base, _RID)  # ledger is empty: no row for the request
+    monkeypatch.setattr(
+        storage_retention, "_protected_attempt_ids", lambda root: ({}, False, {}, set(), set())
+    )
+    deleted: list[Path] = []
+    monkeypatch.setattr(
+        storage_retention, "cleanup_workspace", lambda root, path, home: deleted.append(path)
+    )
+
+    result = storage_retention._janitor_unattributed(repo, base, _NOW)
+
+    assert result["ok"] is True, result
+    assert result["worktrees"]["kept"] == 1
+    assert result["worktrees"]["removed"] == []
+    assert deleted == []
+    assert (request_dir / "worktree" / "work.txt").is_file()
+
+
+def test_a_hold_raised_at_delete_time_is_counted_as_kept_not_an_error(
+    managed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = managed
+    request_dir = _tree(base, _RID)
+
+    def held(root: Path, path: Path, home: Path) -> None:
+        raise worker_workspace.WorkspaceError(
+            storage_retention.LIVE_CANDIDATE_RETAINED_MARKER + "held"
+        )
+
+    monkeypatch.setattr(storage_retention, "cleanup_workspace", held)
+
+    result = storage_retention._janitor_unattributed(repo, base, _NOW)
+
+    assert result["ok"] is True, result
+    assert result["worktrees"]["kept"] == 1
+    assert result["worktrees"]["removed"] == []
+    assert result["errors"] == []
+    assert (request_dir / "worktree" / "work.txt").is_file()
+
+
+def test_an_ordinary_delete_error_is_still_reported_and_fails_the_step(
+    managed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = managed
+    request_dir = _tree(base, _RID)
+
+    def broken(root: Path, path: Path, home: Path) -> None:
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(storage_retention, "cleanup_workspace", broken)
+
+    result = storage_retention._janitor_unattributed(repo, base, _NOW)
+
+    assert result["ok"] is False, result
+    assert result["worktrees"]["removed"] == []
+    assert result["worktrees"]["kept"] == 0
+    assert len(result["errors"]) == 1 and "disk on fire" in result["errors"][0], result
+    assert (request_dir / "worktree" / "work.txt").is_file()
+
+
+def test_a_sweep_with_no_deletable_tree_does_not_read_the_card_lineage(
+    managed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = managed
+
+    def unexpected(root: Path) -> None:
+        raise RuntimeError("card lineage read")
+
+    monkeypatch.setattr(storage_retention, "_janitor_protected_attempt_ids", unexpected)
+
+    result = storage_retention._janitor_unattributed(repo, base, _NOW)
+
+    assert result["ok"] is True, result
+    assert result["worktrees"]["removed"] == []

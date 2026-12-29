@@ -262,7 +262,8 @@ def test_janitor_never_deletes_a_live_candidate(repo, status, card, reason):
     )
 
     assert result["removed"] == []
-    assert any(reason in str(error) for error in result["errors"]), result
+    assert result["errors"] == []
+    assert result["kept"] == 1, result
     assert locked.is_file()
 
 
