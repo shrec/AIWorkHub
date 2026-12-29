@@ -55,17 +55,6 @@ def test_control_a_claim_on_the_same_request_clears_its_stale_marker(tmp_path: P
     assert not stale.exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_accept_review.py:4344-4389 "
-        "_create_accept_marker clears only the marker of its own (task, request) key; "
-        "nothing else removes the marker of a killed accept, so process_dir/.accept-in-flight "
-        "only grows (observed: four markers weeks old). Caller: ProcessManager.accept_review "
-        "via aiworkhub_agent_accept_review."
-    ),
-)
 def test_a_claim_sweeps_the_stale_markers_of_other_requests(tmp_path: Path) -> None:
     stale = _stale_marker_of_an_exited_process(tmp_path)
     manager = SimpleNamespace(process_dir=tmp_path)
@@ -131,19 +120,6 @@ def test_control_a_rewrite_by_the_first_validation_is_refused_before_promotion(
     _assert_refused_before_any_promotion(manager, result)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/process_launcher_accept_review.py:8176-8192 "
-        "the re-validation under the promotion lock reruns the declared rows in the retained "
-        "worktree but the changed-path hash check (8099-8108) is not repeated: bytes a "
-        "validation rewrote are written into the main tree, undone only by the receipt check "
-        "after the write, and refused under the wrong cause "
-        "accepted_outcome_receipt_failed:post_promotion_candidate_mismatch. "
-        "Caller: ProcessManager.accept_review via aiworkhub_agent_accept_review."
-    ),
-)
 def test_a_rewrite_by_the_locked_revalidation_is_refused_before_promotion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

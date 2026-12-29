@@ -340,7 +340,9 @@ def _row(
 def _patch_reviewer_evidence(monkeypatch, rows_by_parent):
     asked: list[str] = []
 
-    def fake_reviewer_evidence(_self, task_id, parent_request_id, *, with_sealed_binding=False):
+    def fake_reviewer_evidence(
+        _self, task_id, parent_request_id, *, with_sealed_binding=False, **_kw
+    ):
         assert task_id == TASK
         assert with_sealed_binding is True
         asked.append(parent_request_id)

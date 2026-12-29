@@ -241,7 +241,7 @@ def module_size_ratchet_blockers(
     test has no ceiling, so nothing is refused. A manager correction is judged
     on its corrected bytes.
     """
-    from .card_contract_advice import _ratchet_ceiling
+    from .card_contract_advice import _effective_module_limit, _ratchet_ceiling
 
     paths = [
         path
@@ -252,8 +252,8 @@ def module_size_ratchet_blockers(
     ]
     if not paths:
         return []
-    ceiling, _reason = _ratchet_ceiling(Path(repo))
-    if ceiling is None:
+    ceiling = _ratchet_ceiling(Path(repo))
+    if ceiling[0] is None:
         return []
     blockers: list[dict[str, Any]] = []
     for path in paths:
@@ -268,10 +268,13 @@ def module_size_ratchet_blockers(
             except (OSError, UnicodeDecodeError):
                 blockers.append(_blocker("module_size_ratchet_unreadable", path))
                 continue
+        # The module's own lower limit where it has one, else the global
+        # ceiling: the same answer card_contract_advice gives.
+        limit, _reason, _own_test = _effective_module_limit(Path(repo), path, ceiling)
         lines = len(text.splitlines())
-        if lines > ceiling:
+        if limit is not None and lines > limit:
             blockers.append(
-                _blocker("module_size_ratchet_exceeded", f"{path}:{lines}>{ceiling}")
+                _blocker("module_size_ratchet_exceeded", f"{path}:{lines}>{limit}")
             )
     return blockers
 
@@ -458,6 +461,7 @@ def reviewer_evidence(
     parent_request_id: str,
     *,
     with_sealed_binding: bool = False,
+    bound_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve, per bound reviewer task, its current attempt and what it proved.
 
@@ -482,7 +486,17 @@ def reviewer_evidence(
     rows = bound_reviewer_rows(
         self.repo, parent_task_id, parent_request_id,
         with_sealed_binding=with_sealed_binding,
-    )
+    ) if bound_rows is None else list(bound_rows)
+    # NF-2026-03354: a request's events are read once for this whole call (the
+    # walk-back and the overlay probe share them). Only a successful read is
+    # remembered: a failed one raises again, never stands as an empty list.
+    events_by_request: dict[str, list[dict[str, Any]]] = {}
+
+    def _events_of(request_id: str) -> list[dict[str, Any]]:
+        if request_id not in events_by_request:
+            events_by_request[request_id] = self._request_events(request_id)
+        return events_by_request[request_id]
+
     live_lens_reviewers = getattr(self, "_live_lens_reviewers", None)
     try:
         latest = self._latest_by_request()
@@ -533,7 +547,7 @@ def reviewer_evidence(
             # NF-2026-01680: a late finalize row never voids an earlier success;
             # NF-2026-01177: neither does a trailing row that carries no state.
             try:
-                events = self._request_events(str(request_id)) or [event]
+                events = _events_of(str(request_id)) or [event]
                 decided = _reviewer_decided_event(events)
             except Exception as exc:  # noqa: BLE001 -- unreadable ledger keeps the failed state (fail closed)
                 decided = event
@@ -621,7 +635,7 @@ def reviewer_evidence(
                     {"overlay_unreachable": True}
                     if chosen is not None
                     and reviewer_hub_inspection.overlay_unreachable(
-                        lambda rid=chosen_request_id: self._request_events(rid),
+                        lambda rid=chosen_request_id: _events_of(rid),
                         chosen_request_id,
                     )
                     else {}
@@ -674,7 +688,11 @@ def retained_sealed_binding(
 
 
 def carried_reviewer_evidence(
-    self, card: Any, task_id: str, request_id: str
+    self,
+    card: Any,
+    task_id: str,
+    request_id: str,
+    bound_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """The identical-bytes predecessor's usable, receipted reviewer rows.
 
@@ -695,8 +713,21 @@ def carried_reviewer_evidence(
     if not link_request_id or link_request_id == request_id:
         return []
     carried_rows: list[dict[str, Any]] = []
+    # NF-2026-03354: rows the caller already read for this predecessor stand in
+    # for the scan, without the sealed packet only the replay lookup reads.
     for row in reviewer_evidence(
-        self, task_id, link_request_id, with_sealed_binding=True
+        self,
+        task_id,
+        link_request_id,
+        with_sealed_binding=True,
+        bound_rows=(
+            None
+            if bound_rows is None
+            else [
+                {key: value for key, value in bound.items() if key != "sealed_packet"}
+                for bound in bound_rows
+            ]
+        ),
     ):
         if not (
             row.get("usable") is True
@@ -715,7 +746,11 @@ def carried_reviewer_evidence(
 
 
 def replay_source_lens_packets(
-    self, card: Any, task_id: str, request_id: str
+    self,
+    card: Any,
+    task_id: str,
+    request_id: str,
+    bound_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per lens, the replayed SOURCE request's sealed packet, or nothing.
 
@@ -748,8 +783,12 @@ def replay_source_lens_packets(
         if not isinstance(current_hashes, Mapping) or not current_hashes:
             return {}
         packets: dict[str, dict[str, Any]] = {}
-        for row in bound_reviewer_rows(
-            self.repo, task_id, link_request_id, with_sealed_packet=True
+        for row in (
+            bound_rows
+            if bound_rows is not None
+            else bound_reviewer_rows(
+                self.repo, task_id, link_request_id, with_sealed_packet=True
+            )
         ):
             lens = str(row.get("lens") or "")
             packet = row.get("sealed_packet")
@@ -847,10 +886,29 @@ def accept_reviewer_rows(
     admitted replay-source packets. A row that re-measures sighted loses its
     ``overlay_unreachable`` flag; every other row is returned unchanged.
     """
+    from . import review_orchestrator
+
+    # NF-2026-03354: the predecessor's quality_review cards are read ONCE, with
+    # the sealed binding and the sealed packet both, for the two readers below.
+    predecessor_rows: list[dict[str, Any]] | None = None
+    try:
+        link_request_id = review_orchestrator.predecessor_link_request_id(card)
+        if link_request_id and link_request_id != request_id:
+            predecessor_rows = bound_reviewer_rows(
+                self.repo,
+                task_id,
+                link_request_id,
+                with_sealed_binding=True,
+                with_sealed_packet=True,
+            )
+    except Exception:  # noqa: BLE001 -- each reader re-judges the link as before
+        predecessor_rows = None
     rows = reviewer_evidence(self, task_id, request_id) + carried_reviewer_evidence(
-        self, card, task_id, request_id
+        self, card, task_id, request_id, predecessor_rows
     )
-    replay_packets = replay_source_lens_packets(self, card, task_id, request_id)
+    replay_packets = replay_source_lens_packets(
+        self, card, task_id, request_id, predecessor_rows
+    )
     if not replay_packets:
         return rows, replay_packets
     measured: list[dict[str, Any]] = []
@@ -1663,7 +1721,9 @@ def select_accept_reviewer_set(
     and ``reviewer_request_ids`` (the exact ids the accept loop verifies).
     """
     selected = (
-        None if reviewer_request_ids is None else [str(v) for v in reviewer_request_ids]
+        None
+        if reviewer_request_ids is None
+        else list(dict.fromkeys(str(v) for v in reviewer_request_ids))
     )
     if selected is None:
         candidates = [row for row in reviewers if row["usable"]]
@@ -3781,15 +3841,8 @@ def fold_accept_blockers(
     running_rows = {
         row["lens"]: row for row in reviewers if row.get("running") and not row["usable"]
     }
-    state_unknown = any(row.get("state_unknown") for row in reviewers)
-    state_unknown_cause = next(
-        (
-            str(row.get("state_unknown_cause"))[:80]
-            for row in reviewers
-            if row.get("state_unknown_cause")
-        ),
-        "",
-    )
+    # Judged per lens below: a lens is unknown only through a row of its own.
+    unknown_rows = [row for row in reviewers if row.get("state_unknown")]
     # NF-2026-03285: no reviewer can be bound to a promotion_conflict candidate,
     # so a hand_promotion's missing lens is not a blocker (``review_basis`` is
     # recorded as manager_hand_merge); tier confirmation is judged below.
@@ -3797,7 +3850,21 @@ def fold_accept_blockers(
         for lens in required:
             if lens in usable_lenses:
                 continue
-            if state_unknown:
+            # A row carrying no lens cannot be placed, so it is unknown for
+            # every lens (fail closed); a lens with no row is simply missing.
+            unknown_here = sorted(
+                (row for row in unknown_rows if str(row.get("lens") or "") in (lens, "")),
+                key=lambda row: not row.get("lens"),
+            )
+            if unknown_here:
+                state_unknown_cause = next(
+                    (
+                        str(row.get("state_unknown_cause"))[:80]
+                        for row in unknown_here
+                        if row.get("state_unknown_cause")
+                    ),
+                    "",
+                )
                 cause = {"cause": state_unknown_cause} if state_unknown_cause else {}
                 blockers.append(
                     _blocker("reviewer_state_unknown", lens, lens=lens, **cause)
@@ -4325,6 +4392,69 @@ def _rewrite_accept_marker(path: Path, data: bytes, payload: Mapping[str, Any]) 
         return new if replaced else data
 
 
+# NF-2026-03354: at most this many other markers are judged per claim.
+_ACCEPT_IN_FLIGHT_SWEEP_LIMIT = 64
+
+
+def _sweep_stale_accept_markers(own: Path, *, cleared_by_pid: Any) -> None:
+    """Record and remove the markers of OTHER requests whose holder is proven gone.
+
+    Called with the directory lock held, so a marker two server processes
+    judge at once is cleared by exactly one. The proof is the one the claim
+    itself uses (:func:`_accept_marker_holder`), never age: a live or unknown
+    holder, an unreadable marker, or one whose clearing cannot be recorded
+    stays. At most ``_ACCEPT_IN_FLIGHT_SWEEP_LIMIT`` markers are judged, and
+    no failure here is the claim's failure.
+    """
+    directory = own.parent
+    examined = 0
+    try:
+        for entry in directory.iterdir():
+            if examined >= _ACCEPT_IN_FLIGHT_SWEEP_LIMIT:
+                break
+            if entry.name == own.name or not entry.name.endswith(".json"):
+                continue
+            examined += 1
+            try:
+                state, marker = _read_accept_marker(entry)
+                if state != "present":
+                    continue
+                # A marker beside a reservation of this process is live here.
+                with _ACCEPT_IN_FLIGHT_GUARD:
+                    held_here = entry.stem in _ACCEPT_IN_FLIGHT_HELD
+                if _accept_marker_holder(marker, held_here=held_here) != "dead":
+                    continue
+                other_task_id = str(marker.get("task_id") or "")
+                other_request_id = str(marker.get("request_id") or "")
+                _append_accept_in_flight_event(
+                    directory,
+                    {
+                        "event": "stale_marker_cleared",
+                        "task_id": other_task_id,
+                        "request_id": other_request_id,
+                        "stale_marker": dict(marker),
+                        "cleared_by_pid": cleared_by_pid,
+                    },
+                )
+                try:
+                    _unlink_accept_marker(entry)
+                except OSError as exc:
+                    with contextlib.suppress(OSError):
+                        _append_accept_in_flight_event(
+                            directory,
+                            {
+                                "event": "stale_marker_clear_failed",
+                                "task_id": other_task_id,
+                                "request_id": other_request_id,
+                                "error": type(exc).__name__,
+                            },
+                        )
+            except Exception:  # noqa: BLE001 -- one marker's failure leaves it in place
+                continue
+    except OSError:
+        return
+
+
 def _create_accept_marker(
     path: Path, payload: Mapping[str, Any], *, task_id: str, request_id: str
 ) -> tuple[dict[str, Any] | None, bytes]:
@@ -4386,6 +4516,7 @@ def _create_accept_marker(
             with contextlib.suppress(OSError):
                 path.unlink()
             raise
+        _sweep_stale_accept_markers(path, cleared_by_pid=payload.get("pid"))
     return None, data
 
 
@@ -8190,6 +8321,18 @@ def accept_review(
                 quality_gate["neighbour_tests"] = neighbour_tests
                 quality_gate["full_validation_snapshot"] = full_validation_snapshot
                 _enforce_behavioral_gate(card, validations, quality_gate)
+                # The re-validation ran in the same retained worktree: bytes it
+                # rewrote are refused here, before anything reaches canonical.
+                current_hashes = _changed_path_hashes(workspace, changed)
+                stored_hash_refusal = _stored_hash_mismatch_refusal(
+                    accepted_path_hashes,
+                    current_hashes,
+                    candidate_root=workspace.path,
+                    canonical_root=self.repo,
+                    before_validation=pre_validation_hashes,
+                )
+                if stored_hash_refusal is not None:
+                    raise WorkspaceError(stored_hash_refusal)
         except GitCommandTimeout as exc:
             error_message = str(exc)[:500]
             if correction_originals:

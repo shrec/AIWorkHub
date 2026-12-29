@@ -107,19 +107,6 @@ class _LedgerManager:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/process_launcher_accept_review.py:255 "
-        "module_size_ratchet_blockers applies only the global ceiling, never the "
-        "lower MODULE_OWN_LIMITS limit that card_contract_advice._effective_module_limit "
-        "applies; a card growing a module past its own limit but under the global "
-        "ceiling clears the early check in accept_review (:7085), "
-        "process_launcher_accept_static_first.py:41 and is merged over a red "
-        "extraction-seam test"
-    ),
-)
 def test_ratchet_blocker_applies_the_modules_own_limit(tmp_path: Path) -> None:
     own_path = _own_limited_path()
     repo = _ratchet_repo(tmp_path, own_path, own_limit=50)
@@ -150,18 +137,6 @@ def test_ratchet_blocker_control_same_setup_at_and_over_the_limits(tmp_path: Pat
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_accept_review.py:1674 "
-        "select_accept_reviewer_set does not de-duplicate manager-named "
-        "reviewer_request_ids, so the same row is selected twice and every finding "
-        "id counts 2: validate_manager_correction (:2332) then refuses it "
-        "finding_id_ambiguous and _refinement_blockers (:1151) never lifts it; "
-        "accept_review (:5574) passes the list through unchanged"
-    ),
-)
 def test_a_reviewer_named_twice_counts_each_finding_once() -> None:
     rows = [_reviewer_row("rq-1", "correctness", [FINDING])]
 
@@ -212,18 +187,6 @@ def _lens_kinds(reviewers: list[dict[str, Any]], required: list[str]) -> dict[st
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_accept_review.py:3784 "
-        "fold_accept_blockers takes state_unknown from ANY reviewer row, so a "
-        "security reviewer whose ledger has no stateful row makes the correctness "
-        "lens, which has no reviewer at all, report reviewer_state_unknown instead "
-        "of required_reviewer_missing; accept_preview and accept_review then tell "
-        "the manager to wait rather than launch the missing reviewer"
-    ),
-)
 def test_unknown_state_of_one_lens_does_not_hide_a_missing_other_lens() -> None:
     kinds = _lens_kinds([_unknown_row("security")], ["correctness", "security"])
 
@@ -269,19 +232,6 @@ def _replay_card() -> dict[str, Any]:
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_accept_review.py:853 "
-        "accept_reviewer_rows scans the quality_review cards of the SAME "
-        "predecessor request twice (carried_reviewer_evidence via reviewer_evidence "
-        ":698, then replay_source_lens_packets :751): two full "
-        "SELECT ... FROM tasks WHERE topic='quality_review' passes per accept_preview "
-        "and per accept_review of an identical-bytes replay, where one read of the "
-        "rows with both the sealed binding and the sealed packet is enough"
-    ),
-)
 def test_predecessor_children_are_scanned_once_per_accept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -330,18 +280,6 @@ def _bound_one_reviewer(monkeypatch: pytest.MonkeyPatch) -> None:
 _REVIEW_READY = {"task_id": "QR-1", "state": "review_ready", "finished_at": "2026-09-08T01:00:00+00:00"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_accept_review.py:624 "
-        "reviewer_evidence reads _request_events(rid) once to walk back a late "
-        "finalize row (:536) and again for the overlay_unreachable probe of the "
-        "same request: two ledger reads per such reviewer on every accept_preview "
-        "and accept_review (via accept_reviewer_rows), where the first list is "
-        "already in hand"
-    ),
-)
 def test_walk_back_ledger_is_read_once_per_reviewer_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

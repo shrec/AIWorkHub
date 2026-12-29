@@ -282,7 +282,7 @@ def test_replay_security_lens_passes_and_a_mismatch_still_refuses(
     hub_measures_replay_blind: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(par, "reviewer_evidence", lambda self, t, r, **k: _rows())
-    monkeypatch.setattr(par, "carried_reviewer_evidence", lambda self, c, t, r: [])
+    monkeypatch.setattr(par, "carried_reviewer_evidence", lambda self, c, t, r, *_a: [])
     manager = SimpleNamespace(repo="repo", _request_events=lambda rid: _events())
     profile = qe.resolve_risk_profile(qe.RISK_HIGH)
     assert "security" in profile["required_reviewer_lenses"]
@@ -297,14 +297,14 @@ def test_replay_security_lens_passes_and_a_mismatch_still_refuses(
     # reviewer re-measures sighted, and the lens is no longer blind.
     monkeypatch.setattr(
         par, "replay_source_lens_packets",
-        lambda self, card, t, r: {"security": _packet()},
+        lambda self, card, t, r, *_a: {"security": _packet()},
     )
     rows, packets = par.accept_reviewer_rows(manager, _replay_card(), "T-1", "REPLAY")
     assert set(packets) == {"security"}
     assert _security_blind(_fold(rows)) == []
 
     # A different candidate admits no packet: fails closed exactly as before.
-    monkeypatch.setattr(par, "replay_source_lens_packets", lambda self, c, t, r: {})
+    monkeypatch.setattr(par, "replay_source_lens_packets", lambda self, c, t, r, *_a: {})
     rows, packets = par.accept_reviewer_rows(manager, _replay_card(), "T-1", "REPLAY")
     assert packets == {}
     assert _security_blind(_fold(rows)) == ["reviewer_could_not_inspect:security"]
@@ -341,10 +341,10 @@ def test_a_failed_event_reread_keeps_a_measured_blind_row_blind(
     ) is True
 
     monkeypatch.setattr(par, "reviewer_evidence", lambda self, t, r, **k: _rows())
-    monkeypatch.setattr(par, "carried_reviewer_evidence", lambda self, c, t, r: [])
+    monkeypatch.setattr(par, "carried_reviewer_evidence", lambda self, c, t, r, *_a: [])
     monkeypatch.setattr(
         par, "replay_source_lens_packets",
-        lambda self, card, t, r: {"security": _packet()},
+        lambda self, card, t, r, *_a: {"security": _packet()},
     )
     manager = SimpleNamespace(repo="repo", _request_events=_raising_events)
     rows, packets = par.accept_reviewer_rows(manager, _replay_card(), "T-1", "REPLAY")

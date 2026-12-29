@@ -275,9 +275,15 @@ def test_accept_review_hashes_before_validation_and_raises_the_detail():
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     ]
-    refusal_calls = [c for c in calls if c.func.id == "_stored_hash_mismatch_refusal"]
-    assert len(refusal_calls) == 1
-    assert any(kw.arg == "before_validation" for kw in refusal_calls[0].keywords)
+    refusal_calls = sorted(
+        (c for c in calls if c.func.id == "_stored_hash_mismatch_refusal"),
+        key=lambda c: c.lineno,
+    )
+    # The first validation and the re-validation under the promotion lock
+    # each end in the same refusal, called directly (one helper, no copy).
+    assert len(refusal_calls) == 2
+    for refusal_call in refusal_calls:
+        assert any(kw.arg == "before_validation" for kw in refusal_call.keywords)
 
     hash_lines = [c.lineno for c in calls if c.func.id == "_changed_path_hashes"]
     validation_line = next(

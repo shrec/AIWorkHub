@@ -492,7 +492,9 @@ def test_a_carried_reviewers_undisposed_finding_is_refused_by_preview_and_accept
 
     # The reviewer is bound to the predecessor only: this request has none of
     # its own, and the carry hands its row over with the marker it always sets.
-    def _carried(self: Any, _card: Any, task_id: str, request_id: str) -> list[dict]:
+    def _carried(
+        self: Any, _card: Any, task_id: str, request_id: str, *_a: Any
+    ) -> list[dict]:
         return [
             {**row, "carried_from_request_id": "predecessor-request"}
             for row in real_rows(self, task_id, request_id)
