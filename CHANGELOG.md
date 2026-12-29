@@ -6,6 +6,104 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.62] - 2026-12-30
+
+### Highlights
+
+- **Nineteen parts of AIWorkHub were audited, and 93 defects are fixed.** Each defect was first proven by a failing test, and those tests stay in the suite.
+- **The Claude hooks work in every project.** In a project without AIWorkHub in its own Python, a finished worker did not wake the manager, conversations were not stored, and nothing was restored after a compaction. No message said so.
+- **Several finished cards are accepted side by side.** The main branch is locked only while a change is copied and committed, not during the checks. An automatic accept survives a restart of the server.
+- **Workers start sooner.** The worker's copy of the repository is checked out in parallel. For 3 409 files this took 8 to 24 seconds and now mostly takes 3 to 8.
+- **A waiting card starts by itself.** A card that was refused for a passing reason, such as no free slot, is tried again when its wait is over. Before, it could wait until somebody launched it.
+- **A busy database no longer blocks a finished card.** When the task database was locked for a moment, a card with green tests could end as failed. Now the last step is tried again.
+- **Manager Chat keeps your message.** A message sent while the session was changing over could disappear. A provider that crashed could hold the turn for up to an hour; now you see the reason at once.
+- **A new test failure no longer passes as an old one.** Two cases of the same parametrized test could be taken for one, so a failure that the change had caused counted as already known.
+
+### Added
+
+- A dependent card whose launch was refused for a passing reason is launched again when its wait is over. Before, this happened only at the next accept or server start (NF-2026-03365)
+- A denied compound command says that no part of it ran (NF-2026-03330)
+- A finished accept that is still in its follow-up steps says so, so nobody starts it a second time (NF-2026-03332)
+- A test that reads the package source as data runs at every accept that changes the package (NF-2026-03371)
+- `safe_to_reload` also counts the accepts and finalizations that run inside the server, so a window reload does not cut them off (NF-2026-03372)
+- A seeded simulation test shows that no waiting card waits forever (NF-2026-03329)
+
+### Changed
+
+- Clean cards are validated side by side. The main branch is locked only for the promotion and the commit (NF-2026-03356)
+- The worker's worktree is checked out by several git processes at once (NF-2026-03375)
+- Preparing a launch no longer parses files again that did not change. The last step needs 1.8 instead of 3.4 seconds of processor time (NF-2026-03376, NF-2026-03378)
+- When a card changes a module that many files import, the search for its neighbour tests parses only the files that are unclear. This saves 12 to 16 seconds per accept (NF-2026-03342)
+- Manager Chat's status and event requests use a check that was already made. They took 0.5 to 1 second, and 6 to 13 seconds in the slowest cases (NF-2026-03363)
+- An idle wait for callbacks takes the write lock of the database only when there is something to write (NF-2026-03339, NF-2026-03368)
+- The hook command starts AIWorkHub's module from the Python cache; it used to compile about 4 000 lines at every guarded tool call (NF-2026-03361)
+- The tool guard refuses `echo ... > file` on an indexed file and `kill $(pgrep ...)`. It allows three harmless searches that it used to refuse: Grep limited to files that are not indexed, `git grep -- path` on such files, and `find -maxdepth 1` (NF-2026-03360)
+
+### Removed
+
+- The tools `aiworkhub_repo_list`, `aiworkhub_repo_switch` and `aiworkhub_router_known_repositories`, and the list of repositories in the dashboard. A session works with the repository that its window opened (NF-2026-03335, NF-2026-03344, NF-2026-03345)
+
+### Fixed
+
+Hooks:
+
+- The callback wake, the conversation capture and the brief after a compaction work when the project's Python does not have AIWorkHub (NF-2026-03359)
+- A file named `json.py`, `shlex.py` or `sqlite3.py` in the project's top folder no longer stops the hooks (NF-2026-03361)
+- The Stop hook no longer asks for a decision about a card that is already being accepted (NF-2026-03348)
+
+Accepting a card:
+
+- A server restart no longer cancels automatic accepts that had not begun yet (NF-2026-03326)
+- The commit of an accept waits when another git process holds the index. Before, the change could stay in the main tree without a commit (NF-2026-03351)
+- A finished accept whose wake could not be written is announced again (NF-2026-03352)
+- When a check that is repeated under the lock changes the candidate's files, the accept is refused before anything is copied (NF-2026-03354)
+- Only a run of a whole test file with pytest counts as proof for a neighbour test. A lint command that named the same file used to count too. Native tests are selected again (NF-2026-03341)
+- A promotion by hand records its evidence, so its lesson can be stored (NF-2026-03327)
+- A comment that contains a closing parenthesis no longer hides the imports after it when neighbour tests are chosen
+
+Validation:
+
+- A failed test is identified by its whole name, also when a parameter contains ` - ` (NF-2026-03350, NF-2026-03355)
+- The reasons of skipped tests are printed whatever `-r` option the command has, and a skip that was in a fixture before the change stays allowed (NF-2026-03337, NF-2026-03338)
+- When a worker's folder cannot run programs, the report names the real cause, and a cause that can pass by itself is tried once more (NF-2026-03331)
+- The host check notices when the target of a linked test file changed, and `.` works as its test folder (NF-2026-03353)
+- An automatic return compares with the base that was really tested, does not run during an accept of the same card, and uses a second way to wake the manager when the first one fails (NF-2026-03343)
+- A deleted module that is still in the quality baseline no longer blocks a launch (NF-2026-03347)
+
+Starting workers:
+
+- After very many refusals of one card the calculation of the next wait failed, and no waiting card was started any more. Waiting behind another card is no longer counted as a failure, and an edit of a card made at the same moment is kept (NF-2026-03364)
+- A launch that fails after the worker process started ends that process. A card that was changed during its launch is not started with its old write list (NF-2026-03358)
+- A change made in the project while the worker's copy is being built is kept, and a copy that failed is cleaned up (NF-2026-03377)
+
+Task database and background service:
+
+- A lock timeout in the last step of a card is tried again and no longer blocks the card (NF-2026-03369)
+- The clean-up of old records and the opening of the database no longer hold or miss the write lock at the wrong moment (NF-2026-03373, NF-2026-03374)
+- The background thread that finishes cards survives an unexpected error, and its health report shows a scan that hangs or failed (NF-2026-03370)
+- A lost callback is announced again, and a wake that must wait for its hourly limit waits without repeated attempts (NF-2026-03339, NF-2026-03340)
+- Every MCP call gets an answer, also when the reply cannot be encoded or a request is nested very deeply. Such a call could stay without an answer or end the server's read loop (NF-2026-03357)
+
+Manager Chat:
+
+- A message that waits behind a session change is not lost, one damaged session record no longer breaks the status, and the wait for a wake no longer polls several times a second (NF-2026-03362)
+- When the provider's process exits, the turn ends with its exit code and the last lines of its error output. On Windows each turn also releases its job handle (NF-2026-03367)
+
+Storage:
+
+- The storage cleaner keeps a workspace that a waiting card or a review still needs, and a scratch folder in which something was edited recently (NF-2026-03379, NF-2026-03380)
+
+Source Graph and metrics:
+
+- `hotspots`, `complexity` and `bottlenecks` answer when the query is a folder, and no row is skipped between two pages (NF-2026-03336)
+- The quality metrics read review findings and escaped defects from the place where they are stored (NF-2026-03328)
+- The search for the change that caused a defect names a commit only for lines that this commit changed itself (NF-2026-03366)
+- The view of a candidate names its sealed copy when the worktree is gone (NF-2026-03333)
+
+Release of this repository:
+
+- One unreadable answer no longer ends the watch over a CI run, a CI job that reached its time limit is named, and a test that leaves something behind fails under its own name (NF-2026-03323, NF-2026-03324, NF-2026-03325)
+
 ## [0.13.61] - 2026-12-29
 
 ### Highlights
