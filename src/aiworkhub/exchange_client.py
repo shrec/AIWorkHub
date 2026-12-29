@@ -39,10 +39,13 @@ each equals the server's own.
   Its reply holds counts only, plus the server's ``truncated`` flag.
 * ``confirm_fix`` posts one verdict for this hub and package version.
 * ``report_status`` posts a problem's ``pulled``/``converted``/``rejected`` status (RM-70).
-  pull_problems marks each newly pulled problem ``pulled``; the NeedFix store reports
-  ``converted``/``rejected`` for a NeedFix whose provenance names the problem
+  The developer hub's pull marks each newly pulled problem ``pulled``; the NeedFix store
+  reports ``converted``/``rejected`` for a NeedFix whose provenance names the problem
   (``EXCHANGE_PROBLEM_KEY``). Best effort: a failure is named in sync_status.json
   (``status_error``) and never raised.
+* The closed loop (``sync``): the developer hub (``aiworkhub_source_repo``) imports pulled
+  problems as NeedFix rows and returns the shipped fix, see ``exchange_loop``; a member
+  lists only its own reported problems (``reported.json``) fixed in a version it runs.
 
 ``_request`` is the one transport: one attempt under one 5 s deadline, no retry, no
 redirect, no proxy, http/https only, replies capped at 1 MiB. Each connect attempt gets
@@ -78,7 +81,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -117,11 +120,21 @@ MACHINE_PARTS: tuple[str, ...] = (".aiworkhub", "exchange")
 SHARED_KEY = "shared"
 # sync() records its last outcome here, beside client.json; it never holds the token.
 SYNC_STATUS_NAME = "sync_status.json"
-# confirm_fix records each confirmed problem here (casefolded id -> {verdict, version, at}),
-# so the manager's inbox summary stops listing it. It never holds the token.
+# Three small ledgers beside client.json, each {casefolded problem id: {...}} and none ever
+# holding the token: handled.json (confirm_fix: verdict, version, at), reported.json
+# (push_report: at -- the problems THIS hub sent) and imported.json (the developer hub's
+# exchange_loop: digest, needfix_id or held, at, fixed_in). One reader/writer serves all.
 HANDLED_NAME = "handled.json"
-MAX_HANDLED_BYTES = 1024 * 1024
+REPORTED_NAME = "reported.json"
+IMPORTED_NAME = "imported.json"
+# A ledger file larger than this reads as empty; rows past the entry cap are evicted,
+# the oldest "at" first. An imported row (a 64 hex digest) is the largest.
+MAX_LEDGER_BYTES = 4 * 1024 * 1024
+MAX_LEDGER_ENTRIES = 4096
 MAX_HANDLED_ENTRIES = 4096
+# A member asks for its fixed problems at the server's largest page.
+FIXED_QUERY_LIMIT = 500
+_SEMVER_RE = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
 # A pull's reply is capped at 1 MiB (MAX_RESPONSE_BYTES); one indented inbox row may exceed it.
 MAX_INBOX_FILE_BYTES = 2 * 1024 * 1024
 # The manager tool that posts a verdict; tests assert the server registers it.
@@ -436,8 +449,8 @@ def _write_atomic(path: Path, data: bytes, *, owner_only: bool = False) -> None:
 
 # Serializes the read, hub_id generation and write-back of client.json in this process.
 _CONFIG_LOCK = threading.Lock()
-# Serializes the read-modify-write of handled.json in this process.
-_HANDLED_LOCK = threading.Lock()
+# Serializes the read-modify-write of every ledger file in this process.
+_LEDGER_LOCK = threading.Lock()
 
 
 def _text_field(data: Mapping[str, Any], name: str) -> str | None:
@@ -1233,6 +1246,10 @@ def push_report(repo: str | os.PathLike[str], report: Any) -> dict[str, Any]:
     merged = result.get("merged") if isinstance(result, dict) else None
     if problem_id is None or not isinstance(merged, bool):
         return _refusal("exchange_reply_invalid", "report_reply_shape")
+    # The server took it: remember it is ours, so its fix can come back (best effort).
+    _update_ledger(
+        root, REPORTED_NAME, {problem_id.casefold(): {"at": _utc_stamp()}}, MAX_LEDGER_ENTRIES
+    )
     return {"ok": True, "problem_id": problem_id, "merged": merged}
 
 
@@ -1322,6 +1339,9 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
     row's name. A problem that names a private-names entry is written with
     ``private_name_hit: true``, never dropped. An unchanged row is not rewritten. The inbox
     must be a real directory inside the repository: ``exchange_inbox_unsafe`` otherwise.
+    Only the developer hub (the AIWorkHub source repository) marks the problems it pulled
+    as ``pulled`` on the server: a member that did would hide them from the one hub that
+    can fix them.
     """
 
     root = Path(repo)
@@ -1334,10 +1354,29 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
             "exchange_status_invalid",
             "status must be empty or one of: " + ", ".join(PROBLEM_STATUSES),
         )
+    return _pull(root, config, wanted, mark=_developer_hub(root))
+
+
+def _pull(
+    root: Path,
+    config: ExchangeConfig,
+    wanted: str,
+    *,
+    mark: bool,
+    limit: int | None = None,
+    keep: Callable[[Any], bool] | None = None,
+) -> dict[str, Any]:
+    """The pull behind ``pull_problems`` and a member's sync.
+
+    ``keep`` drops rows before they are validated or written (a member keeps only its own
+    fixed problems); ``mark`` reports the pulled ``new`` rows as ``pulled``.
+    """
+
     unsaid = _greet(root, config)
     if unsaid is not None:
         return unsaid
-    reply = _request(config, "GET", "/problems" + (f"?status={wanted}" if wanted else ""))
+    query = ([f"status={wanted}"] if wanted else []) + ([f"limit={limit}"] if limit else [])
+    reply = _request(config, "GET", "/problems" + ("?" + "&".join(query) if query else ""))
     if not reply["ok"]:
         return reply
     body = reply["body"]
@@ -1347,6 +1386,8 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
     truncated = body.get("truncated")
     if not isinstance(truncated, bool):
         return _refusal("exchange_reply_invalid", "truncated_not_a_bool")
+    if keep is not None:
+        problems = [problem for problem in problems if keep(problem)]
     files, flagged, rejected = _inbox_files(root, problems)
     new = 0
     if files:
@@ -1364,7 +1405,7 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
         if not written["ok"]:
             return written
         new = written["new"]
-    status_error = _mark_pulled(config, problems, files)
+    status_error = _mark_pulled(config, problems, files) if mark else None
     result: dict[str, Any] = {
         "ok": True,
         "pulled": len(files),
@@ -1455,16 +1496,101 @@ def _hello_status(root: Path) -> dict[str, int]:
     return {key: value for key, value in counts.items() if isinstance(value, int) and value >= 0}
 
 
+def _developer_hub(root: Path) -> bool:
+    """True when ``root`` is the AIWorkHub source repository: the one hub that can fix
+    AIWorkHub. Any other repository is a member. Never raises; unknown is a member."""
+
+    try:
+        from .agent_tool_instructions import aiworkhub_source_repo
+
+        return aiworkhub_source_repo(root) is True
+    except Exception:
+        return False
+
+
+def _version_tuple(text: Any) -> tuple[int, int, int] | None:
+    """(major, minor, patch) of an exact X.Y.Z string, else None (never guessed)."""
+
+    if not isinstance(text, str) or _SEMVER_RE.fullmatch(text) is None:
+        return None
+    major, minor, patch = (int(part) for part in text.split("."))
+    return major, minor, patch
+
+
+def _utc_stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _member_pull(root: Path, config: ExchangeConfig) -> dict[str, Any]:
+    """A member's sync pull: the problems THIS hub reported (reported.json) that the server
+    marks fixed in a version this package already runs, minus those confirmed here.
+
+    With nothing reported it asks nothing (only the hello was sent). It never posts a status.
+    """
+
+    reported = _ledger_ids(root, REPORTED_NAME)
+    if not reported:
+        return {
+            "ok": True,
+            "pulled": 0,
+            "new": 0,
+            "flagged": 0,
+            "rejected": 0,
+            "rejected_reasons": {},
+            "truncated": False,
+            "inbox_dir": INBOX_RELATIVE,
+        }
+    handled = _ledger_ids(root, HANDLED_NAME)
+    running = _version_tuple(__version__)
+
+    def keep(problem: Any) -> bool:
+        if not isinstance(problem, dict):
+            return False
+        problem_id = _problem_id(problem.get("id"))
+        fixed_in = _version_tuple(problem.get("fixed_in_version"))
+        return (
+            problem_id is not None
+            and problem_id.casefold() in reported
+            and problem_id.casefold() not in handled
+            and fixed_in is not None
+            and running is not None
+            and fixed_in <= running
+        )
+
+    return _pull(root, config, "fixed", mark=False, limit=FIXED_QUERY_LIMIT, keep=keep)
+
+
+def _developer_counts(root: Path) -> dict[str, int]:
+    """The developer pass's ``{imported, fixed}`` counts; zeros when it could not run."""
+
+    counts = {"imported": 0, "fixed": 0}
+    try:
+        from . import exchange_loop
+
+        done = exchange_loop.developer_pass(root)
+        for name in counts:
+            value = done.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                counts[name] = value
+    except Exception:  # best effort by design: sync's own reply stands
+        return {"imported": 0, "fixed": 0}
+    return counts
+
+
 def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
-    """Make this hub visible on the exchange server and pull its new problems.
+    """Make this hub visible on the exchange server and move its problems.
 
     Exchange off (no client.json, empty url): ``exchange_disabled``, no socket and no
     status file. Otherwise the hello passes ``private_names.refusal`` as push_report's
     does (a hit sends nothing: ``private_name_refused``), is sent even when this process
     said one before -- it moves the server's last_seen, and a restarted server with an
-    empty database learns the hub again -- and is followed by ``pull_problems(repo,
-    "new")``. The outcome is written to ``sync_status.json`` = ``{ok, at, error, pulled,
-    new}``; the token never is. Returns the pull's reply or the refusal.
+    empty database learns the hub again -- and is followed by the role's pull. The
+    developer hub (the AIWorkHub source repository) pulls ``new`` problems, marks them
+    ``pulled`` and runs ``exchange_loop.developer_pass`` (reply gains ``imported`` and
+    ``fixed`` counts). A member pulls only its own reported problems that are fixed in a
+    version it runs and never posts a status. The outcome is written to
+    ``sync_status.json`` = ``{ok, at, error, pulled, new}``; the token never is. Returns
+    the pull's reply or the refusal.
     """
 
     root = Path(repo)
@@ -1474,21 +1600,28 @@ def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
             _write_sync_status(root, _sync_status(config))
         return config
     refused = _greet(root, config, force=True, status=_hello_status(root))
-    reply = refused if refused is not None else pull_problems(root, "new")
+    if refused is not None:
+        reply = refused
+    elif _developer_hub(root):
+        reply = pull_problems(root, "new")
+        if reply.get("ok") is True:
+            reply = {**reply, **_developer_counts(root)}
+    else:
+        reply = _member_pull(root, config)
     _write_sync_status(root, _sync_status(reply))
     return reply
 
 
-def _read_handled(directory: Path) -> dict[str, Any] | None:
-    """The handled ledger, ``{}`` when absent or unusable content; None when it cannot be read.
+def _read_ledger(directory: Path, name: str) -> dict[str, Any] | None:
+    """One ledger file's rows, ``{}`` when absent or unusable content; None when unreadable.
 
     None (a link, a directory, an I/O error) tells the writer to leave the file alone; a
     file that is oversized, not UTF-8 JSON or not an object holds nothing recoverable and
-    reads as empty, so the next confirm replaces it.
+    reads as empty, so the next write replaces it.
     """
 
     try:
-        raw = _read_capped(directory / HANDLED_NAME, MAX_HANDLED_BYTES)
+        raw = _read_capped(directory / name, MAX_LEDGER_BYTES)
     except FileNotFoundError:
         return {}
     except (_NotAFile, OSError):
@@ -1502,46 +1635,56 @@ def _read_handled(directory: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else {}
 
 
-def _handled_ids(root: Path) -> set[str]:
-    """The casefolded problem ids already confirmed here; empty when the ledger is unusable."""
+def _ledger_rows(root: Path, name: str) -> dict[str, Any]:
+    """The rows of ledger ``name`` in this repository; empty when it is unusable."""
 
     try:
         directory = _contained_dir(root, EXCHANGE_PARTS, create=False)
     except OSError:
-        return set()
+        return {}
     if directory is None:
-        return set()
-    ledger = _read_handled(directory)
-    return {key.casefold() for key in ledger} if ledger else set()
+        return {}
+    return _read_ledger(directory, name) or {}
 
 
-def _record_handled(root: Path, problem_id: str, verdict: str) -> None:
-    """Record one confirmed problem in handled.json. Best effort by design: the server has
-    already taken the verdict, so a ledger that cannot be written (an unsafe directory, an
-    I/O error, an unencodable value) is dropped and the confirm's own reply stands."""
+def _ledger_ids(root: Path, name: str, *, key: str | None = None) -> set[str]:
+    """The casefolded ids of ledger ``name``; with ``key`` only the rows that carry a truthy
+    ``key`` (imported.json: those with a NeedFix). Empty when the ledger is unusable."""
+
+    return {
+        row_id.casefold()
+        for row_id, row in _ledger_rows(root, name).items()
+        if key is None or (isinstance(row, dict) and row.get(key))
+    }
+
+
+def _update_ledger(root: Path, name: str, rows: Mapping[str, Any], cap: int) -> bool:
+    """Replace the given rows of ledger ``name`` and write it atomically; True when written.
+
+    Best effort by design: the server already took what the row records, so a ledger that
+    cannot be written (an unsafe directory, an I/O error, an unencodable value) is dropped
+    and the caller's own reply stands. Past ``cap`` rows the oldest ``at`` goes first.
+    """
 
     try:
-        with _HANDLED_LOCK:
+        with _LEDGER_LOCK:
             directory = _contained_dir(root, EXCHANGE_PARTS)
             if directory is None:
-                return
-            ledger = _read_handled(directory)
+                return False
+            ledger = _read_ledger(directory, name)
             if ledger is None:
-                return
-            ledger[problem_id.casefold()] = {
-                "verdict": verdict,
-                "version": __version__,
-                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
-            while len(ledger) > MAX_HANDLED_ENTRIES:
+                return False
+            ledger.update(rows)
+            while len(ledger) > cap:
                 oldest = min(
                     ledger,
                     key=lambda key: str(ledger[key].get("at", "")) if isinstance(ledger[key], dict) else "",
                 )
                 del ledger[oldest]
-            _write_atomic(directory / HANDLED_NAME, _json_bytes(ledger))
+            _write_atomic(directory / name, _json_bytes(ledger))
     except (OSError, _AclRefused, UnicodeEncodeError, RecursionError, ValueError, TypeError):
-        return
+        return False
+    return True
 
 
 def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> dict[str, Any]:
@@ -1566,7 +1709,12 @@ def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> 
     reply = _request(config, "POST", f"/problems/{target}/confirmations", payload)
     if not reply["ok"]:
         return reply
-    _record_handled(root, target, verdict)
+    _update_ledger(
+        root,
+        HANDLED_NAME,
+        {target.casefold(): {"verdict": verdict, "version": __version__, "at": _utc_stamp()}},
+        MAX_HANDLED_ENTRIES,
+    )
     return {"ok": True, "problem_id": target, "verdict": verdict, "version": __version__}
 
 
@@ -1585,10 +1733,16 @@ def exchange_problem_id_of(item: Any) -> str | None:
     return _problem_id(raw) if isinstance(raw, str) else None
 
 
-def _post_status(config: ExchangeConfig, problem_id: str, status: str) -> dict[str, Any]:
-    """POST /problems/<id>/status with exactly ``{"status": status}`` (no hello)."""
+def _post_status(
+    config: ExchangeConfig, problem_id: str, status: str, fixed_in_version: str | None = None
+) -> dict[str, Any]:
+    """POST /problems/<id>/status with ``{"status": status}`` (no hello), plus
+    ``fixed_in_version`` only when one is given (the server accepts it with ``fixed``)."""
 
-    return _request(config, "POST", f"/problems/{problem_id}/status", {"status": status})
+    payload = {"status": status}
+    if fixed_in_version is not None:
+        payload["fixed_in_version"] = fixed_in_version
+    return _request(config, "POST", f"/problems/{problem_id}/status", payload)
 
 
 def _record_status_error(root: Path, error: Any) -> None:
@@ -1697,10 +1851,15 @@ def _inbox_entry(path: Path, stem: str) -> dict[str, Any] | None:
     if problem_id is None or problem_id.casefold() != stem:
         return None
     problem = row.get("problem")
-    title = problem.get("title") if isinstance(problem, dict) else None
+    fields = problem if isinstance(problem, dict) else {}
+    title = fields.get("title")
+    status = fields.get("status")
+    fixed_in = fields.get("fixed_in_version")
     return {
         "problem_id": problem_id,
         "title": title if isinstance(title, str) else None,
+        "status": status if isinstance(status, str) else None,
+        "fixed_in_version": fixed_in if isinstance(fixed_in, str) else None,
         "private_name_hit": row.get("private_name_hit") is True,
     }
 
@@ -1728,18 +1887,19 @@ def inbox_summary(repo: str | os.PathLike[str], limit: int = 5) -> dict[str, Any
     """What the manager should see of the exchange inbox, or None when there is nothing.
 
     None: Exchange is off (no client.json, an empty url, or any config refusal), the inbox
-    is absent or unsafe, or every inbox id is in ``handled.json``. Otherwise ``{count,
-    skipped, items, sync, confirm_call}``: ``count`` is the inbox files whose casefolded
-    stem is not handled, taken from the directory listing without reading a body;
-    ``items`` reads only the newest ``limit`` of them through the capped reader, each
-    ``{problem_id, title, private_name_hit}``; a file that is unreadable, oversized or
-    corrupt is left out and counted in ``skipped``. Never raises.
+    is absent or unsafe, or every inbox id is in ``handled.json`` or has a NeedFix in
+    ``imported.json``. Otherwise ``{count, skipped, items, sync, confirm_call}``: ``count``
+    is the inbox files whose casefolded stem is neither, taken from the directory listing
+    without reading a body; ``items`` reads only the newest ``limit`` of them through the
+    capped reader, each ``{problem_id, title, status, fixed_in_version, private_name_hit}``
+    (a member sees "fixed in X, check and confirm"); a file that is unreadable, oversized
+    or corrupt is left out and counted in ``skipped``. Never raises.
     """
 
     root = Path(repo)
     if not isinstance(load_config(root), ExchangeConfig):
         return None
-    handled = _handled_ids(root)
+    handled = _ledger_ids(root, HANDLED_NAME) | _ledger_ids(root, IMPORTED_NAME, key="needfix_id")
     try:
         directory = _contained_dir(root, (*EXCHANGE_PARTS, INBOX_NAME), create=False)
         if directory is None:

@@ -166,7 +166,8 @@ def test_sync_says_hello_even_after_a_hello_in_this_process(
 
     reply = exchange_client.sync(repo)
 
-    assert reply["ok"] is True and reply["pulled"] == 1
+    # A member lists only its own reported problems that are fixed: this one is still new.
+    assert reply["ok"] is True and reply["pulled"] == 0
     assert live.hubs()[hub_id]["last_seen"] > before, "the forced hello moved last_seen"
     again = live.hubs()[hub_id]["last_seen"]
     assert exchange_client.sync(repo)["ok"] is True
@@ -197,7 +198,10 @@ def test_sync_records_its_outcome_without_the_token(
     assert live.token not in _status_path(repo).read_text(encoding="utf-8")
 
 
-def test_sync_pulls_new_problems_into_the_inbox(live: Live, repo: Path, tmp_path: Path) -> None:
+def test_sync_pulls_new_problems_into_the_inbox(
+    live: Live, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(exchange_client, "_developer_hub", lambda root: True)
     sender = tmp_path / "sender"
     sender.mkdir()
     _configure(sender, live.url, live.token)

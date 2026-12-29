@@ -92,8 +92,10 @@ def test_summary_counts_unhandled_and_lists_newest_limit(tmp_path: Path) -> None
     assert summary["count"] == 3
     assert summary["skipped"] == 0
     assert summary["items"] == [
-        {"problem_id": "P4", "title": None, "private_name_hit": False},
-        {"problem_id": "P3", "title": "title P3", "private_name_hit": True},
+        {"problem_id": "P4", "title": None, "status": None, "fixed_in_version": None,
+         "private_name_hit": False},
+        {"problem_id": "P3", "title": "title P3", "status": None, "fixed_in_version": None,
+         "private_name_hit": True},
     ]
     assert summary["sync"] is None
     call = summary["confirm_call"]

@@ -274,8 +274,9 @@ def test_module_is_stdlib_only() -> None:
     assert not roots & {"multiprocessing", "ssl", "logging"}
     # Inside the package it needs only the private-names guard, the version and the
     # sanctioned platform facade (is_windows, headless subprocess flags), plus the three
-    # stores whose counts the periodic hello carries, imported lazily inside
-    # _hello_status so that importing this module stays cheap.
+    # stores whose counts the periodic hello carries, the role predicate and the developer
+    # hub's loop, all imported lazily inside their one function so that importing this
+    # module stays cheap.
     assert relative == {
         "private_names",
         "_version",
@@ -283,6 +284,8 @@ def test_module_is_stdlib_only() -> None:
         "dashboard",
         "needfix_store",
         "roadmap_store",
+        "agent_tool_instructions",
+        "exchange_loop",
     }
     module_level = {
         node.module or alias.name
@@ -1088,8 +1091,9 @@ def test_private_name_hit_is_refused_before_any_network_call(
 
 
 def test_pull_writes_the_inbox_dedupes_and_flags_private_names(
-    live: Live, tmp_path: Path
+    live: Live, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(exchange_client, "_developer_hub", lambda root: True)  # only it marks
     sender = _new_repo(tmp_path, "sender")
     receiver = _new_repo(tmp_path, "receiver")
     _configure(sender, live.url, live.token, hub_id=_fresh_hub_id())
@@ -1655,6 +1659,7 @@ def test_report_status_is_stored_by_the_real_server(
 def test_pull_marks_each_new_problem_pulled_and_only_those(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(exchange_client, "_developer_hub", lambda root: True)
     _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
     problems: list[Any] = [
         {"id": 1, "title": "a", "status": "new"},
@@ -1674,6 +1679,7 @@ def test_pull_marks_each_new_problem_pulled_and_only_those(
 def test_unreachable_hub_never_fails_pull_and_is_named_in_sync_status(
     repo: Path, monkeypatch: pytest.MonkeyPatch, owner_only_acl_blocked: bool
 ) -> None:
+    monkeypatch.setattr(exchange_client, "_developer_hub", lambda root: True)
     _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
     problems: list[Any] = [{"id": n, "title": "t", "status": "new"} for n in (1, 2, 3)]
     calls = _status_fake(
@@ -1698,6 +1704,7 @@ def test_unreachable_hub_never_fails_pull_and_is_named_in_sync_status(
 def test_a_server_refusal_of_one_status_does_not_stop_the_others(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(exchange_client, "_developer_hub", lambda root: True)
     _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
     problems: list[Any] = [{"id": n, "title": "t", "status": "new"} for n in (1, 2)]
     calls = _status_fake(monkeypatch, problems, {"ok": False, "error": "exchange_http_404"})
