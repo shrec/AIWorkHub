@@ -190,19 +190,6 @@ def test_control_backoff_below_the_float_limit_records_the_denial_and_continues(
     _assert_backoff_recorded(outcome, 1023)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=OverflowError,
-    reason=(
-        f"AUDIT high {SRC_FILE}:907-910 backoff 5.0 * 2**(attempts-1) raises OverflowError "
-        "(int too large to convert to float) once a card has been refused 1 025 times "
-        "(3.5 days at the 300 s cap); the hold row keeps attempts, so reconcile aborts for "
-        "every card on every pass.  Callers: core.start_dependents_after_accept, "
-        "server.aiworkhub_task_dependency_autolaunch_reconcile, and "
-        "task_reconciler's reconcile_transient_due pass, where `except Exception` hides it "
-        "as state=skipped."
-    ),
-)
 def test_audit_backoff_overflow_stops_the_pass_for_every_card(tmp_path):
     outcome = _backoff_case(tmp_path, prior_attempts=1024)
     _assert_backoff_recorded(outcome, 1024)
@@ -249,18 +236,6 @@ def test_control_a_raw_serialization_answer_is_waiting_not_a_failed_attempt(tmp_
     _assert_waiting_not_failed(repo, outcome)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {SRC_FILE}:1004-1006 and :889 spawn_receipt keeps only `stderr` of a "
-        "refusal, while _launch_serialized_behind reads `serialized_behind`/`blocked_reason`, "
-        "so a serialized_behind answer from server._dependency_autolaunch_launch (the launch "
-        "reconcile and core.start_dependents_after_accept really use) is charged as a failed "
-        "attempt: a backoff hold row, attempts+1, and the card note reads launch_not_claimed "
-        "instead of waiting_dependencies (NF-2026-03277 never engages in production)."
-    ),
-)
 def test_audit_spawn_receipt_hides_a_serialization_answer_from_reconcile(tmp_path):
     repo, outcome = _serialized_case(tmp_path, through_spawn_receipt=True)
     _assert_waiting_not_failed(repo, outcome)
@@ -315,18 +290,6 @@ def test_control_blocking_a_dependent_keeps_an_edit_made_before_the_pass(tmp_pat
     _assert_blocked_keeps_the_edit(repo, outcome)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {SRC_FILE}:1080-1091 _mark_dependency_blocked writes card_json from the "
-        "snapshot read at the start of the pass and guards only status/worker_status, so a "
-        "manager amend (allowed_writes, validation, depends_on, objective) made while an "
-        "earlier card of the same pass was launching is silently overwritten; the sibling "
-        "writers _release_serialization and _record_route_blocker re-read or compare card_json. "
-        "Caller: reconcile via core.start_dependents_after_accept."
-    ),
-)
 def test_audit_blocking_a_dependent_overwrites_a_concurrent_card_edit(tmp_path):
     repo, outcome = _blocked_case(tmp_path, amend_before_pass=False)
     _assert_blocked_keeps_the_edit(repo, outcome)
@@ -352,17 +315,6 @@ def test_control_a_single_dependency_child_starts_and_carries_no_note(tmp_path):
     assert note["detail"]["dependencies"] == ["B"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT low {SRC_FILE}:2027-2037 and :1931-1937 _record_not_started writes "
-        "dependency_autolaunch_not_started and nothing in src removes it (it is referenced "
-        "only here), so after the last dependency is accepted and the card is launched, "
-        "`task show` still tells the manager the card waits for that dependency.  "
-        "Caller: core.start_dependents_after_accept -> reconcile_after_accept."
-    ),
-)
 def test_audit_a_started_dependent_keeps_its_waiting_note(tmp_path):
     repo = _init_repo(tmp_path)
     _add(repo, "A", status="finished", worker="done")
@@ -391,6 +343,7 @@ def _clear_hold_case(tmp_path: Path, monkeypatch, fail_first: bool):
     _add(repo, "PARENT", status="finished", worker="done")
     _add(repo, "A_ONE", deps=["PARENT"])
     _add(repo, "B_TWO", deps=["PARENT"])
+    _seed_transient_hold(repo, "A_ONE", 1)
     real_clear = autolaunch._clear_hold
     seen = {"calls": 0}
 
@@ -414,23 +367,13 @@ def _assert_both_launched(calls: list[str], outcome: dict[str, Any]) -> None:
 def test_control_without_a_storage_error_both_cards_launch(tmp_path, monkeypatch):
     calls, outcome = _clear_hold_case(tmp_path, monkeypatch, fail_first=False)
     _assert_both_launched(calls, outcome)
+    assert "storage_errors" not in outcome
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=sqlite3.OperationalError,
-    reason=(
-        f"AUDIT medium {SRC_FILE}:1932-1936 (also :1807-1818, :1945-1960, :2589-2592) the "
-        "post-launch hold clear is an unguarded write: one `database is locked`/I-O error "
-        "propagates out of reconcile, the card already claimed is lost from the outcome, "
-        "and every later card in the pass is never tried, while _dependency_rows already "
-        "turns the same sqlite3.Error into a named delayed entry.  Callers: "
-        "core.start_dependents_after_accept and the manual reconcile tool."
-    ),
-)
 def test_audit_a_storage_error_after_one_launch_stops_the_pass(tmp_path, monkeypatch):
     calls, outcome = _clear_hold_case(tmp_path, monkeypatch, fail_first=True)
     _assert_both_launched(calls, outcome)
+    assert [row["task_id"] for row in outcome["storage_errors"]] == ["A_ONE"]
 
 
 # --------------------------------------------------------------------------
@@ -485,16 +428,16 @@ def test_control_a_pass_over_no_cards_and_over_50_waiting_cards_costs_one_write(
     assert counted == {"write": 1, "read": 0}
 
 
-def test_control_one_ready_card_costs_one_hold_read_and_one_hold_write(tmp_path, counted):
+def test_control_one_ready_card_costs_one_write_and_no_hold_read(tmp_path, counted):
     repo = _init_repo(tmp_path)
     _ready_children(repo, 1, parent_accepted=True)
     calls: list[str] = []
     outcome = autolaunch.reconcile(repo, trigger_task_id="x", launch=_claiming(repo, calls))
     assert [row["task_id"] for row in outcome["launched"]] == ["CHILD_000"]
-    assert counted == {"write": 2, "read": 1}
+    assert counted == {"write": 1, "read": 0}
 
 
-def test_control_50_ready_cards_cost_50_hold_reads_and_51_write_transactions(
+def test_control_50_ready_cards_cost_one_write_and_no_hold_read(
     tmp_path, counted
 ):
     repo = _init_repo(tmp_path)
@@ -502,21 +445,9 @@ def test_control_50_ready_cards_cost_50_hold_reads_and_51_write_transactions(
     calls: list[str] = []
     outcome = autolaunch.reconcile(repo, trigger_task_id="x", launch=_claiming(repo, calls))
     assert len(outcome["launched"]) == 50 and len(calls) == 50
-    assert counted == {"write": 51, "read": 50}
+    assert counted == {"write": 1, "read": 0}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT low {SRC_FILE}:1855-1859 and :1933-1936 for every launchable card reconcile "
-        "opens a read connection to look up one hold row and, after a successful launch, a "
-        "write lease plus BEGIN IMMEDIATE to delete a hold row that does not exist: 50 ready "
-        "cards = 50 reads + 51 write transactions where the hold table could be read once "
-        "(inside the first transaction) and written only for cards that have a row.  "
-        "Caller: core.start_dependents_after_accept on every accept."
-    ),
-)
 def test_audit_launching_cards_without_a_hold_opens_no_hold_connections(tmp_path, counted):
     repo = _init_repo(tmp_path)
     _ready_children(repo, 50, parent_accepted=True)

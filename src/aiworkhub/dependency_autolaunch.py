@@ -241,6 +241,8 @@ TRANSIENT_DENIAL_REASONS = frozenset(
         "task_lookup_invalid_json",
         "task_not_launchable",
         "task_not_unclaimed",
+        # transient: the scope changed between preflight and claim; the next launch reads the amended card.
+        "card_amended_during_launch",
         # -- credentials, providers and live bridges: all resolved outside the
         # card, all restorable without touching it.
         "claude_authentication_unavailable",
@@ -857,21 +859,44 @@ def unclassified_denial_reasons(package_root: Path | str) -> dict[str, tuple[str
     }
 
 
-def _hold_for(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT reason, kind, attempts, card_updated_at, next_attempt_at "
-        "FROM dependency_autolaunch_holds WHERE task_id=?",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return None
+def _hold_from_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "reason": str(row["reason"]),
         "kind": str(row["kind"]),
         "attempts": int(row["attempts"]),
         "card_updated_at": str(row["card_updated_at"]),
         "next_attempt_at": str(row["next_attempt_at"]),
+        "recorded_at": str(row["recorded_at"]),
     }
+
+
+def _hold_for(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT reason, kind, attempts, card_updated_at, next_attempt_at, recorded_at "
+        "FROM dependency_autolaunch_holds WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    return None if row is None else _hold_from_row(row)
+
+
+def _all_holds(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Every hold row keyed by task id, read once per pass (audit 6)."""
+    return {
+        str(row["task_id"]): _hold_from_row(row)
+        for row in conn.execute(
+            "SELECT task_id, reason, kind, attempts, card_updated_at, next_attempt_at, "
+            "recorded_at FROM dependency_autolaunch_holds"
+        )
+    }
+
+
+def _settle_needed(hold: dict[str, Any] | None, card: Mapping[str, Any]) -> bool:
+    """Whether a launched card needs its settle write (audit 6).
+
+    Only a card with a denial hold to drop or a not-started note to remove opens
+    a write transaction after its launch; every other launch costs none.
+    """
+    return hold is not None or DEPENDENT_NOT_STARTED_KEY in card
 
 
 def _launch_serialized_behind(result: Mapping[str, Any]) -> list[str]:
@@ -906,7 +931,7 @@ def _record_denial(
     else:
         delay = min(
             TRANSIENT_BACKOFF_MAX_SECONDS,
-            TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** max(0, attempts - 1)),
+            TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** min(max(0, attempts - 1), 16)),
         )
         next_attempt_at = (
             datetime.now(timezone.utc) + timedelta(seconds=delay)
@@ -951,6 +976,95 @@ def _clear_hold(conn: sqlite3.Connection, task_id: str) -> None:
     conn.execute(
         "DELETE FROM dependency_autolaunch_holds WHERE task_id=?", (task_id,)
     )
+
+
+def _clear_seen_hold(
+    conn: sqlite3.Connection, task_id: str, seen: dict[str, Any] | None
+) -> None:
+    """Delete a hold row only while it is the one this pass read (audit 6).
+
+    A hold another process wrote after the read carries a different
+    ``recorded_at``; it is left for the next pass, never deleted unread.
+    """
+    if seen is None:
+        return
+    row = conn.execute(
+        "SELECT recorded_at FROM dependency_autolaunch_holds WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    if row is not None and str(row[0]) == str(seen["recorded_at"]):
+        _clear_hold(conn, task_id)
+
+
+def _settle_launched_card(
+    conn: sqlite3.Connection, task_id: str, seen: dict[str, Any] | None
+) -> None:
+    """Finish a launched card inside its write transaction (audit 5).
+
+    Drops the denial hold this pass read, and the ``not_started`` note that
+    still says the card waits.  The live ``card_json`` is re-read because the
+    claim has already moved the card to processing; ``updated_at`` is untouched.
+    """
+    _clear_seen_hold(conn, task_id, seen)
+    found = conn.execute(
+        "SELECT card_json FROM tasks WHERE task_id=?", (task_id,)
+    ).fetchone()
+    if found is None:
+        return
+    card = _load_card(found["card_json"])
+    if DEPENDENT_NOT_STARTED_KEY not in card:
+        return
+    del card[DEPENDENT_NOT_STARTED_KEY]
+    conn.execute(
+        "UPDATE tasks SET card_json=? WHERE task_id=?",
+        (json.dumps(card, ensure_ascii=False, default=str), task_id),
+    )
+
+
+def _guarded_write(
+    db: Path,
+    outcome: dict[str, Any],
+    task_id: str,
+    stage: str,
+    write: Callable[..., Any],
+    *args: Any,
+) -> Any:
+    """Run one write transaction after a launch answer without aborting the pass.
+
+    An unguarded ``sqlite3.Error`` here used to propagate out of ``reconcile``:
+    a card already launched fell out of the outcome and later cards were never
+    tried (audit 4).  The error is recorded in ``outcome["storage_errors"]`` and
+    ``None`` is returned; the caller keeps the card in the bucket its launch
+    answer chose.
+    """
+    try:
+        with _write_connection(db) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            value = write(conn, *args)
+            conn.commit()
+        return value
+    except sqlite3.Error as exc:
+        outcome.setdefault("storage_errors", []).append(
+            {"task_id": task_id, "stage": stage, "detail": str(exc)[:200]}
+        )
+        return None
+
+
+def _launch_not_claimed_entry(
+    task_id: str, denial: str, hold_state: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "task_id": task_id,
+        "reason": "launch_not_claimed",
+        "stderr": denial[:240],
+    }
+    if hold_state is not None:
+        entry.update(
+            denial_kind=hold_state["kind"],
+            attempts=hold_state["attempts"],
+            next_attempt_at=hold_state["next_attempt_at"],
+        )
+    return entry
 
 
 def _request_id(parent_task_id: str, child_task_id: str) -> str:
@@ -1003,7 +1117,15 @@ def spawn_receipt(result: Mapping[str, Any]) -> dict[str, Any]:
     """
     if not result.get("ok"):
         reason = result.get("blocked_reason") or result.get("stderr") or result.get("error")
-        return {"ok": False, "stderr": str(reason or "launch_refused_without_reason")}
+        refusal: dict[str, Any] = {
+            "ok": False,
+            "stderr": str(reason or "launch_refused_without_reason"),
+        }
+        serialized = _launch_serialized_behind(result)
+        if serialized:
+            # NF-2026-03277: keep the serialization answer so reconcile sees a park.
+            refusal["serialized_behind"] = serialized
+        return refusal
     started = bool(result.get("pid")) or result.get("state") == "running"
     return {**result, "process_started": started}
 
@@ -1077,7 +1199,12 @@ def _mark_dependency_blocked(
 ) -> bool:
     now = _now()
     blocked = sorted(set(blocked_by))
-    card = dict(child.card)
+    found = conn.execute(
+        "SELECT card_json FROM tasks WHERE task_id=?", (child.task_id,)
+    ).fetchone()
+    if found is None:
+        return False
+    card = _load_card(found["card_json"])
     card.update(
         status="review",
         worker_status="review",
@@ -1737,6 +1864,7 @@ def reconcile(
         _ensure_manager_holds_table(conn)
         conn.commit()
         rows = _read_rows(conn)
+        holds = _all_holds(conn)
         manager_held = {
             str(r[0]) for r in conn.execute("SELECT trigger_task_id FROM dependency_autolaunch_manager_holds")
         }
@@ -1804,18 +1932,18 @@ def reconcile(
             }
         )
         if failed:
-            with _write_connection(db) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if _mark_dependency_blocked(conn, child, failed, trigger_task_id):
-                    conn.commit()
-                    blocked = True
-                else:
-                    conn.rollback()
-                    blocked = False
-            if blocked:
+            blocked = _guarded_write(
+                db, outcome, child.task_id, "dependency_block",
+                _mark_dependency_blocked, child, failed, trigger_task_id,
+            )
+            if blocked is None:
+                outcome["delayed"].append({"task_id": child.task_id, "reason": "storage_error"})
+            elif blocked:
                 outcome["blocked"].append({"task_id": child.task_id, "blocked_by": failed})
             else:
-                outcome["delayed"].append({"task_id": child.task_id, "reason": "dependency_block_race"})
+                outcome["delayed"].append(
+                    {"task_id": child.task_id, "reason": "dependency_block_race"}
+                )
             continue
         waiting = list(
             dict.fromkeys(
@@ -1852,19 +1980,15 @@ def reconcile(
         if reroute["action"] == "rerouted":
             outcome["rerouted"].append(reroute["receipt"])
             child = reroute["child"]
-        conn = _read_connection(db)
-        try:
-            hold = _hold_for(conn, child.task_id)
-        finally:
-            conn.close()
+        hold = holds.get(child.task_id)
         if hold is not None:
             if child.updated_at and child.updated_at > hold["card_updated_at"]:
                 # The card changed since the recorded denial: the hold no
                 # longer describes this configuration, so it is released.
-                with _write_connection(db) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    _clear_hold(conn, child.task_id)
-                    conn.commit()
+                _guarded_write(
+                    db, outcome, child.task_id, "release_hold",
+                    _clear_seen_hold, child.task_id, hold,
+                )
             elif hold["kind"] == "deterministic":
                 outcome["skipped"].append(
                     {
@@ -1930,10 +2054,11 @@ def reconcile(
             )
         elif result.get("ok"):
             launched_count += 1
-            with _write_connection(db) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                _clear_hold(conn, child.task_id)
-                conn.commit()
+            if _settle_needed(hold, child.card):
+                _guarded_write(
+                    db, outcome, child.task_id, "settle_launched", _settle_launched_card,
+                    child.task_id, hold,
+                )
             outcome["launched"].append({"task_id": child.task_id, "runner": child.runner, "topic": child.topic})
         else:
             denial = str(result.get("stderr") or result.get("error") or "")
@@ -1942,10 +2067,11 @@ def reconcile(
                 # NF-2026-03277: waiting behind a blocker is not a failed
                 # attempt: no denial row, any older hold is cleared, and the
                 # new depends_on ids carry the card through the waiting branch.
-                with _write_connection(db) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    _clear_hold(conn, child.task_id)
-                    conn.commit()
+                if hold is not None:
+                    _guarded_write(
+                        db, outcome, child.task_id, "clear_serialized_hold",
+                        _clear_seen_hold, child.task_id, hold,
+                    )
                 outcome["delayed"].append(
                     {
                         "task_id": child.task_id,
@@ -1954,19 +2080,11 @@ def reconcile(
                     }
                 )
                 continue
-            with _write_connection(db) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                hold_state = _record_denial(conn, child, denial)
-                conn.commit()
+            hold_state = _guarded_write(
+                db, outcome, child.task_id, "record_denial", _record_denial, child, denial
+            )
             outcome["delayed"].append(
-                {
-                    "task_id": child.task_id,
-                    "reason": "launch_not_claimed",
-                    "stderr": denial[:240],
-                    "denial_kind": hold_state["kind"],
-                    "attempts": hold_state["attempts"],
-                    "next_attempt_at": hold_state["next_attempt_at"],
-                }
+                _launch_not_claimed_entry(child.task_id, denial, hold_state)
             )
     return outcome
 
@@ -2540,10 +2658,10 @@ def reconcile_transient_due(
             conn.close()
         if hold is not None:
             if child.updated_at and child.updated_at > hold["card_updated_at"]:
-                with _write_connection(db) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    _clear_hold(conn, child.task_id)
-                    conn.commit()
+                _guarded_write(
+                    db, outcome, child.task_id, "release_hold",
+                    _clear_seen_hold, child.task_id, hold,
+                )
             elif hold["kind"] == "deterministic":
                 outcome["skipped"].append(
                     {
@@ -2586,10 +2704,11 @@ def reconcile_transient_due(
         result = dict(launch_fn(child.task_id, child.runner, child.topic, request_id))
         if result.get("ok"):
             launched_count += 1
-            with _write_connection(db) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                _clear_hold(conn, child.task_id)
-                conn.commit()
+            if _settle_needed(hold, child.card):
+                _guarded_write(
+                    db, outcome, child.task_id, "settle_launched", _settle_launched_card,
+                    child.task_id, hold,
+                )
             # NF-2026-03249: an accepted launch is not proof the provider answered
             # (three parked cards woke each other 132 times in 2 h 50 min, each
             # refused in 20-31 s).  The lane is released only by ``lane_plan``
