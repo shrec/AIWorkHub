@@ -1652,8 +1652,8 @@ def test_versions_page_is_a_list_of_hub_cards_with_old_version_badges() -> None:
     assert '<a href="/problems/4">fix-me</a> <span class="ver">1.10.0</span>' in cards[1]
     assert "cannot compare" in cards[2] and 'class="ver ver-old"' not in cards[2]
     assert '<strong class="hub-name" title="o">older-hub</strong>' in cards[1]
-    # The view has no last-seen time, so no card claims a state.
-    assert not any(word in page for word in ("Online", "Idle", "Offline"))
+    # The view has no last-seen time, so no card claims a state, in words or as a dot.
+    assert not any(word in page for word in ("Online", "Idle", "Offline", 'class="dot'))
     assert '<a href="/versions" aria-current="page">Versions</a>' in page
     empty = exchange.render_versions_page({"hubs": [], "truncated": False}, RENDER_NOW, user="o")
     assert "No hubs yet." in empty and "newest in use" not in empty

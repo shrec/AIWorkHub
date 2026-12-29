@@ -370,8 +370,7 @@ PAGE_CSS = (
     ".counts dd{margin:0;font-weight:680;font-size:1.05rem;line-height:1.2;"
     "font-variant-numeric:tabular-nums}\n"
     ".nostatus{margin:.55rem 0 0 1.2rem}\n"
-    ".hub-wide{padding:1rem 1.1rem}.hub-wide p{margin:.5rem 0 .25rem 1.2rem}"
-    ".hub-wide .links{margin-left:1.2rem}\n"
+    ".hub-wide{padding:1rem 1.1rem}.hub-wide p{margin:.5rem 0 .25rem}\n"
     ".uptodate{color:var(--muted);font-size:.9rem}\n"
     ".links li{padding:.3rem 0;overflow-wrap:anywhere}.links .state,.links .ver{margin-left:.4rem}\n"
     ".empty{display:grid;justify-items:center;text-align:center;gap:.25rem;padding:3rem 1rem;"
@@ -2279,10 +2278,9 @@ def _hub_versions_row(
             for item in hub["problems"]
         )
         cell = f'<p class="small muted">Fixed by an update:</p><ul class="links">{links}</ul>'
-    # The view carries no last-seen time, so the card shows no Online/Idle/Offline state.
+    # The view carries no last-seen time, so the card shows no Online/Idle/Offline state or dot.
     return (
         '<li class="hub hub-wide"><div class="hub-top">'
-        '<span class="dot" aria-hidden="true"></span>'
         f'<strong class="hub-name" title="{_esc(hub["hub_id"])}">{_esc(hub["label"])}</strong>'
         f'{_version_badge(hub["version"], newest)}</div>{cell}</li>'
     )
