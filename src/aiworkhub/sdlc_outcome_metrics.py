@@ -34,6 +34,12 @@ MAX_COHORTS_LISTED = 50
 MAX_LEDGER_BYTES = 128 * 1024 * 1024
 MAX_LEDGER_ROW_BYTES = 4 * 1024 * 1024
 MAX_LEDGER_ROWS = 20_000
+# The NeedFix scan's own bound, independent of the caller's limit (the extra row proves truncation).
+MAX_NEEDFIX_ROWS = 20_000
+# The only NeedFix columns the escaped-defect scan reads.
+_NEEDFIX_SCAN_COLUMNS = (
+    "id", "severity", "converted_task_id", "caused_by_json", "attribution_json",
+)
 PROCESS_LEDGER_REL = (".aiworkhub", "runtime", "process_logs", "process_events.jsonl")
 SEVERE_SEVERITIES = frozenset({"critical", "high"})
 CLAIM_BOUNDARY = (
@@ -160,13 +166,18 @@ _USAGE_ROW_FIELDS: tuple[str, ...] = dict(_ROW_MAPPINGS)["usage"]
 _OLDER_SEGMENT_CUTS = frozenset({"byte_bound", "row_bound"})
 _CARD_CHUNK = 500
 # Where a card records its reviewers' reports (read by ``server._review_findings_count``).
-_REVIEWER_REPORTS_PATH = ("terminal_review", "evidence", "quality_gate", "quality_verdict")
+# The accepted verdict's reports come first: the terminal verdict is written before any reviewer
+# runs, so its list is empty and is read only when the accepted verdict records no report.
+_REVIEWER_REPORTS_PATHS: tuple[tuple[str, ...], ...] = (
+    ("accept_evidence", "quality_gate", "quality_verdict"),
+    ("terminal_review", "evidence", "quality_gate", "quality_verdict"),
+)
 # A malformed card extracts NULL rather than raising, so it is typed apart from a store error.
 _CARD_SQL = (
     "SELECT task_id, CASE WHEN json_valid(card_json) THEN json_extract(card_json, '$.topic', "
     "'$.risk_tier', '$.project_context.task_type', '$.rework_predecessor', "
-    "'$." + ".".join(_REVIEWER_REPORTS_PATH) + ".reviewer_reports') END "
-    "FROM tasks WHERE task_id IN ({})"
+    + ", ".join("'$." + ".".join(path) + ".reviewer_reports'" for path in _REVIEWER_REPORTS_PATHS)
+    + ") END FROM tasks WHERE task_id IN ({})"
 )
 
 # CROSS JOIN keeps the newest-first accept scan outermost, so LIMIT can only cut the last history.
@@ -1084,30 +1095,38 @@ def _advisor_index(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     }
 
 
-def review_findings_count(card: Any) -> int | None:
-    """Reviewer findings a card records under ``_REVIEWER_REPORTS_PATH``; None when it has none.
-
-    The one implementation: ``server._review_findings_count`` delegates here. A count is
-    reported only when at least one reviewer report (a mapping) was recorded; no reports,
-    including an empty list, is unmeasured, never a clean review of 0 findings.
-    """
+def _recorded_reports(card: Any, path: tuple[str, ...]) -> list[Mapping[str, Any]]:
+    """The reviewer reports a card records at ``path``; empty when it records none."""
 
     node: Any = card
-    for key in _REVIEWER_REPORTS_PATH:
+    for key in path:
         if not isinstance(node, Mapping):
-            return None
+            return []
         node = node.get(key)
     reports = node.get("reviewer_reports") if isinstance(node, Mapping) else None
     if not isinstance(reports, list):
-        return None
-    recorded = [report for report in reports if isinstance(report, Mapping)]
-    if not recorded:
-        return None
-    return sum(
-        len(findings)
-        for report in recorded
-        if isinstance(findings := report.get("findings"), list)
-    )
+        return []
+    return [report for report in reports if isinstance(report, Mapping)]
+
+
+def review_findings_count(card: Any) -> int | None:
+    """Reviewer findings a card records; None when no path records a reviewer report.
+
+    The one implementation: ``server._review_findings_count`` delegates here. The accepted
+    verdict's reports are read first; the terminal verdict's only when the first records none.
+    A count is reported only when at least one reviewer report (a mapping) was recorded; no
+    reports, including an empty list, is unmeasured, never a clean review of 0 findings.
+    """
+
+    for path in _REVIEWER_REPORTS_PATHS:
+        recorded = _recorded_reports(card, path)
+        if recorded:
+            return sum(
+                len(findings)
+                for report in recorded
+                if isinstance(findings := report.get("findings"), list)
+            )
+    return None
 
 
 def _reviewer_findings(cards: TaskCardEvidence, task_id: str) -> int | None:
@@ -1337,7 +1356,7 @@ def aggregate(
 
     cap = max(1, min(int(limit), MAX_LIMIT))
     events = list(task_events)[:cap]
-    rows = list(needfix_rows)[:cap]
+    rows = list(needfix_rows)[:MAX_NEEDFIX_ROWS]
     events_truncated = len(task_events) > cap
     unique: dict[str, Mapping[str, Any]] = {}
     for index, event in enumerate(events):
@@ -1436,7 +1455,8 @@ def aggregate(
             "canonical_events_after_deduplication": len(unique),
             "needfix_rows_scanned": len(rows),
             "task_events_truncated": events_truncated,
-            "needfix_rows_truncated": len(needfix_rows) > cap,
+            "needfix_row_bound": MAX_NEEDFIX_ROWS,
+            "needfix_rows_truncated": len(needfix_rows) > MAX_NEEDFIX_ROWS,
         },
         "decided_task_cohort": {
             "selected": len(selected),
@@ -1512,7 +1532,7 @@ def aggregate(
             rows,
             repository_id=repository_id,
             population_cut=events_truncated,
-            needfix_cut=len(needfix_rows) > cap,
+            needfix_cut=len(needfix_rows) > MAX_NEEDFIX_ROWS,
         ),
         # Only verified-accepted, whole-history tasks are timed; see sdlc_phase_timeline.
         "phase_timeline": sdlc_phase_timeline.summarize(
@@ -1563,20 +1583,22 @@ def read_task_cards(conn: sqlite3.Connection, task_ids: Sequence[str]) -> TaskCa
                 _CARD_SQL.format(",".join("?" * len(chunk))), chunk
             ):
                 decoded = json.loads(fields) if isinstance(fields, str) else None
-                if not isinstance(decoded, list) or len(decoded) != 5:
+                width = 4 + len(_REVIEWER_REPORTS_PATHS)
+                if not isinstance(decoded, list) or len(decoded) != width:
                     return TaskCardEvidence(failure="card_malformed")
-                topic, risk_tier, task_type, predecessor, reports = decoded
+                topic, risk_tier, task_type, predecessor, *reports = decoded
                 card: dict[str, Any] = {
                     "topic": topic,
                     "risk_tier": risk_tier,
                     "project_context": {"task_type": task_type},
                 }
-                if reports is not None:
-                    # Re-nested at the card's own path so the one findings counter reads it.
-                    node = card
-                    for key in _REVIEWER_REPORTS_PATH:
-                        node = node.setdefault(key, {})
-                    node["reviewer_reports"] = reports
+                for path, found in zip(_REVIEWER_REPORTS_PATHS, reports):
+                    if found is not None:
+                        # Re-nested at each card path so the one findings counter reads it.
+                        node = card
+                        for key in path:
+                            node = node.setdefault(key, {})
+                        node["reviewer_reports"] = found
                 cards[task_id] = card
                 if predecessor:
                     successors.add(task_id)
@@ -2096,6 +2118,12 @@ def read_repository_metrics(
         nf_conn = connect_readonly(needfix_path)
         nf_conn.row_factory = sqlite3.Row
         try:
+            # Only the columns the scan reads; a store without one of them reads it as absent.
+            present = {
+                column[0]
+                for column in nf_conn.execute("SELECT * FROM needfix LIMIT 0").description
+            }
+            columns = [name for name in _NEEDFIX_SCAN_COLUMNS if name in present]
             needfix_rows = [
                 {
                     "id": row["id"],
@@ -2108,8 +2136,9 @@ def read_repository_metrics(
                     if "attribution_json" in row.keys() and row["attribution_json"] else None,
                 }
                 for row in nf_conn.execute(
-                    "SELECT * FROM needfix ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (cap + 1,),
+                    f"SELECT {', '.join(columns)} FROM needfix "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (MAX_NEEDFIX_ROWS + 1,),
                 ).fetchall()
             ]
         finally:

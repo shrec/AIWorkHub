@@ -612,11 +612,11 @@ def test_one_advisor_call_without_hint_takes_the_lone_opus_share(tmp_path: Path)
 def test_review_findings_count_ignores_a_non_list_findings_value() -> None:
     reports = [{"findings": 5}, {"findings": [{"id": "a"}, {"id": "b"}]}, {"findings": None}]
     card: dict[str, Any] = {"reviewer_reports": reports}
-    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATH):
+    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATHS[-1]):
         card = {key: card}
     assert sdlc_outcome_metrics.review_findings_count(card) == 2
     only_bad: dict[str, Any] = {"reviewer_reports": [{"findings": 5}]}
-    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATH):
+    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATHS[-1]):
         only_bad = {key: only_bad}
     assert sdlc_outcome_metrics.review_findings_count(only_bad) == 0
 

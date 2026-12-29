@@ -660,6 +660,7 @@ def test_recent_complete_cohort_is_covered_despite_more_events_than_the_cap(
         "task_events_scanned": cap,
         "canonical_events_after_deduplication": cap,
         "needfix_rows_scanned": 3,
+        "needfix_row_bound": sdlc_outcome_metrics.MAX_NEEDFIX_ROWS,
         "task_events_truncated": True,
         "needfix_rows_truncated": False,
     }
@@ -1570,7 +1571,7 @@ def test_truncation_marks_a_metric_only_when_the_cut_could_have_hidden_members()
     assert _truncation_flags(population_cut["cohorts"][0]) == {True}
 
 
-def test_severe_findings_count_only_exactly_attributed_known_severe_rows():
+def test_severe_findings_count_only_exactly_attributed_known_severe_rows(monkeypatch):
     pop = _Population()
     pop.task("A1", attempt=_attempt("A1", "R-A1", **_APPLIED_HIGH))
     pop.task("B1")
@@ -1589,10 +1590,52 @@ def test_severe_findings_count_only_exactly_attributed_known_severe_rows():
     assert applied["metrics"]["severe_findings"] == _metric(2, 1, 1, 1, unknown_severity=2)
     assert unsupported["metrics"]["severe_findings"] == _metric(0, 1, 1, 1, unknown_severity=0)
 
-    bounded = pop.section(
-        needfix=needfix + [{"id": f"X{i}", "caused_by": None} for i in range(200)], limit=100
-    )["cohorts"][0]["metrics"]["severe_findings"]
+    # The NeedFix scan has its own bound, not the caller's limit: 207 rows at limit=100 are whole.
+    padded = needfix + [{"id": f"X{i}", "caused_by": None} for i in range(200)]
+    whole = pop.section(needfix=padded, limit=100)["cohorts"][0]["metrics"]["severe_findings"]
+    assert whole == _metric(2, 1, 1, 1, unknown_severity=2)
+
+    # Past that bound the metric is UNKNOWN and says it was cut.
+    monkeypatch.setattr(sdlc_outcome_metrics, "MAX_NEEDFIX_ROWS", 100)
+    bounded = pop.section(needfix=padded, limit=100)["cohorts"][0]["metrics"]["severe_findings"]
     assert bounded == _metric(2, 1, 0, 1, truncated=True, unknown_severity=2)
+
+
+def _bound_needfix_rows():
+    needfix = [
+        {"id": "NF-0", "severity": "high", "converted_task_id": "FIX-0",
+         "caused_by": _cause("A1", "R-A1", "a" * 64)},
+    ]
+    needfix += [
+        {"id": f"NF-{i}", "severity": "low", "converted_task_id": None, "caused_by": None}
+        for i in range(1, 50)
+    ]
+    return needfix
+
+
+def test_needfix_scan_is_not_cut_by_the_caller_limit():
+    # The NeedFix scan has its own bound (MAX_NEEDFIX_ROWS), so 50 rows at limit=5 are all read.
+    pop = _Population()
+    pop.task("A1", attempt=_attempt("A1", "R-A1", **_APPLIED_HIGH))
+    pop.task("B1")
+    result = pop.aggregate(needfix=_bound_needfix_rows(), limit=5)
+    assert result["population_bounds"]["needfix_rows_scanned"] == 50
+    assert result["population_bounds"]["needfix_rows_truncated"] is False
+    applied, _ = result["reasoning_context_outcome_comparison"]["cohorts"]
+    assert applied["metrics"]["severe_findings"] == _metric(1, 1, 1, 1, unknown_severity=0)
+
+
+def test_needfix_scan_past_its_own_bound_is_unknown_and_says_truncated(monkeypatch):
+    monkeypatch.setattr(sdlc_outcome_metrics, "MAX_NEEDFIX_ROWS", 5)
+    pop = _Population()
+    pop.task("A1", attempt=_attempt("A1", "R-A1", **_APPLIED_HIGH))
+    pop.task("B1")
+    result = pop.aggregate(needfix=_bound_needfix_rows(), limit=5)
+    assert result["population_bounds"]["needfix_rows_truncated"] is True
+    applied, _ = result["reasoning_context_outcome_comparison"]["cohorts"]
+    assert applied["metrics"]["severe_findings"] == _metric(
+        1, 1, 0, 1, truncated=True, unknown_severity=0
+    )
 
 
 def test_comparison_listing_is_bounded_and_reports_totals():
