@@ -310,7 +310,9 @@ def _codex_shared_repo_route_manager_identity() -> dict[str, str] | None:
         readiness = task_store.storage_readiness(root, integrity_check=False)
         if not readiness.ready or not readiness.repo_id:
             return None
-        registry = shared_router.list_known_repositories(current_root=root, limit=32)
+        registry = shared_router.list_known_repositories(
+            current_root=root, limit=32, only_repo_id=str(readiness.repo_id)
+        )
     except (OSError, RuntimeError, task_store.TaskStoreError, KeyError, TypeError, ValueError):
         return None
     if not isinstance(registry, dict) or not registry.get("ok"):

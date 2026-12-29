@@ -419,6 +419,7 @@ def list_known_repositories(
     current_root: Path | None = None,
     limit: int = 64,
     include_inactive: bool = False,
+    only_repo_id: str = "",
 ) -> dict[str, Any]:
     """Return a bounded list of valid shared repo route records.
 
@@ -432,8 +433,14 @@ def list_known_repositories(
     records: list[dict[str, Any]] = []
     inactive: list[dict[str, Any]] = []
     rejects: list[dict[str, Any]] = []
+    only = str(only_repo_id or "")
     try:
-        paths = sorted(root_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if _REPO_ID_RE.fullmatch(only):
+            # A record is refused unless named <repo_id>.json, so one file is enough.
+            one = root_dir / f"{only}.json"
+            paths = [one] if one.is_file() else []
+        else:
+            paths = sorted(root_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError as exc:
         return {
             "ok": False,

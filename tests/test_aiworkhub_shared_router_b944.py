@@ -361,3 +361,147 @@ def test_shared_router_rejects_structurally_invalid_manifest_without_raising(
     assert result["rejects"][0]["error"] == "manifest_repo_id_mismatch"
     assert result["rejects"][0]["repo_id"] == repo_id
     assert result["rejects"][0]["manifest_repo_id"] == ""
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-03335: the identity gate reads only its own repository's record.
+# ---------------------------------------------------------------------------
+
+_OWNER_THREAD = "019f5097-6dbe-7172-870a-945afc5f3bfa"
+
+
+def _register_repos(tmp_path, monkeypatch, count=4):
+    home = tmp_path / "home"
+    monkeypatch.setattr(shared_router.Path, "home", lambda: home)
+    repos = []
+    for index in range(count):
+        repo = tmp_path / f"repo{index}"
+        repo.mkdir()
+        assert task_store.initialize_repository(repo)["ok"]
+        repo_id = task_store.storage_readiness(repo).repo_id
+        record = shared_router.registry_dir(home) / f"{repo_id}.json"
+        _write_record(
+            record,
+            {
+                "schema_id": shared_router.SCHEMA_ID,
+                "repo_id": repo_id,
+                "repo_name": repo.name,
+                "repo_root": str(repo),
+                "window_id": f"window_{index}",
+                "extension_host_pid": os.getpid(),
+                "selected_provider": "codex",
+                "targets": {
+                    "codex": {
+                        "capability_state": "route_ready",
+                        "route": {
+                            "repo_id": repo_id,
+                            "thread_id": _OWNER_THREAD,
+                            "ownership_epoch": 1,
+                            "owner_window_id": "window_owner",
+                        },
+                    }
+                },
+                "updated_at": "2026-07-30T00:00:00Z",
+                "lease_expires_at": "2026-07-30T00:15:00Z",
+            },
+        )
+        repos.append((repo, repo_id, record))
+    return repos
+
+
+def _identity(repo, monkeypatch, *, full_list):
+    from aiworkhub import core
+
+    monkeypatch.setattr(core, "repo_root", lambda: repo)
+    monkeypatch.setattr(core.manager_route_probe, "claude_ancestry_present", lambda: False)
+    real = shared_router.list_known_repositories
+    calls = []
+
+    def listing(**kwargs):
+        calls.append(dict(kwargs))
+        if full_list:
+            kwargs.pop("only_repo_id", None)
+        return real(**kwargs)
+
+    monkeypatch.setattr(shared_router, "list_known_repositories", listing)
+    return core._codex_shared_repo_route_manager_identity(), calls
+
+
+def _ownership_row(repo_id):
+    return {
+        "provider": "codex",
+        "thread_id": _OWNER_THREAD,
+        "repo_id": repo_id,
+        "epoch": 1,
+        "window_id": "window_owner",
+    }
+
+
+def test_identity_gate_inspects_only_its_own_repository(tmp_path, monkeypatch):
+    repos = _register_repos(tmp_path, monkeypatch)
+    repo, _repo_id, _record = repos[1]
+    from aiworkhub import core
+
+    monkeypatch.setattr(core, "repo_root", lambda: repo)
+    monkeypatch.setattr(core.manager_route_probe, "claude_ancestry_present", lambda: False)
+    real = shared_router._read_manifest_repo_id
+    seen = []
+    monkeypatch.setattr(
+        shared_router, "_read_manifest_repo_id", lambda root: seen.append(root) or real(root)
+    )
+
+    identity = core._codex_shared_repo_route_manager_identity()
+
+    assert identity is not None
+    assert len(seen) == 1
+    assert Path(seen[0]).resolve() == repo.resolve()
+
+
+def test_identity_gate_answer_equals_full_list_answer(tmp_path, monkeypatch):
+    repos = _register_repos(tmp_path, monkeypatch)
+
+    # live codex record
+    repo, repo_id, record = repos[0]
+    one, calls = _identity(repo, monkeypatch, full_list=False)
+    full, _ = _identity(repo, monkeypatch, full_list=True)
+    assert calls[0]["only_repo_id"] == repo_id
+    assert one is not None and one == full
+
+    # stale record
+    repo, repo_id, record = repos[1]
+    old = time.time() - (shared_router.DEFAULT_TTL_SECONDS + 30)
+    os.utime(record, (old, old))
+    one, _ = _identity(repo, monkeypatch, full_list=False)
+    full, _ = _identity(repo, monkeypatch, full_list=True)
+    assert one is None and full is None
+
+    # missing record
+    repo, repo_id, record = repos[2]
+    record.unlink()
+    one, _ = _identity(repo, monkeypatch, full_list=False)
+    full, _ = _identity(repo, monkeypatch, full_list=True)
+    assert one is None and full is None
+
+    # transferred ownership row
+    repo, repo_id, record = repos[3]
+    real_apply = shared_router._apply_manager_route_ownership
+
+    def apply(records):
+        records, error = real_apply(records)
+        for item in records:
+            item["manager_route_ownership"] = _ownership_row(item["repo_id"])
+        return records, error
+
+    monkeypatch.setattr(shared_router, "_apply_manager_route_ownership", apply)
+    one, _ = _identity(repo, monkeypatch, full_list=False)
+    full, _ = _identity(repo, monkeypatch, full_list=True)
+    assert one is not None and one == full
+    assert one["window_id"] == "window_owner"
+
+
+def test_list_known_repositories_default_still_lists_all(tmp_path, monkeypatch):
+    repos = _register_repos(tmp_path, monkeypatch, count=3)
+
+    result = shared_router.list_known_repositories(current_root=repos[0][0], include_inactive=True)
+
+    assert {r["repo_id"] for r in result["repositories"]} == {r[1] for r in repos}

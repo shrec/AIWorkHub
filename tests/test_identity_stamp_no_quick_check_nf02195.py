@@ -55,7 +55,9 @@ def _forbid_quick_check(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _shared_route(repo_id: str):
-    def list_known_repositories(*, current_root, limit=32, include_inactive=False):
+    def list_known_repositories(
+        *, current_root, limit=32, include_inactive=False, only_repo_id=""
+    ):
         return {
             "ok": True,
             "repositories": [{

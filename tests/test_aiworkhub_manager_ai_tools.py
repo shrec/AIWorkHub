@@ -2531,7 +2531,7 @@ def test_codex_shared_repo_route_manager_identity_without_window_env(tmp_path, m
     monkeypatch.setattr(
         shared_router,
         "list_known_repositories",
-        lambda *, current_root, limit=32, include_inactive=False: {
+        lambda *, current_root, limit=32, include_inactive=False, only_repo_id="": {
             "ok": True,
             "repositories": [
                 {
