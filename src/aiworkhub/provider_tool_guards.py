@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import agent_tool_instructions as instructions
+from . import runtime_generation
 from .platform_io import atomic_replace
 from .runtime_adapters import (
     CLAUDE_RAW_DISCOVERY_DENIES,
@@ -545,6 +547,41 @@ def _marker_version(marker: Path) -> tuple[int, ...] | None:
     return _version_tuple(data.get("version")) if isinstance(data, dict) else None
 
 
+def _marker_text(hook: Path, package_version: object) -> str:
+    """The marker file text: the guard version and hook digest plus this server's runtime.
+
+    NF-2026-03359: a hosted project's hook cannot import ``aiworkhub``, so it
+    starts its children through ``python``, ``runtime_entry`` ("" for a source
+    checkout) and ``package_parent`` named here.
+    """
+
+    entry = runtime_generation.ensure_stable_entry()
+    record = {
+        "version": str(package_version),
+        "hook_sha256": hashlib.sha256(hook.read_bytes()).hexdigest(),
+        "python": sys.executable,
+        "runtime_entry": str(entry) if entry is not None else "",
+        "package_parent": str(Path(__file__).resolve().parent.parent),
+    }
+    return json.dumps(record, sort_keys=True) + "\n"
+
+
+def _write_marker(marker: Path, hook: Path, package_version: object, *, only_if_changed: bool) -> None:
+    """Write the marker; with ``only_if_changed`` an identical marker is left untouched."""
+
+    try:
+        text = _marker_text(hook, package_version)
+        if only_if_changed:
+            try:
+                if marker.read_text(encoding="utf-8") == text:
+                    return
+            except (OSError, ValueError):
+                pass  # missing or unreadable: write it
+        _atomic_write(marker, text)
+    except OSError:
+        pass  # runtime folder not writable: the next bootstrap repeats the check
+
+
 def refresh_repository_guards(root: Path | str) -> dict[str, Any]:
     """Bring an already-initialized repository's managed Claude files up to this package.
 
@@ -572,20 +609,15 @@ def refresh_repository_guards(root: Path | str) -> dict[str, Any]:
     if installed is not None and installed > mine:
         return {"state": "skipped", "reason": "newer_runtime"}
     if installed == mine and claude_tool_guard_installed(base):
+        # Current guards: only a missing, differing or vanished runtime record is rewritten.
+        _write_marker(marker, hook, package_version, only_if_changed=True)
         return {"state": "current"}
     try:
         applied = apply_repository_guards(base)
     except ProviderGuardError as exc:
         # No marker: the next bootstrap tries again.
         return {"state": "failed", "reason": str(exc)[:200]}
-    try:
-        record = {
-            "version": str(package_version),
-            "hook_sha256": hashlib.sha256(hook.read_bytes()).hexdigest(),
-        }
-        _atomic_write(marker, json.dumps(record, sort_keys=True) + "\n")
-    except OSError:
-        pass  # runtime folder not writable: the refresh happened, the next bootstrap repeats the check
+    _write_marker(marker, hook, package_version, only_if_changed=False)
     return {"state": "refreshed", "changed": list(applied["changed"])}
 
 

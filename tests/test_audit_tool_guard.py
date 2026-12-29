@@ -103,20 +103,9 @@ def _denial(out: str) -> str | None:
     return str(output["permissionDecisionReason"])
 
 
-# --- D1: the asyncRewake wake is never armed through the stable launcher -------------
+# --- D1: the asyncRewake wake is armed through the stable launcher (NF-2026-03359) ----
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT high {FILE}:3310-3312 watch_wake_child needs PYTHONPATH in the launcher env, "
-        "but the stable launcher (installed runtime) returns env {}; the Stop --watch-wake "
-        "row then arms nothing and a manager waiting on a callback is never woken "
-        "(rehydrate_brief 3477-3479 has the same test: no compaction brief); "
-        "trigger: Stop event, --watch-wake, installed runtime"
-    ),
-)
 def test_watch_wake_child_arms_through_the_stable_launcher(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

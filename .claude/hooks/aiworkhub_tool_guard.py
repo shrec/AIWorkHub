@@ -2880,10 +2880,120 @@ def _stable_module_launcher(module: str) -> tuple[list[str], dict[str, str]] | N
     return [python, entry.as_posix(), module], {}
 
 
+# NF-2026-03359: the server writes its runtime into this marker at every guard
+# refresh; a hosted project's hook cannot import ``aiworkhub`` and reads it here.
+RUNTIME_MARKER_PARTS = (".aiworkhub", "runtime", "managed_guards.json")
+RUNTIME_ENTRY_NAME = "aiworkhub-runtime-entry.py"
+_RUNTIME_MARKER_MAX_BYTES = 64 * 1024
+_RUNTIME_MARKER_TEXT_MAX = 4096
+
+
+def _launcher_usable(argv: list[str], env: dict[str, str]) -> bool:
+    """Whether ``(argv, env)`` can start an aiworkhub module (not a bare ``-m`` without PYTHONPATH)."""
+
+    return "PYTHONPATH" in env or argv[1:2] != ["-m"]
+
+
+def _runtime_marker(root: str | Path) -> dict[str, Any] | None:
+    """The marker object of ``root``; None when missing, oversized, malformed or not an object."""
+
+    try:
+        with open(Path(root).joinpath(*RUNTIME_MARKER_PARTS), "rb") as handle:
+            raw = handle.read(_RUNTIME_MARKER_MAX_BYTES + 1)
+        if len(raw) > _RUNTIME_MARKER_MAX_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _marker_path(value: object, *, file_name: str = "") -> str:
+    """``value`` when it is a bounded absolute path to an existing file; else "".
+
+    ``file_name`` additionally pins the file's own name.
+    """
+
+    if not isinstance(value, str) or not 0 < len(value) <= _RUNTIME_MARKER_TEXT_MAX:
+        return ""
+    try:
+        path = Path(value)
+        if not os.path.isabs(value) or (file_name and path.name != file_name):
+            return ""
+        return value if path.is_file() else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _marker_launcher(
+    module: str, root: str | Path | None
+) -> tuple[list[str], dict[str, str]] | None:
+    """``(argv_prefix, env)`` through the runtime the managed marker names, or None.
+
+    The runtime entry first (``[python, entry, module]``, no ``-m``, no
+    PYTHONPATH), then the package parent (``-m`` with PYTHONPATH). The marker's
+    python is used when that file exists, else this interpreter.
+    """
+
+    if root is None:
+        return None
+    data = _runtime_marker(root)
+    if data is None:
+        return None
+    interpreter = _marker_path(data.get("python")) or sys.executable
+    python = Path(interpreter).as_posix() if interpreter else "python"
+    entry = _marker_path(data.get("runtime_entry"), file_name=RUNTIME_ENTRY_NAME)
+    if entry:
+        return [python, Path(entry).as_posix(), module], {}
+    parent = data.get("package_parent")
+    if isinstance(parent, str) and _marker_path(
+        str(Path(parent, "aiworkhub", "__init__.py")) if parent else ""
+    ):
+        return [python, "-m", module], {"PYTHONPATH": Path(parent).as_posix()}
+    return None
+
+
+def runtime_launcher(
+    module: str, root: str | Path | None = None
+) -> tuple[list[str], dict[str, str]]:
+    """``(argv_prefix, env)`` that start ``module``: the importable package, else the marker's runtime.
+
+    Order: the generation-independent entry, ``-m`` with the package parent,
+    then the managed marker's entry and package parent. When none applies the
+    bare ``-m`` form comes back, which ``_launcher_usable`` reports as unusable.
+    """
+
+    stable = _stable_module_launcher(module)
+    if stable is not None:
+        return stable
+    found = module_launcher(module, root)
+    if _launcher_usable(*found):
+        return found
+    return _marker_launcher(module, root) or found
+
+
+def hook_launcher(
+    module: str,
+    root: str | Path | None = None,
+    launcher: tuple[list[str], dict[str, str]] | None = None,
+) -> tuple[list[str], dict[str, str]] | None:
+    """``(argv_prefix, child_env)`` of an aiworkhub module child of this hook, or None.
+
+    ``launcher`` is a ``(argv_prefix, env)`` already chosen by the caller (the
+    watcher's); without it ``runtime_launcher`` answers. None when no runtime can
+    start the module: the caller fails open.
+    """
+
+    argv, extra = launcher if launcher is not None else runtime_launcher(module, root)
+    if not _launcher_usable(argv, extra):
+        return None
+    return list(argv), _module_child_env(extra.get("PYTHONPATH", ""))
+
+
 def watcher_launcher(root: str | Path | None = None) -> tuple[list[str], dict[str, str]]:
     """``(argv_prefix, env)`` that start the callback watcher module."""
 
-    return _stable_module_launcher(WATCHER_MODULE) or module_launcher(WATCHER_MODULE, root)
+    return runtime_launcher(WATCHER_MODULE, root)
 
 
 def manager_watch_command(
@@ -2907,7 +3017,7 @@ def manager_watch_command(
     """
 
     argv, env = watcher_launcher(root)
-    if "PYTHONPATH" not in env and argv[1:2] == ["-m"]:
+    if not _launcher_usable(argv, env):
         # Never publish a command already known to fail with ModuleNotFoundError.
         return (
             f"{WATCHER_MODULE} cannot start: aiworkhub is not importable here; set "
@@ -2978,8 +3088,10 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
     Fails open: ``stop_hook_active``, no session id, a missing database, a
     schema this guard does not know and any SQLite or OS error allow the stop.
     A processing card never blocks when the tree's settings install the
-    asyncRewake ``--watch-wake`` row (``watch_wake_armed``): that row, started
-    by this same Stop, is the wake (NF-2026-02706).
+    asyncRewake ``--watch-wake`` row (``watch_wake_armed``) and its wake child can
+    start: that row, started by this same Stop, is the wake (NF-2026-02706).
+    With no launcher the reason says to wait with ``aiworkhub_claude_callback_wait``
+    and carries no command (NF-2026-03359).
     """
 
     if not isinstance(payload, dict) or payload.get("stop_hook_active"):
@@ -3005,11 +3117,20 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
         return _clip(reason, STOP_REASON_MAX_CHARS)
     if not processing:
         return None
-    if watch_wake_armed(root):
+    launcher = hook_launcher(WATCHER_MODULE, root, watcher_launcher(root))
+    if launcher is not None and watch_wake_armed(root):
         return None
     heartbeat = manager_watch_heartbeat_path(root, session_id)
     if _heartbeat_live(heartbeat, datetime.now(timezone.utc)):
         return None
+    if launcher is None:
+        # No watcher can start from this hook: name no command known to fail.
+        reason = (
+            f"AIWorkHub: card(s) this session dispatched are processing ({_listed(processing)}) "
+            "and no callback watcher can start from this hook. Wait for them with "
+            "aiworkhub_claude_callback_wait, decide each card and ack it, then stop."
+        )
+        return _clip(reason, STOP_REASON_MAX_CHARS)
     reason = (
         f"AIWorkHub: card(s) this session dispatched are processing ({_listed(processing)}) "
         "and no live callback watcher wakes you when they finish. Start it once in the "
@@ -3159,9 +3280,8 @@ def _module_child_env(package_parent: str) -> dict[str, str]:
     # The package parent goes first; an inherited PYTHONPATH (the host's own
     # site hooks) is kept after it rather than dropped.
     inherited = os.environ.get("PYTHONPATH", "")
-    return {
+    env = {
         **os.environ,
-        "PYTHONPATH": os.pathsep.join(part for part in (package_parent, inherited) if part),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONIOENCODING": "utf-8",
         # Under ``-m`` the cwd (the hosted project) would be sys.path[0], ahead
@@ -3169,6 +3289,14 @@ def _module_child_env(package_parent: str) -> dict[str, str]:
         # package would shadow ours. 3.11+ drops that entry; older ignore it.
         "PYTHONSAFEPATH": "1",
     }
+    # The runtime entry sets its own path: with it ``package_parent`` is "" and
+    # only an inherited value is kept, never an empty variable.
+    joined = os.pathsep.join(part for part in (package_parent, inherited) if part)
+    if joined:
+        env["PYTHONPATH"] = joined
+    else:
+        env.pop("PYTHONPATH", None)
+    return env
 
 
 def run_claude_stop_capture(payload: object, root: str | Path) -> str:
@@ -3192,10 +3320,11 @@ def run_claude_stop_capture(payload: object, root: str | Path) -> str:
             return "skipped"
         if not claude_capture_session_name(session_id) or not Path(root, ".aiworkhub").is_dir():
             return "skipped"
-        argv, env = module_launcher(CLAUDE_CAPTURE_MODULE, root)
-        if "PYTHONPATH" not in env:
+        launch = hook_launcher(CLAUDE_CAPTURE_MODULE, root)
+        if launch is None:
             record_claude_capture_failure(root, session_id, "package_not_importable")
             return "package_not_importable"
+        argv, child_env = launch
         # ``--x=value``: a value that starts with a dash stays a value.
         argv = [
             *argv,
@@ -3208,7 +3337,7 @@ def run_claude_stop_capture(payload: object, root: str | Path) -> str:
                 argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=_module_child_env(env["PYTHONPATH"]),
+                env=child_env,
                 timeout=CLAUDE_CAPTURE_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -3307,9 +3436,10 @@ def watch_wake_child(
     ``--x=value``: a value that starts with a dash stays a value.
     """
 
-    argv, env = watcher_launcher(root)
-    if "PYTHONPATH" not in env:
+    launch = hook_launcher(WATCHER_MODULE, root, watcher_launcher(root))
+    if launch is None:
         return None
+    argv, env = launch
     return [
         *argv,
         f"--repo={Path(root).as_posix()}",
@@ -3317,7 +3447,7 @@ def watch_wake_child(
         f"--origin-thread-id={session_id}",
         f"--timeout={max(1.0, float(timeout_seconds)):g}",
         "--no-heartbeat",
-    ], _module_child_env(env["PYTHONPATH"])
+    ], env
 
 
 def _wait_watch_child(
@@ -3466,7 +3596,7 @@ def rehydrate_brief(root: str | Path, session_id: str = "") -> str | None:
 
     ``session_id`` is the compacted session's own id: the only session whose
     handoff the brief may carry; without it the brief carries none (NF-2026-02730).
-    The interpreter and PYTHONPATH are the callback watcher's (``watcher_launcher``).
+    The launcher is ``hook_launcher``'s: the importable package, else the managed marker's runtime.
     Fails open to None: no task database, an unimportable package, a timeout, a
     nonzero exit, and output that is empty, not UTF-8, not a brief or over budget.
     """
@@ -3474,10 +3604,11 @@ def rehydrate_brief(root: str | Path, session_id: str = "") -> str | None:
     budget = rehydrate_budget()
     if not Path(root).joinpath(*TASK_QUEUE_DB_PARTS).is_file():
         return None
-    launcher, extra = watcher_launcher(root)
-    if "PYTHONPATH" not in extra:
+    launch = hook_launcher(REHYDRATE_MODULE, root)
+    if launch is None:
         return None
-    argv = [launcher[0], "-m", REHYDRATE_MODULE, "--repo", str(root), "--max-bytes", str(budget)]
+    prefix, child_env = launch
+    argv = [*prefix, "--repo", str(root), "--max-bytes", str(budget)]
     if session_id:
         # One ``=`` token: an id starting with "-" is never read as an option.
         argv.append(f"--origin-session={session_id}")
@@ -3487,7 +3618,7 @@ def rehydrate_brief(root: str | Path, session_id: str = "") -> str | None:
             argv,
             capture_output=True,
             timeout=REHYDRATE_TIMEOUT_SECONDS,
-            env=_module_child_env(extra["PYTHONPATH"]),
+            env=child_env,
             cwd=str(root),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -3546,9 +3677,10 @@ def run_claude_capture_reconcile(payload: object, root: str | Path) -> str:
             return "skipped"
         if not Path(root, ".aiworkhub").is_dir():
             return "skipped"
-        argv, env = module_launcher(CLAUDE_RECONCILE_MODULE, root)
-        if "PYTHONPATH" not in env:
+        launch = hook_launcher(CLAUDE_RECONCILE_MODULE, root)
+        if launch is None:
             return "package_not_importable"
+        argv, child_env = launch
         directory = Path(os.path.expanduser(transcript)).parent
         # ``--x=value``: a value that starts with a dash stays a value.
         argv = [
@@ -3563,7 +3695,7 @@ def run_claude_capture_reconcile(payload: object, root: str | Path) -> str:
                 argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=_module_child_env(env["PYTHONPATH"]),
+                env=child_env,
                 timeout=CLAUDE_RECONCILE_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:

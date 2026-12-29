@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -144,10 +145,13 @@ def test_a_differing_hook_is_replaced_and_the_second_bootstrap_is_current(root: 
     assert _HOOK in first["changed"]
     assert guards.claude_tool_guard_installed(root)
     record = json.loads(_marker(root).read_text(encoding="utf-8"))
-    assert record == {
-        "version": __version__,
-        "hook_sha256": hashlib.sha256((root / _HOOK).read_bytes()).hexdigest(),
+    # NF-2026-03359: the marker also names the runtime a hosted project's hook starts.
+    assert set(record) == {
+        "version", "hook_sha256", "python", "runtime_entry", "package_parent"
     }
+    assert record["version"] == __version__
+    assert record["hook_sha256"] == hashlib.sha256((root / _HOOK).read_bytes()).hexdigest()
+    assert record["python"] == sys.executable
     before = _snapshot(root)
 
     assert guards.refresh_repository_guards(root) == {"state": "current"}

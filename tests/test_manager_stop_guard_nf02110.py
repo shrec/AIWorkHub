@@ -352,6 +352,8 @@ def test_marker_older_than_six_hours_still_blocks(tmp_path: Path) -> None:
         json.dumps({"task_id": "NF-1", "pid": os.getpid(), "started_at": "2026-01-01T00:00:00"}),
         json.dumps({"task_id": "NF-1", "pid": os.getpid(), "pad": "x" * 5000}),
     ],
+    # The texts carry this process's pid: fixed ids keep every xdist worker's collection equal.
+    ids=["not-json", "list", "bool-pid", "int-task", "bad-date", "naive-date", "oversized"],
 )
 def test_malformed_marker_still_blocks(tmp_path: Path, text: str) -> None:
     _db(tmp_path, [("NF-1", "review", SESSION, None)])
