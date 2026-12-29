@@ -1,10 +1,8 @@
 """Audit of ``validation_runner`` and ``process_launcher_validation``.
 
-Every ``xfail`` below is a defect proven by the test body: it asserts the CORRECT
-behaviour through a function production calls and is strict, so the day the
-defect is fixed the test starts failing as XPASS and must be promoted. Beside
-each one sits a plain control test with the same setup and a neighbouring input
-that already works.
+Each audit defect below is proven by the test body: it asserts the CORRECT
+behaviour through a function production calls. Beside each one sits a plain
+control test with the same setup and a neighbouring input that already works.
 """
 
 from __future__ import annotations
@@ -59,19 +57,6 @@ def test_control_suite_vs_base_refuses_a_new_failure_with_a_plain_param_id() -> 
     assert outcome == "baseline_pytest_new_failures"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/process_launcher_validation.py:441 "
-        "pytest_failed_node_ids cuts a node id at the first ' - ' even inside a "
-        "parametrize id, so a NEW failure test_a[a - c] collapses onto the "
-        "pre-existing test_a[a - b] and the suite-against-base gate records "
-        "baseline_no_new_failures; the candidate is let through green. "
-        "Callers: _compare_baseline_row (finalizer), host_validation_stage.py:2128, "
-        "validation_base_triage.py:384"
-    ),
-)
 def test_suite_vs_base_refuses_a_new_failure_whose_param_id_holds_a_dash() -> None:
     outcome = _suite_vs_base(["tests/x.py::test_a[a - c]"], ["tests/x.py::test_a[a - b]"])
     assert outcome == "baseline_pytest_new_failures"
@@ -97,19 +82,6 @@ def test_control_failed_node_ids_read_a_failure_without_captured_log() -> None:
     assert plv.pytest_failed_node_ids(row) == frozenset({"tests/x.py::test_a"})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=WorkspaceError,
-    reason=(
-        "AUDIT medium src/aiworkhub/process_launcher_validation.py:440 "
-        "pytest_failed_node_ids treats every line starting 'ERROR ' as a failing "
-        "node, including pytest's captured-log line 'ERROR    app:mod.py:3 boom'; "
-        "the count then differs from the summary and the whole comparison is "
-        "refused as baseline_pytest_failures_unparsed, so a card with only a "
-        "pre-existing failure stays red. Callers: _compare_baseline_row, "
-        "host_validation_stage.py:2128, validation_base_triage.py:384"
-    ),
-)
 def test_failed_node_ids_ignore_a_captured_error_log_line() -> None:
     row = _pytest_row(
         ["tests/x.py::test_a"], extra=[*_FAILURES_BLOCK, *_CAPTURED_LOG]
@@ -138,19 +110,6 @@ def test_control_failure_digest_keeps_a_plain_param_id() -> None:
     assert _digest_tests("tests/x.py::test_a[b]") == ["tests/x.py::test_a[b]"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_runner.py:1849 "
-        "_pytest_short_summary_failures partitions the entry at the first ' - ', "
-        "so test_a[a - b] is recorded as the unrunnable id test_a[a and the "
-        "rest leaks into the message; the neighbour rerun and the review packet "
-        "name a test that does not exist. The NF-2026-01166 repair kept a long "
-        "id whole but not one that holds ' - '. Callers: worker_workspace.py:12638, "
-        "host_validation_stage.py:4615"
-    ),
-)
 def test_failure_digest_keeps_a_param_id_that_holds_a_dash() -> None:
     assert _digest_tests("tests/x.py::test_a[a - b]") == ["tests/x.py::test_a[a - b]"]
 
@@ -191,20 +150,6 @@ def test_control_a_chmod_denial_is_named_and_not_replayed() -> None:
     assert decision.reason.endswith("capabilities=chmod")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_runner.py:206 "
-        "derive_validation_capability_profile resolves a path-free EPERM denial "
-        "with `'git' in declaration`, a substring test: the word 'digital' in a "
-        "chmod test's file name is read as git metadata, the chmod denial is "
-        "mislabelled git_metadata and plan_validation_capability_replay "
-        "authorises a replay under outer validation authority that the chmod "
-        "denial must never get. Caller: process_launcher_validation.py:914 "
-        "(run_declared_validations)"
-    ),
-)
 def test_a_chmod_denial_is_not_replayed_because_a_file_name_holds_git() -> None:
     decision = _replay_decision("python -m pytest tests/test_chmod_digital.py")
     assert decision.replay is False
@@ -231,18 +176,6 @@ def test_control_a_plain_utf8_file_is_scanned_for_semlock(tmp_path: Path) -> Non
     assert _needs_semlock(tmp_path, _POOL_SOURCE) is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/validation_runner.py:511 read_candidate_source "
-        "decodes with 'utf-8', which keeps a leading BOM (Windows PowerShell "
-        "writes one); ast.parse then rejects the text, the SemLock need goes "
-        "undetected and the row runs where it can only fail as a plain "
-        "validation_failed instead of validation_unsupported_in_sandbox. "
-        "Callers: worker_workspace.py:7705, process_launcher.py:862"
-    ),
-)
 def test_a_bom_prefixed_file_is_scanned_for_semlock(tmp_path: Path) -> None:
     assert _needs_semlock(tmp_path, b"\xef\xbb\xbf" + _POOL_SOURCE) is True
 
@@ -277,19 +210,6 @@ def test_control_prior_digest_tells_two_failed_commands_apart() -> None:
     assert first != second
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/process_launcher_validation.py:121 "
-        "prior_lane_failure_digest keeps only rows whose returncode is not in "
-        "(0, None), but a spawn that never started carries returncode None and "
-        "is a failing row (validation_runner._is_failing_row); every "
-        "launch-failed lane therefore digests to the same empty payload as a "
-        "green one, and the host-lane receipt cannot show which failure it "
-        "replaced. Caller: host_lane_request_metadata (retry finalization)"
-    ),
-)
 def test_prior_digest_tells_two_never_started_commands_apart() -> None:
     first = plv.prior_lane_failure_digest([_launch_failed("a")], backend="landlock")
     second = plv.prior_lane_failure_digest([_launch_failed("b")], backend="landlock")

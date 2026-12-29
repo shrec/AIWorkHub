@@ -20,6 +20,7 @@ from . import (
     quality_evidence,
     terminal_failure_classification,
     validation_inputs,
+    validation_output_distill,
     validation_runner,
 )
 from . import finalize_retry_dispatch as _finalize_dispatch
@@ -117,8 +118,7 @@ def prior_lane_failure_digest(
                 "execution_boundary": str(row.get("execution_boundary") or ""),
             }
             for row in rows
-            if isinstance(row, Mapping)
-            and (row.get("timed_out") or row.get("returncode") not in (0, None))
+            if isinstance(row, Mapping) and validation_runner._is_failing_row(row)
         ],
     }
     return hashlib.sha256(
@@ -438,10 +438,9 @@ def pytest_failed_node_ids(row: Mapping[str, Any]) -> frozenset[str]:
     for raw in output.splitlines():
         line = raw.strip()
         if line.startswith(("FAILED ", "ERROR ")):
-            node_id = line.split(" ", 1)[1].split(" - ", 1)[0].strip()
-            if not node_id:
-                raise WorkspaceError("baseline_pytest_failures_unparsed")
-            parsed.append(node_id)
+            entry = validation_output_distill.parse_summary_entry(line)
+            if entry is not None:
+                parsed.append(entry[0])
             continue
         match = _PYTEST_SUMMARY_RE.match(line)
         if match is not None and _PYTEST_SUMMARY_WORD_RE.search(match.group("body")):

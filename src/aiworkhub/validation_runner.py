@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .validation_output_distill import parse_summary_entry
+
 # ---- terminal states --------------------------------------------------------
 # ``validation_failed`` is unchanged: the candidate failed its gate and must not
 # be accepted. It is retained here as the single source of truth for the string
@@ -203,7 +205,10 @@ def derive_validation_capability_profile(
                     capabilities.add("deleted_fd")
                 elif "landlock" in declaration:
                     capabilities.add("nested_landlock")
-                elif "git" in declaration or "config.lock" in declaration:
+                elif (
+                    re.search(r"(?<![a-z0-9])git(?![a-z0-9])", declaration)
+                    or "config.lock" in declaration
+                ):
                     capabilities.add("git_metadata")
                 elif any(token in declaration for token in _CHMOD_TOKENS):
                     capabilities.add("chmod")
@@ -508,7 +513,7 @@ def read_candidate_source(root: Path, relative: str) -> str | None:
         data = b"".join(chunks)
         if len(data) > CANDIDATE_SOURCE_MAX_BYTES:
             return None
-        return data.decode("utf-8")
+        return data.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError, ValueError):
         return None
 
@@ -1846,7 +1851,11 @@ def _pytest_short_summary_failures(lines: list[str]) -> list[dict[str, str]]:
         match = _PYTEST_SHORT_SUMMARY_ENTRY_RE.match(stripped)
         if match is None:
             continue
-        test, _, message = match.group(2).partition(" - ")
+        entry = parse_summary_entry(stripped)
+        if entry is not None:
+            test, message = entry
+        else:
+            test, _, message = match.group(2).partition(" - ")
         failures.append(_digest_failure(match.group(1).lower(), test, message))
     return failures
 

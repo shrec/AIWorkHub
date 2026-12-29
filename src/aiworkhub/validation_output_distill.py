@@ -107,19 +107,24 @@ def _extract_counts(lines: list[str]) -> dict[str, int]:
     return {}
 
 
-def _parse_node_line(line: str) -> str | None:
-    """Return the node id of a ``FAILED``/``ERROR`` summary line, else ``None``.
+def _node_rest(line: str) -> str:
+    """The text after a ``FAILED ``/``ERROR `` prefix, ``""`` when it holds no node."""
 
-    The ``[...]`` parametrize part may hold any character, spaces included.
-    """
-
-    rest = ""
     for prefix in _NODE_PREFIXES:
         if line.startswith(prefix):
             rest = line[len(prefix) :]
-            break
-    if not rest or rest[0].isspace():
-        return None
+            return "" if not rest or rest[0].isspace() else rest
+    return ""
+
+
+def _node_end(rest: str, *, cut_at_space: bool) -> tuple[int, int]:
+    """Return ``(end, open_brackets)`` of the node id at the start of ``rest``.
+
+    The id ends at the first white space (``cut_at_space``) or the first `` - ``
+    that sits outside every ``[...]``; ``open_brackets`` is non-zero when the
+    ``[`` of a parametrize id is never closed.
+    """
+
     depth = 0
     end = 0
     while end < len(rest):
@@ -128,11 +133,48 @@ def _parse_node_line(line: str) -> str | None:
             depth += 1
         elif char == "]" and depth:
             depth -= 1
-        elif char.isspace() and depth == 0:
+        elif depth == 0 and (
+            char.isspace() if cut_at_space else rest.startswith(" - ", end)
+        ):
             break
         end += 1
+    return end, depth
+
+
+def _parse_node_line(line: str) -> str | None:
+    """Return the node id of a ``FAILED``/``ERROR`` summary line, else ``None``.
+
+    The ``[...]`` parametrize part may hold any character, spaces included.
+    """
+
+    rest = _node_rest(line)
+    if not rest:
+        return None
+    end, depth = _node_end(rest, cut_at_space=True)
     node = rest[:end] if depth == 0 else rest.split(" - ", 1)[0].strip()
     return node or None
+
+
+def parse_summary_entry(line: str) -> tuple[str, str] | None:
+    """Return ``(node_id, message)`` of a ``FAILED``/``ERROR`` summary line.
+
+    The id keeps spaces in its path and `` - `` inside ``[...]``; it ends at the
+    first `` - `` outside brackets. An unbalanced ``[`` falls back to the first
+    `` - `` anywhere. ``None`` when the line is no entry (captured log lines such
+    as ``ERROR    app:mod.py:3 boom`` start with white space after the prefix).
+    """
+
+    rest = _node_rest(line)
+    if not rest:
+        return None
+    end, depth = _node_end(rest, cut_at_space=False)
+    if depth:
+        end = rest.find(" - ")
+        end = len(rest) if end < 0 else end
+    node = rest[:end].strip()
+    if not node:
+        return None
+    return node, rest[end + 3 :] if rest.startswith(" - ", end) else ""
 
 
 def _extract_failing_nodes(lines: list[str]) -> list[str]:
