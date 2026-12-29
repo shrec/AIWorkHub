@@ -73,6 +73,54 @@ the Python standard library (3.12+) and imports nothing from `aiworkhub`.
    The server also starts without `users.json`. The login page then says that no
    account exists yet and shows the `set-password` command.
 
+## Start at sign-in (Windows)
+
+`exchange_server/autostart.py` starts the server by itself, without a window, when
+you sign in to Windows, and keeps it up. It uses only the Python standard library
+and needs no administrator rights. It writes one registry value, `AIWorkHubExchange`,
+under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`; apart from
+that it writes only inside the data directory. Create the token file first (step 1
+above); the default token file is `<data>/token`.
+
+For this computer only (`127.0.0.1`), start now and at every sign-in:
+
+```sh
+python exchange_server/autostart.py install
+```
+
+For the local network, so other hubs can reach it:
+
+```sh
+python exchange_server/autostart.py install --host 0.0.0.0
+```
+
+`install` also takes `--port`, `--data` and `--token-file`, and installing again
+replaces the value and restarts the server with the new options. The token is
+never put on the command line; only the path of the token file is.
+
+```sh
+python exchange_server/autostart.py status
+python exchange_server/autostart.py stop
+python exchange_server/autostart.py start
+python exchange_server/autostart.py remove
+```
+
+`status` prints the address to open in a browser, the log file, and whether the
+server is running; it exits 0 when it runs and 3 when it does not. `remove` stops
+the server and deletes the registry value.
+
+The log is `<data>/server.log` (default `exchange_server/data/server.log`). It
+keeps the last 256 KiB once it grows past 1 MiB. When the server stops or cannot
+start, for example because the token file is missing, the reason is logged and the
+server is tried again after 5 seconds, then 10, 20 and so on up to 60 seconds, so
+repairing the file is enough.
+
+When the server listens on the network, Windows Firewall may ask once whether to
+allow it; allow it on the network you trust.
+
+An update of the server file needs `stop` and then `start`; the running server
+keeps the old code until then.
+
 ## LAN access
 
 By default the server listens on `127.0.0.1` only, so nothing outside the machine
