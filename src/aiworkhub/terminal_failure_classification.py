@@ -4560,3 +4560,99 @@ def _tail_cause(
             EVIDENCE_AUTHORITY_PROVIDER_ENVELOPE,
         )
     return CAUSE_NOT_ESTABLISHED, EVIDENCE_AUTHORITY_NONE
+
+
+# NF-2026-03384: a worker whose supervisor vanished (machine restart, killed
+# supervisor) has no observed exit code. That is UNKNOWN, never 0 and never a
+# proven failure; the evidence names it and no record ever claims exit code 0.
+WORKER_EXIT_UNKNOWN_SUPERVISOR_LOST = "unknown_supervisor_lost"
+_LOST_REFUSING_ROW_STATES = frozenset(
+    {"cancel_requested", "cancelled", "canceled", "timed_out", "output_budget_exceeded",
+     "token_budget_exceeded"}
+)
+_LOST_LIVE_RECORD_STATES = frozenset({"starting", "running"})
+_LOST_RESULT_TAIL_BYTES = 64 * 1024
+
+
+def successful_final_result_event(stdout_path: str | Path | None) -> bool:
+    """True when the provider's stdout log ENDS with a successful ``result`` event.
+
+    The last complete JSON event of the bounded tail must be a ``result`` with
+    ``subtype == "success"`` and ``is_error`` false. An unreadable log, a cut
+    line or any other last event reads as false.
+    """
+    last: object = None
+    for raw_line in _read_log_tail(stdout_path, max_bytes=_LOST_RESULT_TAIL_BYTES).splitlines():
+        line = _frame_payload(raw_line)
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            last = event
+    return (
+        isinstance(last, dict)
+        and str(last.get("type") or "").strip().lower() == "result"
+        and str(last.get("subtype") or "") == "success"
+        and last.get("is_error") is False
+    )
+
+
+def _positive_pid(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0
+
+
+def exit_unknown_after_supervisor_loss(
+    supervisor_status: Mapping[str, Any] | None,
+    events: Sequence[Mapping[str, Any]] | None,
+    supervisor_identity: Mapping[str, Any] | None,
+) -> bool:
+    """True only when the worker's exit code was never observed because its supervisor is gone.
+
+    Every condition must hold: the supervisor record carries no exit code and is
+    either still non-terminal or was stamped by the launcher as
+    ``supervisor_incomplete``; the supervisor AND its child have a positive
+    recorded pid whose pid + start-tick identity is PROVEN dead (an unknown or
+    unreadable identity is not dead); and no request row records a
+    cancellation, timeout or budget stop. Anything unreadable is false.
+    """
+    from . import process_identity
+
+    try:
+        if not isinstance(supervisor_status, Mapping) or not supervisor_status:
+            return False
+        if supervisor_status.get("exit_code") is not None:
+            return False
+        state = str(supervisor_status.get("state") or "")
+        launcher_stamped = (
+            state == "worker_failed"
+            and supervisor_status.get("finalized_by") == "launcher"
+            and str(supervisor_status.get("error") or "").startswith("supervisor_incomplete")
+        )
+        if state not in _LOST_LIVE_RECORD_STATES and not launcher_stamped:
+            return False
+        if any(
+            not isinstance(row, Mapping) or str(row.get("state") or "") in _LOST_REFUSING_ROW_STATES
+            for row in events or ()
+        ):
+            return False
+        identity = supervisor_identity if isinstance(supervisor_identity, Mapping) else {}
+        for pid, ticks in (
+            (identity.get("pid"), identity.get("pid_start_ticks")),
+            (supervisor_status.get("child_pid"), supervisor_status.get("child_pid_start_ticks")),
+        ):
+            # ``_process_proven_dead`` reads pid <= 0 as "absent"; a missing pid is no proof.
+            if not _positive_pid(pid) or not process_identity._process_proven_dead(
+                _positive_pid(pid), ticks
+            ):
+                return False
+    except Exception:  # noqa: BLE001 -- unreadable evidence is never proof of death
+        return False
+    return True

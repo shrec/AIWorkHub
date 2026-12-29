@@ -788,6 +788,7 @@ def retry_finalize_failed(
     *,
     actor: str = "codex",
     host_lane: bool = False,
+    supervisor_lost: bool = False,
 ) -> dict[str, Any]:
     """Authorize deterministic finalization retry for one retained request."""
     command = ["retry-finalization", task_id, "--request-id", request_id]
@@ -799,6 +800,7 @@ def retry_finalize_failed(
             request_id=request_id,
             actor=actor,
             host_lane=host_lane,
+            supervisor_lost=supervisor_lost,
         )
     except task_store.TaskStoreError as exc:
         return {

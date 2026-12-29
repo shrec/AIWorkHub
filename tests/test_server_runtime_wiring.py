@@ -93,11 +93,12 @@ class _FakeManager:
         self.calls.append(("cancel", {"request_id": request_id, "reason": reason}))
         return {"ok": True, "request_id": request_id, "state": "cancelled"}
 
-    def retry_finalization(self, request_id, task_id, *, validation_lane=""):
+    def retry_finalization(self, request_id, task_id, *, validation_lane="", allow_unfinished=False):
         self.calls.append(("retry_finalization", {
             "request_id": request_id,
             "task_id": task_id,
             "validation_lane": validation_lane,
+            "allow_unfinished": allow_unfinished,
         }))
         return {
             "ok": True,
@@ -158,6 +159,8 @@ def test_server_retry_finalization_passes_the_manager_host_lane_through(monkeypa
             "request_id": "r1",
             "task_id": "T1",
             "validation_lane": "manager_host",
+            # NF-2026-03384: only the manager tool asks for unfinished-work admission.
+            "allow_unfinished": True,
         }),
     ]
 

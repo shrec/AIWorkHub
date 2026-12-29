@@ -59,7 +59,7 @@ from . import process_launcher_ext15
 from . import process_launcher_ext16
 from . import process_launcher_ext17
 from . import process_launcher_ext18
-from . import process_launcher_ext19, process_launcher_ext21, process_launcher_ext22
+from . import process_launcher_ext19, process_launcher_ext21, process_launcher_ext22, process_launcher_ext23
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -10058,8 +10058,9 @@ class ProcessManager:
                 # explicit terminal decision.
                 terminal_state = "cancelled"
                 error = error or "worker_cancelled"
-            elif supervisor_state == "exited" and exit_code == 0:
-                terminal_state = "exited"
+            elif supervisor_state == "exited" and exit_code == 0 or process_launcher_ext23.exit_unknown(latest):
+                terminal_state = "exited"  # NF-2026-03384: unknown exit, proven at retry admission
+                error = process_launcher_ext23.unknown_exit_error(latest, error)
             elif supervisor_state in {"exited", "spawn_failed", "supervisor_error", "timed_out"}:
                 terminal_state = "worker_failed"
                 if not error:
@@ -10978,6 +10979,7 @@ class ProcessManager:
                         },
                         **retained_candidate,
                         **({"worker_final_text": worker_final_text} if worker_final_text else {}),
+                        **process_launcher_ext23.exit_evidence(latest),  # NF-2026-03384
                         **_launcher_validation.validation_environment_evidence(terminal_state, metadata, validations, required_output_records),
                     }
                     # ``worker_failed``: an attempt that produced no new work is blocked, never sent to review (NF-2026-01370).
@@ -12091,7 +12093,7 @@ class ProcessManager:
 
     def retry_finalization(
         self, request_id: str, task_id: str, *,
-        validation_lane: str = "", auto_receipt_refresh: bool = False,
+        validation_lane: str = "", auto_receipt_refresh: bool = False, allow_unfinished: bool = False,
     ) -> dict[str, Any]:
         """Retry retained deterministic finalization without a provider call.
 
@@ -12117,7 +12119,7 @@ class ProcessManager:
         def _run() -> dict[str, Any]:
             with _FinalizerHeartbeat(request_id) as heartbeat:
                 result = self._retry_finalization(request_id, task_id, validation_lane, heartbeat,
-                    **({"auto_receipt_refresh": True} if auto_receipt_refresh else {}))
+                    **({"auto_receipt_refresh": True} if auto_receipt_refresh else {}), **({"allow_unfinished": True} if allow_unfinished else {}))
             # NF-2026-01922: the retried finalize released its lock; a planned
             # auto-return runs now -- unless the finalize was deferred, which
             # (as in ``_finalize_after_process_exit``) settles nothing.
@@ -12132,7 +12134,7 @@ class ProcessManager:
         request_id: str,
         task_id: str,
         validation_lane: str,
-        heartbeat: _FinalizerHeartbeat, *, auto_receipt_refresh: bool = False,
+        heartbeat: _FinalizerHeartbeat, *, auto_receipt_refresh: bool = False, allow_unfinished: bool = False,
     ) -> dict[str, Any]:
         if not core.writes_allowed():
             return {
@@ -12251,6 +12253,7 @@ class ProcessManager:
                 and not retryable_scope_rejection
                 and not retryable_host_lane
                 and not retryable_abandoned
+                and not process_launcher_ext23.lost_candidate(self, latest)  # NF-2026-03384: gate below proves it
             ):
                 refusal: dict[str, Any] = {
                     "ok": False,
@@ -12339,18 +12342,10 @@ class ProcessManager:
                     "error": "finalization_retry_supervisor_status_invalid",
                 }
             supervisor_status = self._read_supervisor_status(status_path)
-            if (
-                str(supervisor_status.get("state") or "") != "exited"
-                or terminal_failure_classification.recovered_exit_code(
-                    metadata.get("adapter_id"), metadata.get("stdout_path"), supervisor_status.get("exit_code")
-                ) != 0
-            ):
-                return {
-                    "ok": False,
-                    "request_id": request_id,
-                    "task_id": task_id,
-                    "error": "finalization_retry_worker_not_successful",
-                }
+            lost_exit = process_launcher_ext23.worker_exit_gate(  # NF-2026-03384: exit 0, else proven-unknown
+                self, events, metadata, workspace, status_path, supervisor_status, allow_unfinished)
+            if lost_exit.get("error"):
+                return {"ok": False, "request_id": request_id, "task_id": task_id, "error": lost_exit["error"]}
             if host_lane:
                 # The host lane re-measures the EXACT bytes the sandbox lane
                 # terminalized on, so that seal is verified against the
@@ -12391,7 +12386,7 @@ class ProcessManager:
                         or _calling_manager_identity(core).get("provider")
                         or core._current_chat_provider()
                     ),
-                    host_lane=host_lane,
+                    host_lane=host_lane, supervisor_lost=bool(lost_exit),
                 )
                 if not transition.get("ok"):
                     return {
@@ -12444,7 +12439,7 @@ class ProcessManager:
                 **receipt_refresh,  # NF-2026-02615: drift code, both receipt digests, at
                 **({"finalization_retry_reclaimed_abandoned": True} if retryable_abandoned else {}),
                 **finalize_retry_dispatch.finalizer_event_fields(heartbeat),  # NF-2026-03187
-                **dead_finalizer,
+                **dead_finalizer, **lost_exit,
             })
             finalize_retry_dispatch.mark_admitted(request_id, heartbeat.claim_epoch)  # NF-2026-02099/02478
         return finalize_retry_dispatch.settle_admitted(self, request_id, task_id)  # NF-2026-02099

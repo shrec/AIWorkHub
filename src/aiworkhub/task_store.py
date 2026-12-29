@@ -7724,6 +7724,7 @@ def retry_finalize_failed(
     request_id: str,
     actor: str = "codex",
     host_lane: bool = False,
+    supervisor_lost: bool = False,
 ) -> tuple[bool, str]:
     """Re-enter processing for the same retained finalization attempt only.
 
@@ -7740,6 +7741,9 @@ def retry_finalize_failed(
     When ``host_lane`` is true, ``validation_failed`` and ``finalize_failed``
     are additionally eligible outright, matching the launcher's host-lane
     retry gate (NF-2026-01486).
+    ``supervisor_lost`` (NF-2026-03384) additionally admits ``process_lost`` and
+    ``worker_failed``; only the launcher sets it, after proving the worker's exit
+    was never observed because its supervisor is gone.
     """
     _readiness, db_path = _require_ready(root)
     # Serialized on the same lease as the terminal transitions it reverses: it
@@ -7797,6 +7801,9 @@ def retry_finalize_failed(
             and not retryable_validation_failure
             and not (
                 host_lane and terminal_substatus in _HOST_LANE_RETRYABLE_SUBSTATUSES
+            )
+            and not (
+                supervisor_lost and terminal_substatus in {"process_lost", "worker_failed"}
             )
         ):
             return False, "terminal_substatus_not_retryable_finalization_failure"

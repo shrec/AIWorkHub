@@ -108,6 +108,9 @@ REASON_AUTO_SCOPE_TEST_EDITED = "auto_scope_test_edited"
 # NF-2026-03200: the candidate changed or removed an assertion of a test that
 # returned this card, or that could not be decided: manager review.
 REASON_RETURNED_TEST_CHANGED = "returned_test_assertion_changed"
+# NF-2026-03384: the worker's supervisor vanished, its exit was never observed and
+# no successful final result event was seen: the work may be unfinished. Manager review.
+REASON_WORKER_EXIT_UNKNOWN_UNFINISHED = "worker_exit_unknown_no_result_event"
 # NF-2026-02752: the candidate undoes lines a recent accept introduced, or the
 # clobber check could not be decided: manager review. Owned by recent_accept_clobber.
 REASON_RECENT_ACCEPT_CLOBBER = recent_accept_clobber.FINDING_KIND
@@ -132,6 +135,7 @@ ELIGIBILITY_REASONS = (
     REASON_RETURNED_TEST_CHANGED,
     REASON_RECENT_ACCEPT_CLOBBER,
     REASON_CLOBBER_CHECK_UNAVAILABLE,
+    REASON_WORKER_EXIT_UNKNOWN_UNFINISHED,
 )
 # Packet keys build_review_packet adds from the card's amendment history.
 PACKET_AUTO_SCOPE_TESTS = "auto_scope_amended_tests"
@@ -142,6 +146,8 @@ PACKET_RETURNED_TEST_GUARD = returned_test_guard.PACKET_KEY
 PACKET_EARNED_AUTONOMY = "earned_autonomy"
 # The accept preview's clobber section (recent_accept_clobber.packet_section).
 PACKET_RECENT_ACCEPT_CLOBBER = recent_accept_clobber.PREVIEW_KEY
+# The unobserved-exit marker of the card's terminal evidence (worker_exit_packet_facts).
+PACKET_WORKER_EXIT = "worker_exit_unknown"
 # Attempt failures (never eligibility reasons).
 REASON_ACCEPT_REFUSED = "accept_refused"
 REASON_INTERNAL_ERROR = "auto_accept_internal_error"
@@ -422,6 +428,11 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     weakened = _returned_test_edit(packet)
     if weakened:
         reasons.append(f"{REASON_RETURNED_TEST_CHANGED}:{weakened}")
+    if PACKET_WORKER_EXIT in packet:
+        # Fail closed: only an explicit ``result_event: true`` lets such a candidate through.
+        exit_section = packet[PACKET_WORKER_EXIT]
+        if not isinstance(exit_section, Mapping) or exit_section.get("result_event") is not True:
+            reasons.append(REASON_WORKER_EXIT_UNKNOWN_UNFINISHED)
 
     tier = _decided_tier(packet)
     # NF-2026-02751: the class verdict narrows low/medium and (opt-in) widens high.
@@ -551,6 +562,7 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     if isinstance(packet, dict):
         packet.update(auto_scope_packet_facts(manager, task_id, card))
         packet.update(returned)
+        packet.update(worker_exit_packet_facts(card))
         # NF-2026-02752: carry the preview's clobber section so eligibility stays pure.
         clobber_section = recent_accept_clobber.packet_section(preview)
         if clobber_section is not None:
@@ -623,6 +635,25 @@ def returned_test_packet_facts(
         manager.repo, {**card, "task_id": task_id}
     )
     return {} if section is None else {PACKET_RETURNED_TEST_GUARD: section}
+
+
+def worker_exit_packet_facts(card: Any) -> dict[str, Any]:
+    """The unobserved-exit marker of the card's terminal evidence (NF-2026-03384).
+
+    ``{}`` for a card whose worker exit was observed. A card admitted by a retry
+    after a supervisor loss carries ``worker_exit`` and ``result_event`` in its
+    terminal review evidence; read here so :func:`eligibility` stays free of I/O.
+    """
+    terminal = card.get("terminal_review") if isinstance(card, Mapping) else None
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    if not isinstance(evidence, Mapping) or "worker_exit" not in evidence:
+        return {}
+    return {
+        PACKET_WORKER_EXIT: {
+            "worker_exit": str(evidence.get("worker_exit"))[:60],
+            "result_event": evidence.get("result_event") is True,
+        }
+    }
 
 
 def _accept_scope(task_id: str) -> Any:

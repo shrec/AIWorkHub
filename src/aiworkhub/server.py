@@ -10493,6 +10493,14 @@ def aiworkhub_agent_retry_finalization(
     eligible: the re-run repeats the scope check and reaches review_ready only
     if the retained delta is now in scope (NF-2026-01345).
 
+    A worker whose supervisor vanished (machine restart, killed supervisor) has
+    an unknown exit, which is not a failure: when the supervisor and child are
+    proven dead and the request was not cancelled, timed out or over a budget,
+    the retry is admitted. The evidence says ``worker_exit: unknown_supervisor_lost``
+    and whether the provider's final result event was seen, never exit code 0.
+    Without a result event this manager tool still admits a worktree that has
+    changes, but that candidate is never accepted automatically.
+
     ``validation_lane="manager_host"`` is the manager's explicit opt-in for a
     candidate whose declared validations failed only because the sandbox
     validation lane cannot execute them (NF-2026-01030). It makes any
@@ -10518,6 +10526,7 @@ def aiworkhub_agent_retry_finalization(
         request_id,
         task_id,
         validation_lane=validation_lane,
+        allow_unfinished=True,
     )
 
 
