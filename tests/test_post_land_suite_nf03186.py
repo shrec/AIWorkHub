@@ -501,6 +501,8 @@ def test_a_newly_red_test_is_bisected_and_an_already_red_one_is_not(env, monkeyp
 
 def test_the_job_step_names_the_guilty_commit(env, monkeypatch):
     seen: dict = {}
+    # The job step strips the environment of its own process; here that is the suite's.
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     monkeypatch.setattr(pls, "run", lambda *args, **kwargs: seen.update(kwargs) or {"status": "finished"})
     assert pls.main(["run", "--repo", str(env.repo), "--state", str(_run_path(env.repo))]) == 0
     assert seen == {"on_new_failures": pls._name_guilty}
