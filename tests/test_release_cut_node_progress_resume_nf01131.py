@@ -788,6 +788,42 @@ def test_an_old_map_holding_basetemp_reads_still_narrows_the_cut(
     assert summary["test_selection"]["fallback_reason"] is None
 
 
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_a_map_older_than_the_record_keeps_the_passed_nodes_only_of_an_unchanged_tree(
+    cut: ModuleType, tmp_path: Path, changed: bool
+) -> None:
+    """NF-2026-03322, the 0.13.61 cut: a suite a crashed worker ends writes no map, so the map stays the one an
+    earlier commit's suite wrote. The rerun on the same commit then ran every node once more for
+    impact_map_stale_dependency although no edge of the map was needed."""
+
+    root = _repo(cut, tmp_path / "repo")
+    _killed_host_cut(cut, root)
+    _, impact = cut._impact_modules()
+    dependency = "src/aiworkhub/gamma.py"
+    _write(root / dependency, "GAMMA = 2\n")
+    path = impact.map_directory(root) / impact.MAP_FILE_NAME
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["digests"][dependency] = impact.content_digest(b"GAMMA = 1\n")
+    _write(path, json.dumps(payload))
+    # The real selector answers an unchanged tree with every test that map's drift reaches.
+    drifted = {node: (f"drift:imports:{dependency}",) for node in (IMPACT_NODE, *PASSED)}
+    since = _selection(cut) if changed else impact.Selection(False, (), drifted, ())
+    runner = FakeRunner(cut, root)
+    selector = Selector({IMPACT_BASE: _selection(cut, full=FULL_REASON), SINCE: since})
+
+    code, summary = _run_cut(cut, root, runner=runner, selector=selector)
+
+    assert code == 0, summary["reason"]
+    reason = summary["test_selection"]["fallback_reason"]
+    if changed:
+        assert f"host_tests_progress_skipped:impact_map_stale_dependency:{dependency}" in reason
+        return
+    assert f"host_tests_progress_resumed:since:{SINCE[:12]}:passed:3" in reason
+    # IMPACT_NODE too: nothing changed since its commit selects it again.
+    record, why = progress.read_record(root / HOST_RECORD)
+    assert why == "" and record is not None and set(record.carried) == {IMPACT_NODE, *PASSED}
+
+
 def test_a_wsl_suite_killed_mid_run_resumes_from_its_record_beside_the_host_entry(
     cut: ModuleType, tmp_path: Path
 ) -> None:

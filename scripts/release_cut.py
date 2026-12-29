@@ -3892,7 +3892,8 @@ class ReleaseCut:
         when such paths widened the selection by COUNT test files, or ``((), reason)`` when
         the map is missing, a changed path no test names or the scan cannot decide, the map
         records stale another changed path, or it records an unchanged non-test path stale
-        that the selector does not ignore (``is_ignored``: ``.scratch/`` is, NF-2026-01148).
+        that the selector does not ignore (``is_ignored``: ``.scratch/`` is, NF-2026-01148)
+        while the selector saw a change since ``base``; without one its picks are left out too.
         Every ``_impact_targets`` base works alike: a release tag, or the commit a resume
         record names (``_resume``). The selection always adds every
         ``accept_neighbour_tests.INVARIANT_TESTS`` file (the module size ratchet among
@@ -3967,14 +3968,19 @@ class ReleaseCut:
         ]
         if stale:
             return (), f"impact_map_stale:{stale[0]}"
-        for path in sorted(set(digests) - set(changed)):
+        # NF-2026-03322: with nothing changed since ``base`` but by the release itself, no edge
+        # of the map is needed. Only a whole suite that finished records the map, so the rerun
+        # of a cut whose suite did not finds an older one, whose drift since then says nothing
+        # about ``base``: it neither picks a test nor refuses the selection.
+        since_base = bool(result.changed_paths)
+        for path in sorted(set(digests) - set(changed)) if since_base else ():
             # Untracked scratch is no dependency: a map recorded before NF-2026-01148 holds
             # the suite's tmp_path reads under .scratch/, which every cut's basetemp rewrites.
             if impact.is_test_module(path) or impact.is_ignored(path):
                 continue
             if neighbours._map_state(self.root, digests, path):
                 return (), f"impact_map_stale_dependency:{path}"
-        entries: dict[str, tuple[str, ...]] = dict(result.selected)
+        entries: dict[str, tuple[str, ...]] = dict(result.selected) if since_base else {}
         for test, reasons in referencing.items():
             entries.setdefault(test, reasons)
         for test in neighbours.INVARIANT_TESTS:
