@@ -22,9 +22,10 @@ from aiworkhub import process_launcher
 from aiworkhub import process_launcher_validation as validation
 from aiworkhub.worker_workspace import ValidationRunError, WorkerWorkspace, WorkspaceError
 
-_A = "python -c \"print('a')\""
-_B = "python -c \"print('b')\""
-_C = "python -c \"print('c')\""
+# NF-2026-03383: self-contained rows (pytest/ruff/mypy), the only ones that may be reused in part.
+_A = "python -m pytest -q tests/test_a.py"
+_B = "python -m ruff check src/aiworkhub/b.py"
+_C = "python -m mypy src/aiworkhub/c.py"
 _COMMANDS = [_A, _B, _C]
 _CARD = {
     "allowed_writes": ["pkg/feature.py"],

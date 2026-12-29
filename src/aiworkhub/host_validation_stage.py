@@ -3475,6 +3475,7 @@ class RowReuse:
         self._spec = spec
         self._digests = dict(digests)
         self._sources = list(sources)
+        self._whole_list: bool | None = None
         self.reused = 0
         self.ran = 0
         self.reused_seconds = 0.0
@@ -3517,22 +3518,45 @@ class RowReuse:
         """The digest field a freshly run row's summary carries."""
         return {ROW_DIGEST_FIELD: self._digests.get(tuple(argv), "")}
 
-    def take(self, argv: Sequence[str]) -> dict[str, Any] | None:
-        """A copy of the newest stored passing row of exactly *argv*'s digest, or ``None``."""
+    def _find(self, argv: Sequence[str]) -> tuple[str, Mapping[str, Any], Mapping[str, Any]] | None:
+        """``(source name, source, row)`` of the newest stored passing row of *argv*'s digest."""
         digest = self._digests.get(tuple(argv), "")
         if digest:
             for name, source in self._sources:
                 rows = source.get("host_commands")
                 for row in rows if isinstance(rows, list) else ():
                     if _row_reusable(self._spec, argv, row, digest):
-                        self.reused += 1
-                        seconds = row.get("duration_seconds")
-                        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
-                            self.reused_seconds += float(seconds)
-                        return {
-                            **dict(row),
-                            ROW_REUSED_FIELD: {"source": name, "finished_at": source.get("finished_at")},
-                        }
+                        return name, source, row
+        return None
+
+    def _may_reuse(self) -> bool:
+        """NF-2026-03383: a stateful list reuses rows only when EVERY row is stored.
+
+        A build folder row 0 wrote is read by row 1, so a partly stored list of
+        anything but self-contained commands runs whole in this one tree.
+        """
+        if self._whole_list is None:
+            from .process_launcher_validation import validation_list_is_stateful
+
+            commands = self._spec.commands
+            self._whole_list = all(self._find(argv) is not None for argv in commands) or not (
+                validation_list_is_stateful(commands)
+            )
+        return self._whole_list
+
+    def take(self, argv: Sequence[str]) -> dict[str, Any] | None:
+        """A copy of the newest stored passing row of exactly *argv*'s digest, or ``None``."""
+        found = self._find(argv) if self._may_reuse() else None
+        if found is not None:
+            name, source, row = found
+            self.reused += 1
+            seconds = row.get("duration_seconds")
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                self.reused_seconds += float(seconds)
+            return {
+                **dict(row),
+                ROW_REUSED_FIELD: {"source": name, "finished_at": source.get("finished_at")},
+            }
         self.ran += 1
         return None
 

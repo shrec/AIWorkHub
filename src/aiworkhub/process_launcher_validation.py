@@ -2008,6 +2008,10 @@ def _run_declared_incrementally(
         row = stored.get(digest)
         if row is not None and row.get("command", command) == command:
             reused[index] = {**row, "reused": True, "reused_from_digest": digest}
+    if 0 < len(reused) < len(commands) and validation_list_is_stateful(commands):
+        # NF-2026-03383: partial reuse would run the rest in a new, never
+        # configured tree; run the whole list in one and overwrite the store.
+        reused = {}
     pending = [index for index in range(len(commands)) if index not in reused]
     if not pending:
         return [reused[index] for index in range(len(commands))]
@@ -2182,6 +2186,58 @@ def semantic_row_targets(command: Any) -> tuple[str, ...] | None:
         if not (directory or _impact.is_test_module(target)):
             return None
     return targets
+
+
+# NF-2026-03383: the one family of declared commands that are self-contained --
+# each reads the candidate tree and writes nothing a later row needs -- so a row
+# of one may come from the store while its neighbours run in a new tree.
+_SELF_CONTAINED_MODULES = frozenset({"ruff", "mypy", "py_compile", "compileall"})
+_SELF_CONTAINED_PROGRAMS = frozenset({"ruff", "mypy"})
+_SELF_CONTAINED_NODE_FLAGS = frozenset({"--test", "--check"})
+
+
+def validation_row_is_self_contained(command: Any) -> bool:
+    """Whether *command* (a string or an argv) is a pytest/ruff/mypy/compile/node-check row.
+
+    Fail closed: anything unparsed, chained, empty or unknown is ``False``.
+    """
+    from .task_templates import split_command_argv
+    from .validation_row_env import strip_leading_assignments
+
+    try:
+        if isinstance(command, str):
+            if len(validation_runner._command_segments(command)) != 1:
+                return False
+            tokens = [token.strip("\"'") for token in split_command_argv(command)]
+        elif isinstance(command, (list, tuple)) and all(isinstance(t, str) for t in command):
+            tokens = list(command)
+        else:
+            return False
+        tokens = strip_leading_assignments(tokens)
+    except (TypeError, ValueError):
+        return False
+    if not tokens:
+        return False
+    if _worker_workspace._is_pytest_validation_command(tokens):
+        return True
+    program = validation_runner._program_basename(tokens[0]).lower()
+    if program.endswith(".exe"):
+        program = program[: -len(".exe")]
+    if program in _SELF_CONTAINED_PROGRAMS:
+        return True
+    if program == "node":
+        return len(tokens) > 1 and tokens[1] in _SELF_CONTAINED_NODE_FLAGS
+    module, _rest = validation_runner._python_module_selection(tokens)
+    return module is not None and validation_runner._module_basename(module) in _SELF_CONTAINED_MODULES
+
+
+def validation_list_is_stateful(commands: Iterable[Any]) -> bool:
+    """A list is stateful unless EVERY command is self-contained (unknown means stateful).
+
+    A stateful list runs whole in one tree: a build folder written by row 0 is
+    read by row 1, so no row may come from the store while another one runs.
+    """
+    return not all(validation_row_is_self_contained(command) for command in commands)
 
 
 def enforce_behavioral_gate(
