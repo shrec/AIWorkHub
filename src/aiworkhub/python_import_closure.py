@@ -472,11 +472,15 @@ def resolve_local_python_imports(
 
     repo_prefix = os.path.normcase(str(repo)).rstrip(os.sep) + os.sep
 
+    def lexically_beneath(text: str) -> bool:
+        # The one lexical test: already normalised and strictly under ``repo``.
+        return os.path.abspath(text) == text and os.path.normcase(text).startswith(
+            repo_prefix
+        )
+
     def require_beneath(candidate: Path) -> None:
         text = str(candidate)
-        if os.path.abspath(text) == text and os.path.normcase(text).startswith(
-            repo_prefix
-        ):
+        if lexically_beneath(text):
             # Already normalised and lexically beneath ``repo``: no ``..`` or
             # re-rooting, so the memoised chain checks apply directly.
             link = first_symlink(candidate)
@@ -522,6 +526,25 @@ def resolve_local_python_imports(
     # contents here; the frozen set is what makes a key valid across calls.
     frozen_roots: dict[int, frozenset[Path]] = {}
 
+    # NF-2026-03378: one check per distinct parent directory.  ``None`` means the
+    # directory is missing, so no candidate below it can exist and none is probed.
+    # A symlinked ancestor or a path outside ``repo`` still returns the holder,
+    # so ``candidate_is_file`` raises exactly what it raised before.  Local to
+    # this call, like the other memos above.
+    holders: dict[tuple[str, tuple[str, ...]], Path | None] = {}
+
+    def holder_of(root: Path, parents: tuple[str, ...]) -> Path | None:
+        key = (str(root), parents)
+        if key not in holders:
+            holder = root.joinpath(*parents)
+            missing = (
+                lexically_beneath(str(holder))
+                and first_symlink(holder) is None
+                and not probe(holder)[0]
+            )
+            holders[key] = None if missing else holder
+        return holders[key]
+
     def module_file(
         parts: tuple[str, ...], preferred_root: Path | None = None
     ) -> tuple[Path, Path] | None:
@@ -545,8 +568,11 @@ def resolve_local_python_imports(
         result: tuple[Path, Path] | None = None
         try:
             for root in ordered_roots:
-                module = root.joinpath(*parts).with_suffix(".py")
-                package = root.joinpath(*parts, "__init__.py")
+                holder = holder_of(root, parts[:-1])
+                if holder is None:
+                    continue
+                module = holder.joinpath(parts[-1]).with_suffix(".py")
+                package = holder.joinpath(parts[-1], "__init__.py")
                 if candidate_is_file(module):
                     result = root, module
                     break

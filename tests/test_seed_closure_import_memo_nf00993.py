@@ -176,3 +176,51 @@ def test_no_verdict_survives_between_runs(tmp_path: Path) -> None:
         "src/pkg/sibling.py",
         "src/pkg/star_source.py",
     )
+
+
+def test_absent_parent_directory_is_never_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``pkg.leaf`` is a module file, so ``src/pkg/leaf`` is no directory: no
+    # candidate below it may reach os.lstat (one check per distinct parent).
+    repo, _outside = _package_tree(tmp_path)
+    _write(repo / "src/pkg/seed.py", _SEED + "from pkg.leaf import value\n")
+    leaf_dir = str(repo.resolve() / "src" / "pkg" / "leaf") + python_import_closure.os.sep
+    original_lstat = python_import_closure.os.lstat
+    probed: list[str] = []
+
+    def recording_lstat(path, *args, **kwargs):
+        probed.append(str(path))
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(python_import_closure.os, "lstat", recording_lstat)
+    closure = python_import_closure.resolve_local_python_imports(
+        repo, ("src/pkg/seed.py",), use_cache=False
+    )
+    assert closure == _CLOSURE
+    assert [path for path in probed if path.startswith(leaf_dir)] == []
+
+
+def test_symlinked_ancestor_above_missing_directory_is_still_refused(
+    tmp_path: Path,
+) -> None:
+    repo, outside = _package_tree(tmp_path)
+    _symlink_or_skip(repo / "src/pkg/linked", outside)
+    _write(repo / "src/pkg/seed.py", "from .linked.missing import value\n")
+
+    with pytest.raises(WorkspaceError) as caught:
+        _resolve_local_python_imports(repo, ("src/pkg/seed.py",))
+
+    expected = repo.resolve() / "src" / "pkg" / "linked"
+    assert str(caught.value) == f"symlink_path_component_forbidden:{expected}"
+
+
+def test_dotted_literal_with_non_identifier_parts_is_not_followed(tmp_path: Path) -> None:
+    # Observed on the unchanged code: 'C:/x' is not an identifier path, so the
+    # dynamic scan ignores the literal and nothing re-roots or raises.
+    repo, _outside = _package_tree(tmp_path)
+    _write(repo / "src/pkg/seed.py", "import importlib\nimportlib.import_module('C:/x.y')\n")
+
+    closure = _resolve_local_python_imports(repo, ("src/pkg/seed.py",))
+
+    assert closure == ("src/pkg/seed.py",)
