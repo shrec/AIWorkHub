@@ -55,6 +55,14 @@ def test_every_callable_only_manager_tool_is_reachable_through_the_listed_router
         assert server.manager_call_dispatch(name, {}) is reply, name
 
 
+def test_router_description_names_the_exchange_and_hub_mail_tools() -> None:
+    # A client that defers tools searches names and descriptions; an unlisted tool is found here or never.
+    described = server.aiworkhub_manager_call.__doc__ or ""
+    names = {name for name in _names(_MANAGER, _CALLABLE) if "_exchange_" in name or "_hub_mail_" in name}
+    assert len(names) == 6
+    assert not [name for name in sorted(names) if name not in described]
+
+
 def test_ceiling_is_the_measured_manager_count() -> None:
     assert len(_names(_MANAGER, _LISTED)) == mcp_tool_metadata.MANAGER_LISTED_CEILING
 

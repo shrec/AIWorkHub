@@ -21,7 +21,7 @@ if str(_SRC) not in sys.path:
 
 import pytest  # noqa: E402
 
-from aiworkhub import core, task_store  # noqa: E402
+from aiworkhub import core, mcp_tool_metadata, task_store  # noqa: E402
 
 _PAYLOAD_PREFIX = "NF02138_PAYLOAD="
 _PROFILES = ("manager", "worker", "dashboard", "all")
@@ -126,6 +126,12 @@ def _references(text: str, registered: frozenset) -> set:
 
 def test_every_tool_description_names_only_tools_its_profile_lists(listings):
     registered = frozenset(entry["name"] for entry in listings[("all", "1")])
+    # The router may name what it reaches: the manager profile's callable-only tools, and nothing else.
+    routed = {
+        name for name in registered
+        if mcp_tool_metadata.tool_profile_visibility(name, mcp_tool_metadata.MCP_PROFILE_MANAGER)
+        == mcp_tool_metadata.MCP_VISIBILITY_CALLABLE
+    }
     violations = []
     for key, entries in listings.items():
         profile = key[0]
@@ -135,6 +141,8 @@ def test_every_tool_description_names_only_tools_its_profile_lists(listings):
             refs = set()
             for text in _string_values(entry):
                 refs |= _references(text, registered)
+            if entry["name"] == mcp_tool_metadata.MANAGER_ROUTER_TOOL:
+                refs -= routed
             for ref in sorted(refs - listed):
                 violations.append(f"{key}: {entry['name']} -> {ref}")
     assert not violations, (

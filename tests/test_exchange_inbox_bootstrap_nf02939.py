@@ -381,8 +381,9 @@ def test_exchange_block_is_taught_once_exchange_is_on(
     assert len(encoded.encode("utf-8")) <= 700
     for secret in (_SECRET_URL, "exchange-secret-host", TOKEN, _SECRET_HUB_ID, _SECRET_LABEL):
         assert secret not in encoded
-    assert "aiworkhub_manager_exchange_push" in block["report"]
-    assert "aiworkhub_manager_exchange_confirm" in block["confirm"]
+    # Both tools are callable-only, so the text names the listed router that reaches them.
+    assert "aiworkhub_manager_call tool=aiworkhub_manager_exchange_push" in block["report"]
+    assert "aiworkhub_manager_call tool=aiworkhub_manager_exchange_confirm" in block["confirm"]
 
 
 def test_exchange_block_in_the_source_repository_imports_instead_of_confirming(

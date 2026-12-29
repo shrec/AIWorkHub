@@ -2938,13 +2938,13 @@ def _bootstrap_exchange_inbox() -> dict[str, Any] | None:
 # None of them carries the address, token, hub id or label.
 _EXCHANGE_TEACHING_REPORT = (
     "when AIWorkHub itself (a tool, a worker, a gate, the extension) fails or costs time in this "
-    "repository, send it once with aiworkhub_manager_exchange_push; measured numbers when you "
-    "have them; no file paths and no project, person or repository names; repeated tool "
-    "failures are reported automatically"
+    "repository, send it once: aiworkhub_manager_call tool=aiworkhub_manager_exchange_push; "
+    "measured numbers when you have them; no file paths and no project, person or repository "
+    "names; repeated tool failures are reported automatically"
 )
 _EXCHANGE_TEACHING_CONFIRM = (
     "a problem listed in exchange_inbox as fixed: check it here on this version, then "
-    "aiworkhub_manager_exchange_confirm"
+    "aiworkhub_manager_call tool=aiworkhub_manager_exchange_confirm"
 )
 _EXCHANGE_TEACHING_IMPORT = (
     "problems from other hubs arrive as captured NeedFix rows by themselves; triage them like "
@@ -3057,7 +3057,10 @@ def aiworkhub_manager_call(tool: str, arguments: dict[str, Any] | None = None) -
     """Call any tool the manager profile can call, by its exact name, with its own arguments.
 
     Use it when the tool you need is callable on this server but absent from
-    tools/list: every callable-only manager tool is reachable through it. The reply
+    tools/list: every callable-only manager tool is reachable through it, such as
+    AIWorkHub Exchange (aiworkhub_manager_exchange_push, aiworkhub_manager_exchange_pull,
+    aiworkhub_manager_exchange_confirm) and hub mail (aiworkhub_manager_hub_mail_send,
+    aiworkhub_manager_hub_mail_inbox, aiworkhub_manager_hub_mail_peers). The reply
     is the named tool's own reply, unchanged. Refused, with ok=false, a stable
     reason and nothing run: a name that is not a string, unknown, worker-only,
     dashboard-only or switched off because writes are disabled; this router's
