@@ -253,7 +253,9 @@ jobs:
   python-ci:
     name: Python (3.12–3.14)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A hang guard, not a pace: the suite takes 13 to 20 min here, and a limit of 20 cancelled
+    # a job whose tests had all passed 6 s earlier (run 52454930762, 2026-12-29).
+    timeout-minutes: 40
     strategy:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
