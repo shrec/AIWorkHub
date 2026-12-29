@@ -26,6 +26,7 @@ if str(_SRC) not in sys.path:
 
 from aiworkhub import (  # noqa: E402
     db_writer,
+    finalize_retry_dispatch,
     launch_zero_delta,
     needfix_store,
     platform_io,
@@ -75,6 +76,8 @@ def _isolate_runtime_state(
     monkeypatch.setenv(
         "AIWORKHUB_TOOLCHAIN_AUTHORITY_HMAC_KEY", _TEST_TOOLCHAIN_AUTHORITY_HMAC_KEY
     )
+    # Answer with the settled outcome: past the 2 s product grace a loaded host got a receipt.
+    monkeypatch.setattr(finalize_retry_dispatch, "SETTLE_GRACE_SECONDS", 60.0)
 
 
 def _symlink_creation_supported() -> bool:

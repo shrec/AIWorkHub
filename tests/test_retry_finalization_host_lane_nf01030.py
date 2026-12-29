@@ -72,6 +72,8 @@ def _isolate_runtime_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setenv(
         "AIWORKHUB_TOOLCHAIN_AUTHORITY_HMAC_KEY", "hex:" + ("5a" * 32)
     )
+    # Answer with the settled outcome: past the 2 s product grace a loaded host got a receipt.
+    monkeypatch.setattr("aiworkhub.finalize_retry_dispatch.SETTLE_GRACE_SECONDS", 60.0)
     monkeypatch.setattr(
         process_launcher.storage_retention,
         "schedule_repository_cleanup",
