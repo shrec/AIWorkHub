@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-from . import task_engine, task_store
+from . import evidence_levels, task_engine, task_store
 from .worker_workspace import WorkerWorkspace, WorkspaceError
 
 MANAGER_CORRECTION_RECEIPT_MISMATCH = "manager_correction_receipt_mismatch"
@@ -807,6 +807,27 @@ def accept_hand_promotion(
         ),
     }
     manifest = evidence.get("attempt_artifact_manifest")
+    # NF-2026-03327: the acceptance evidence record a lesson for this card is
+    # later validated against, built as the no-repository-change accept builds
+    # it. A card whose manifest cannot carry one is still accepted, record left
+    # out, exactly as before.
+    acceptance_record: dict[str, Any] = {}
+    if isinstance(manifest, dict):
+        try:
+            acceptance_record = {
+                "acceptance_evidence_record": manager._canonical_outcome_evidence(
+                    request_id,
+                    manifest,
+                    level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
+                    verified_by=str(actor or "").strip()[:60] or "manager_unverified",
+                    message=(
+                        "The manager committed this candidate by hand and the "
+                        "commit was verified."
+                    ),
+                )
+            }
+        except (AttributeError, TypeError, ValueError, evidence_levels.EvidenceValidationError):
+            acceptance_record = {}
     try:
         receipt = accepted_outcome_receipt(
             manager.repo,
@@ -832,6 +853,7 @@ def accept_hand_promotion(
             "promoted_paths": verified["commit_paths"],
             "hand_promotion": record,
             "attempt_artifact_manifest": manifest,
+            **acceptance_record,
             **proof,  # NF-2026-03285: review_basis + validation rows, promotion_conflict only
         },
         accepted_outcome_receipt=receipt,
