@@ -294,52 +294,52 @@ _SOURCE_GRAPH = "aiworkhub_manager_source_graph_query / aiworkhub_worker_source_
 _UNINDEXED = " A bounded Read is allowed when Source Graph reports the target unindexed."
 _READ_INSTEAD = (
     "Use " + _SOURCE_GRAPH + ' mode="body" for a symbol or mode="file" target=<exact path>'
-    ' query="START-END" for an exact line window; bodygrep gives exact line numbers.'
+    ' query="START-END" for exact lines; bodygrep gives line numbers.'
 )
 _EDIT_INSTEAD = (
-    "Use aiworkhub_worker_semantic_edit_prepare then aiworkhub_worker_semantic_edit_apply"
-    " (worker) or scripts/manager_semantic_edit.py --path {target} --start N --end M"
-    " (manager)."
+    "Use aiworkhub_worker_semantic_edit_prepare then aiworkhub_worker_semantic_edit_apply,"
+    " or aiworkhub_manager_semantic_edit_apply (1 call){script}."
 )
+# ``{ran}`` is filled by ``_ran``: only a Bash or PowerShell refusal says that nothing
+# ran, right after its first sentence (NF-2026-03330). ``{script}`` is filled by
+# ``_reason``: the manager script only where it exists.
+_NOTHING_RAN = " Nothing in this command ran."
 _REASONS = {
     "R1": (
-        "AIWorkHub tool guard R1: raw search over indexed source ({target}) is denied. Use "
+        "AIWorkHub tool guard R1: raw search over indexed source ({target}) is denied.{ran} Use "
         + _SOURCE_GRAPH
         + ' mode="bodygrep" query={pattern}.'
     ),
     "R2": (
-        "AIWorkHub tool guard R2: recursive listing of indexed directory {target} is"
-        " denied. Use " + _SOURCE_GRAPH + ' mode="slice".'
+        "AIWorkHub tool guard R2: recursive listing of indexed directory {target} is denied.{ran}"
+        " Use " + _SOURCE_GRAPH + ' mode="slice".'
     ),
     "R3": (
-        "AIWorkHub tool guard R3: raw read of indexed file {target} is denied. "
-        + _READ_INSTEAD
+        "AIWorkHub tool guard R3: raw read of indexed file {target} is denied.{ran} " + _READ_INSTEAD
     ),
     "R4": (
-        "AIWorkHub tool guard R4: inline code over indexed source {target} is denied. "
+        "AIWorkHub tool guard R4: inline code over indexed source {target} is denied.{ran} "
         + _READ_INSTEAD
     ),
-    "R5": "AIWorkHub tool guard R5: Read of indexed file {target} is denied. " + _READ_INSTEAD,
+    "R5": "AIWorkHub tool guard R5: Read of indexed file {target} is denied.{ran} " + _READ_INSTEAD,
     "R6": (
-        "AIWorkHub tool guard R6: raw edit of an existing repository file is denied. "
+        "AIWorkHub tool guard R6: raw edit of an existing repository file {target} is denied.{ran} "
         + _EDIT_INSTEAD
     ),
     "R7": (
-        "AIWorkHub tool guard R7: Write over existing repository file {target} is denied;"
+        "AIWorkHub tool guard R7: Write over existing repository file {target} is denied.{ran}"
         " Write only creates new files. " + _EDIT_INSTEAD
     ),
-    # ``{script}`` is filled by ``_reason``: the manager script only where it exists.
     "R8": (
-        "AIWorkHub tool guard R8: Read (unless policy-excluded), Edit or overwrite"
-        " of scratch file {target}"
-        " is denied; Write may only create one. Read: " + _SOURCE_GRAPH
-        + ' mode="body"/"file"/"bodygrep". Edit: aiworkhub_worker_semantic_edit_prepare/_apply'
+        "AIWorkHub tool guard R8: Read (unless excluded), Edit or overwrite of scratch file {target}"
+        " is denied.{ran} Read: " + _SOURCE_GRAPH + ' mode="body"/"file"/"bodygrep".'
+        " Edit: aiworkhub_worker_semantic_edit_prepare/_apply"
         " or aiworkhub_manager_semantic_edit_apply (1 call){script}."
     ),
     "R9": (
-        "AIWorkHub tool guard R9: kill by name pattern ({target}) is denied; it can stop"
-        " processes you did not start. Stop only the process you started, by its pid or"
-        " task id: kill <pid>, taskkill /PID <pid>, Stop-Process -Id <pid>."
+        "AIWorkHub tool guard R9: kill by name pattern ({target}) is denied.{ran}"
+        " It can stop processes you did not start. Stop only the process you started, by its"
+        " pid or task id: kill <pid>, taskkill /PID <pid>, Stop-Process -Id <pid>."
     ),
 }
 REMINDER = (
@@ -2158,34 +2158,39 @@ def _quoted(value: str, limit: int) -> str:
     return '"' + _clip(body, max(3, limit - 2)) + '"'
 
 
-def _mirror_reason(rule: str, rest: str, worktree: str) -> str:
+def _ran(tool_name: str) -> str:
+    """The ``{ran}`` sentence: a Bash or PowerShell refusal says that nothing ran."""
+    return _NOTHING_RAN if tool_name in ("Bash", "PowerShell") else ""
+
+
+def _mirror_reason(rule: str, rest: str, worktree: str, tool_name: str) -> str:
     route = "git --no-optional-locks -C " + worktree + " diff"
     template = (
         "AIWorkHub tool guard "
         + rule
-        + ": worktree mirror of indexed source {target} is denied. Use "
+        + ": worktree mirror of indexed source {target} is denied.{ran} Use "
         + route
         + " and Source Graph mode=\"body\" or mode=\"file\" query=\"START-END\" on {target}."
         + _UNINDEXED
-    )
+    ).replace('{ran}', _ran(tool_name))
     slots = template.count("{target}")
     share = max(16, (REASON_MAX_CHARS - len(template.format(target=""))) // max(1, slots))
     text = template.format(target=_clip(_CONTROL.sub(" ", rest).strip() or ".", share))
     return _clip(text, REASON_MAX_CHARS)
 
 
-def _reason(rule: str, target: str, detail: str, manager_script: bool = False) -> str:
+def _reason(rule: str, target: str, detail: str, manager_script: bool = False, tool_name: str = "") -> str:
     mirror = _worktree_mirror(tuple(target.split("/")))
     if mirror is not None:
         rest, worktree = mirror
-        return _mirror_reason(rule, "/".join(rest) or ".", worktree)
+        return _mirror_reason(rule, "/".join(rest) or ".", worktree, tool_name)
     # R8 offers no unindexed fallback: a scratch file Source Graph can answer is
     # read through it, and one it excludes never reaches R8 for a Read. R9 is
     # about processes, not files, so it has no unindexed fallback either.
     template = _REASONS[rule] + ("" if rule in ("R8", "R9") else _UNINDEXED)
     template = template.replace(
         "{script}", " or " + "/".join(_MANAGER_SCRIPT_PARTS) if manager_script else ""
-    )
+    ).replace('{ran}', _ran(tool_name))
     pattern = _CONTROL.sub(" ", detail).strip() if rule == "R1" else ""
     fixed = len(template.format(target="", pattern='""'))
     slots = template.count("{target}") + template.count("{pattern}")
@@ -2224,8 +2229,8 @@ def _evaluate(
     if verdict is None:
         return None
     rule, target, detail = verdict
-    script = rule == "R8" and base.joinpath(*_MANAGER_SCRIPT_PARTS).is_file()
-    return rule, _reason(rule, target, detail, script), target
+    script = rule in ("R6", "R7", "R8") and base.joinpath(*_MANAGER_SCRIPT_PARTS).is_file()
+    return rule, _reason(rule, target, detail, script, tool_name), target
 
 
 def decide(

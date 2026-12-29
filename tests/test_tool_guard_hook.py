@@ -116,7 +116,7 @@ _READ_INSTEAD = (*_SOURCE_GRAPH, 'mode="body"', 'mode="file"')
 _EDIT_INSTEAD = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
-    "scripts/manager_semantic_edit.py",
+    "aiworkhub_manager_semantic_edit_apply",
 )
 REPLACEMENTS = {
     "R1": (*_SOURCE_GRAPH, 'mode="bodygrep"', 'query="foo"'),
