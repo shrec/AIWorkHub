@@ -2464,6 +2464,15 @@ def _record_hand_command(root: str, match: tuple[str, str]) -> None:
 
 TASK_QUEUE_DB_PARTS = (".aiworkhub", "tasking", "task_queue.sqlite")
 MANAGER_WATCH_PARTS = (".aiworkhub", "runtime", "manager_watch")
+# One small marker per running accept (process_launcher_accept_review); a review
+# card whose marker names a live, recent process is being accepted, not waiting.
+ACCEPT_IN_FLIGHT_PARTS = (
+    ".aiworkhub",
+    "runtime",
+    "process_logs",
+    "processes",
+    ".accept-in-flight",
+)
 # Claude passive Context Graph capture: ``--stop`` runs CLAUDE_CAPTURE_MODULE as a
 # bounded child before its decision. The child stops itself after
 # CLAUDE_CAPTURE_RUN_SECONDS; CLAUDE_CAPTURE_TIMEOUT_SECONDS is the kill
@@ -2495,6 +2504,11 @@ _HEARTBEAT_MAX_BYTES = 4096
 _HEARTBEAT_OPEN_ATTEMPTS = 20
 _HEARTBEAT_OPEN_RETRY_SECONDS = 0.01
 _HEARTBEAT_MAX_INTERVAL = 86400.0
+# An accept marker older than this never counts, whatever its pid says (a reused
+# pid must not hide a card); at most _ACCEPT_MARKERS_MAX files are read per stop.
+_ACCEPT_IN_FLIGHT_MAX_AGE_SECONDS = 6 * 3600.0
+_ACCEPT_IN_FLIGHT_CLOCK_SKEW_SECONDS = 300.0
+_ACCEPT_MARKERS_MAX = 1024
 _CARD_JSON_MAX_CHARS = 1024 * 1024
 _SESSION_ID_MAX_CHARS = 128
 _SESSION_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
@@ -2672,6 +2686,59 @@ def _heartbeat_live(path: Path | None, now: datetime) -> bool:
     if (now - stamp).total_seconds() > HEARTBEAT_STALE_FACTOR * float(interval):
         return False
     return _pid_alive(pid)
+
+
+def _accept_marker_task_id(path: Path, now: datetime) -> str | None:
+    """The task id of one live accept marker, or None for anything else."""
+
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_HEARTBEAT_MAX_BYTES + 1)
+        if len(raw) > _HEARTBEAT_MAX_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    task_id = data.get("task_id")
+    pid = data.get("pid")
+    started_at = data.get("started_at")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return None
+    if not isinstance(started_at, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(started_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    age = (now - stamp).total_seconds()
+    if not -_ACCEPT_IN_FLIGHT_CLOCK_SKEW_SECONDS <= age < _ACCEPT_IN_FLIGHT_MAX_AGE_SECONDS:
+        return None
+    return task_id if _pid_alive(pid) else None
+
+
+def _accept_in_flight_task_ids(root: str | Path, now: datetime) -> set[str]:
+    """Task ids whose accept is running now: a parseable, recent marker whose
+    process is alive. A missing directory or a bad file contributes nothing."""
+
+    live: set[str] = set()
+    try:
+        names = sorted(os.listdir(Path(root).joinpath(*ACCEPT_IN_FLIGHT_PARTS)))
+    except OSError:
+        return live
+    directory = Path(root).joinpath(*ACCEPT_IN_FLIGHT_PARTS)
+    for name in names[:_ACCEPT_MARKERS_MAX]:
+        if not name.endswith(".json"):
+            continue
+        task_id = _accept_marker_task_id(directory / name, now)
+        if task_id is not None:
+            live.add(task_id)
+    return live
 
 
 def _card_origin(card_json: object) -> str | None:
@@ -2924,6 +2991,11 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
     if tasks is None:
         return None
     review, processing = tasks
+    if review:
+        # A card whose accept is running needs no decision; a second accept
+        # would answer accept_in_progress (the wake itself stays armed).
+        accepting = _accept_in_flight_task_ids(root, datetime.now(timezone.utc))
+        review = [task_id for task_id in review if task_id not in accepting]
     if review:
         reason = (
             f"AIWorkHub: {len(review)} card(s) this session dispatched await your review "

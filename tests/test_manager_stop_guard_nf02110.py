@@ -283,3 +283,89 @@ def test_watcher_command_single_quotes_shell_metacharacters(tmp_path: Path) -> N
     assert "--origin-thread-id 's$id'" in cmd
     parts = shlex.split(cmd)
     assert parts[parts.index("--repo") + 1] == root.as_posix()
+
+
+def _marker(
+    root: Path,
+    name: str,
+    task_id: str,
+    *,
+    pid: int,
+    age: timedelta = timedelta(0),
+) -> Path:
+    directory = root.joinpath(*hook.ACCEPT_IN_FLIGHT_PARTS)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.json"
+    started = datetime.now(timezone.utc) - age
+    path.write_text(
+        json.dumps(
+            {
+                "schema_id": "aiworkhub.accept_in_flight.v1",
+                "task_id": task_id,
+                "request_id": "req-1",
+                "pid": pid,
+                "started_at": started.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_review_card_whose_accept_is_running_allows_the_stop(tmp_path: Path) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None)])
+    _marker(tmp_path, "a", "NF-1", pid=os.getpid())
+    assert hook.stop_decision(_payload(), tmp_path) is None
+
+
+def test_only_the_review_card_without_a_live_marker_is_named(tmp_path: Path) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None), ("NF-2", "review_ready", SESSION, None)])
+    _marker(tmp_path, "a", "NF-1", pid=os.getpid())
+    reason = hook.stop_decision(_payload(), tmp_path)
+    assert reason is not None
+    assert "NF-2" in reason and "NF-1" not in reason
+    assert "1 card(s)" in reason
+
+
+def test_marker_of_a_dead_process_still_blocks(tmp_path: Path) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None)])
+    _marker(tmp_path, "a", "NF-1", pid=_dead_pid())
+    reason = hook.stop_decision(_payload(), tmp_path)
+    assert reason is not None and "NF-1" in reason
+
+
+def test_marker_older_than_six_hours_still_blocks(tmp_path: Path) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None)])
+    _marker(tmp_path, "a", "NF-1", pid=os.getpid(), age=timedelta(hours=6, seconds=1))
+    reason = hook.stop_decision(_payload(), tmp_path)
+    assert reason is not None and "NF-1" in reason
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not json",
+        "[1, 2]",
+        json.dumps({"task_id": "NF-1", "pid": True, "started_at": "2999-01-01T00:00:00+00:00"}),
+        json.dumps({"task_id": 7, "pid": os.getpid(), "started_at": "2026-01-01T00:00:00+00:00"}),
+        json.dumps({"task_id": "NF-1", "pid": os.getpid(), "started_at": "yesterday"}),
+        json.dumps({"task_id": "NF-1", "pid": os.getpid(), "started_at": "2026-01-01T00:00:00"}),
+        json.dumps({"task_id": "NF-1", "pid": os.getpid(), "pad": "x" * 5000}),
+    ],
+)
+def test_malformed_marker_still_blocks(tmp_path: Path, text: str) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None)])
+    directory = tmp_path.joinpath(*hook.ACCEPT_IN_FLIGHT_PARTS)
+    directory.mkdir(parents=True)
+    (directory / "bad.json").write_text(text, encoding="utf-8")
+    reason = hook.stop_decision(_payload(), tmp_path)
+    assert reason is not None and "NF-1" in reason
+
+
+def test_a_running_accept_does_not_hide_a_processing_card_without_a_watcher(
+    tmp_path: Path,
+) -> None:
+    _db(tmp_path, [("NF-1", "review", SESSION, None), ("NF-3", "processing", SESSION, None)])
+    _marker(tmp_path, "a", "NF-1", pid=os.getpid())
+    reason = hook.stop_decision(_payload(), tmp_path)
+    assert reason is not None and "NF-3" in reason and "manager_callback_watch" in reason
