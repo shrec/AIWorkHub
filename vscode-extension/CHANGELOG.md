@@ -1,5 +1,55 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.61 — 2026-12-29
+
+### Highlights
+
+- **CMake projects no longer need a promotion by hand.** The coordinator's `cmake --preset` check could fail on every card with a `pkgRedirects` error although the worker's own check was green. Cards that are already running or were returned heal by themselves after the update.
+- **A merge conflict returns to its worker by itself.** When two cards change the same lines, the second one goes back with the conflicting files named and continues from there. Before, it waited for the manager.
+- **A paid review is not lost over one small remark.** A low finding without a usable location stays in the review as a note.
+- **A card that could not start is refused when you create it.** On Windows the files of a card's read folders are copied for the worker, and a folder that was too large stopped the card only at launch, without a reason. Now the creation refuses it and names the largest file. The limit grew from 32 to 256 MiB.
+- **Work done before a lost provider connection is kept.** When the connection to the model drops, the next worker continues from the files of the interrupted run. One new file next to them, or a commit on main, could throw all of it away.
+- **A worker no longer pays for an advisor that is not stronger than itself.** An Opus worker had an Opus advisor; in one large project that was about 18 % of the cost of its attempts, with no better result.
+- **A worker learns about a failing host-only test before it stops.** Some tests cannot run in the worker's sandbox and are skipped there. They ran only after the worker had stopped, so every failure cost a second paid attempt. Now they run on the host while the worker can still fix the code.
+- **A wrong folder in a card's write list is noticed.** When a listed file does not exist but the repository has a file of the same name elsewhere, the reply shows where it is. Before, the worker ran and could only stop.
+- **The idle-time test suite works in every project.** It starts without AIWorkHub in the project's own Python, and the tests run as they do in your terminal. In 0.13.60 the server's settings could turn green tests red.
+
+### Added
+
+- The reply of a card creation names each `allowed_writes` file that does not exist while git tracks the same file name in up to three other places (`allowed_writes_elsewhere`). It is a hint, not a refusal, because a card may create a new file (NF-2026-03303)
+- When a worker's validation run skips tests because of its sandbox, AIWorkHub runs these tests on the host and gives the result to the same worker. It does this at most three times per attempt. The result is a hint: the check after the worker stops still decides (NF-2026-03312)
+- `aiworkhub_worker_exit_preflight` also runs the `lint` and `typecheck` checks that the repository declares in `.aiworkhub/quality.json`, when they apply to the changed files. A type error is found while the worker can still fix it; before, the card came back after the worker had stopped. An unchanged candidate is not checked twice, and a tool that cannot run is reported, not counted as an error (NF-2026-03311)
+
+### Changed
+
+- A card whose candidate conflicts with a change that landed meanwhile goes back to its worker by itself, with the conflicting files named. It keeps the limits of the other automatic returns, and a second identical conflict stays with the manager (NF-2026-03309)
+- On Windows the read folders of a card may hold up to 256 MiB together, was 32 MiB. Copying, comparing and deleting took 0.6 s for 32 MiB and 2.6 s for 256 MiB on a slow disk (NF-2026-03302)
+- The release cut of this repository creates the tag only after CI is green on the pushed commit. A stopped cut undoes its own version bump, and the next run repeats only what is not proven yet (NF-2026-03193, NF-2026-03197, NF-2026-03300, NF-2026-03301)
+- A worker gets the configured advisor only when the advisor is a stronger model than the worker. The `opus` setting still gives Sonnet and Haiku workers an Opus advisor
+- The stored record of an attempt no longer contains the list of every file in the worktree, which took several megabytes per attempt in a large project. The list stays in the request's own file (NF-2026-03316)
+- The whole-tree copy of a native build takes up to 50 000 tracked files, was 20 000. A refusal names the largest folders and the `native_exclude` setting that leaves a folder out (NF-2026-03318)
+
+### Fixed
+
+- A returned card starts again when main changed a large file that its candidate had changed too. The two versions are merged as they are for small files; before, the launch was refused and the card stayed blocked (NF-2026-03317)
+- A card whose candidate the manager merged into main by hand while it was still being checked no longer ends as failed (NF-2026-03319)
+- A finished check or accept always removes its "running" mark on Windows. When another process was reading the mark at that moment, the removal failed, and the card waited for a run that was already over (NF-2026-03321)
+- A launch that the manager cancels while its worktree is still being prepared is recorded as `cancelled`. It used to be recorded as `finalize_abandoned`, which looks like a fault (NF-2026-03320)
+- An interrupted attempt is carried into its retry when the worker had created a new file under a `**` pattern, or when main got a commit to a changed file. The whole attempt used to be dropped (NF-2026-03315)
+- The process event of a failed worker records the failure class and what decided it, so a retried attempt can be explained afterwards (NF-2026-03315)
+- A retained successful attempt can be recovered for rework again. The check compared two different forms of the same worktree record and refused every real one (NF-2026-03316)
+- A launch that fails reports its own error when the clean-up after it is refused too. Before, only the clean-up was named (NF-2026-03177)
+- `cmake --preset` no longer fails in the coordinator's check with "Unable to (re)create the private pkgRedirects directory" on a card that was launched before the update or was returned for rework. Such a card still held built programs that an earlier version had copied into its worktree. The card's own build rewrote them, they counted as its changes, and the build folder lost its write permission. Keep `.aiworkhub/runtime/validation_inputs_learned.json`: it is how these programs are recognised (NF-2026-03306)
+- A read folder that the launch would refuse is refused when the card is created. The refusal names the largest file and says what to do (NF-2026-03302)
+- A worker process that exits while the running ones are counted leaves the table in the same pass. It could stay listed until the next call
+- The whole test suite in idle time starts in a project whose interpreter does not have AIWorkHub installed, and its tests no longer see the `AIWORKHUB_*` environment of the MCP server (NF-2026-03305)
+- A finished review is kept when one low finding cannot be tied to a changed line or cites a file the change did not touch. Before, the whole review was refused and paid for again. Medium and higher findings are still refused without a location (NF-2026-03191, NF-2026-03125)
+- A file that another program is reading for a moment no longer makes AIWorkHub's own replacement of it fail on Windows. Every module now waits and tries again the same way (NF-2026-03194)
+- Text search in Source Graph finds a match in a file that is not UTF-8. The first index refresh after the update rebuilds the text index once
+- A failed native check names the path that was refused and the reason, and a merge refusal says which call returns the card for rework
+- A promotion by hand can name the review findings that its commit fixed. Every named finding used to be refused as not touched by the commit (NF-2026-03310)
+- The storage cleaner no longer files a NeedFix in a folder where AIWorkHub was never set up (NF-2026-03304)
+
 ## 0.13.60 — 2026-12-28
 
 ### Highlights

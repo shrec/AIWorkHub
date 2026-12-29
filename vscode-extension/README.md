@@ -96,21 +96,19 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.60
+## What's new in 0.13.61
 
-Highlights since 0.13.57:
+Highlights since 0.13.60:
 
-- **Projects no longer stop on a full counter.** On Windows a worker process that had already exited could still be counted as running, until no worker or reviewer could start. The exit code decides now, and a full counter names the requests that hold it.
-- **Running workers survive a renewed Claude login.** When the login on your machine is renewed during a run, the isolated worker gets the new one. Before, the run ended.
-- **Source Graph sees who uses what across Python files.** Of the calls written `module.function()` in this repository it linked 4 % to their definition and now links 98 %; of the imported names that product files use, 35 % and now 99 %. An impact question names the real callers and the readers of a constant. A full index build takes less than half the time.
-- **The index no longer saturates the disk.** A refresh that finds nothing changed writes nothing, a refresh of a few files makes about a sixth of the disk writes it made before, and the next index generation starts from the previous one.
-- **More of the routine work left the model.** A new card gets its related tests by itself, a manager correction is edited in a prepared copy and passed by path, and the Linux test replay takes a candidate and a patch.
-- **Measure what AIWorkHub adds.** `scripts/model_uplift.py` gives a model the same tasks with and without AIWorkHub and compares the results.
-- **Native builds say why they failed.** A failed compiler or CTest check carries the lines with the reason, a check can read which files the candidate changed, and a project can keep large tracked data folders out of the build copy.
-- **Two accepts at the same time no longer mix.** The tree that proves a candidate is built again when another accept changes one of its files in the meantime.
-- **Native projects are accepted much faster.** A validation build uses the idle processor cores, a ccache you register once keeps the next worktree's build warm, and the worktree of a 1 GB repository is ready in about 20 seconds instead of 80 to 90.
-- **A red main branch is found and named.** The whole test suite can run in idle time; a test that turned red is traced to the commit that broke it, and it is no longer blamed on the next card.
-- **Fewer paid repeats.** A check that fails only under load is repeated without a model, a broken build environment is no longer sent to a worker as a code fault, and one refused write of a status file no longer ends a healthy worker run.
+- **CMake projects no longer need a promotion by hand.** The coordinator's `cmake --preset` check could fail on every card with a `pkgRedirects` error although the worker's own check was green. Cards that are already running or were returned heal by themselves after the update.
+- **A merge conflict returns to its worker by itself.** When two cards change the same lines, the second one goes back with the conflicting files named and continues from there. Before, it waited for the manager.
+- **A paid review is not lost over one small remark.** A low finding without a usable location stays in the review as a note.
+- **A card that could not start is refused when you create it.** On Windows the files of a card's read folders are copied for the worker, and a folder that was too large stopped the card only at launch, without a reason. Now the creation refuses it and names the largest file. The limit grew from 32 to 256 MiB.
+- **Work done before a lost provider connection is kept.** When the connection to the model drops, the next worker continues from the files of the interrupted run. One new file next to them, or a commit on main, could throw all of it away.
+- **A worker no longer pays for an advisor that is not stronger than itself.** An Opus worker had an Opus advisor; in one large project that was about 18 % of the cost of its attempts, with no better result.
+- **A worker learns about a failing host-only test before it stops.** Some tests cannot run in the worker's sandbox and are skipped there. They ran only after the worker had stopped, so every failure cost a second paid attempt. Now they run on the host while the worker can still fix the code.
+- **A wrong folder in a card's write list is noticed.** When a listed file does not exist but the repository has a file of the same name elsewhere, the reply shows where it is. Before, the worker ran and could only stop.
+- **The idle-time test suite works in every project.** It starts without AIWorkHub in the project's own Python, and the tests run as they do in your terminal. In 0.13.60 the server's settings could turn green tests red.
 
 ## Get started
 
