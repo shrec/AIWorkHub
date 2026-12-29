@@ -187,7 +187,9 @@ tagged, so a red CI leaves VERSION free):
                   pushed release commit every CI_WATCH_POLL_SECONDS for up to
                   --ci-watch-minutes, reads only; red names workflow, job and step
                   and fails with no tag made (fix main with ordinary commits and
-                  rerun the same command); unsettled or unreadable fails as well
+                  rerun the same command; when every red job was cancelled or timed out,
+                  the cut names the gh run rerun to use instead); unsettled or unreadable
+                  fails as well
   tag             git tag vVERSION on the release commit, as before; a tag that
                   already names that commit is kept, one on another commit fails
                   the step, and no step moves a tag
@@ -2154,6 +2156,8 @@ class ReleaseCut:
         self.continuation_stored = False
         self.unpublished_build: dict[str, Any] | None = None
         self.ci_red = False
+        # The sentence a red CI gets when a rerun of its cancelled jobs alone fixes it ('' if none).
+        self.ci_rerun_advice = ""
         self.results: list[StepResult] = []
         # The snapshot reply of the store_snapshot step (aiworkhub.shared_store_guard), which
         # the store_check step compares the shared stores with; None until then.
@@ -2543,10 +2547,10 @@ class ReleaseCut:
         if self.options.push and PUSH_TAG_STEP in self.tail_done:
             changed.append(f"{self.tag} is pushed to {REMOTE}")
         if self.ci_red:
-            then = (
-                f"no tag was made, so {self.version} stays free: fix {MAIN_BRANCH} with ordinary "
-                "commits, then rerun the same command"
+            fix = self.ci_rerun_advice or (
+                f"fix {MAIN_BRANCH} with ordinary commits, then rerun the same command"
             )
+            then = f"no tag was made, so {self.version} stays free: {fix}"
         elif failed.name in TAIL_STEPS and self.continuation_stored:
             record = self._relative(self.scratch / CONTINUATION_RECORD)
             then = (
@@ -5059,10 +5063,12 @@ class ReleaseCut:
             )
         if verdict == "red":
             self.ci_red = True
+            self.ci_rerun_advice = watcher.rerun_advice(watcher.rerun_commands(result))
             log = self._write_log(CI_WATCH_STEP, Completed(1, watcher.red_report(result)))
             raise StepFailed(
                 f"CI red for {short} ({self.tag}); no tag was made, so {self.version} stays "
                 f"free; whole excerpts in {log}; {watcher.red_headline(result)}"
+                + (f"; {self.ci_rerun_advice}" if self.ci_rerun_advice else "")
             )
         if verdict == "unsettled":
             raise StepFailed(

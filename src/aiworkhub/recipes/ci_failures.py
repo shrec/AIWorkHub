@@ -52,6 +52,8 @@ _GH_CALL_TIMEOUT_SECONDS = 60
 _TOTAL_BUDGET_SECONDS = 240
 _LINE_CAP = 400
 _EXCERPT_CAP = 8000
+_ANNOTATION_LIMIT = 5
+_RERUN_CONCLUSIONS = frozenset({"cancelled", "timed_out"})
 _TITLE_CAP = 300
 _ERROR_MARKER = "##[error]"
 
@@ -75,6 +77,14 @@ def _clean_line(line: str) -> str:
     return _ANSI_RE.sub("", text)[:_LINE_CAP]
 
 
+def _capped(lines: list[str]) -> str:
+    """``lines`` joined, dropping the OLDEST ones until the text fits ``_EXCERPT_CAP``."""
+    chunk = list(lines)
+    while chunk and len("\n".join(chunk)) > _EXCERPT_CAP:
+        chunk.pop(0)
+    return "\n".join(chunk)
+
+
 def excerpt_from_log(log: str, max_lines: int) -> str:
     """The ``max_lines`` lines ending at the first ``##[error]`` line.
 
@@ -89,10 +99,7 @@ def excerpt_from_log(log: str, max_lines: int) -> str:
         if _ERROR_MARKER in line:
             end = index + 1
             break
-    chunk = lines[max(0, end - max_lines) : end]
-    while chunk and len("\n".join(chunk)) > _EXCERPT_CAP:
-        chunk.pop(0)
-    return "\n".join(chunk)
+    return _capped(lines[max(0, end - max_lines) : end])
 
 
 class _Gh:
@@ -152,9 +159,40 @@ def _failed_jobs(text: str) -> list[dict[str, Any]] | None:
                 "name": str(job.get("name") or ""),
                 "url": str(job.get("url") or ""),
                 "steps": steps,
+                "conclusion": str(job.get("conclusion") or ""),
             }
         )
     return failed
+
+
+def _failure_annotations(gh: _Gh, job_id: int) -> list[str]:
+    """Cleaned lines of up to ``_ANNOTATION_LIMIT`` failure annotations of one job.
+
+    The annotation text is untrusted CI output: it is cleaned and capped, never run.
+    Any unusable answer (a gh failure, not JSON, not a list) gives [] and changes nothing.
+    """
+    out, reason = gh.call(["api", f"repos/{{owner}}/{{repo}}/check-runs/{job_id}/annotations"])
+    if reason:
+        return []
+    try:
+        items = json.loads(out or "")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    lines: list[str] = []
+    messages = 0
+    for item in items:
+        if messages >= _ANNOTATION_LIMIT:
+            break
+        if not isinstance(item, dict) or item.get("annotation_level") != "failure":
+            continue
+        cleaned = [_clean_line(line) for line in str(item.get("message") or "").splitlines()]
+        kept = [line for line in cleaned if line.strip()]
+        if kept:
+            messages += 1
+            lines.extend(kept)
+    return lines
 
 
 def _state(runs: list[dict[str, Any]]) -> str:
@@ -222,6 +260,7 @@ def collect(repo_root: Path, ref: str, max_lines: int) -> dict[str, Any]:
         if not jobs:
             run["detail_unavailable"] = "no_failed_jobs"
             continue
+        rerunnable = all(job["conclusion"] in _RERUN_CONCLUSIONS for job in jobs)
         for job in jobs:
             if len(failures) >= MAX_FAILED_JOBS:
                 omitted += 1
@@ -232,6 +271,7 @@ def collect(repo_root: Path, ref: str, max_lines: int) -> dict[str, Any]:
                 "step": job["steps"][0] if job["steps"] else "unknown_step",
                 "url": job["url"] or run["url"],
                 "excerpt": "",
+                "job_conclusion": job["conclusion"],
             }
             job_id = job["id"]
             if isinstance(job_id, bool) or not isinstance(job_id, int):
@@ -244,7 +284,17 @@ def collect(repo_root: Path, ref: str, max_lines: int) -> dict[str, Any]:
                     failure["detail_unavailable"] = log_reason
                 else:
                     failure["excerpt"] = excerpt_from_log(log, max_lines)
+                if job["conclusion"] in _RERUN_CONCLUSIONS or not failure["excerpt"]:
+                    annotated = _failure_annotations(gh, job_id)
+                    if annotated:
+                        failure["excerpt"] = _capped([*failure["excerpt"].splitlines(), *annotated])
+            if rerunnable:
+                failure["rerun"] = f"gh run rerun {run_id} --failed"
             failures.append(failure)
+    if omitted:
+        # A truncated list may hide a real failure, so no rerun is claimed for any of it.
+        for failure in failures:
+            failure.pop("rerun", None)
     return {
         "schema_id": SCHEMA_ID,
         "ref": ref,

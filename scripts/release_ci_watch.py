@@ -528,6 +528,42 @@ def follow_release(
     return result
 
 
+def _step_label(item: dict[str, Any]) -> str:
+    """The step a failure names; a job with no named step shows its conclusion instead.
+
+    ``unknown_step`` is the placeholder ``ci_failures.collect`` gives a job with no steps.
+    """
+    if item.get("step") == "unknown_step" and item.get("job_conclusion"):
+        return str(item["job_conclusion"])
+    return str(item["step"])
+
+
+def rerun_commands(result: dict[str, Any]) -> list[str]:
+    """The rerun commands that alone fix a red verdict, or [] when a commit may be needed.
+
+    They count only when every failure carries a rerun (every red job of its run was
+    cancelled or timed out), every watched run has settled and no red run went unread.
+    Anything missing keeps the commit advice.
+    """
+    failures = result["failures"]
+    if not failures or any(not item.get("rerun") for item in failures):
+        return []
+    if any(run.get("status") != "completed" or run.get("detail_unavailable") for run in result["runs"]):
+        return []
+    commands: list[str] = []
+    for item in failures:
+        if item["rerun"] not in commands:
+            commands.append(item["rerun"])
+    return commands
+
+
+def rerun_advice(commands: list[str]) -> str:
+    """The sentence that replaces the commit advice when a rerun alone fixes the CI; '' if none."""
+    if not commands:
+        return ""
+    return f"no commit is needed: run {'; '.join(commands)}, then rerun the same cut command"
+
+
 def red_headline(result: dict[str, Any]) -> str:
     """One line for a red verdict: the failing workflow / job / step, then a bounded excerpt.
 
@@ -544,7 +580,7 @@ def red_headline(result: dict[str, Any]) -> str:
             if run.get("status") == "completed" and run.get("conclusion") != GREEN_CONCLUSION
         ]
         return "; ".join(red) or "a run is red; the recipe named no failing job"
-    named = [f"{item['workflow']} / {item['job']} / {item['step']}" for item in failures]
+    named = [f"{item['workflow']} / {item['job']} / {_step_label(item)}" for item in failures]
     shown = "; ".join(named[:FOLLOW_NAMED_FAILURES])
     if len(named) > FOLLOW_NAMED_FAILURES:
         shown += f"; +{len(named) - FOLLOW_NAMED_FAILURES} more"
@@ -562,7 +598,10 @@ def red_report(result: dict[str, Any]) -> str:
 
     parts = [f"CI of {result['sha']} is red"]
     for item in result["failures"]:
-        parts.append(f"{item['workflow']} / {item['job']} / {item['step']}: {item.get('url', '')}")
+        label = f"{item['workflow']} / {item['job']} / {_step_label(item)}"
+        parts.append(f"{label}: {item.get('url', '')}")
+        if item.get("rerun"):
+            parts.append(f"rerun: {item['rerun']}")
         parts.append(str(item.get("excerpt") or f"(log unavailable: {item.get('detail_unavailable')})"))
     for run in result["runs"]:
         parts.append(f"run {run.get('workflow')}: {run.get('status')} {run.get('conclusion')} {run.get('url', '')}")
