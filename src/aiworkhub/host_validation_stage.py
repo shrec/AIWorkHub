@@ -1093,6 +1093,12 @@ def _banner_entry(banner: Mapping[str, str]) -> tuple[str, str, str]:
 
 
 def _summary_node(line: str) -> str:
+    # A parametrize id may hold ' - ': the distiller reads it bracket-aware.
+    from . import validation_output_distill
+
+    node = validation_output_distill._parse_node_line(line.strip())
+    if node is not None:
+        return node
     return line.split(" ", 1)[-1].split(" - ", 1)[0].strip()
 
 
@@ -2088,7 +2094,8 @@ def run_sweep(
         # file must also resolve inside this tree (no symlinked escape). The
         # same id escapes on every rerun, so this is a final failure, never a
         # transient error that accept would re-run.
-        if _node_id_path(tree, test) is None:
+        # A sweep of the tree root ('.') selects the whole tree; it is not an escape.
+        if _node_id_path(tree, test) is None and posixpath.normpath(_test_path(test)) != ".":
             return {
                 "requested_processes": int(processes),
                 "test_count": len(tests),
@@ -2217,9 +2224,21 @@ def _hash_path(path: Path) -> str | None:
     try:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             return "not_regular_file"
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        # Read in fixed-size chunks by hashlib.file_digest (requires-python >= 3.12).
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
     except FileNotFoundError:
         return None
+
+
+def _memo_hash(hashes: dict[str, str | None] | None, path: Path) -> str | None:
+    """``_hash_path`` once per path within one ``hashes`` memo; ``None`` memo hashes every time."""
+    if hashes is None:
+        return _hash_path(path)
+    key = str(path)
+    if key not in hashes:
+        hashes[key] = _hash_path(path)
+    return hashes[key]
 
 
 def snapshot(tree: Path, paths: Iterable[str]) -> dict[str, str | None]:
@@ -2615,14 +2634,15 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     """``None`` when absent; an ``unreadable`` record (never a pass) otherwise."""
-    if not path.exists():
-        return None
     try:
         # A state file replaced by its owner right now denies the open on Windows.
         raw = platform_io.retrying_read_bytes(path, MAX_STATE_FILE_BYTES + 1)
         if len(raw) > MAX_STATE_FILE_BYTES:
             return {"state": "unreadable", "reason": "too_large"}
         payload = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        # Absent (renamed away between the owner's write and this read), not unreadable.
+        return None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return {"state": "unreadable", "reason": type(exc).__name__}
     return payload if isinstance(payload, dict) else {"state": "unreadable", "reason": "not_object"}
@@ -2728,7 +2748,12 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
+def _base_input_entries(
+    root: Path,
+    spec: HostStageSpec,
+    *,
+    hashes: dict[str, str | None] | None = None,
+) -> dict[str, str]:
     """``{relative posix path: token}`` for every selected test input under ``root``.
 
     Tokens: ``file:<sha256>``, ``dir`` (its files are entries of their own),
@@ -2755,7 +2780,13 @@ def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
         if files > MAX_BASE_INPUT_FILES:
             raise _BaseInputsOverflow(relative)
         # The stage's one file hasher: a symlink is a marker, a vanished file None.
-        entries[relative] = f"file:{_hash_path(path) or 'absent'}"
+        # A symlink to a regular file inside root also carries the target's bytes, so an
+        # edit to the target moves the digest; any other link keeps the bare marker.
+        entries[relative] = f"file:{_memo_hash(hashes, path) or 'absent'}"
+        if path.is_symlink():
+            target = path.resolve()
+            if root.resolve() in target.parents and target.is_file():
+                entries[relative] += f":{_memo_hash(hashes, target) or 'absent'}"
 
     def add(relative: str) -> None:
         if relative in entries:
@@ -2792,15 +2823,20 @@ def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
                     selected.append(normalized(token))
     for relative in selected:
         add(relative)
-    # The conftest.py chain above each selected input is part of its test inputs.
+    # The conftest.py chain above each selected input is part of its test inputs;
+    # each distinct conftest path is probed once per call, found or not.
+    probed: set[str] = set()
     for relative, token in list(entries.items()):
         if token == "unresolved":
             continue
         parts = PurePosixPath(relative).parts
         for depth in range(len(parts)):
             conftest = "/".join((*parts[:depth], "conftest.py"))
+            if conftest in probed or conftest in entries:
+                continue
+            probed.add(conftest)
             path = resolve(conftest)
-            if conftest not in entries and path is not None and path.is_file():
+            if path is not None and path.is_file():
                 add_file(conftest, path)
     # NF-2026-03059: a selected test imports the canonical source tree, so a
     # source module another card changed makes the base differ. Only a spec
@@ -2821,7 +2857,12 @@ def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
     return entries
 
 
-def canonical_base_digest(repo_root: str | os.PathLike[str], spec: HostStageSpec | None) -> str:
+def canonical_base_digest(
+    repo_root: str | os.PathLike[str],
+    spec: HostStageSpec | None,
+    *,
+    hashes: dict[str, str | None] | None = None,
+) -> str:
     """sha256 over the canonical bytes of the stage's selected test inputs (NF-2026-01129).
 
     Read from ``repo_root``, the canonical working tree the combined candidate
@@ -2835,7 +2876,7 @@ def canonical_base_digest(repo_root: str | os.PathLike[str], spec: HostStageSpec
     if spec is None:
         return ""
     try:
-        entries = _base_input_entries(Path(repo_root), spec)
+        entries = _base_input_entries(Path(repo_root), spec, hashes=hashes)
     except (OSError, _BaseInputsOverflow):
         return ""
     return _entries_digest(BASE_DIGEST_SCHEMA, entries)
@@ -3343,6 +3384,7 @@ def row_input_digest(
     sealed_hashes: Mapping[str, str | None],
     changed_digest: str,
     correction_digest: str = "",
+    hashes: dict[str, str | None] | None = None,
 ) -> str:
     """The input digest of one host command row; ``""`` (never reused) when any input is unknown."""
     implementation = implementation_digest()
@@ -3355,7 +3397,7 @@ def row_input_digest(
         sweep_tests=(),
         env_skip_paths=tuple(entry for entry in spec.env_skip_paths if tuple(entry[0]) == command),
     )
-    base = canonical_base_digest(base_root, own)
+    base = canonical_base_digest(base_root, own, hashes=hashes)
     if not base:
         return ""
     entries = {
@@ -3449,6 +3491,8 @@ class RowReuse:
         changed_digest: str,
         correction_digest: str = "",
     ) -> RowReuse:
+        # One hash per canonical file for the whole load: the memo lives only in this call.
+        hashes: dict[str, str | None] = {}
         digests = {
             tuple(argv): row_input_digest(
                 spec,
@@ -3457,6 +3501,7 @@ class RowReuse:
                 sealed_hashes=sealed_hashes,
                 changed_digest=changed_digest,
                 correction_digest=correction_digest,
+                hashes=hashes,
             )
             for argv in spec.commands
         }

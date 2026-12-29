@@ -59,16 +59,6 @@ def _digest_before_and_after_edit(root: Path, edited: Path) -> tuple[str, str]:
     return before, hvs.canonical_base_digest(root, spec)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/host_validation_stage.py:2758 canonical_base_digest keys a "
-        "symlinked test input with _hash_path's 'not_regular_file' marker, so editing the link "
-        "target never changes the digest and accept_step (line 4810) reuses a stage result "
-        "computed on the old bytes: a changed test is judged by its previous verdict"
-    ),
-)
 def test_base_digest_follows_a_symlinked_test_input(tmp_path: Path) -> None:
     _entry, real = _link_setup(tmp_path, linked=True)
     before, after = _digest_before_and_after_edit(tmp_path, real)
@@ -118,16 +108,6 @@ def _declared_sweep_outcome(tree: Path, declared: str) -> dict[str, Any] | None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/host_validation_stage.py:2298-2306 _contained treats the tree "
-        "root as escaping itself, so host_sweep tests ['.'] passes card creation (_sweep line 471, "
-        "card_host_fields) but run_sweep (line 2091) always fails it as 'sweep_test_outside_tree:.': "
-        "the card can never be accepted and the detail names the wrong cause"
-    ),
-)
 def test_sweep_of_the_tree_root_is_refused_at_creation_or_runs(tmp_path: Path) -> None:
     (tmp_path / "tests").mkdir()
     record = _declared_sweep_outcome(tmp_path, ".")
@@ -150,16 +130,6 @@ def _vanishing_read(target: Any, *_args: Any, **_kwargs: Any) -> bytes:
     raise FileNotFoundError(str(target))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_validation_stage.py:2618-2627 _read_json checks exists() and "
-        "reads later, so a result.json an accept renames away between the two (_archive_superseded_"
-        "result, line 3126) reads as 'unreadable' instead of absent: a poller's read_result "
-        "(accept_gate line 5009) reports host_validation_stage_unreadable, not _missing"
-    ),
-)
 def test_state_file_removed_between_check_and_read_is_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -202,15 +172,6 @@ def _zero_file(path: Path, mebibytes: int) -> str:
 BOUND = 8 * 1024 * 1024
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_validation_stage.py:2220 _hash_path reads the whole file "
-        "with read_bytes(): snapshot/detect_generated (line 3700, 3766) hash every path a host "
-        "command created, so one large build artefact allocates its full size in the stage"
-    ),
-)
 def test_hashing_a_large_generated_file_is_bounded_in_memory(tmp_path: Path) -> None:
     big = tmp_path / "artefact.bin"
     expected = _zero_file(big, 24)
@@ -261,16 +222,6 @@ def _load_row_reuse(
     return reuse, hashed
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_validation_stage.py:3452-3462 RowReuse.load builds one "
-        "canonical_base_digest per host command and each walks and sha256-hashes the whole "
-        "canonical source tree (line 2809); _run_host_stage_claimed (line 3715) pays this N times "
-        "for N test-file commands where once is enough"
-    ),
-)
 def test_row_digests_hash_each_canonical_source_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -317,16 +268,6 @@ def _conftest_repo(root: Path) -> None:
         _write(root / "tests" / "unit" / f"test_{index:02d}.py", "def test_t():\n    assert 1\n")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_validation_stage.py:2796-2804 _base_input_entries probes the "
-        "conftest chain once per selected FILE (two resolve() calls and a stat each), so a sweep "
-        "naming a directory of K tests probes the same three conftest paths K times; "
-        "accept_step (line 4810) repeats it on every poll"
-    ),
-)
 def test_conftest_chain_is_probed_once_per_distinct_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -343,3 +284,8 @@ def test_conftest_chain_of_one_test_is_probed_once_per_distinct_path_control(
     probes = _conftest_probes(tmp_path, "tests/unit/test_00.py", monkeypatch)
     assert probes, "the conftest chain must be probed at all"
     assert max(probes.values()) <= 1, dict(probes)
+
+
+def test_summary_node_reads_a_parametrize_id_with_a_spaced_dash() -> None:
+    line = "FAILED tests/x.py::test_a[a - b] - boom"
+    assert hvs._summary_node(line) == "tests/x.py::test_a[a - b]"
