@@ -456,8 +456,9 @@ def test_only_the_janitor_reads_through_the_memo():
     import inspect
 
     source = inspect.getsource(storage_retention)
-    # The janitor uses the memo; preview, quarantine recheck and restore rescan.
-    assert source.count("_janitor_protected_attempt_ids(root)") == 1
+    # Two janitor sweeps use the memo (the shared liveness and the released worktrees);
+    # preview, quarantine recheck and restore rescan.
+    assert source.count("_janitor_protected_attempt_ids(root)") == 2
     assert source.count("_protected_attempt_ids(root)") >= 3
 
 

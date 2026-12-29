@@ -31,7 +31,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .validation_output_distill import parse_summary_entry
+try:
+    from .validation_output_distill import parse_summary_entry
+except ImportError:  # loaded as a top-level module, as windows_appcontainer allows
+    from validation_output_distill import parse_summary_entry
 
 # ---- terminal states --------------------------------------------------------
 # ``validation_failed`` is unchanged: the candidate failed its gate and must not

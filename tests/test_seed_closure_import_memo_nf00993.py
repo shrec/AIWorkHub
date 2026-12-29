@@ -140,8 +140,8 @@ def test_each_candidate_resolved_and_each_module_parsed_once(
     # the binding check; ``extlib`` by two modules and every fallback directory.
     # NF-2026-02072 resolves a missing candidate as its resolved parent plus its
     # name, so only existing paths reach Path.resolve -- each exactly once (the
-    # repo root included).
-    assert len(resolved) >= 8
+    # repo root included). NF-2026-03378 probes nothing below a missing directory.
+    assert len(resolved) >= 7
     assert max(resolved.values()) == 1, resolved.most_common(3)
     assert set(parsed) == set(_CLOSURE)
     assert max(parsed.values()) == 1

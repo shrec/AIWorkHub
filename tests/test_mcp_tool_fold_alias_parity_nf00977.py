@@ -180,10 +180,8 @@ def test_manager_ceiling_is_the_measured_listed_count() -> None:
         for name, entry in mcp_tool_metadata.MCP_TOOL_PROFILES.items()
         if entry.get("manager") == mcp_tool_metadata.MCP_VISIBILITY_LISTED
     ]
-    # NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is listed.
-    # NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is listed.
-    # NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is listed.
-    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 122
+    # test_mcp_tool_profiles_rm00078 pins the number itself.
+    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING
 
 
 def test_no_listed_manager_docstring_names_a_folded_alias() -> None:

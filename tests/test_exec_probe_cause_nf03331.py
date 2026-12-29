@@ -13,6 +13,7 @@ from aiworkhub import exec_probe, validation_runner, worker_workspace
 
 class _Ws:
     request_id = "nf03331"
+    home = Path("unauthenticated")  # read on Windows when no scratch root is set in the environment
 
 
 def _roots(monkeypatch: pytest.MonkeyPatch, *roots: Path) -> None:

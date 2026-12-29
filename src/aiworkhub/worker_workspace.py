@@ -3786,10 +3786,13 @@ def create_workspace(
         # parent_baseline names the bytes the worker started from: a live edit made after git
         # placed HEAD and copy_seeds saw an equal file must reach promotion as drift, never as
         # the baseline. Rework paths keep the predecessor's ancestor (NF-2026-01452, -01113).
+        # Content alone: a file mode never travels with the checkout (a read-only file here is
+        # writable there, a umask differs), and a mode-only row would refuse every promotion.
         raced = [] if pinned_base_oid is not None else sorted(
             rel for rel, row in workspace_baseline.items()
             if rel not in rework_seeded and row is not None and row.startswith("file:")
-            and (live := baseline.get(rel)) is not None and live.startswith("file:") and live != row
+            and (live := baseline.get(rel)) is not None and live.startswith("file:")
+            and live.rpartition(":")[2] != row.rpartition(":")[2]
         )
         baseline.update({rel: workspace_baseline[rel] for rel in raced})
         phase_started = time.monotonic()

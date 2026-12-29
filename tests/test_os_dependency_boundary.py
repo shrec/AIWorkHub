@@ -175,7 +175,9 @@ def test_current_tree_passes_and_baseline_is_sorted():
     # opens. The hook is copied byte-for-byte into .claude/hooks and imports
     # nothing from aiworkhub, so it cannot reach platform_io -- the 131 -> 132
     # precedent.
-    assert sum(entry.count for entry in boundary.baseline) == 138
+    # 138 -> 136 on 2026-12-29: context_cache.py was deleted, and its two entries
+    # (def_atomic, os_name_eq) left the baseline with it.
+    assert sum(entry.count for entry in boundary.baseline) == 136
 
 
 def test_new_identity_and_same_identity_growth_fail(tmp_path):
