@@ -97,8 +97,14 @@ def _set_blocker(task_id, blocker):
 
 
 def _blocker_later(task_id, blocker, delay=0.3):
+    # The wait now runs one write turn per watch poll, so this writer can meet a
+    # busy write lease; a lost lease must retry, not silently drop the blocker.
     thread = threading.Thread(
-        target=lambda: (time.sleep(delay), _set_blocker(task_id, blocker)), daemon=True
+        target=lambda: (
+            time.sleep(delay),
+            core.retry_on_write_lease_timeout(lambda: _set_blocker(task_id, blocker)),
+        ),
+        daemon=True,
     )
     thread.start()
     return thread

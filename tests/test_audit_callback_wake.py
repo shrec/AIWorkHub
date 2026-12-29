@@ -98,20 +98,15 @@ def test_control_follow_announces_a_batch_again_after_its_first_lease_expired(mo
     assert _follow_announcements(monkeypatch, tmp_path, capsys, script) == ["", "B1"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_callback_watch.py:360-366 a --follow watcher keeps every announced "
-        "identity in `seen` for good, yet callback_store._reclaim_expired_batches hands each expired lease back "
-        "as the SAME batch_id (peek_claimable_callback treats it as pending); the first expiry is announced "
-        "(the identity changes from the unassigned rows' JSON to batch_id:B1) but a second lost reply for "
-        "B1 is silent, so a manager that waits on the watcher never sees the finished card; the NF-2026-01020 "
-        "rule 'the same batch peeked on later polls is not re-emitted' concerns consecutive polls, here the "
-        "batch left the peek in between "
-        "(caller: tool_guard_hook.manager_watch_command renders --follow for the manager's background watcher)"
-    ),
-)
+def test_follow_announces_a_seed_pending_batch_once_when_it_leaves_the_peek_and_comes_back(
+    monkeypatch, tmp_path, capsys
+):
+    # Unassigned rows (batch_id '') are reported only every SEED_PEEK_INTERVAL_SECONDS: their JSON
+    # identity stays in `seen`, so seeing them, then nothing, then them again is one announcement.
+    script = [_batch(""), None, _batch(""), None]
+    assert _follow_announcements(monkeypatch, tmp_path, capsys, script) == [""]
+
+
 def test_follow_announces_a_batch_again_after_its_second_lease_expiry(monkeypatch, tmp_path, capsys):
     # As the control, then B1 is claimed again (reply lost again), its lease expires again: pending again.
     script = [_batch(""), None, _batch("B1"), None, _batch("B1"), None]
@@ -171,18 +166,6 @@ def test_control_unchanged_watched_request_times_out_without_a_wake(repo, monkey
     assert reply["status"] == "timeout_no_callback"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_callback_wait.py:919-923 route_callback_wait._watch_rows turns an "
-        "unreadable ledger read (locked database, Windows sharing violation) into [], which "
-        "_watch_signature reads as every request being 'absent', so the wait returns watch_changed "
-        "running->absent and wakes the manager for a paid turn about nothing; callback_watch._watched_rows "
-        "(the read-only branch, test_an_unreadable_ledger_read_is_never_reported_as_a_change) already returns "
-        "None for this (caller: aiworkhub_claude_callback_wait with watch_request_ids)"
-    ),
-)
 def test_one_unreadable_ledger_read_is_not_reported_as_a_watch_change(repo, monkeypatch):
     _ledger_reads(monkeypatch, [[_running_row()], OSError("database is locked"), [_running_row()]])
 
@@ -368,17 +351,6 @@ def test_control_an_idle_wait_runs_the_seed_and_claim_write_and_times_out(repo, 
     assert writes >= 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_callback_wait.py:983-986 route_callback_wait runs _seed_and_claim "
-        "(write connection, seed scan, rebind, claim) on every 0.5 s loop turn of an idle wait: 21 write "
-        "connections for a 10 s wait (the test allows 6), against the 30 s seed throttle and the read-only peek "
-        "of manager_callback_watch; every open manager window contends for the single writer lease "
-        "(caller: aiworkhub_claude_callback_wait, 747 waits in six days)"
-    ),
-)
 def test_an_idle_wait_opens_at_most_one_write_connection_per_watch_poll(repo, monkeypatch):
     reply, writes = _idle_wait_write_connections(repo, monkeypatch, 10)
 

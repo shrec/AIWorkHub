@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from aiworkhub import callback_store, core, manager_callback_wait, task_store
+from aiworkhub import callback_store, core, task_store
 
 SESSION = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
@@ -135,7 +135,7 @@ def test_review_waiting_error_reply_carries_scope_keys(repo, monkeypatch):
 
     monkeypatch.setattr(core, "_canonical_connect", _boom)
 
-    reply = manager_callback_wait._callback_review_waiting("claude", SESSION)
+    reply = core._callback_review_waiting("claude", SESSION)
 
     assert reply["review_waiting"] == []
     assert reply["review_waiting_error"] == "RuntimeError"

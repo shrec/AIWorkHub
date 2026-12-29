@@ -297,6 +297,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     not_ready_since: float | None = None
     not_ready_attempt = 0
     db_path: Path | None = None
+    # --follow only: digest of the last peeked batch that carried a real batch_id (NF-2026-03339).
+    last_real_digest: str | None = None
     refused_runtime: Path | None = None
     try:
         while True:
@@ -353,6 +355,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if include_seed:
                 # Seed scan ran this poll; throttle until SEED_PEEK_INTERVAL_SECONDS elapses.
                 last_seed_at = now
+            # NF-2026-03339: a real batch that is no longer what the peek returns left the
+            # peek (leased or acked); forget it so its next return is announced again. A peek
+            # that raised never reaches here, so it forgets nothing. JSON identities stay.
+            peeked_digest = None if batch is None else _identity_digest(_batch_identity(batch))
+            if args.follow and last_real_digest is not None and peeked_digest != last_real_digest:
+                seen.pop(last_real_digest, None)
+                last_real_digest = None
             if batch is not None:
                 if not args.follow:
                     _emit({"status": "callback_pending", **batch})
@@ -364,6 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seen.move_to_end(identity)
                 while len(seen) > FOLLOW_SEEN_LIMIT:
                     seen.popitem(last=False)
+                if batch.get("batch_id"):
+                    last_real_digest = identity
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _emit({"status": "timeout"})
