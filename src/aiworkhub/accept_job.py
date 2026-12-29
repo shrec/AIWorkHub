@@ -118,6 +118,9 @@ ACCEPT_LOCK_TTL_SECONDS = 15 * 60
 ACCEPT_JOB_HEARTBEAT_S = 30.0
 ACCEPT_JOB_STALL_S = 120.0
 STAGE_UNREPORTED = "unreported"
+# NF-2026-03332: the stage of a job whose accept was seen with a phase and whose
+# marker is gone: the accept has decided, only follow-up steps still run.
+STAGE_FINISHING = "finishing"
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -133,6 +136,14 @@ VALIDATING_HINT = (
     "the accept validates in the background: end the turn or do other work, do not send this"
     " call again to poll. Its outcome arrives with the callback wake (members[].accept_outcome);"
     " aiworkhub_agent_task_status of this request reads it any time (accept_job)"
+)
+# NF-2026-03332: the text of a job whose accept released its marker. It names no
+# outcome -- a refused accept releases its marker too.
+FINISHING_HINT = (
+    "the accept has decided and only its follow-up steps (callbacks, commit, dependents) still"
+    " run: end the turn or do other work, do not send this call again. The outcome arrives with"
+    " the callback wake (members[].accept_outcome); aiworkhub_agent_task_status of this request"
+    " reads it any time (accept_job)"
 )
 # NF-2026-03021: a restart replays a stored refusal only while it depends on the
 # candidate and canonical bytes alone and those are unchanged. A named subset of
@@ -328,14 +339,21 @@ def _validating(
     heartbeat older than ``ACCEPT_JOB_STALL_S`` as ``stalled`` (``heartbeat_view``).
     """
     record = hvs._read_json(directory / JOB_FILE) or {}
+    view = heartbeat_view(record)
     reply = _reply(
         job, STATE_VALIDATING, request_id, task_id,
-        started_at=record.get("started_at"), hint=VALIDATING_HINT, **heartbeat_view(record),
+        started_at=record.get("started_at"), hint=VALIDATING_HINT, **view,
     )
     running = record.get("parameters_digest")
     if digest is not None and isinstance(running, str) and running != digest:
         return {**reply, "ok": False, "error": PARAMETERS_DIFFER_REFUSAL}
-    return {**reply, **_accept_phase(in_flight())}
+    marker = in_flight()
+    phase = _accept_phase(marker)
+    # NF-2026-03332: a marker present now wins; only a run whose heartbeat saw a
+    # phase and now finds no marker reads as finishing.
+    if not isinstance(marker, Mapping) and view["progress"].get("stage") == STAGE_FINISHING:
+        return {**reply, **phase, "phase": STAGE_FINISHING, "hint": FINISHING_HINT}
+    return {**reply, **phase}
 
 
 def _accept_phase(marker_reply: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1215,18 +1233,25 @@ def _raised_outcome(exc: BaseException, directory: Path, token: str) -> dict[str
 InFlightProbe = Callable[[], Mapping[str, Any] | None]
 
 
-def _probe_stage(in_flight: InFlightProbe | None) -> tuple[str, Any]:
+def _probe_stage(
+    in_flight: InFlightProbe | None, *, phase_seen: bool = False
+) -> tuple[str, Any]:
     """The accept's current phase and since when, from the NF-2026-02795 probe.
 
-    The same ``_accept_phase`` reading the validating reply folds in: no probe,
-    no marker, or a probe that raises reads as ``unreported`` -- never a guess.
+    The same ``_accept_phase`` reading the validating reply folds in: no probe or
+    a probe that raises reads as ``unreported`` -- never a guess. NF-2026-03332:
+    a probe that answers no marker after an earlier beat saw a phase
+    (``phase_seen``) reads as ``finishing``; without one it stays ``unreported``.
     """
     if in_flight is None:
         return STAGE_UNREPORTED, None
     try:
-        phase = _accept_phase(in_flight())
+        marker = in_flight()
+        phase = _accept_phase(marker)
     except Exception:  # noqa: BLE001 -- an unreadable probe is named unreported
         return STAGE_UNREPORTED, None
+    if phase_seen and not isinstance(marker, Mapping):
+        return STAGE_FINISHING, None
     return str(phase["phase"]), phase.get("updated_at")
 
 
@@ -1244,6 +1269,7 @@ class _Heartbeat:
         self.token = token
         self.in_flight = in_flight
         self.stage = ""
+        self.phase_seen = False
         self.stage_started_at: Any = None
         self.stop = threading.Event()
         self.thread = threading.Thread(
@@ -1260,7 +1286,9 @@ class _Heartbeat:
             return True
         if record.get("token") != self.token:
             return False
-        stage, since = _probe_stage(self.in_flight)
+        stage, since = _probe_stage(self.in_flight, phase_seen=self.phase_seen)
+        if stage not in (STAGE_UNREPORTED, STAGE_FINISHING):
+            self.phase_seen = True
         now = hvs._now()
         if stage != self.stage or self.stage_started_at is None:
             self.stage = stage

@@ -748,16 +748,21 @@ def accept_hand_promotion(
     def refuse(error: str) -> dict[str, Any]:
         return {"ok": False, "error": error, "request_id": request_id, "task_id": task_id}
 
-    busy = seams.enter_promotion_lock()
+    # Imported here, as the siblings do, to avoid an import cycle. Timing only.
+    from .process_launcher_accept_review import accept_phase
+
+    with accept_phase("promotion_lock_wait"):
+        busy = seams.enter_promotion_lock()
     if busy is not None:
         return busy
     # The request's claim-time base from its sealed workspace; a missing one is refused.
     workspace_meta = evidence.get("workspace")
     base_oid = str(workspace_meta.get("base_oid") or "") if isinstance(workspace_meta, dict) else ""
-    verified, error = verify_hand_promotion(
-        manager.repo, hand_promotion.get("commit_sha"), card.get("allowed_writes"),
-        base_oid,
-    )
+    with accept_phase("hand_promotion_verify"):
+        verified, error = verify_hand_promotion(
+            manager.repo, hand_promotion.get("commit_sha"), card.get("allowed_writes"),
+            base_oid,
+        )
     if verified is None:
         return refuse(error)
     # NF-2026-03285: the one predicate (``task_engine``) that admits a
@@ -769,20 +774,23 @@ def accept_hand_promotion(
     )
     if conflict:
         # Condition 1: the hand commit (or HEAD already) holds every candidate path.
-        not_landed = hand_promotion_coverage_refusal(manager.repo, evidence, verified)
+        with accept_phase("hand_promotion_verify"):
+            not_landed = hand_promotion_coverage_refusal(manager.repo, evidence, verified)
         if not_landed:
             return refuse(not_landed)
     # The SAME reviewer/risk decision the writable accept makes for this
     # request, judged on the verified commit; a refusal leaves everything as is.
-    gate_refusal = seams.review_gate(verified=verified)
+    with accept_phase("review_gate"):
+        gate_refusal = seams.review_gate(verified=verified)
     if gate_refusal is not None:
         return gate_refusal
     proof: dict[str, Any] = {}
     if conflict:
         # Condition 2: the card's declared commands, run on a detached HEAD tree.
-        proof_rows, proof_refusal, proof_cleanup_error = hand_promotion_validation_proof(
-            manager.repo, request_id=request_id, card=card, latest=latest, seams=seams
-        )
+        with accept_phase("declared_validation"):
+            proof_rows, proof_refusal, proof_cleanup_error = hand_promotion_validation_proof(
+                manager.repo, request_id=request_id, card=card, latest=latest, seams=seams
+            )
         if proof_refusal:
             return {**refuse(proof_refusal["error"]), **proof_refusal}
         # Condition 3: no reviewer can be bound here; the basis is the manager's merge.
@@ -813,71 +821,76 @@ def accept_hand_promotion(
     # out, exactly as before.
     acceptance_record: dict[str, Any] = {}
     if isinstance(manifest, dict):
-        try:
-            acceptance_record = {
-                "acceptance_evidence_record": manager._canonical_outcome_evidence(
-                    request_id,
-                    manifest,
-                    level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
-                    verified_by=str(actor or "").strip()[:60] or "manager_unverified",
-                    message=(
-                        "The manager committed this candidate by hand and the "
-                        "commit was verified."
-                    ),
-                )
-            }
-        except (AttributeError, TypeError, ValueError, evidence_levels.EvidenceValidationError):
-            acceptance_record = {}
+        with accept_phase("acceptance_evidence_record"):
+            try:
+                acceptance_record = {
+                    "acceptance_evidence_record": manager._canonical_outcome_evidence(
+                        request_id,
+                        manifest,
+                        level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
+                        verified_by=str(actor or "").strip()[:60] or "manager_unverified",
+                        message=(
+                            "The manager committed this candidate by hand and the "
+                            "commit was verified."
+                        ),
+                    )
+                }
+            except (AttributeError, TypeError, ValueError, evidence_levels.EvidenceValidationError):
+                acceptance_record = {}
     try:
-        receipt = accepted_outcome_receipt(
-            manager.repo,
-            task_id=task_id,
-            request_id=request_id,
-            claim_epoch=int(card.get("claim_epoch") or 0),
-            base_oid=base_oid,
-            promoted_paths=verified["commit_paths"],
-            changed_path_hashes=verified["changed_path_hashes"],
-            attempt_artifact_manifest=manifest,
-            hand_promotion={key: value for key, value in record.items() if key != "finding_ids"},
-        )
+        with accept_phase("accepted_outcome_receipt"):
+            receipt = accepted_outcome_receipt(
+                manager.repo,
+                task_id=task_id,
+                request_id=request_id,
+                claim_epoch=int(card.get("claim_epoch") or 0),
+                base_oid=base_oid,
+                promoted_paths=verified["commit_paths"],
+                changed_path_hashes=verified["changed_path_hashes"],
+                attempt_artifact_manifest=manifest,
+                hand_promotion={key: value for key, value in record.items() if key != "finding_ids"},
+            )
     except (OSError, TypeError, ValueError, WorkspaceError) as exc:
         return {**refuse(f"accepted_outcome_receipt_failed:{exc}"), "promoted_paths": []}
-    accept_result = seams.task_engine.accept_review(
-        manager.repo,
-        task_id,
-        runner=runner,
-        topic=topic,
-        request_id=request_id,
-        evidence={
-            "started_at": started_at,
-            "promoted_paths": verified["commit_paths"],
-            "hand_promotion": record,
-            "attempt_artifact_manifest": manifest,
-            **acceptance_record,
-            **proof,  # NF-2026-03285: review_basis + validation rows, promotion_conflict only
-        },
-        accepted_outcome_receipt=receipt,
-    )
+    with accept_phase("card_finalize"):
+        accept_result = seams.task_engine.accept_review(
+            manager.repo,
+            task_id,
+            runner=runner,
+            topic=topic,
+            request_id=request_id,
+            evidence={
+                "started_at": started_at,
+                "promoted_paths": verified["commit_paths"],
+                "hand_promotion": record,
+                "attempt_artifact_manifest": manifest,
+                **acceptance_record,
+                **proof,  # NF-2026-03285: review_basis + validation rows, promotion_conflict only
+            },
+            accepted_outcome_receipt=receipt,
+        )
     if not accept_result.get("ok"):
         detail = str(accept_result.get("stderr") or accept_result.get("stdout") or "")
         return {**refuse(("hand_promotion_finalize_failed:" + detail)[:500]), "promoted_paths": []}
-    needfix_closure = manager._close_accepted_task_needfix(task_id, request_id)
+    with accept_phase("needfix_closure"):
+        needfix_closure = manager._close_accepted_task_needfix(task_id, request_id)
     cleanup_error = ""
-    try:
-        workspace = seams.WorkerWorkspace.from_metadata(dict(workspace_meta or {}))
-        if workspace.repo != manager.repo or workspace.request_id != request_id:
-            raise WorkspaceError("workspace_identity_mismatch")
-        seams.assert_gc_safe_workspace_shape(
-            request_id, workspace.path, workspace.home, repo=manager.repo
-        )
-        # A workspace already gone has nothing left to clean.
-        if workspace.path.is_dir() and not workspace.path.is_symlink():
-            seams.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
-    except (KeyError, TypeError, ValueError, WorkspaceError, OSError) as exc:
-        # The card is already finished: a cleanup that fails (a locked worktree
-        # on Windows raises OSError) is recorded, never allowed to skip the
-        # ``accepted`` retention event below.
-        cleanup_error = str(exc)[:500] or type(exc).__name__
+    with accept_phase("workspace_cleanup"):
+        try:
+            workspace = seams.WorkerWorkspace.from_metadata(dict(workspace_meta or {}))
+            if workspace.repo != manager.repo or workspace.request_id != request_id:
+                raise WorkspaceError("workspace_identity_mismatch")
+            seams.assert_gc_safe_workspace_shape(
+                request_id, workspace.path, workspace.home, repo=manager.repo
+            )
+            # A workspace already gone has nothing left to clean.
+            if workspace.path.is_dir() and not workspace.path.is_symlink():
+                seams.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+        except (KeyError, TypeError, ValueError, WorkspaceError, OSError) as exc:
+            # The card is already finished: a cleanup that fails (a locked worktree
+            # on Windows raises OSError) is recorded, never allowed to skip the
+            # ``accepted`` retention event below.
+            cleanup_error = str(exc)[:500] or type(exc).__name__
     outcome = {
         "promoted_paths": verified["commit_paths"],
         "cleanup_error": cleanup_error,
@@ -886,15 +899,16 @@ def accept_hand_promotion(
         "reviewer_finalization": [],
         "needfix_closure": needfix_closure,
     }
-    manager._retention_event({
-        "request_id": request_id,
-        "task_id": task_id,
-        "runner": runner,
-        "topic": topic,
-        "adapter_id": latest.get("adapter_id"),
-        "state": "accepted",
-        "accepted": True,
-        **outcome,
-        "finished_at": seams.utcnow(),
-    }, disposition="retained_in_place" if cleanup_error else "removed")
+    with accept_phase("retention_event"):
+        manager._retention_event({
+            "request_id": request_id,
+            "task_id": task_id,
+            "runner": runner,
+            "topic": topic,
+            "adapter_id": latest.get("adapter_id"),
+            "state": "accepted",
+            "accepted": True,
+            **outcome,
+            "finished_at": seams.utcnow(),
+        }, disposition="retained_in_place" if cleanup_error else "removed")
     return {"ok": True, "request_id": request_id, "task_id": task_id, **outcome}
