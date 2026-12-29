@@ -130,15 +130,6 @@ def test_watch_wake_child_arms_through_the_source_checkout_launcher(
 # --- D2: a shell redirect overwrites an indexed file that Write may not touch --------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {FILE}:670-685 _flush drops every '>' target, so R7 never sees it: "
-        "an existing indexed file is overwritten whole, unverified, past the semantic-edit "
-        "tools; trigger: Bash echo 'foo = 2' > src/x.py"
-    ),
-)
 def test_redirect_over_an_indexed_file_is_refused(repo: Path, raw: Raw) -> None:
     assert _denial(raw("Bash", {"command": "echo 'foo = 2' > src/x.py"})) is not None
 
@@ -151,15 +142,6 @@ def test_write_over_an_indexed_file_is_refused(repo: Path, raw: Raw) -> None:
 # --- D3: kill by name through pgrep ---------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {FILE}:1928-1938 _pattern_kill knows pkill/killall/taskkill/"
-        "Stop-Process only; pgrep output fed to kill is the same kill by name and can "
-        "end a user's or another session's process; trigger: Bash kill $(pgrep -f vite)"
-    ),
-)
 def test_kill_of_a_pgrep_result_is_refused(repo: Path, raw: Raw) -> None:
     assert _denial(raw("Bash", {"command": "kill $(pgrep -f vite)"})) is not None
 
@@ -172,15 +154,6 @@ def test_pkill_is_refused_and_kill_of_a_pid_is_allowed(repo: Path, raw: Raw) -> 
 # --- D4: Grep with a glob and no path ---------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {FILE}:2057-2065 _discovery_tool_verdict judges Grep by path only and "
-        "never reads glob/type, so a search limited to unindexed *.txt files is denied R1; "
-        "trigger: Grep {pattern: needle, glob: *.txt} without path"
-    ),
-)
 def test_grep_limited_to_unindexed_files_by_glob_is_allowed(repo: Path, raw: Raw) -> None:
     assert _denial(raw("Grep", {"pattern": "needle", "glob": "*.txt"})) is None
 
@@ -193,15 +166,6 @@ def test_grep_of_one_unindexed_file_is_allowed(repo: Path, raw: Raw) -> None:
 # --- D5: git grep with a pathspec ----------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT medium {FILE}:1584-1590 _git_verdict treats every 'git grep' as a search "
-        "of '.', whatever the pathspec, so a search of one unindexed file is denied R1 while "
-        "'grep needle notes.txt' passes; trigger: Bash git grep -n needle -- notes.txt"
-    ),
-)
 def test_git_grep_of_an_unindexed_pathspec_is_allowed(repo: Path, raw: Raw) -> None:
     assert _denial(raw("Bash", {"command": "git grep -n needle -- notes.txt"})) is None
 
@@ -213,15 +177,6 @@ def test_grep_of_an_unindexed_file_is_allowed(repo: Path, raw: Raw) -> None:
 # --- D6: find with a depth limit ----------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        f"AUDIT low {FILE}:1608-1619 _listing_command denies find as a recursive listing "
-        "even when -maxdepth 1 makes it one directory level, the same as 'ls'; "
-        "trigger: Bash find . -maxdepth 1 -type f"
-    ),
-)
 def test_find_limited_to_one_level_is_allowed(repo: Path, raw: Raw) -> None:
     assert _denial(raw("Bash", {"command": "find . -maxdepth 1 -type f"})) is None
 
@@ -271,14 +226,13 @@ def test_a_plain_allowed_call_loads_the_policy_once_and_opens_no_database_or_pro
     assert counts == {"policy": 1, "sqlite_connect": 0, "process_spawn": 0}
 
 
-def test_a_scratch_command_loads_the_policy_at_most_twice(
+def test_a_scratch_command_loads_the_policy_exactly_once(
     repo: Path, raw: Raw, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # scratch_reader_match (2388-2431) rebuilds the policy and the membership that
-    # _evaluate already built; the count is 2 where 1 would do.
+    # scratch_reader_match reuses the policy and the membership _evaluate built.
     counts = _spy_costs(monkeypatch)
     assert raw("Bash", {"command": "echo hi > .scratch/s1/out.txt"}) == ""
-    assert 1 <= counts["policy"] <= 2
+    assert counts["policy"] == 1
 
 
 # --- (b) advice that reaches a session more than once -------------------------------------

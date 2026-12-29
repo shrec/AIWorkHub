@@ -525,7 +525,10 @@ _GC_SWITCHES = ("raw", "wait", "force", "asbytestream")
 class _Segment:
     """One simple command: its argv words plus what feeds its stdin."""
 
-    __slots__ = ("words", "piped", "stdin", "inputs", "redirected")
+    __slots__ = (
+        "words", "piped", "stdin", "inputs", "redirected", "outputs", "substitutions",
+        "literal", "called",
+    )
 
     def __init__(self, piped: bool) -> None:
         self.words: list[str] = []
@@ -535,6 +538,14 @@ class _Segment:
         # Every "< file" operand, also kept in ``inputs``: stdin, never a FILE
         # argument. "grep -r x < a < b" redirects twice; neither is a FILE.
         self.redirected: list[str] = []
+        # Every "> file", ">> file" and ">| file" operand: what the command writes over.
+        self.outputs: list[str] = []
+        # The program text of every command substitution in this command's words.
+        self.substitutions: list[str] = []
+        # The first word came from a quote or here-string, not a bare command name.
+        self.literal = False
+        # The PowerShell call operator "&" led this command.
+        self.called = False
 
     def text(self) -> str:
         return " ".join(self.words) + "\n" + (self.stdin or "")
@@ -584,6 +595,7 @@ class _Lexer:
         self.redirect: str | None = None
         self.chars: list[str] = []
         self.started = False
+        self.quoted = False  # the word being read holds a quoted part
 
     def run(self) -> tuple[list[_Segment], list[str]]:
         while self.at < self.end:
@@ -637,12 +649,14 @@ class _Lexer:
             self._take(text[at:close + 1])
             self.at = close + 1
         elif char == "$" and after == "(" and dialect != "cmd":
+            self.segment.substitutions.append(text[at + 2:_closing_paren(text, at + 1)])
             self._close(False)
             self.at = at + 2
         elif char == "`" and dialect == "bash":
             close = text.find("`", at + 1)
             close = self.end if close < 0 else close
             self.nested.append(text[at + 1:close])
+            self.segment.substitutions.append(text[at + 1:close])
             self.started = True
             self.at = close + 1
         elif char == "|":
@@ -671,14 +685,19 @@ class _Lexer:
         if not self.started:
             return
         word = "".join(self.chars)
+        literal, self.quoted = self.quoted, False
         self.chars = []
         self.started = False
         kind, self.redirect = self.redirect, None
         if kind is None:
+            if not self.segment.words:
+                self.segment.literal = literal and not self.segment.called
             self.segment.words.append(word)
         elif kind == "in":
             self.segment.inputs.append(word)
             self.segment.redirected.append(word)
+        elif kind == "outfile" or (kind == "dup" and not (word.isdigit() or word == "-")):
+            self.segment.outputs.append(word)
         elif kind == "herestring":
             self.segment.stdin = word
         elif kind.startswith("heredoc"):
@@ -703,9 +722,10 @@ class _Lexer:
             self.at = at + 2
         elif after == ">" and self.dialect == "bash":
             self._flush()
-            self.redirect = "out"
+            self.redirect = "outfile"
             self.at = at + (3 if self.text.startswith(">", at + 2) else 2)
         elif self.dialect != "bash" and not self.started and not self.segment.words:
+            self.segment.called = True
             self.at = at + 1  # the call operator: "& python ..."
         else:
             self._close(False)
@@ -745,6 +765,7 @@ class _Lexer:
             self.chars.append(char)
             at += 1
         self.started = True
+        self.quoted = True
         self.at = at
 
     def _double_quoted(self) -> None:
@@ -769,17 +790,20 @@ class _Lexer:
             elif dialect != "cmd" and char == "$" and after == "(":
                 close = _closing_paren(text, at + 1)
                 self.nested.append(text[at + 2:close])
+                self.segment.substitutions.append(text[at + 2:close])
                 self.chars.append(text[at:close + 1])
                 at = close + 1
             elif dialect == "bash" and char == "`":
                 close = text.find("`", at + 1)
                 close = self.end if close < 0 else close
                 self.nested.append(text[at + 1:close])
+                self.segment.substitutions.append(text[at + 1:close])
                 at = close + 1
             else:
                 self.chars.append(char)
                 at += 1
         self.started = True
+        self.quoted = True
         self.at = at
 
     def _here_string(self) -> bool:
@@ -791,6 +815,7 @@ class _Lexer:
         closing = text.find("\n" + quote + "@", newline)
         stop = self.end if closing < 0 else closing
         self._take(text[newline + 1:stop].rstrip("\r"))
+        self.quoted = True
         self.at = self.end if closing < 0 else closing + 3
         return True
 
@@ -807,6 +832,7 @@ class _Lexer:
                 break
             self.chars.append(char)
         self.started = True
+        self.quoted = True
         self.at = at
 
     def _redirection(self) -> None:
@@ -815,6 +841,7 @@ class _Lexer:
         if self.started and (word.isdigit() or (self.dialect == "pwsh" and word == "*")):
             self.chars = []  # a file-descriptor prefix such as 2> or *>
             self.started = False
+            self.quoted = False
         else:
             self._flush()
         if self.dialect == "pwsh" and text.startswith("<#", at):
@@ -838,9 +865,11 @@ class _Lexer:
             stop = at + 1
             if stop < self.end and text[stop] in ">|":
                 stop += 1
-            if stop < self.end and text[stop] == "&":
+            # ">&1" duplicates a descriptor; any other ">" names a file it writes.
+            duplicate = stop < self.end and text[stop] == "&"
+            if duplicate:
                 stop += 1
-            self.redirect, self.at = "out", stop
+            self.redirect, self.at = ("dup" if duplicate else "outfile"), stop
 
 
 def _expand(text: str) -> str:
@@ -1584,9 +1613,22 @@ def _git_verdict(ctx: _Context, args: list[str]) -> tuple[str, str, str] | None:
     inside = ctx.inside(where)
     if inside is None:
         return None
-    _, values, operands = _gnu(args[at + 1:], "ABCefm", _GIT_GREP_LONG)
+    rest = args[at + 1:]
+    separator = rest.index("--") if "--" in rest else len(rest)
+    _, values, operands = _gnu(rest[:separator], "ABCefm", _GIT_GREP_LONG)
     patterns = [value for option, value in values if option in ("-e", "--regexp")]
     pattern = patterns[0] if patterns else (operands[0] if operands else "")
+    # Pathspecs after "--" name what is searched; a magic one (":(exclude)...", ":!...")
+    # or none at all keeps the search of the current folder.
+    specs = [spec for spec in rest[separator + 1:] if spec]
+    if specs and not any(spec.startswith(":") for spec in specs):
+        scope = ctx.fork()
+        scope.cwd = where
+        for spec in specs:
+            target = scope.indexed(spec)
+            if target:
+                return ("R1", target, pattern)
+        return None
     return ("R1", "/".join(inside) or ".", pattern)
 
 
@@ -1616,6 +1658,9 @@ def _listing_command(ctx: _Context, name: str, args: list[str]) -> tuple[str, st
             if arg.startswith("-") or arg in ("!", "(", ")", ","):
                 break
             starts.append(arg)
+        depths = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-maxdepth"]
+        if depths and all(_one_level(depth) for depth in depths):
+            return None  # one folder level, listed like ls
         return _listing_verdict(ctx, starts)
     if name in ("fd", "fdfind"):
         stop = next(
@@ -1623,13 +1668,20 @@ def _listing_command(ctx: _Context, name: str, args: list[str]) -> tuple[str, st
             len(args),
         )
         _, values, operands = _gnu(args[:stop], "dEteSjco", _FD_LONG)
+        depths = [value for option, value in values if option in ("--max-depth", "-d")]
+        if depths and all(_one_level(depth) for depth in depths):
+            return None  # one folder level, listed like ls
         base = next((value for option, value in values if option == "--base-directory"), None)
         scope = ctx if base is None else ctx.moved(base)
         searched = [value for option, value in values if option == "--search-path"]
         return _listing_verdict(scope, operands[1:] + searched)
     if name == "tree":
         kept = [arg for arg in args if not _CMD_SWITCH.fullmatch(arg)]
-        return _listing_verdict(ctx, _gnu(kept, "LPIoHT", _TREE_LONG)[2])
+        _, values, operands = _gnu(kept, "LPIoHT", _TREE_LONG)
+        depths = [value for option, value in values if option == "-L"]
+        if depths and all(_one_level(depth) for depth in depths):
+            return None  # one folder level, listed like ls
+        return _listing_verdict(ctx, operands)
     switches = [arg for arg in args if _CMD_SWITCH.fullmatch(arg)] if name == "dir" else []
     flags, _, operands = _gnu([arg for arg in args if arg not in switches], "ITw", _LS_LONG)
     recursive = "-R" in flags or "--recursive" in flags or any(
@@ -1918,15 +1970,79 @@ def _lists_processes(name: str, args: list[str], dialect: str) -> bool:
     return "name" in named or bool(positionals) or not ("id" in named or "inputobject" in named)
 
 
-def _pattern_kill(ctx: _Context, name: str, args: list[str], listed_by_name: bool) -> str | None:
+def _one_level(value: str) -> bool:
+    """True for a depth limit of 0 or 1: one folder level, which ``ls`` lists too."""
+
+    return value.isascii() and value.isdigit() and int(value) <= 1
+
+
+_PID_FINDERS = frozenset({"pgrep", "pidof"})
+
+
+def _own_children(args: list[str]) -> bool:
+    """True for ``pgrep -P $$``: the processes whose parent is this shell."""
+
+    parents = [
+        args[at + 1] if arg in ("-P", "--parent") and at + 1 < len(args) else arg
+        for at, arg in enumerate(args)
+        if arg.startswith(("-P", "--parent"))
+    ]
+    # Every one must be this shell: a repeated ``-P`` replaces the earlier one.
+    return bool(parents) and all(value in ("$$", "-P$$", "--parent=$$") for value in parents)
+
+
+def _names_pids(dialect: str, words: list[str]) -> bool:
+    """True when ``words`` run pgrep/pidof, which pick processes by name, not this shell's children."""
+
+    command = _command_words(words, dialect)
+    name = _command_name(command[0]) if command else ""
+    return name in _PID_FINDERS and not (name == "pgrep" and _own_children(command[1:]))
+
+
+def _substituted_pids(dialect: str, programs: list[str]) -> bool:
+    """True when a command substitution runs pgrep/pidof (``kill $(pgrep -f x)``)."""
+
+    for program in programs:
+        inner, nested = _Lexer(program, dialect).run()
+        if any(_names_pids(dialect, segment.words) for segment in inner):
+            return True
+        if _substituted_pids(dialect, nested):
+            return True
+    return False
+
+
+def _pids_by_name(dialect: str, segments: list[_Segment], index: int) -> bool:
+    """True when pgrep/pidof earlier in the pipeline of ``segments[index]`` feeds it."""
+
+    at = index
+    while at > 0 and segments[at].piped:
+        at -= 1
+        if _names_pids(dialect, segments[at].words):
+            return True
+    return False
+
+
+def _pattern_kill(
+    ctx: _Context,
+    name: str,
+    args: list[str],
+    listed_by_name: bool,
+    substitutions: list[str] | None = None,
+    fed_pids: bool = False,
+) -> str | None:
     """The by-name kill form this command is (pkill, taskkill /IM, ...), else None.
 
     ``listed_by_name``: an earlier segment of this pipeline is a by-name
     ``Get-Process`` whose output this command receives (NF-2026-02675).
+    ``substitutions``: the command substitutions inside this command's words;
+    ``fed_pids``: pgrep/pidof output reaches it through ``xargs``. A ``kill``
+    that takes pids from either is a kill by name.
     """
 
     if name in _PATTERN_KILLERS:
         return name
+    if name == "kill" and (fed_pids or _substituted_pids(ctx.dialect, substitutions or [])):
+        return "kill by pgrep"
     if name == "taskkill":
         return "taskkill /IM" if _taskkill_by_image(args) else None
     if name in _STOP_PROCESS or (name == "kill" and ctx.dialect == "pwsh"):
@@ -1935,6 +2051,74 @@ def _pattern_kill(ctx: _Context, name: str, args: list[str], listed_by_name: boo
             return "Stop-Process -Name"
         if listed_by_name and "id" not in named:
             return "Get-Process by name | Stop-Process"
+    return None
+
+
+# Text written by hand over a file (NF-2026-03360): echo, printf and cat, a heredoc or
+# here-string, and in PowerShell Write-Output/Write-Host or a quoted string. The output
+# of any other command (a generator, ``pip freeze``) is not hand-written text.
+_HAND_WRITERS = frozenset({"echo", "printf", "cat"})
+_PS_HAND_WRITERS = frozenset({"write-output", "write-host"})
+_PS_FILE_SINKS = frozenset({"tee", "tee-object", "out-file", "set-content", "add-content"})
+_SINK_PARAMS = (
+    "filepath", "path", "literalpath", "variable", "encoding", "width", "value", "stream",
+    "inputobject",
+) + _PS_COMMON
+_SINK_SWITCHES = (
+    "append", "force", "noclobber", "nonewline", "passthru", "whatif", "confirm", "noemphasis",
+)
+
+
+def _hand_written(dialect: str, segment: _Segment) -> bool:
+    words = _command_words(segment.words, dialect)
+    name = _command_name(words[0]) if words else ""
+    if segment.stdin is not None or name in _HAND_WRITERS:
+        return True
+    if dialect == "pwsh":
+        return name in _PS_HAND_WRITERS or (segment.literal and len(segment.words) == 1)
+    return False
+
+
+def _overwritten(ctx: _Context, operand: str) -> str | None:
+    """The repository-relative path when ``operand`` is an existing indexed file R7 guards."""
+
+    if not operand or operand == "-":
+        return None
+    path = ctx.path(operand)
+    # Cheap tests first: a missing target must not open Source Graph's database or git.
+    if path is None or not path.is_file() or ctx.scratch(path) is not None:
+        return None
+    if ctx.editable(path) is None:
+        return None
+    return ctx.indexed_rel(path, is_dir=False)
+
+
+def _sink_files(dialect: str, args: list[str]) -> list[str]:
+    if dialect != "pwsh":
+        return _gnu(args)[2]
+    named, positionals = _ps_bind(args, _SINK_PARAMS, _SINK_SWITCHES, _PS_ALIASES)
+    files = named.get("filepath", []) + named.get("path", []) + named.get("literalpath", [])
+    return _split_list(files) + positionals[:1]
+
+
+def _written_verdict(
+    ctx: _Context, segment: _Segment, previous: _Segment | None, name: str, args: list[str]
+) -> tuple[str, str, str] | None:
+    """R7 for hand-written text redirected or piped over an existing indexed file."""
+
+    targets: list[str] = []
+    if segment.outputs and _hand_written(ctx.dialect, segment):
+        targets.extend(segment.outputs)
+    if name == "tee" or (ctx.dialect == "pwsh" and name in _PS_FILE_SINKS):
+        fed = segment.stdin is not None or (
+            segment.piped and previous is not None and _hand_written(ctx.dialect, previous)
+        )
+        if fed:
+            targets.extend(_sink_files(ctx.dialect, args))
+    for operand in targets:
+        target = _overwritten(ctx, operand)
+        if target:
+            return ("R7", target, "")
     return None
 
 
@@ -1950,6 +2134,12 @@ def _shell_verdict(ctx: _Context, command: str, depth: int = 0) -> tuple[str, st
         name = _command_name(words[0]) if words else ""
         # A by-name process listing taints every later segment of its pipeline.
         inherited = listing and segment.piped
+        # pgrep/pidof earlier in this pipeline hand their pids to ``xargs kill``.
+        fed_pids = (
+            segment.piped
+            and "xargs" in map(_command_name, wrappers)
+            and _pids_by_name(ctx.dialect, segments, index)
+        )
         by_name = _lists_processes(name, words[1:], ctx.dialect)
         # ``Stop-Process -InputObject (Get-Process x)``: the lexer splits the
         # parenthesised listing into the next segment.
@@ -1966,7 +2156,9 @@ def _shell_verdict(ctx: _Context, command: str, depth: int = 0) -> tuple[str, st
         if name in _DIRECTORY_CHANGERS:
             ctx.change_directory(words[1:])
         elif name:
-            kill = _pattern_kill(ctx, name, words[1:], inherited)
+            kill = _pattern_kill(
+                ctx, name, words[1:], inherited, segment.substitutions, fed_pids
+            )
             if kill is not None:
                 return "R9", kill, ""
             verdict = _command_verdict(ctx, name, words[1:], segment, previous, depth)
@@ -1974,6 +2166,9 @@ def _shell_verdict(ctx: _Context, command: str, depth: int = 0) -> tuple[str, st
                 if verdict[0] == "R2" and index + 1 < len(segments):
                     verdict = _piped_search(ctx, segments[index + 1], verdict)
                 return verdict
+            written = _written_verdict(ctx, segment, previous, name, words[1:])
+            if written is not None:
+                return written
         previous = segment
     for program in nested:
         verdict = _shell_verdict(ctx.fork(), program, depth + 1)
@@ -2013,6 +2208,95 @@ def _own_scratch_image(scratch: str, path: Path, session_id: object) -> bool:
     return all(head[start : start + len(magic)] == magic for start, magic in signature)
 
 
+_BRACE = re.compile(r"\{([^{}]*)\}")
+_GLOB_ALTERNATIVES_MAX = 64
+# ripgrep file types a Grep ``type`` names, as the suffixes they select (every indexed
+# suffix of ``rg --type-list``). A type missing here limits nothing the guard can read,
+# so that Grep keeps its path verdict.
+_GREP_TYPE_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "py": ("py", "pyi"), "python": ("py", "pyi"),
+    "js": ("js", "mjs", "cjs", "jsx", "vue"), "ts": ("ts", "tsx", "mts", "cts"),
+    "rust": ("rs",), "go": ("go",), "java": ("java",), "c": ("c", "h"),
+    "cpp": ("cpp", "cc", "cxx", "hpp", "hh", "hxx", "h", "inl"), "cs": ("cs",),
+    "md": ("md", "markdown", "mdx"), "markdown": ("md", "markdown", "mdx"), "json": ("json",),
+    "yaml": ("yaml", "yml"), "toml": ("toml",), "sh": ("sh", "bash", "zsh"), "txt": ("txt",),
+    "html": ("html", "htm"), "css": ("css", "scss"), "sql": ("sql",),
+    "ruby": ("rb", "rake", "gemspec"),
+    "php": ("php", "phtml", "php3", "php4", "php5", "php7", "php8"),
+    "kotlin": ("kt", "kts"), "swift": ("swift",),
+}
+
+
+def _grep_glob_limit(value: object) -> list[str] | None:
+    """The positive glob alternatives of a Grep ``glob``, else None (no usable limit)."""
+
+    if not isinstance(value, str):
+        return None
+    patterns: list[str] = []
+    for token in value.split():
+        parts = [token] if "{" in token else token.split(",")
+        patterns.extend(part for part in parts if part and not part.startswith("!"))
+    for _ in range(4):
+        expanded: list[str] = []
+        for item in patterns:
+            match = _BRACE.search(item)
+            if match is None:
+                expanded.append(item)
+                continue
+            head, tail = item[: match.start()], item[match.end():]
+            expanded.extend(head + option + tail for option in match.group(1).split(","))
+        if len(expanded) > _GLOB_ALTERNATIVES_MAX:
+            return None
+        if expanded == patterns:
+            break
+        patterns = expanded
+    if not patterns or any("{" in item or "}" in item for item in patterns):
+        return None
+    return patterns
+
+
+def _grep_type_limit(value: object) -> list[str] | None:
+    suffixes = _GREP_TYPE_SUFFIXES.get(value.strip().lower()) if isinstance(value, str) else None
+    return None if suffixes is None else ["*." + suffix for suffix in suffixes]
+
+
+def _anywhere(pattern: str, name_only: bool) -> str:
+    """A Grep glob as a Glob pattern: one without a folder part matches at any depth."""
+
+    text = pattern.replace("\\", "/").lstrip("/")
+    if text.startswith("./"):
+        text = text[2:]
+    if name_only:
+        text = text.rsplit("/", 1)[-1]
+    return text if "/" in text else "**/" + text
+
+
+def _limited_search_verdict(
+    ctx: _Context, base: Path, limits: list[list[str]], detail: str
+) -> tuple[str, str, str] | None:
+    """A Grep over folder ``base`` limited by ``glob``/``type``: R1 only when an indexed file can match.
+
+    Each limit is a list of alternatives; a file must satisfy every limit, so one
+    limit that no indexed file can match allows the search. Above the repository
+    root only the file-name part of a pattern is judged, at the root.
+    """
+
+    ancestor = _strictly_contains(base, ctx.root)
+    scope = ctx.fork()
+    scope.cwd = ctx.root if ancestor else base
+    first: str | None = None
+    for patterns in limits:
+        hit = None
+        for pattern in patterns:
+            hit = scope.indexed(_anywhere(pattern, ancestor))
+            if hit:
+                break
+        if not hit:
+            return None
+        first = first or hit
+    return None if first is None else ("R1", first, detail)
+
+
 def _discovery_tool_verdict(
     ctx: _Context, tool_name: str, tool_input: dict[str, object]
 ) -> tuple[str, str, str] | None:
@@ -2044,6 +2328,17 @@ def _discovery_tool_verdict(
         return rule, str(raw) if raw is not None else ".", detail
     scope = ctx.fork()
     scope.cwd = base
+    if rule == "R1" and base.is_dir():
+        limits = [
+            limit
+            for limit in (
+                _grep_glob_limit(tool_input.get("glob")),
+                _grep_type_limit(tool_input.get("type")),
+            )
+            if limit
+        ]
+        if limits:
+            return _limited_search_verdict(ctx, base, limits, detail)
     operand = pattern if isinstance(pattern, str) and pattern.strip() else "."
     if rule == "R1":
         search_root: Path | None = base
@@ -2208,8 +2503,14 @@ def _evaluate(
     root: str | os.PathLike[str],
     cwd: object = None,
     session_id: object = None,
+    held: list[_Context] | None = None,
 ) -> tuple[str, str, str] | None:
-    """``(rule_id, reason, target)`` of the first rule the call breaks, else None."""
+    """``(rule_id, reason, target)`` of the first rule the call breaks, else None.
+
+    ``held``: when a list is given, the context built here is appended to it and its
+    membership stays open, so the caller can reuse the one policy and membership;
+    the caller then closes ``membership``. Without it the membership is closed here.
+    """
 
     if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
         return None
@@ -2223,9 +2524,12 @@ def _evaluate(
     membership = SourceGraphMembership(base)
     try:
         ctx = _Context(base, where, dialect, load_index_policy(base), membership)
+        if held is not None:
+            held.append(ctx)
         verdict = _tool_verdict(ctx, tool_name, tool_input, session_id)
     finally:
-        membership.close()
+        if not held:  # not handed over: no list given, or the context was never built
+            membership.close()
     if verdict is None:
         return None
     rule, target, detail = verdict
@@ -2386,7 +2690,13 @@ def _indexed_operand(ctx: _Context, arg: str, script: Path | None) -> bool:
 
 
 def scratch_reader_match(
-    tool_name: object, tool_input: object, root: str | os.PathLike[str], cwd: object = None
+    tool_name: object,
+    tool_input: object,
+    root: str | os.PathLike[str],
+    cwd: object = None,
+    *,
+    policy: IndexPolicy | None = None,
+    membership: SourceGraphMembership | None = None,
 ) -> tuple[str, str] | None:
     """``(class, recipe_id)`` when a python/node command runs a ``.scratch/`` script on an indexed path.
 
@@ -2394,6 +2704,10 @@ def scratch_reader_match(
     when no other argument is an existing indexed file or a glob below an indexed
     folder, and while Source Graph's database is missing or unreadable (the
     membership is then unknown, never "indexed"). The script is never opened.
+
+    ``policy`` and ``membership`` (both, or neither) are the ones the caller's
+    ``_evaluate`` already built: they are reused, and the membership stays open
+    for its owner. Without them this builds and closes its own.
     """
 
     if tool_name not in ("Bash", "PowerShell") or not isinstance(tool_input, dict):
@@ -2407,9 +2721,16 @@ def scratch_reader_match(
     if isinstance(cwd, (str, Path)) and str(cwd).strip():
         where = Path(os.path.realpath(base / cwd))
     dialect = "pwsh" if tool_name == "PowerShell" else "bash"
-    membership = SourceGraphMembership(base)
+    reuse = policy is not None and membership is not None
+    active = membership if reuse and membership is not None else SourceGraphMembership(base)
     try:
-        ctx = _Context(base, where, dialect, load_index_policy(base), membership)
+        ctx = _Context(
+            base,
+            where,
+            dialect,
+            policy if reuse and policy is not None else load_index_policy(base),
+            active,
+        )
         segments, _ = _Lexer(text, dialect).run()
         for segment in segments:
             words = _command_words(segment.words, dialect)
@@ -2422,12 +2743,13 @@ def scratch_reader_match(
             script = ctx.path(args[at])
             if script is None or ctx.scratch(script) is None or not script.is_file():
                 continue
-            if membership.member(".", True) is None:
+            if active.member(".", True) is None:
                 return None
             if any(_indexed_operand(ctx, arg, script) for i, arg in enumerate(args) if i != at):
                 return SCRATCH_READER_CLASS, SCRATCH_READER_RECIPE_ID
     finally:
-        membership.close()
+        if not reuse:
+            active.close()
     return None
 
 
@@ -4020,6 +4342,7 @@ def main(argv: list[str] | None = None) -> int:
     """
 
     args = sys.argv[1:] if argv is None else list(argv)
+    held: list[_Context] = []  # this run's one policy and membership, closed in ``finally``
     try:
         if "--reminder" in args:
             return _reminder_main()
@@ -4040,6 +4363,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             payload.get("cwd"),
             session_id=payload.get("session_id"),
+            held=held,
         )
         # Built-in Grep/Glob are judged by path (R1/R2), so an allowed one --
         # an unindexed, gitignored or outside target -- needs no restart hint.
@@ -4053,7 +4377,12 @@ def main(argv: list[str] | None = None) -> int:
             # The hint names a manager-only tool and the log counts manager hand
             # commands, so a worker or MCP-less session gets neither.
             match = hand_command_match(tool_name, payload.get("tool_input")) or scratch_reader_match(
-                tool_name, payload.get("tool_input"), root, payload.get("cwd")
+                tool_name,
+                payload.get("tool_input"),
+                root,
+                payload.get("cwd"),
+                policy=held[0].policy if held else None,
+                membership=held[0].membership if held else None,
             )
             if (
                 match is not None
@@ -4079,6 +4408,9 @@ def main(argv: list[str] | None = None) -> int:
         })
     except Exception:
         return 0
+    finally:
+        for context in held:
+            context.membership.close()
     return 0
 
 
