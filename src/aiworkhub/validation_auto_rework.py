@@ -1278,7 +1278,8 @@ def _gate_flake_record(
     verdicts: list[dict[str, Any]] = []
     if not timed_out:
         card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
-        base_oid = _evidence_base_oid(evidence)
+        # NF-2026-03343: the commit the rows really ran on (the recorded HEAD when one exists).
+        base_oid = _replay_base_oid(repo, evidence)
         # The same adapter id _base_triage reads from the planned record, which is built from this metadata.
         adapter_id = str(metadata.get("adapter_id") or "").strip()
         replayable: list[bool] = []
@@ -1677,6 +1678,7 @@ def _base_triage(
             request_id=str(evidence.get("request_id") or ""),
             evidence=evidence,
             roles=card.get("validation_roles"),
+            repo_root=repo,
         )
         # NF-2026-02940: a host-stage entry names no declared command; it is never base-run.
         # NF-2026-02986: neither is a quality-gate entry (a whole gate command).
@@ -1883,14 +1885,20 @@ def _auto_amend(repo: Path, task_id: str, paths: Any) -> str:
 
 
 def _wake_amend_failed(repo: Path, task_id: str, request_id: str) -> bool:
-    """Wake the manager for an un-amended pending card; never raises.
+    """Wake the manager for a card a return left unwoken; never raises.
 
     ``_wake_manager`` only fires for a card still in review; after the pinned
     reject the card is pending, so the pending-card ``launch_failed`` wake
-    bound to the same request carries it when the review wake cannot.
+    bound to the same request carries it when the review wake cannot. A raise
+    from the review wake does not skip that second lane (NF-2026-03343).
     """
     try:
-        return _wake_manager(repo, task_id, request_id) or _wake_relaunch_failed(repo, task_id, request_id)
+        if _wake_manager(repo, task_id, request_id):
+            return True
+    except Exception:  # noqa: BLE001 -- the second lane still runs
+        pass
+    try:
+        return _wake_relaunch_failed(repo, task_id, request_id)
     except Exception:  # noqa: BLE001 -- still record the receipt
         return False
 
@@ -2368,6 +2376,9 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
         return receipt
     # NF-2026-02986: a base_red_or_flake gate failure takes the same provider-free replay.
     if record.get("decision") in _REPLAY_DECISIONS:
+        # NF-2026-03343: a replay starts like a return, so a manager accept of this request wins.
+        if _manager_accept_in_flight(repo, request_id, task_id):
+            return _defer_to_manager_accept(repo, task_id, receipt)
         return _replay_load_flake(manager, repo, task_id, request_id, record, receipt)
     if record.get("terminal_state") == PROMOTION_CONFLICT_STATE:
         # NF-2026-03309: no command failed, so there is nothing to triage on the base.
@@ -2398,6 +2409,17 @@ def _base_receipt(request_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _defer_to_manager_accept(repo: Path, task_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
+    """The deferred receipt a return or a replay answers while a manager accept is in flight.
+
+    NF-2026-02944 / NF-2026-03343: the accept owns the card, so the auto-return
+    records the deferral and touches nothing else.
+    """
+    receipt["state"] = DEFERRED_MANAGER_ACCEPT_IN_FLIGHT
+    _record_event(repo, task_id, receipt)
+    return receipt
+
+
 def _return_to_worker(
     manager: Manager, repo: Path, task_id: str, request_id: str, event: Mapping[str, Any],
     card: Mapping[str, Any], record: Mapping[str, Any], receipt: dict[str, Any],
@@ -2412,9 +2434,7 @@ def _return_to_worker(
     such accept.
     """
     if not own_accept and _manager_accept_in_flight(repo, request_id, task_id):
-        receipt["state"] = DEFERRED_MANAGER_ACCEPT_IN_FLIGHT
-        _record_event(repo, task_id, receipt)
-        return receipt
+        return _defer_to_manager_accept(repo, task_id, receipt)
     reason = str(record.get("reason") or "")
     reject = _reject_pinned(manager, task_id, reason, request_id)
     if _reject_refused(repo, task_id, request_id, receipt, reject, reason):
@@ -2524,10 +2544,8 @@ def _record_failed_return(
         "state": "failed",
         "error": error_text[:300],
     }
-    try:
-        receipt["manager_woken"] = _wake_manager(repo, task_id, request_id)
-    except Exception:  # noqa: BLE001 -- the deferred-review grace wake remains
-        receipt["manager_woken"] = False
+    # NF-2026-03343: the same two-lane wake an amend failure uses; it never raises.
+    receipt["manager_woken"] = _wake_amend_failed(repo, task_id, request_id)
     # NF-2026-02869: the durable receipt is what the review packet reads, so
     # a crashed auto-return is no longer reported as still scheduled. Only
     # the exception class is stored: a message may carry provider text.

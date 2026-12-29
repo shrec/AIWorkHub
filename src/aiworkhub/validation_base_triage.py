@@ -158,7 +158,8 @@ def _prune(directory: Path, now: float) -> None:
 
 
 def _cache_write(
-    repo: Path, key: str, entry: Mapping[str, Any], now: float, spec: RunCacheSpec = BASE_RUN_CACHE
+    repo: Path, key: str, entry: Mapping[str, Any], now: float, spec: RunCacheSpec = BASE_RUN_CACHE,
+    *, prune: bool = True,
 ) -> None:
     directory = cache_dir(repo, spec)
     directory.mkdir(parents=True, exist_ok=True)
@@ -181,7 +182,8 @@ def _cache_write(
                 scratch.unlink()
             except OSError:
                 pass
-    _prune(directory, now)
+    if prune:
+        _prune(directory, now)
 
 
 def base_tree(repo: str | Path, base_oid: str) -> str:
@@ -498,6 +500,7 @@ def _triage(
             rows = run_base(repo, card, adapter_id, base_oid, pending)
         except Exception as exc:  # noqa: BLE001 -- create/run failures are unrunnable
             return _unrunnable(base, f"base_run_raised:{type(exc).__name__}")
+        wrote = False
         for index, command in enumerate(pending):
             row = rows[index] if index < len(rows) else None
             outcome, reason = _row_outcome(row)
@@ -522,9 +525,18 @@ def _triage(
                 if ids:
                     cached_entry["base_failed_node_ids"] = sorted(ids)
                 try:
-                    _cache_write(repo, cache_key(command, tree, adapter_id), cached_entry, now())
+                    _cache_write(
+                        repo, cache_key(command, tree, adapter_id), cached_entry, now(), prune=False
+                    )
+                    wrote = True
                 except OSError:
                     pass  # an unwritable cache only costs a re-run next time
+        if wrote:
+            # One prune per run: each write above skipped it (NF-2026-03343).
+            try:
+                _prune(cache_dir(repo, BASE_RUN_CACHE), now())
+            except OSError:
+                pass  # an unpruned cache only costs a later scan
     ordered = [
         _judge(results[command], candidate_rows.get(command)) for command in dict.fromkeys(commands)
     ]

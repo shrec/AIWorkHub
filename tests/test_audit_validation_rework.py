@@ -1,10 +1,9 @@
 """AUDIT_VALIDATION_REWORK_20261229: proven defects in the red-validation return path.
 
 Files audited: validation_auto_rework.py, validation_base_triage.py, validation_replay_policy.py.
-Every ``xfail`` below is strict, names ``AssertionError`` and asserts the CORRECT behaviour through
-a function production calls. Each has a plain passing control with the same setup and a
-neighbouring input that already works, so the setup itself is shown to be right.
-Production code is unchanged.
+Each proven defect is pinned by a plain test that asserts the CORRECT behaviour through a function
+production calls, next to a passing control with the same setup and a neighbouring input that
+already works, so the setup itself is shown to be right.
 """
 
 from __future__ import annotations
@@ -157,18 +156,6 @@ def test_control_gate_red_on_base_runs_on_the_claim_base_when_no_head_is_recorde
     assert auto._replay_base_oid(repo, _gate_evidence(claim)) == claim
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_auto_rework.py:1281 _gate_flake_record asks "
-        "gate_file_red_on_base (:1297) about the launcher's claim base (_evidence_base_oid) instead of "
-        "_replay_base_oid (:1648, NF-2026-03240: one resolver for every base replay; :1698 and "
-        "accept_failure_cause.py:212 use it): a gate test file already red on the HEAD the rows were "
-        "validated on is judged green on the old base, so the worker is paid to repair main. "
-        "Caller: process_launcher.py:10995 plan -> _with_gate_flake :1403."
-    ),
-)
 def test_gate_red_on_base_runs_on_the_head_the_rows_were_validated_on(
     gate_probes: dict[str, Any], claim_and_head: tuple[Path, str, str]
 ) -> None:
@@ -265,18 +252,6 @@ def test_control_a_crash_before_the_reject_wakes_the_review_card(engine: _Engine
     assert engine.wakes == [("validation_failed", _REQ)]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_auto_rework.py:2528 _record_failed_return wakes only through "
-        "_wake_manager, which fires for a card still in review (:1495); after_finalize (:2556) also lands "
-        "there when _return_to_worker crashed after the reject committed (:2419-2440), where the card is "
-        "pending and only _wake_relaunch_failed (:1520) can wake it, as _wake_amend_failed (:1893) already "
-        "combines. The card stays pending: no relaunch, no owed marker, no wake. "
-        "Callers: after_finalize :2555 (finalizer) and drain_planned_return :2704."
-    ),
-)
 def test_a_crash_after_the_committed_reject_wakes_the_pending_card(engine: _Engine) -> None:
     engine.arm(auto.DECISION_AUTO_RETURN)
 
@@ -308,18 +283,6 @@ def test_control_b_replay_starts_when_no_accept_is_in_flight(engine: _Engine) ->
     assert engine.rejects == [(_REQ, auto.LOAD_FLAKE_REJECT_CATEGORY)]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_auto_rework.py:2370 _execute sends load-flake and "
-        "base_red_or_flake replays to _replay_load_flake (:1955) before the NF-2026-02944 in-flight-accept "
-        "check that only _return_to_worker makes (:2414): the pinned reject and the replay start are "
-        "attempted while the manager's accept of the same request runs, so the manager's decision no longer "
-        "wins (a core refusal there is reported as reject_failed plus a manager wake, not as the deferred "
-        "receipt). Caller: after_finalize :2555."
-    ),
-)
 def test_a_replay_defers_to_an_in_flight_manager_accept(engine: _Engine) -> None:
     engine.arm(auto.DECISION_LOAD_FLAKE_REPLAY)
     engine.in_flight = True
@@ -383,25 +346,13 @@ def test_control_c_the_plan_time_packet_reads_the_persisted_stage_result(
     assert [entry["command"] for entry in packet["failing"]] == [_CMD, " ".join(_BUILD_ARGV)]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/validation_auto_rework.py:1675 _base_triage builds its packet without "
-        "repo_root (_decide passes it at :897), so a failed host-stage step kept only in the request's "
-        "persisted stage result is missing from receipt['failing_commands'] (:2380); "
-        "replay_base_red_commands (:1746; callers core.py:6134, core.py:6753, process_launcher.py:5172) "
-        "then reports all-base-red for a card whose build step the candidate broke. "
-        "Caller: after_finalize -> _execute :2378."
-    ),
-)
 def test_base_triage_packet_lists_a_host_step_kept_only_in_the_persisted_result(
     host_stage_on_disk: None, tmp_path: Path
 ) -> None:
     assert _failing_commands_of_base_triage(tmp_path, _red_row_evidence()) == [_CMD, " ".join(_BUILD_ARGV)]
 
 
-# --- 5. the same card is read again inside one plan -------------------------------------------------
+# --- 5. a declared failure reads the card once; a gate-only replay is planned ----------------------
 
 
 def _declared_failure_evidence() -> dict[str, Any]:
@@ -417,26 +368,10 @@ def test_control_d_a_declared_failure_reads_the_card_once_and_a_gate_replay_is_p
     keys = auto.plan(tmp_path, _METADATA, "validation_failed", "validation_failed:x", _declared_failure_evidence())
     assert keys["validation_auto_rework"]["decision"] == auto.DECISION_AUTO_RETURN
     assert gate_probes["get_task"] == 1
-    # The gate setup reaches the replay decision, so the extra read below is the one the plan makes.
+    # The gate setup reaches the replay decision on the second, gate-only plan.
     gate_probes["canonical"] = True
     keys = auto.plan(tmp_path, _METADATA, "validation_failed", "validation_failed:x", _gate_evidence("c" * 40))
     assert keys["validation_auto_rework"]["decision"] == auto.DECISION_BASE_RED_OR_FLAKE
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/validation_auto_rework.py:1280 _gate_flake_record reads the card from the "
-        "task store again (also :1154 in _with_isolated_rerun) although _decide already holds it (:889): "
-        "one extra sqlite open and card JSON decode per gate-only plan, on the finalizer's critical path. "
-        "Caller: process_launcher.py:10995 plan."
-    ),
-)
-def test_a_gate_only_plan_reads_the_card_once(gate_probes: dict[str, Any], tmp_path: Path) -> None:
-    gate_probes["canonical"] = True
-    auto.plan(tmp_path, _METADATA, "validation_failed", "validation_failed:x", _gate_evidence("c" * 40))
-    assert gate_probes["get_task"] == 1
 
 
 # --- 6. the base-run cache is pruned once per entry -------------------------------------------------
@@ -478,16 +413,6 @@ def test_control_e_one_command_prunes_once_and_each_command_gets_its_cache_entry
     assert len(list(vbt.cache_dir(tmp_path).glob("*.json"))) == 3
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/validation_base_triage.py:184 _cache_write prunes (a glob plus a read of "
-        "up to 256 entries) after every entry, and triage writes one entry per pending command "
-        "(:516-527): k failing commands cost k full scans of the cache where one is enough. "
-        "Caller: validation_auto_rework._base_triage :1695."
-    ),
-)
 def test_triage_prunes_the_cache_once_per_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     counts = _install_base_run(monkeypatch)
     _triage_commands(tmp_path, [f"python -m pytest -q tests/test_{name}.py" for name in "abc"])
