@@ -41,7 +41,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
@@ -176,7 +176,7 @@ ATTEMPT_TABLE = (
     "state TEXT NOT NULL, owner TEXT NOT NULL, owner_pid INTEGER NOT NULL DEFAULT 0, "
     "owner_start_ticks TEXT NOT NULL DEFAULT '', outcome_json TEXT NOT NULL DEFAULT '{}', "
     "declined_recorded INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, "
-    "finished_at TEXT NOT NULL DEFAULT '')"
+    "finished_at TEXT NOT NULL DEFAULT '', begun_at TEXT NOT NULL DEFAULT '')"
 )
 
 
@@ -780,6 +780,7 @@ def run_attempt(
     accept_fn: Callable[..., Any] = run_accept,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
+    begin_fn: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Decide eligibility, then accept. Returns the outcome; never raises.
 
@@ -807,6 +808,11 @@ def run_attempt(
         # NF-2026-03128: only an accept whose high class widened carries the
         # manager's high-risk confirmation; every other accept is today's call.
         confirm = {"confirm_high_risk": True} if widened_high(packet) else {}
+        # NF-2026-03326: the begin is recorded once, before the first accept call
+        # and never per host-pending poll. A failed write fails the attempt here,
+        # so an accept whose begin is unrecorded is never started.
+        if begin_fn is not None:
+            begin_fn()
         accepted = host_validation_stage.wait_out_host_pending(
             lambda: accept_fn(
                 manager, repo=repo, task_id=task_id, request_id=request_id, **confirm
@@ -911,14 +917,31 @@ class AutoAcceptRunner:
         return self._executor
 
     def submit(
-        self, chain_id: int, manager: Any, *, repo: str | Path, task_id: str, request_id: str
+        self,
+        chain_id: int,
+        manager: Any,
+        *,
+        repo: str | Path,
+        task_id: str,
+        request_id: str,
+        begin_fn: Callable[[], None] | None = None,
     ) -> bool:
         """Start the attempt :meth:`reserve` claimed for ``chain_id``.
 
         False when ``chain_id`` was never reserved (its claim did not commit,
-        or it was released) or its attempt already started.
+        or it was released) or its attempt already started. The attempt records
+        its begin through ``begin_fn``, by default :func:`record_begun` for this
+        runner's row.
         """
         chain = int(chain_id)
+        def _record_own_begin() -> None:
+            record_begun(
+                repo, chain_id=chain, owner=self.owner,
+                now=datetime.now(timezone.utc).isoformat(),
+            )
+
+        begin = begin_fn if begin_fn is not None else _record_own_begin
+
         with self._lock:
             if chain not in self._reserved or chain in self._futures or chain in self._results:
                 return False
@@ -930,6 +953,7 @@ class AutoAcceptRunner:
                 request_id=request_id,
                 packet_fn=self.packet_fn,
                 accept_fn=self.accept_fn,
+                begin_fn=begin,
             )
             self._reserved.discard(chain)
             self._futures[chain] = future
@@ -1023,6 +1047,9 @@ class Attempt(NamedTuple):
     owner_start_ticks: str = ""
     # The ``now`` claim_attempt stored; bounds how long an unknown owner defers.
     started_at: str = ""
+    # When run_attempt recorded that the accept is about to start; empty means
+    # the attempt was only queued and may be claimed again by a later runner.
+    begun_at: str = ""
 
 
 class Decision(NamedTuple):
@@ -1048,11 +1075,49 @@ def _bounded_json(value: Mapping[str, Any]) -> str:
     return json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)[:MAX_OUTCOME_BYTES]
 
 
-def read_attempt(conn: sqlite3.Connection, chain_id: int) -> Attempt | None:
+def _has_begun_column(conn: sqlite3.Connection) -> bool:
+    return any(
+        str(row[1]) == "begun_at"
+        for row in conn.execute("PRAGMA table_info(auto_accept_lane_attempts)").fetchall()
+    )
+
+
+def ensure_attempt_table(conn: sqlite3.Connection) -> None:
+    """Create the attempt table, or add ``begun_at`` to one made before it existed.
+
+    The one place the table is ensured. A row claimed before the column existed
+    has an unknown begin state, so the same step backfills it as begun (never
+    re-run); the ALTER and the backfill commit together or not at all.
+    """
     conn.execute(ATTEMPT_TABLE)
+    if _has_begun_column(conn):
+        return
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not _has_begun_column(conn):  # re-checked under the write lock
+            conn.execute(
+                "ALTER TABLE auto_accept_lane_attempts "
+                "ADD COLUMN begun_at TEXT NOT NULL DEFAULT ''"
+            )
+            conn.execute(
+                "UPDATE auto_accept_lane_attempts "
+                "SET begun_at=COALESCE(NULLIF(started_at, ''), 'legacy')"
+            )
+    except BaseException:
+        if own:
+            conn.rollback()
+        raise
+    if own:
+        conn.commit()
+
+
+def read_attempt(conn: sqlite3.Connection, chain_id: int) -> Attempt | None:
+    ensure_attempt_table(conn)
     row = conn.execute(
         "SELECT chain_id, task_id, request_id, state, owner, outcome_json, declined_recorded, "
-        "owner_pid, owner_start_ticks, started_at FROM auto_accept_lane_attempts "
+        "owner_pid, owner_start_ticks, started_at, begun_at FROM auto_accept_lane_attempts "
         "WHERE chain_id=?",
         (int(chain_id),),
     ).fetchone()
@@ -1069,8 +1134,46 @@ def read_attempt(conn: sqlite3.Connection, chain_id: int) -> Attempt | None:
     return Attempt(
         int(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4]),
         outcome if isinstance(outcome, dict) else {}, bool(row[6]),
-        owner_pid, str(row[8] or ""), str(row[9] or ""),
+        owner_pid, str(row[8] or ""), str(row[9] or ""), str(row[10] or ""),
     )
+
+
+def record_begun(repo: str | Path, *, chain_id: int, owner: str, now: str) -> None:
+    """Stamp ``begun_at`` on the chain's running row, on its own short write connection.
+
+    Raises when the canonical store is not ready or the row is not this owner's
+    running, never-begun row: an unrecorded begin could later be re-run, so the
+    caller must not start the accept.
+    """
+    from . import core
+
+    # The canonical store's own writer: a leased connection that is not open
+    # while the accept runs, so the mark is its own short write.
+    with contextlib.closing(core._canonical_connect(repo=repo)) as conn, conn:
+        ensure_attempt_table(conn)
+        cursor = conn.execute(
+            "UPDATE auto_accept_lane_attempts SET begun_at=? "
+            "WHERE chain_id=? AND owner=? AND state=? AND begun_at=''",
+            (now, int(chain_id), str(owner), STATE_RUNNING),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("begin_mark_not_recorded")
+
+
+def reclaim_attempt(
+    conn: sqlite3.Connection, attempt: Attempt, runner: "AutoAcceptRunner", now: str
+) -> bool:
+    """Move a never-begun running row from its dead owner to ``runner``; False if lost."""
+    ticks = "" if runner.owner_start_ticks in (None, "") else str(runner.owner_start_ticks)
+    cursor = conn.execute(
+        "UPDATE auto_accept_lane_attempts SET owner=?, owner_pid=?, owner_start_ticks=?, "
+        "started_at=? WHERE chain_id=? AND owner=? AND state=? AND begun_at=''",
+        (
+            runner.owner, int(runner.owner_pid or 0), ticks, now, attempt.chain_id,
+            attempt.owner, STATE_RUNNING,
+        ),
+    )
+    return cursor.rowcount == 1
 
 
 def claim_attempt(
@@ -1090,7 +1193,7 @@ def claim_attempt(
     runner in another process can tell a live owner from a dead one
     (:func:`owner_liveness`) instead of guessing from the wall clock.
     """
-    conn.execute(ATTEMPT_TABLE)
+    ensure_attempt_table(conn)
     ticks = "" if owner_start_ticks in (None, "") else str(owner_start_ticks)
     cursor = conn.execute(
         "INSERT OR IGNORE INTO auto_accept_lane_attempts"
@@ -1334,9 +1437,12 @@ def settle(
     * running, owned by another runner whose process is alive -> ``defer``
       with the row left running; likewise while its liveness is unknown and
       the claim is younger than :data:`ATTEMPT_STALE_SECONDS`;
-    * running, owner provably dead, unknown past that cap, or this runner no
-      longer tracks its own row -> interrupted, which is a failure, so
-      ``manager_ready``; an attempt is never re-run;
+    * running, owner provably dead and the accept never began (``begun_at``
+      empty), lane enabled -> the row is claimed again for this runner and
+      answered ``submit`` like a new claim;
+    * running, owner provably dead with a begun accept, unknown past that cap,
+      or this runner no longer tracks its own row -> interrupted, which is a
+      failure, so ``manager_ready``; an attempt that began is never re-run;
     * accepted -> write the one ``auto_accepted`` task event and enqueue the one
       ``review_ready`` manager wake (:func:`enqueue_callback`); the caller
       projects the chain in the same transaction, so both are written once;
@@ -1374,6 +1480,18 @@ def settle(
         elif attempt.owner != runner.owner and _foreign_owner_may_run(attempt, now):
             # Another process owns this attempt and may still be accepting.
             return Decision(ACTION_DEFER)
+        elif (
+            enabled
+            and attempt.owner != runner.owner
+            and not attempt.begun_at
+            and owner_liveness(attempt.owner_pid, attempt.owner_start_ticks) == OWNER_DEAD
+        ):
+            # Queued by a runner that died before its accept began: nothing ran,
+            # so this runner takes the row over and submits it, once.
+            if not reclaim_attempt(conn, attempt, runner, now):
+                return Decision(ACTION_DEFER)
+            runner.reserve(chain_id)
+            return Decision(ACTION_SUBMIT)
         else:
             outcome = interrupted_outcome(task_id, request_id)
         finish_attempt(conn, chain_id=chain_id, outcome=outcome, now=now)

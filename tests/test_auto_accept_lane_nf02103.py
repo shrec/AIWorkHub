@@ -779,7 +779,7 @@ def _probe(monkeypatch, verdict) -> list[tuple[Any, Any]]:
 
 
 def _claim_foreign(
-    lane: "_Lane", *, pid: int = 4242, ticks: Any = "99", now: str = ""
+    lane: "_Lane", *, pid: int = 4242, ticks: Any = "99", now: str = "", begun: bool = False
 ) -> None:
     conn = sqlite3.connect(lane.db_path)
     try:
@@ -788,6 +788,12 @@ def _claim_foreign(
             owner="auto_accept_lane:other-process", now=now or _iso(),
             owner_pid=pid, owner_start_ticks=ticks,
         )
+        if begun:
+            # NF-2026-03326: only a row whose accept began is ever interrupted
+            # as dead; a merely queued one is claimed again.
+            conn.execute(
+                "UPDATE auto_accept_lane_attempts SET begun_at=? WHERE chain_id=7", (_iso(),)
+            )
         conn.commit()
     finally:
         conn.close()
@@ -840,7 +846,7 @@ def test_foreign_dead_owner_is_interrupted_and_falls_back(tmp_path, monkeypatch,
 
     lane = _Lane(tmp_path, monkeypatch, enabled=True, accept_fn=_accept_ok)
     lanes.append(lane)
-    _claim_foreign(lane)
+    _claim_foreign(lane, begun=True)
     _probe(monkeypatch, process_identity.PidIdentityVerdict.MISMATCH)
     assert lane.driver()._publish_completed_manager_ready() == 1
     assert lane.published == ["target-request"]
