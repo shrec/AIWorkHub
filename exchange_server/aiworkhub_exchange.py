@@ -174,130 +174,280 @@ SEVERITY_CHIP_CLASSES = {
     "info": "sev-info",
 }
 
+# Words people read for the stored statuses. URLs, the API and the ?status= filter keep the
+# stored words; only the pages show these.
+STATUS_WORDS = {
+    "new": "New",
+    "pulled": "Received",
+    "converted": "In work",
+    "fixed": "Fixed",
+    "rejected": "Declined",
+}
+# The four steps of a problem's life, in order; "rejected" is a side exit, not a step.
+STATUS_STEPS = ("new", "pulled", "converted", "fixed")
+STATUS_PILL_ORDER = (STATUS_FILTER_ALL, *STATUS_STEPS, "rejected")
+STATUS_PILL_WORDS = {STATUS_FILTER_ALL: "All", **STATUS_WORDS}
+# Only these severities have an edge colour in the stylesheet; any other gets none.
+SEVERITY_EDGE_CLASSES = {
+    "sev-critical": "edge-critical",
+    "sev-high": "edge-high",
+    "sev-medium": "edge-medium",
+    "sev-low": "edge-low",
+}
+# A hub is Online when last seen within 15 minutes (inclusive), Idle within 24 hours
+# (inclusive), Offline later or when the time cannot be read.
+HUB_ONLINE_SECONDS = 15 * 60
+HUB_IDLE_SECONDS = 24 * 60 * 60
+HUB_STATES = {"on": "Online", "idle": "Idle", "off": "Offline"}
+HUB_OLD_VERSION_HINT = "A newer version is in use on another hub"
+# Stored verdict -> (word for people, CSS class).
+VERDICT_WORDS = {
+    "confirmed_fixed": ("Works", "ok"),
+    "still_present": ("Still happens", "bad"),
+    "not_observed": ("Not seen", "na"),
+}
+TOP_TABS = (("/", "Problems"), ("/versions", "Versions"))
+REFRESH_SECONDS = 60
+
+LOGO_SVG = (
+    '<svg class="logo" viewBox="0 0 256 256" aria-hidden="true"><g fill="none" '
+    'stroke="currentColor" stroke-width="17" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M128 34 73 69v44m55-79 55 35v44"/>'
+    '<path d="m73 113-31 19v65l54 32 49-28m38-88 31 19v65l-54 32-53-31"/>'
+    '<path d="M128 92v59m0 0-32-19-24 14v34l28 16m28-45 32-19 25 14v34l-25 16-32-19"/></g>'
+    '<g fill="var(--node)"><circle cx="128" cy="34" r="14"/><circle cx="73" cy="113" r="14"/>'
+    '<circle cx="183" cy="113" r="14"/><circle cx="42" cy="197" r="14"/>'
+    '<circle cx="214" cy="197" r="14"/></g></svg>'
+)
+
 # Inline CSS only (no fonts, CDN or script), so the page works offline under the CSP.
-# Colour pairs meet WCAG AA in both the light and the dark scheme.
+# Colour pairs meet WCAG AA in both the light and the dark scheme. The last three rules
+# (.notice) style the sign-in notices; the approved design has no rule for them.
 PAGE_CSS = (
-    ":root{color-scheme:light dark;--bg:#f4f6f9;--panel:#ffffff;--text:#1b1f24;"
-    "--muted:#555f6b;--border:#d5dbe2;--field:#6e7781;--accent:#0b57d0;--on-accent:#ffffff;"
-    "--crit-bg:#fde2e4;--crit:#8a0c1e;--high-bg:#ffe6d1;--high:#7f3500;"
-    "--med-bg:#fff1bf;--med:#5f4500;--low-bg:#e1efff;--low:#0b4a8a;"
-    "--info-bg:#efe7fb;--info:#4f2a8a;--other-bg:#eceff3;--other:#363f4a;"
-    "--ok-bg:#dcf3e2;--ok:#11552a}"
-    "@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--panel:#171b22;--text:#e7eaee;"
-    "--muted:#a7b0bb;--border:#2e3540;--field:#7d8693;--accent:#8ab4f8;--on-accent:#0a1324;"
-    "--crit-bg:#4b141c;--crit:#ffb8c1;--high-bg:#4a2810;--high:#ffc896;"
-    "--med-bg:#3d3310;--med:#f3d778;--low-bg:#112f4e;--low:#a6d0ff;"
-    "--info-bg:#2f2147;--info:#d6c2ff;--other-bg:#262c35;--other:#cdd4dc;"
-    "--ok-bg:#123620;--ok:#97e3ae}}"
-    "*{box-sizing:border-box}"
-    "body{margin:0;background:var(--bg);color:var(--text);"
-    "font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif}"
-    "a{color:var(--accent)}"
+    ":root{color-scheme:light dark;--bg:#f3f6f8;--glow:#c9f3ec;--panel:#fff;--sunk:#f3f6f8;"
+    "--text:#0c1a26;--muted:#526170;--line:#dde4ea;--field:#718093;--accent:#0b7a70;"
+    "--accent-soft:#d8f3ef;--on-accent:#fff;--node:#0ea5b7;"
+    "--shadow:0 1px 2px rgb(12 26 38/.06),0 8px 24px -12px rgb(12 26 38/.18);"
+    "--crit-bg:#fde2e4;--crit:#8a0c1e;--crit-line:#d3344b;--high-bg:#ffe6d1;--high:#7f3500;"
+    "--high-line:#e07b28;--med-bg:#fff1bf;--med:#5f4500;--med-line:#d9ac17;--low-bg:#e1efff;"
+    "--low:#0b4a8a;--low-line:#5b9bdc;--info-bg:#efe7fb;--info:#4f2a8a;--other-bg:#eceff3;"
+    "--other:#363f4a;--ok-bg:#dcf3e2;--ok:#11552a;--ok-line:#1f9d55;--idle:#d9ac17;"
+    "--off:#9aa7b4}\n"
+    "@media (prefers-color-scheme:dark){:root{--bg:#07111f;--glow:#0c3a44;--panel:#0e1c2d;"
+    "--sunk:#0a1626;--text:#e8f0f6;--muted:#9fb1c1;--line:#1d3247;--field:#6f8598;"
+    "--accent:#2dd4bf;--accent-soft:#0f3a3d;--on-accent:#04231f;--node:#a5f3fc;"
+    "--shadow:0 1px 2px rgb(0 0 0/.4),0 12px 32px -16px rgb(0 0 0/.7);"
+    "--crit-bg:#4b141c;--crit:#ffb8c1;--crit-line:#f0566c;--high-bg:#4a2810;--high:#ffc896;"
+    "--high-line:#f2954a;--med-bg:#3d3310;--med:#f3d778;--med-line:#e3bd3c;--low-bg:#112f4e;"
+    "--low:#a6d0ff;--low-line:#5b9bdc;--info-bg:#2f2147;--info:#d6c2ff;--other-bg:#1c2b3b;"
+    "--other:#cdd4dc;--ok-bg:#123620;--ok:#97e3ae;--ok-line:#3ecb7a;--idle:#e3bd3c;"
+    "--off:#5d7285}}\n"
+    "*{box-sizing:border-box}\n"
+    "body{margin:0;min-height:100vh;color:var(--text);"
+    "background:radial-gradient(60rem 26rem at 78% -10rem,var(--glow),transparent 70%) "
+    "no-repeat,var(--bg);"
+    "font:15px/1.5 system-ui,-apple-system,'Segoe UI Variable Text','Segoe UI',Roboto,"
+    "'Helvetica Neue',Arial,sans-serif}\n"
+    "a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:3px}\n"
     "a:focus-visible,button:focus-visible,input:focus-visible"
-    "{outline:3px solid var(--accent);outline-offset:2px}"
+    "{outline:3px solid var(--accent);outline-offset:2px;border-radius:6px}\n"
     "code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',"
-    "monospace;font-size:.85em}"
-    ".muted{color:var(--muted)}.small{font-size:.85rem}"
-    ".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;"
-    "gap:.5rem 1rem;padding:.75rem 1.25rem;background:var(--panel);"
-    "border-bottom:1px solid var(--border)}"
-    ".brand{margin:0;font-size:1.15rem;font-weight:700;letter-spacing:-.01em}"
-    ".who{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;color:var(--muted)}"
-    ".who strong{color:var(--text)}.who form{margin:0}"
-    ".btn{font:inherit;font-weight:600;cursor:pointer;border-radius:8px;padding:.45rem .95rem;"
-    "border:1px solid var(--field);background:var(--panel);color:var(--text)}"
-    ".btn:hover{background:var(--bg)}"
-    ".btn-primary{width:100%;margin-top:1.25rem;padding:.6rem 1rem;background:var(--accent);"
-    "border-color:var(--accent);color:var(--on-accent)}"
-    ".btn-primary:hover{background:var(--accent);filter:brightness(1.08)}"
-    "main{max-width:1240px;margin:0 auto;padding:1.25rem}"
-    ".tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));"
-    "gap:1rem;margin-bottom:1.25rem}"
-    ".tile,.panel,.card{background:var(--panel);border:1px solid var(--border);"
-    "border-radius:12px}"
-    ".tile{padding:1rem 1.1rem}"
-    ".tile-label{color:var(--muted);font-size:.85rem;font-weight:600}"
-    ".tile-value{font-size:1.7rem;font-weight:700;line-height:1.2;margin:.3rem 0 .2rem;"
-    "overflow-wrap:anywhere}"
-    ".tile-note{color:var(--muted);font-size:.8rem}"
-    ".panel{padding:1rem 1.1rem;margin-bottom:1.25rem}"
-    ".panel h2{margin:0 0 .75rem;font-size:1.1rem}"
-    ".pills{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1rem;padding:0;list-style:none}"
-    ".pill{display:inline-flex;align-items:center;gap:.4rem;padding:.3rem .8rem;"
-    "border-radius:999px;border:1px solid var(--field);color:var(--text);"
-    "text-decoration:none;font-size:.9rem}"
-    ".pill:hover{background:var(--bg)}"
+    "monospace;font-size:.86em}\n"
+    "h2{margin:0;font-size:1.1rem;font-weight:650;letter-spacing:-.01em}\n"
+    "ul,ol,dl{margin:0;padding:0;list-style:none}\n"
+    ".muted{color:var(--muted)}.small{font-size:.83rem}.nowrap{white-space:nowrap}\n"
+    ".top{position:sticky;top:0;z-index:1;background:var(--panel);"
+    "border-bottom:1px solid var(--line)}\n"
+    ".top-in{max-width:1280px;margin:0 auto;padding:0 1.5rem;min-height:3.75rem;"
+    "display:flex;flex-wrap:wrap;align-items:center;gap:0 1.75rem}\n"
+    ".brand{display:flex;align-items:center;gap:.6rem;margin:0;font-size:1.1rem;"
+    "font-weight:500;letter-spacing:-.015em}\n"
+    ".brand b{font-weight:750;color:var(--accent)}\n"
+    ".logo{width:2rem;height:2rem;color:var(--accent);flex:none}\n"
+    ".tabs{display:flex;gap:1.25rem;align-self:stretch}\n"
+    ".tabs a{display:flex;align-items:center;padding:.5rem .1rem;color:var(--muted);"
+    "text-decoration:none;font-weight:600;border-bottom:2px solid transparent;"
+    "border-top:2px solid transparent}\n"
+    ".tabs a:hover{color:var(--text)}\n"
+    ".tabs a[aria-current=page]{color:var(--text);border-bottom-color:var(--accent)}\n"
+    ".who{display:flex;align-items:center;gap:.65rem;margin-left:auto;color:var(--muted);"
+    "font-size:.9rem}\n"
+    ".who strong{color:var(--text)}.who form{margin:0 0 0 .35rem}\n"
+    ".avatar{display:grid;place-items:center;width:1.9rem;height:1.9rem;border-radius:50%;"
+    "background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:.85rem}\n"
+    ".btn{font:inherit;font-weight:600;cursor:pointer;border-radius:9px;padding:.38rem .85rem;"
+    "border:1px solid var(--line);background:transparent;color:var(--text)}\n"
+    ".btn:hover{border-color:var(--field)}\n"
+    ".btn-primary{width:100%;margin-top:1.4rem;padding:.7rem 1rem;background:var(--accent);"
+    "border-color:var(--accent);color:var(--on-accent)}\n"
+    ".btn-primary:hover{border-color:var(--accent);filter:brightness(1.08)}\n"
+    "main{max-width:1280px;margin:0 auto;padding:1.75rem 1.5rem}\n"
+    "main.narrow{max-width:980px}\n"
+    ".tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12.5rem),1fr));"
+    "gap:1rem;margin-bottom:1.25rem}\n"
+    ".tile,.panel,.card{background:var(--panel);border:1px solid var(--line);"
+    "border-radius:16px;box-shadow:var(--shadow)}\n"
+    ".tile{padding:1.05rem 1.2rem}\n"
+    ".tile-label{color:var(--muted);font-size:.85rem;font-weight:600}\n"
+    ".tile-value{font-size:1.75rem;font-weight:680;line-height:1.2;letter-spacing:-.02em;"
+    "margin:.3rem 0 .25rem;overflow-wrap:anywhere}\n"
+    ".tile-note{color:var(--muted);font-size:.82rem}\n"
+    ".cols{display:grid;grid-template-columns:minmax(0,1fr) 21.5rem;gap:1.25rem;"
+    "align-items:start}\n"
+    ".panel{padding:1.2rem 1.3rem;margin-bottom:1.25rem}\n"
+    ".panel-head{display:flex;flex-wrap:wrap;align-items:baseline;"
+    "justify-content:space-between;gap:.25rem 1rem;margin-bottom:.9rem}\n"
+    ".pills{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.9rem}\n"
+    ".pill{display:inline-flex;align-items:center;gap:.45rem;padding:.28rem .8rem;"
+    "border-radius:999px;border:1px solid var(--line);color:var(--text);text-decoration:none;"
+    "font-size:.87rem;font-weight:550}\n"
+    ".pill span{color:var(--muted);font-variant-numeric:tabular-nums}\n"
+    ".pill:hover{border-color:var(--field)}\n"
     ".pill[aria-current=page]{background:var(--accent);border-color:var(--accent);"
-    "color:var(--on-accent);font-weight:600}"
-    ".table-wrap{overflow-x:auto}"
-    "table{width:100%;border-collapse:collapse}"
-    "th,td{text-align:left;vertical-align:top;padding:.6rem .55rem;"
-    "border-bottom:1px solid var(--border)}"
-    "th{font-size:.75rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;"
-    "color:var(--muted);white-space:nowrap}"
-    "tbody tr:last-child td{border-bottom:0}"
-    ".title{font-weight:600;overflow-wrap:anywhere}"
-    "td code{color:var(--muted)}"
-    ".chip{display:inline-block;padding:.1rem .6rem;border-radius:999px;font-size:.78rem;"
-    "font-weight:700;white-space:nowrap;border:1px solid transparent}"
+    "color:var(--on-accent)}\n"
+    ".pill[aria-current=page] span{color:inherit}\n"
+    ".pager{justify-content:flex-end;margin:.9rem 0 .5rem}\n"
+    ".problem{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 9.5rem 9.5rem;"
+    "gap:.35rem 1.5rem;align-items:center;padding:.95rem .25rem .95rem 1.1rem;"
+    "border-top:1px solid var(--line)}\n"
+    ".problem::before{content:'';position:absolute;left:0;top:.95rem;bottom:.95rem;width:4px;"
+    "border-radius:4px;background:var(--off)}\n"
+    ".edge-critical::before{background:var(--crit-line)}"
+    ".edge-high::before{background:var(--high-line)}"
+    ".edge-medium::before{background:var(--med-line)}"
+    ".edge-low::before{background:var(--low-line)}\n"
+    ".p-title{font-weight:600;line-height:1.4;overflow-wrap:anywhere}\n"
+    ".p-title a{color:inherit;text-decoration:none}\n"
+    ".p-title a:hover{color:var(--accent);text-decoration:underline}\n"
+    ".p-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem .65rem;margin-top:.35rem;"
+    "color:var(--muted);font-size:.85rem}\n"
+    ".p-meta code{overflow-wrap:anywhere}\n"
+    ".p-cost,.p-side{display:grid;gap:.3rem;justify-items:start}\n"
+    ".p-cost strong{font-weight:650;font-variant-numeric:tabular-nums}\n"
+    ".meter{display:block;width:100%;height:6px;border-radius:4px;background:var(--other-bg);"
+    "overflow:hidden}\n"
+    ".meter i{display:block;height:100%;min-width:3px;border-radius:0 4px 4px 0;"
+    "background:var(--accent)}\n"
+    ".meter-none{background:repeating-linear-gradient(90deg,var(--line) 0 6px,transparent 6px 10px)}\n"
+    ".chip{display:inline-block;padding:.08rem .6rem;border-radius:999px;font-size:.77rem;"
+    "font-weight:700;white-space:nowrap}\n"
     ".sev-critical{background:var(--crit-bg);color:var(--crit)}"
     ".sev-high{background:var(--high-bg);color:var(--high)}"
     ".sev-medium{background:var(--med-bg);color:var(--med)}"
     ".sev-low{background:var(--low-bg);color:var(--low)}"
     ".sev-info{background:var(--info-bg);color:var(--info)}"
-    ".sev-other{background:var(--other-bg);color:var(--other)}"
-    ".badge-measured{background:var(--ok-bg);color:var(--ok)}"
-    ".badge-unmeasured{color:var(--muted);border:1px dashed var(--field)}"
-    "footer{padding:.5rem 0 1.5rem}"
-    "body.center{min-height:100vh;display:grid;place-items:center}"
-    ".login{width:100%;max-width:25rem;padding:1.25rem}"
-    ".card{padding:1.75rem 1.5rem}"
-    ".card .brand{font-size:1.35rem;margin-bottom:.25rem}"
-    ".login-form label{display:block;font-weight:600;margin:1rem 0 .35rem}"
-    ".login-form input{display:block;width:100%;font:inherit;padding:.55rem .7rem;"
-    "border-radius:8px;border:1px solid var(--field);background:var(--bg);color:var(--text)}"
-    ".alert{margin:1rem 0 0;padding:.6rem .8rem;border-radius:8px;background:var(--crit-bg);"
-    "color:var(--crit);font-weight:600}"
-    ".notice{margin:1rem 0 0;padding:.75rem .9rem;border-radius:8px;background:var(--low-bg);"
-    "color:var(--low)}"
-    ".notice p{margin:0 0 .5rem}"
-    ".opinion{margin:.2rem 0 .75rem;white-space:pre-wrap;overflow-wrap:anywhere}"
-    ".who a{margin-right:.75rem}"
-    ".notice pre{margin:0;padding:.5rem .6rem;border-radius:6px;background:var(--panel);"
-    "color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}"
-    "@media (max-width:760px){main{padding:.85rem}.top{padding:.75rem .85rem}"
-    ".grid-table thead{position:absolute;width:1px;height:1px;overflow:hidden;"
-    "clip:rect(0 0 0 0);white-space:nowrap}"
-    ".grid-table,.grid-table tbody,.grid-table tr,.grid-table td{display:block;width:100%}"
-    ".grid-table tr{border:1px solid var(--border);border-radius:10px;padding:.4rem .75rem;"
-    "margin-bottom:.75rem}"
-    ".grid-table td,tbody tr:last-child td{border:0;padding:.3rem 0}"
-    ".grid-table td::before{display:block;color:var(--muted);font-size:.72rem;"
-    "font-weight:700;text-transform:uppercase;letter-spacing:.05em}"
-    ".problems td:nth-child(1)::before{content:'Problem'}"
-    ".problems td:nth-child(2)::before{content:'Tool'}"
-    ".problems td:nth-child(3)::before{content:'Kind'}"
-    ".problems td:nth-child(4)::before{content:'Severity'}"
-    ".problems td:nth-child(5)::before{content:'Data'}"
-    ".problems td:nth-child(6)::before{content:'Measured cost'}"
-    ".problems td:nth-child(7)::before{content:'Evidence'}"
-    ".problems td:nth-child(8)::before{content:'Status'}"
-    ".problems td:nth-child(9)::before{content:'Fixed in'}"
-    ".problems td:nth-child(10)::before{content:'Confirmations'}"
-    ".hubs td:nth-child(1)::before{content:'Label'}"
-    ".hubs td:nth-child(2)::before{content:'Hub'}"
-    ".hubs td:nth-child(3)::before{content:'Version'}"
-    ".hubs td:nth-child(4)::before{content:'Last seen'}"
-    ".hubs td:nth-child(5)::before{content:'Status'}"
-    ".versionhist td:nth-child(1)::before{content:'Version'}"
-    ".versionhist td:nth-child(2)::before{content:'Reports'}"
-    ".versionhist td:nth-child(3)::before{content:'Measured'}"
-    ".versionhist td:nth-child(4)::before{content:'Unmeasured'}"
-    ".versionhist td:nth-child(5)::before{content:'Occurrences'}"
-    ".versionhist td:nth-child(6)::before{content:'Lost seconds'}"
-    ".versionhist td:nth-child(7)::before{content:'Lost tokens'}"
-    ".versionhist td:nth-child(8)::before{content:'Sample'}"
-    ".grid-table td[colspan]::before{content:none}}"
+    ".sev-other{background:var(--other-bg);color:var(--other)}\n"
+    ".state{display:inline-flex;align-items:center;gap:.5rem;font-size:.87rem;font-weight:650;"
+    "white-space:nowrap}\n"
+    ".track{display:inline-flex;gap:2px}\n"
+    ".track i{width:12px;height:5px;border-radius:2px;background:var(--line)}\n"
+    ".track i.on{background:var(--accent)}\n"
+    ".state-fixed .track i.on{background:var(--ok-line)}\n"
+    ".state-rejected{color:var(--muted)}\n"
+    ".hubs{display:grid;grid-template-columns:minmax(0,1fr);gap:.75rem}\n"
+    ".hub{padding:.85rem .95rem;border-radius:12px;background:var(--sunk);"
+    "border:1px solid var(--line)}\n"
+    ".hub-top{display:flex;align-items:center;gap:.55rem;min-width:0}\n"
+    ".hub-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+    "font-weight:650}\n"
+    ".hub-top .ver{margin-left:auto}\n"
+    ".hub-top+.small{margin:.1rem 0 0 1.2rem}\n"
+    ".dot{flex:none;display:inline-block;width:.6rem;height:.6rem;border-radius:50%;"
+    "background:var(--off)}\n"
+    ".hub-on .dot,.dot-on{background:var(--ok-line);"
+    "box-shadow:0 0 0 3px color-mix(in srgb,var(--ok-line) 22%,transparent)}\n"
+    ".hub-idle .dot{background:var(--idle)}\n"
+    ".tile-note .dot{margin:0 .5rem 0 .2rem;width:.5rem;height:.5rem}\n"
+    ".hub-off{background:transparent;border-style:dashed}\n"
+    ".ver{flex:none;padding:.05rem .5rem;border-radius:6px;background:var(--other-bg);"
+    "color:var(--other);font-size:.78rem;font-weight:650;font-variant-numeric:tabular-nums;"
+    "white-space:nowrap}\n"
+    ".ver-old{background:var(--med-bg);color:var(--med)}\n"
+    ".counts{display:grid;grid-template-columns:repeat(3,1fr);gap:.55rem .75rem;"
+    "margin-top:.75rem;padding-top:.7rem;border-top:1px solid var(--line)}\n"
+    ".counts div{display:flex;flex-direction:column-reverse}\n"
+    ".counts dt{color:var(--muted);font-size:.76rem}\n"
+    ".counts dd{margin:0;font-weight:680;font-size:1.05rem;line-height:1.2;"
+    "font-variant-numeric:tabular-nums}\n"
+    ".nostatus{margin:.55rem 0 0 1.2rem}\n"
+    ".hub-wide{padding:1rem 1.1rem}.hub-wide p{margin:.5rem 0 .25rem 1.2rem}"
+    ".hub-wide .links{margin-left:1.2rem}\n"
+    ".uptodate{color:var(--muted);font-size:.9rem}\n"
+    ".links li{padding:.3rem 0;overflow-wrap:anywhere}.links .state,.links .ver{margin-left:.4rem}\n"
+    ".empty{display:grid;justify-items:center;text-align:center;gap:.25rem;padding:3rem 1rem;"
+    "color:var(--muted)}\n"
+    ".empty strong{color:var(--text);font-size:1.05rem}.empty p{margin:0;max-width:26rem}\n"
+    ".empty .logo{width:4rem;height:4rem;opacity:.55;margin-bottom:.5rem}\n"
+    ".crumb{margin:0 0 .9rem;font-weight:600}.crumb a{text-decoration:none}\n"
+    ".hero{padding:1.5rem 1.6rem}\n"
+    ".hero .p-meta{margin:0}\n"
+    ".hero-title{margin:.7rem 0 1.5rem;font-size:1.5rem;line-height:1.3;letter-spacing:-.02em;"
+    "text-wrap:balance;overflow-wrap:anywhere}\n"
+    ".stepper{display:grid;grid-template-columns:repeat(4,1fr);font-size:.87rem;"
+    "font-weight:600;color:var(--muted)}\n"
+    ".stepper li{position:relative;padding-top:1.35rem}\n"
+    ".stepper li::before{content:'';position:absolute;top:.4rem;left:0;right:0;height:3px;"
+    "background:var(--line)}\n"
+    ".stepper li:last-child::before{right:auto;width:0}\n"
+    ".stepper li b{position:absolute;top:0;left:0;width:1rem;height:1rem;border-radius:50%;"
+    "background:var(--panel);border:3px solid var(--line)}\n"
+    ".stepper .done::before{background:var(--accent)}"
+    ".stepper .done b{background:var(--accent);border-color:var(--accent)}\n"
+    ".stepper .now{color:var(--text)}"
+    ".stepper .now b{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-soft)}\n"
+    ".table-wrap{overflow-x:auto}\n"
+    "table{width:100%;border-collapse:collapse}\n"
+    "th,td{text-align:left;vertical-align:middle;padding:.6rem .75rem .6rem 0;"
+    "border-top:1px solid var(--line)}\n"
+    "thead th{border-top:0;padding-top:0;font-size:.8rem;font-weight:600;color:var(--muted);"
+    "white-space:nowrap}\n"
+    ".num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}\n"
+    "th.num,td.num{padding-left:.75rem}\n"
+    "td.num+td,th.num+th{padding-left:1.25rem}td>strong{white-space:nowrap}\n"
+    ".bars .grow{width:55%;min-width:8rem}.bars tbody th{width:1%}\n"
+    ".bars .meter{height:12px;border-radius:0 4px 4px 0;background:transparent}\n"
+    ".kv{display:inline-block;margin:0 .4rem .2rem 0;padding:.05rem .5rem;border-radius:6px;"
+    "background:var(--other-bg);color:var(--other);font-size:.82rem}\n"
+    ".kv b{font-weight:600;margin-right:.4rem;opacity:.75}\n"
+    ".checks{display:flex;flex-wrap:wrap;gap:.5rem}\n"
+    ".checks li{display:inline-flex;align-items:center;gap:.5rem;padding:.35rem .75rem;"
+    "border-radius:10px;border:1px solid var(--line);background:var(--sunk)}\n"
+    ".checks b{font-weight:700}.checks .ok b{color:var(--ok)}.checks .bad b{color:var(--crit)}"
+    ".checks .na b{color:var(--muted)}\n"
+    ".quote{margin:0 0 .75rem;padding:.9rem 1.1rem;border-radius:12px;background:var(--sunk);"
+    "border:1px solid var(--line)}\n"
+    ".quote blockquote{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}\n"
+    ".quote figcaption{margin-top:.55rem;color:var(--muted);font-size:.85rem}\n"
+    "footer{padding:.25rem 0 1.5rem}\n"
+    "body.center{display:grid;place-items:center;padding:1rem;"
+    "background:radial-gradient(48rem 30rem at 50% -8rem,var(--glow),transparent 72%) "
+    "no-repeat,var(--bg)}\n"
+    ".login{position:relative;width:100%;max-width:26rem;padding:0}\n"
+    ".login-art{position:absolute;inset:-9rem -10rem auto auto;opacity:.1;pointer-events:none}\n"
+    ".login-art .logo{width:26rem;height:26rem}\n"
+    ".login .card{position:relative;padding:2.1rem 2rem 1.6rem}\n"
+    ".login .brand{font-size:1.3rem;margin-bottom:.35rem}.login .logo{width:2.4rem;height:2.4rem}"
+    ".login .login-art .logo{width:26rem;height:26rem}\n"
+    ".login p{margin:.25rem 0 0}.login .small{margin-top:1.1rem}\n"
+    ".login-form label{display:block;font-weight:600;margin:1.1rem 0 .35rem}\n"
+    ".login-form input{display:block;width:100%;font:inherit;padding:.62rem .75rem;"
+    "border-radius:9px;border:1px solid var(--field);background:var(--sunk);"
+    "color:var(--text)}\n"
+    ".login .alert{margin:1rem 0 0;padding:.6rem .8rem;border-radius:9px;"
+    "background:var(--crit-bg);color:var(--crit);font-weight:600}\n"
+    "@media (max-width:1040px){.cols{grid-template-columns:minmax(0,1fr)}"
+    ".cols .hubs{grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr))}}\n"
+    "@media (max-width:720px){main{padding:1rem}.top-in{padding:.6rem 1rem 0;gap:0 1rem}"
+    ".who-name{display:none}.tabs{order:3;width:100%;margin-top:.3rem}"
+    ".tabs a{padding:.45rem .1rem}.tiles{grid-template-columns:1fr 1fr;gap:.65rem}"
+    ".tile{padding:.85rem .95rem}.tile-value{font-size:1.35rem}.panel{padding:1rem}"
+    ".problem{grid-template-columns:1fr 1fr;gap:.6rem 1rem;align-items:start}"
+    ".p-main{grid-column:1/-1}.hero-title{font-size:1.22rem}.login-art{display:none}}\n"
+    ".login .notice{margin:1rem 0 0;padding:.75rem .9rem;border-radius:9px;"
+    "background:var(--sunk);border:1px solid var(--line)}\n"
+    ".login .notice p{margin:0 0 .5rem}\n"
+    ".login .notice pre{margin:0;padding:.5rem .6rem;border-radius:6px;background:var(--panel);"
+    "border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}"
 )
 
 
@@ -490,12 +640,12 @@ HUB_STATUS_KEYS = (
     "roadmap_open",
 )
 HUB_STATUS_LABELS = {
-    "workers_running": "workers",
-    "cards_pending": "pending",
-    "cards_processing": "processing",
-    "cards_review": "review",
-    "needfix_open": "needfix",
-    "roadmap_open": "roadmap",
+    "workers_running": "Workers",
+    "cards_pending": "Pending",
+    "cards_processing": "Running",
+    "cards_review": "Review",
+    "needfix_open": "NeedFix",
+    "roadmap_open": "Roadmap",
 }
 
 
@@ -1512,31 +1662,96 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def _cost_text(problem: Mapping[str, Any]) -> str:
-    if problem["lost_seconds"] is None:
-        return "unmeasured"
-    text = (
-        f"{_format_number(problem['lost_seconds'])} s / "
-        f"{_format_number(problem['lost_tokens'])} tokens"
+def _short_number(value: int) -> str:
+    """84k, 1.2M: at most three figures, for a count a person scans."""
+    if value < 1000:
+        return str(value)
+    scaled = float(value)
+    text, suffix = "", ""
+    for suffix in ("k", "M", "G", "T"):
+        scaled /= 1000
+        text = f"{scaled:.1f}" if scaled < 10 else f"{scaled:.0f}"
+        if float(text) < 1000:
+            break
+    return text.removesuffix(".0") + suffix
+
+
+def _percent(value: float | None, maximum: float | None) -> int | None:
+    """``value`` as a whole percent of ``maximum``, 0..100; None when nothing was measured."""
+    if value is None:
+        return None
+    if maximum is None or maximum <= 0:
+        return 0
+    share = 100 * value / maximum
+    return max(0, min(100, round(share))) if math.isfinite(share) else 0
+
+
+def _meter(percent: int | None) -> str:
+    # The width is an integer computed here, never a stored value.
+    if percent is None:
+        return '<span class="meter meter-none" aria-hidden="true"></span>'
+    return f'<span class="meter" aria-hidden="true"><i style="width:{percent}%"></i></span>'
+
+
+def _state(status: Any) -> str:
+    """The status as a word with four small bars; a rejected problem shows Declined alone."""
+    key = str(status)
+    word = STATUS_WORDS.get(key)
+    if word is None:
+        return f'<span class="state">{_esc(status)}</span>'
+    if key not in STATUS_STEPS:
+        return f'<span class="state state-{key}">{_esc(word)}</span>'
+    at = STATUS_STEPS.index(key)
+    bars = "".join('<i class="on"></i>' if n <= at else "<i></i>" for n in range(len(STATUS_STEPS)))
+    return (
+        f'<span class="state state-{key}"><span class="track" aria-hidden="true">{bars}</span>'
+        f"{_esc(word)}</span>"
     )
-    if problem["unmeasured_count"]:
-        text += f" (+{problem['unmeasured_count']} unmeasured)"
-    return text
+
+
+def _stepper(status: Any) -> str:
+    key = str(status)
+    if key not in STATUS_STEPS:
+        return _state(status)
+    at = STATUS_STEPS.index(key)
+    items = []
+    for number, step in enumerate(STATUS_STEPS):
+        if number < at:
+            marks = ' class="done"'
+        elif number == at:
+            marks = ' class="now" aria-current="step"'
+        else:
+            marks = ""
+        items.append(f"<li{marks}><b></b>{_esc(STATUS_WORDS[step])}</li>")
+    return f'<ol class="stepper">{"".join(items)}</ol>'
+
+
+def _panel_head(title: str, note: str = "", heading_id: str = "") -> str:
+    id_attr = f' id="{_esc(heading_id)}"' if heading_id else ""
+    note_html = f'<span class="muted small">{_esc(note)}</span>' if note else ""
+    return f'<div class="panel-head"><h2{id_attr}>{_esc(title)}</h2>{note_html}</div>'
 
 
 def _confirmation_html(problem: Mapping[str, Any]) -> str:
-    counts = ", ".join(
-        f"{_esc(verdict)}: {count}" for verdict, count in problem["confirmations"].items() if count
-    )
-    lines = [
-        f"{_esc(item['hub_id'])}@{_esc(item['version'])}: {_esc(item['verdict'])}"
-        for item in problem["confirmation_details"]
-    ]
+    """The confirmations panel: one item per stored verdict, worded for people."""
+    items = []
+    for item in problem["confirmation_details"]:
+        verdict = str(item["verdict"])
+        word, css_class = VERDICT_WORDS.get(verdict, (verdict, "na"))
+        items.append(
+            f'<li class="{css_class}"><b>{_esc(word)}</b> {_esc(item["hub_id"])} '
+            f'<span class="ver">{_esc(item["version"])}</span></li>'
+        )
+    note = "does the fix work on each hub"
     if problem["confirmation_details_truncated"]:
-        lines.append("&hellip;")
-    if not lines:
-        return '<span class="muted">none</span>'
-    return f"<div>{counts}</div><div>{'<br>'.join(lines)}</div>"
+        items.append('<li class="na"><b>&hellip;</b> more are not shown</li>')
+        note += ", list truncated"
+    body = (
+        f'<ul class="checks">{"".join(items)}</ul>'
+        if items
+        else '<p class="muted">No hub has confirmed or denied the fix yet.</p>'
+    )
+    return f'<section class="panel">{_panel_head("Confirmations", note)}{body}</section>'
 
 
 def _severity_chip(severity: str) -> str:
@@ -1545,26 +1760,43 @@ def _severity_chip(severity: str) -> str:
     return f'<span class="chip {css_class}">{_esc(severity)}</span>'
 
 
-def _measured_badge(problem: Mapping[str, Any]) -> str:
-    if problem["measured_count"]:
-        return '<span class="chip badge-measured">measured</span>'
-    return '<span class="chip badge-unmeasured">unmeasured</span>'
-
-
-def _problem_row(problem: Mapping[str, Any]) -> str:
-    signature = problem["signature"]
-    hubs = _plural(problem["hub_count"], "hub")
+def _problem_cost(problem: Mapping[str, Any], maximum: float | None) -> str:
+    seconds = problem["lost_seconds"]
+    if seconds is None:
+        return (
+            f"<strong>Not measured</strong>{_meter(None)}"
+            '<span class="small muted">no numbers sent</span>'
+        )
+    tokens = problem["lost_tokens"]
+    text = "" if tokens is None else f"{_short_number(int(tokens))} tokens"
+    title = "" if tokens is None else f' title="{_esc(f"{int(tokens):,} tokens")}"'
+    if problem["unmeasured_count"]:
+        text += f" \u00b7 +{problem['unmeasured_count']} not measured"
     return (
-        "<tr>"
-        f'<td><div class="title">{_problem_link(problem["id"], problem["title"])}</div>'
-        f'<code title="{_esc(signature)}">{_esc(signature[:12])}</code></td>'
-        f"<td>{_esc(problem['tool'])}</td><td>{_esc(problem['kind'])}</td>"
-        f"<td>{_severity_chip(problem['severity'])}</td><td>{_measured_badge(problem)}</td>"
-        f"<td>{_esc(_cost_text(problem))}</td>"
-        f'<td>{_esc(problem["evidence_count"])} <span class="muted">from {_esc(hubs)}</span></td>'
-        f"<td>{_esc(problem['status'])}</td><td>{_esc(problem['fixed_in_version'] or '')}</td>"
-        f"<td>{_confirmation_html(problem)}</td>"
-        "</tr>"
+        f"<strong>{_esc(_format_duration(seconds))}</strong>"
+        f"{_meter(_percent(seconds, maximum))}"
+        f'<span class="small muted"{title}>{_esc(text)}</span>'
+    )
+
+
+def _problem_row(problem: Mapping[str, Any], maximum: float | None = None) -> str:
+    chip_class = SEVERITY_CHIP_CLASSES.get(problem["severity"].strip().lower(), "sev-other")
+    edge = SEVERITY_EDGE_CLASSES.get(chip_class)
+    classes = f"problem {edge}" if edge else "problem"
+    side = (
+        f"{_plural(problem['evidence_count'], 'report')} from "
+        f"{_plural(problem['hub_count'], 'hub')}"
+    )
+    if problem["status"] == "fixed" and problem["fixed_in_version"]:
+        side += f" \u00b7 in {problem['fixed_in_version']}"
+    return (
+        f'<li class="{classes}"><div class="p-main">'
+        f'<div class="p-title">{_problem_link(problem["id"], problem["title"])}</div>'
+        f'<div class="p-meta">{_severity_chip(problem["severity"])}'
+        f'<code>{_esc(problem["tool"])}</code><span>{_esc(problem["kind"])}</span></div></div>'
+        f'<div class="p-cost">{_problem_cost(problem, maximum)}</div>'
+        f'<div class="p-side">{_state(problem["status"])}'
+        f'<span class="small muted">{_esc(side)}</span></div></li>'
     )
 
 
@@ -1590,48 +1822,105 @@ def _age_text(then: Any, now: Any) -> str:
     return f"{seconds // 86400} d ago"
 
 
-def _hub_status_cell(hub: Mapping[str, Any], now: str) -> str:
-    """The counts a hub sent, as short text plus their age; a missing key is left out."""
+def _updated_text(now: Any) -> str:
+    moment = _parse_utc(now)
+    return str(now) if moment is None else moment.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _hub_state(last_seen: Any, now: Any) -> str:
+    """``on``, ``idle`` or ``off`` from how long ago the hub was seen; unreadable is off."""
+    seen, current = _parse_utc(last_seen), _parse_utc(now)
+    if seen is None or current is None:
+        return "off"
+    age = max(0.0, (current - seen).total_seconds())
+    if age <= HUB_ONLINE_SECONDS:
+        return "on"
+    if age <= HUB_IDLE_SECONDS:
+        return "idle"
+    return "off"
+
+
+def _newest_version(versions: Sequence[Any]) -> tuple[int, int, int] | None:
+    """The highest X.Y.Z among ``versions``; anything else is not comparable and ignored."""
+    parsed = [found for found in map(_version_tuple, map(str, versions)) if found is not None]
+    return max(parsed, default=None)
+
+
+def _version_badge(version: Any, newest: tuple[int, int, int] | None) -> str:
+    parsed = _version_tuple(str(version))
+    if parsed is not None and newest is not None and parsed < newest:
+        return (
+            f'<span class="ver ver-old" title="{_esc(HUB_OLD_VERSION_HINT)}">'
+            f"{_esc(version)} &uarr;</span>"
+        )
+    return f'<span class="ver">{_esc(version)}</span>'
+
+
+def _hub_counts(hub: Mapping[str, Any], now: str) -> str:
+    """The counts a hub sent as a small list; a missing key is left out, never made up."""
     status = hub.get("status")
-    if not isinstance(status, Mapping) or not status:
-        return '<span class="muted">no status</span>'
-    counts = " · ".join(
-        f"{HUB_STATUS_LABELS[key]} {int(status[key])}" for key in HUB_STATUS_KEYS if key in status
-    )
+    cells = ""
+    if isinstance(status, Mapping):
+        cells = "".join(
+            f"<div><dt>{_esc(HUB_STATUS_LABELS[key])}</dt><dd>{_esc(int(status[key]))}</dd></div>"
+            for key in HUB_STATUS_KEYS
+            if key in status
+        )
+    if not cells:
+        return '<p class="small muted nostatus">No status sent yet</p>'
     age = _age_text(hub.get("status_at"), now)
-    suffix = f' <span class="muted">{_esc(age)}</span>' if age else ""
-    return f"{_esc(counts)}{suffix}"
+    title = f' title="{_esc("Counts sent " + age)}"' if age else ""
+    return f'<dl class="counts"{title}>{cells}</dl>'
 
 
-def _hub_row(hub: Mapping[str, Any], now: str) -> str:
+def _hub_row(
+    hub: Mapping[str, Any], now: str, newest: tuple[int, int, int] | None = None
+) -> str:
+    state = _hub_state(hub["last_seen"], now)
+    seen = _age_text(hub["last_seen"], now) or str(hub["last_seen"])
     return (
-        "<tr>"
-        f"<td><strong>{_esc(hub['label'])}</strong></td><td><code>{_esc(hub['hub_id'])}</code></td>"
-        f"<td>{_esc(hub['version'])}</td><td>{_esc(hub['last_seen'])}</td>"
-        f"<td>{_hub_status_cell(hub, now)}</td>"
-        "</tr>"
+        f'<li class="hub hub-{state}"><div class="hub-top">'
+        '<span class="dot" aria-hidden="true"></span>'
+        f'<strong class="hub-name" title="{_esc(hub["hub_id"])}">{_esc(hub["label"])}</strong>'
+        f'{_version_badge(hub["version"], newest)}</div>'
+        f'<div class="small muted">{HUB_STATES[state]} &middot; seen {_esc(seen)}</div>'
+        f"{_hub_counts(hub, now)}</li>"
     )
 
 
-def _tile(label: str, value: str, note: str) -> str:
+def _tile(
+    label: str, value: str, note: str, cls: str = "", *, title: str = "", dot: bool = False
+) -> str:
+    # ``cls`` is always a literal chosen in this file, never a stored value.
+    cls_attr = f" {cls}" if cls else ""
+    title_attr = f' title="{_esc(title)}"' if title else ""
+    dot_html = '<span class="dot dot-on" aria-hidden="true"></span>' if dot else ""
     return (
-        f'<div class="tile"><div class="tile-label">{_esc(label)}</div>'
+        f'<div class="tile{cls_attr}"{title_attr}><div class="tile-label">{_esc(label)}</div>'
         f'<div class="tile-value">{_esc(value)}</div>'
-        f'<div class="tile-note">{_esc(note)}</div></div>'
+        f'<div class="tile-note">{dot_html}{_esc(note)}</div></div>'
     )
 
 
-def _summary_tiles(summary: Mapping[str, Any]) -> str:
+def _summary_tiles(summary: Mapping[str, Any], online: int = 0, hubs_cut: bool = False) -> str:
     measured = summary["measured_reports"]
     lost_seconds = summary["lost_seconds"]
     lost_tokens = summary["lost_tokens"]
+    by_status = summary["problems_by_status"]
+    waiting = ", ".join(
+        f"{by_status[status]} {STATUS_WORDS[status].lower()}"
+        for status in OPEN_STATUSES
+        if by_status.get(status)
+    )
     tiles = (
-        _tile("Known hubs", str(summary["hubs"]), "hubs that said hello or reported"),
         _tile(
-            "Open problems",
-            str(summary["open_problems"]),
-            f"new, pulled or converted; {summary['problem_count']} in total",
+            "Known hubs",
+            str(summary["hubs"]),
+            f"{'at least ' if hubs_cut else ''}{online} online now",
+            "t-hubs",
+            dot=online > 0,
         ),
+        _tile("Open problems", str(summary["open_problems"]), waiting or "nothing waits"),
         _tile(
             "Measured lost time",
             "none measured" if lost_seconds is None else _format_duration(lost_seconds),
@@ -1639,8 +1928,9 @@ def _summary_tiles(summary: Mapping[str, Any]) -> str:
         ),
         _tile(
             "Lost tokens",
-            "none measured" if lost_tokens is None else f"{lost_tokens:,}",
+            "none measured" if lost_tokens is None else _short_number(lost_tokens),
             "summed over measured reports only",
+            title="" if lost_tokens is None else f"{lost_tokens:,} tokens",
         ),
     )
     return f'<section class="tiles" aria-label="Summary">{"".join(tiles)}</section>'
@@ -1649,11 +1939,11 @@ def _summary_tiles(summary: Mapping[str, Any]) -> str:
 def _status_pills(active: str, summary: Mapping[str, Any]) -> str:
     counts = {**summary["problems_by_status"], STATUS_FILTER_ALL: summary["problem_count"]}
     links = []
-    for name in STATUS_FILTERS:
+    for name in STATUS_PILL_ORDER:
         current = ' aria-current="page"' if name == active else ""
         links.append(
             f'<li><a class="pill" href="/?status={_esc(name)}"{current}>'
-            f'{_esc(name.capitalize())} <span>{_esc(counts.get(name, 0))}</span></a></li>'
+            f'{_esc(STATUS_PILL_WORDS[name])} <span>{_esc(counts.get(name, 0))}</span></a></li>'
         )
     return (
         '<nav aria-label="Filter problems by status">'
@@ -1661,24 +1951,38 @@ def _status_pills(active: str, summary: Mapping[str, Any]) -> str:
     )
 
 
-def _top_bar(user: str) -> str:
+def _tab(href: str, name: str, active: str) -> str:
+    # Both come from TOP_TABS, never from a stored value.
+    current = ' aria-current="page"' if name == active else ""
+    return f'<a href="{href}"{current}>{name}</a>'
+
+
+def _top_bar(user: str, active: str = "") -> str:
+    tabs = "".join(_tab(href, name, active) for href, name in TOP_TABS)
+    initial = _esc(user[:1].upper() or "?")
     return (
-        '<header class="top"><h1 class="brand">AIWorkHub Exchange</h1>'
-        '<nav class="who" aria-label="Pages"><a href="/">Problems</a>'
-        '<a href="/versions">Versions</a></nav>'
-        f'<div class="who"><span>Signed in as <strong>{_esc(user)}</strong></span>'
+        '<header class="top"><div class="top-in"><h1 class="brand">'
+        f'{LOGO_SVG}<span>AIWorkHub <b>Exchange</b></span></h1>'
+        f'<nav class="tabs" aria-label="Pages">{tabs}</nav>'
+        f'<div class="who"><span class="avatar" aria-hidden="true">{initial}</span>'
+        f'<span class="who-name">Signed in as <strong>{_esc(user)}</strong></span>'
         '<form method="post" action="/logout">'
-        '<button class="btn" type="submit">Log out</button></form></div></header>'
+        '<button class="btn" type="submit">Log out</button></form></div></div></header>'
     )
 
 
-def _html_document(title: str, body: str, *, body_class: str = "") -> str:
+def _html_document(
+    title: str, body: str, *, body_class: str = "", refresh: bool = False
+) -> str:
     class_attr = f' class="{_esc(body_class)}"' if body_class else ""
+    refresh_tag = (
+        f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">' if refresh else ""
+    )
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<meta name="color-scheme" content="light dark">'
+        f'<meta name="color-scheme" content="light dark">{refresh_tag}'
         f"<title>{_esc(title)}</title><style>{PAGE_CSS}</style></head>"
         f"<body{class_attr}>{body}</body></html>\n"
     )
@@ -1698,13 +2002,29 @@ def _pager(problems: Mapping[str, Any], status_filter: str) -> str:
     links = []
     if offset > 0:
         href = _page_href(status_filter, limit, max(0, offset - limit))
-        links.append(f'<li><a class="pill" href="{href}" rel="prev">Previous page</a></li>')
+        links.append(f'<li><a class="pill" href="{href}" rel="prev">&larr; Previous page</a></li>')
     if problems["truncated"]:
         href = _page_href(status_filter, limit, offset + limit)
-        links.append(f'<li><a class="pill" href="{href}" rel="next">Next page</a></li>')
+        links.append(f'<li><a class="pill" href="{href}" rel="next">Next page &rarr;</a></li>')
     if not links:
         return ""
-    return f'<nav aria-label="Problem pages"><ul class="pills">{"".join(links)}</ul></nav>'
+    return (
+        '<nav aria-label="Problem pages">'
+        f'<ul class="pills pager">{"".join(links)}</ul></nav>'
+    )
+
+
+def _empty_problems(status_filter: str) -> str:
+    if status_filter == STATUS_FILTER_ALL:
+        headline = "No problems reported yet."
+        hint = "Hubs send a report when AIWorkHub itself gets in the way. It appears here at once."
+    else:
+        word = STATUS_WORDS.get(status_filter, status_filter)
+        headline = f"No problems with status {word}."
+        hint = "Nothing has this status right now."
+    return (
+        f'<div class="empty">{LOGO_SVG}<strong>{_esc(headline)}</strong><p>{_esc(hint)}</p></div>'
+    )
 
 
 def render_page(
@@ -1716,192 +2036,280 @@ def render_page(
     user: str,
     status_filter: str = STATUS_FILTER_ALL,
 ) -> str:
-    empty = (
-        "No problems reported yet."
-        if status_filter == STATUS_FILTER_ALL
-        else f"No problems with status {status_filter}."
+    listed = problems["problems"]
+    hub_list = hubs["hubs"]
+    newest = _newest_version([hub["version"] for hub in hub_list])
+    online = sum(1 for hub in hub_list if _hub_state(hub["last_seen"], now) == "on")
+    # The cost bars are relative to the most expensive problem on this page.
+    maximum = max(
+        (item["lost_seconds"] for item in listed if item["lost_seconds"] is not None),
+        default=None,
     )
-    problem_rows = "".join(_problem_row(problem) for problem in problems["problems"]) or (
-        f'<tr><td colspan="10" class="muted">{_esc(empty)}</td></tr>'
+    if listed:
+        rows = "".join(_problem_row(item, maximum) for item in listed)
+        problem_list = (
+            f'<ol class="problems">{rows}</ol>'
+            f"{_pager(problems, status_filter)}"
+            '<p class="muted small">Ranked by summed measured lost time, then lost tokens, '
+            "then number of reports. Unmeasured reports are counted, never summed.</p>"
+        )
+    else:
+        problem_list = _empty_problems(status_filter) + _pager(problems, status_filter)
+    problems_note = f"most expensive first, {len(listed)} shown"
+    if problems["truncated"]:
+        problems_note += ", more on the next page"
+    hubs_note = (
+        f"{len(hub_list)} shown, list truncated" if hubs["truncated"] else f"{len(hub_list)} known"
     )
-    hub_rows = "".join(_hub_row(hub, now) for hub in hubs["hubs"]) or (
-        '<tr><td colspan="5" class="muted">No hubs yet.</td></tr>'
+    hub_cards = (
+        f'<ul class="hubs">{"".join(_hub_row(hub, now, newest) for hub in hub_list)}</ul>'
+        if hub_list
+        else '<p class="muted small">No hubs yet.</p>'
     )
-    hubs_note = ", list truncated" if hubs["truncated"] else ""
-    problems_note = ", more on the next page" if problems["truncated"] else ""
-    shown = "all statuses" if status_filter == STATUS_FILTER_ALL else f"status {status_filter}"
     body = (
-        _top_bar(user)
+        _top_bar(user, "Problems")
         + "<main>"
-        + _summary_tiles(summary)
-        + '<section class="panel" aria-labelledby="problems-heading">'
-        f'<h2 id="problems-heading">Problems <span class="muted">'
-        f"({len(problems['problems'])}, {_esc(shown)}{problems_note})</span></h2>"
+        + _summary_tiles(summary, online, bool(hubs["truncated"]))
+        + '<div class="cols"><section class="panel" aria-labelledby="problems-heading">'
+        + _panel_head("Problems", problems_note, "problems-heading")
         + _status_pills(status_filter, summary)
-        + '<div class="table-wrap"><table class="grid-table problems"><thead><tr>'
-        "<th>Problem</th><th>Tool</th><th>Kind</th><th>Severity</th><th>Data</th>"
-        "<th>Measured cost</th><th>Evidence</th><th>Status</th><th>Fixed in</th>"
-        f"<th>Confirmations</th></tr></thead><tbody>{problem_rows}</tbody></table></div>"
-        + _pager(problems, status_filter)
-        + '<p class="muted small">Ranked by summed measured lost seconds, then lost tokens, '
-        "then evidence count. Unmeasured reports are counted, never summed.</p></section>"
-        '<section class="panel" aria-labelledby="hubs-heading">'
-        f'<h2 id="hubs-heading">Hubs <span class="muted">({len(hubs["hubs"])}{hubs_note})'
-        "</span></h2>"
-        '<div class="table-wrap"><table class="grid-table hubs"><thead><tr>'
-        "<th>Label</th><th>Hub</th><th>Version</th><th>Last seen</th><th>Status</th>"
-        f"</tr></thead><tbody>{hub_rows}</tbody></table></div></section>"
-        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+        + problem_list
+        + '</section><section class="panel" aria-labelledby="hubs-heading">'
+        + _panel_head("Hubs", hubs_note, "hubs-heading")
+        + hub_cards
+        + "</section></div>"
+        + f'<footer class="muted small">Updated {_esc(_updated_text(now))}. '
+        "This page refreshes every minute.</footer></main>"
     )
-    return _html_document("AIWorkHub Exchange", body)
+    return _html_document("AIWorkHub Exchange", body, refresh=True)
 
 
 def _problem_link(problem_id: Any, title: Any) -> str:
     return f'<a href="/problems/{_esc(problem_id)}">{_esc(title)}</a>'
 
 
-def _evidence_row(case: Mapping[str, Any]) -> str:
-    conditions = "<br>".join(
-        f"<code>{_esc(key)}</code>={_esc(value)}" for key, value in case["conditions"].items()
+def _evidence_row(case: Mapping[str, Any], now: str = "") -> str:
+    conditions = "".join(
+        f'<span class="kv"><b>{_esc(key)}</b>{_esc(value)}</span>'
+        for key, value in case["conditions"].items()
     ) or '<span class="muted">none</span>'
     cost = case["cost"]
-    cost_text = (
-        "unmeasured"
-        if cost is None
-        else f"{_format_number(cost['lost_seconds'])} s / {_format_number(cost['lost_tokens'])} tokens"
+    if cost is None:
+        cost_cell = '<td class="num"><span class="muted">Not measured</span></td>'
+    else:
+        tokens = f"{int(cost['lost_tokens']):,} tokens"
+        cost_cell = (
+            f'<td class="num" title="{_esc(tokens)}">'
+            f"{_esc(_format_duration(cost['lost_seconds']))}</td>"
+        )
+    occurrences = case["occurrences"]
+    seen = (
+        '<span class="muted">n/a</span>'
+        if occurrences is None
+        else _esc(_plural(int(occurrences), "time"))
     )
+    created = case["created_at"]
+    age = _age_text(created, now) or str(created)
     return (
         "<tr>"
-        f"<td>{_esc(case['hub_id'])}</td><td>{_esc(case['version'])}</td>"
-        f"<td>{conditions}</td><td>{_esc(case['occurrences'])}</td>"
-        f"<td>{_esc(cost_text)}</td><td>{_esc(case['created_at'])}</td>"
+        f"<td><strong>{_esc(case['hub_id'])}</strong></td>"
+        f'<td><span class="ver">{_esc(case["version"])}</span></td>'
+        f"<td>{conditions}</td><td class=\"num\">{seen}</td>{cost_cell}"
+        f'<td class="nowrap" title="{_esc(created)}">{_esc(age)}</td>'
         "</tr>"
     )
 
 
-def _version_history_row(item: Mapping[str, Any]) -> str:
-    # A version with no measured report shows "unmeasured", never a 0.
-    def measured(value: float | int | None) -> str:
-        return "unmeasured" if value is None else _format_number(value)
-
+def _version_history_row(item: Mapping[str, Any], maximum: float | None = None) -> str:
+    # A version with no measured report shows "Not measured", never a 0.
+    seconds = item["lost_seconds"]
+    if seconds is None:
+        meter = _meter(None)
+        cost = '<span class="muted">Not measured</span>'
+        cost_title = ""
+    else:
+        meter = _meter(_percent(seconds, maximum))
+        cost = _esc(_format_duration(seconds))
+        tokens = item["lost_tokens"]
+        cost_title = "" if tokens is None else f' title="{_esc(f"{int(tokens):,} tokens")}"'
+    occurrences = item["occurrences"]
+    seen = (
+        '<span class="muted">Not measured</span>'
+        if occurrences is None
+        else _esc(_plural(int(occurrences), "time"))
+    )
+    reports = (
+        f"{_plural(item['reports'], 'report')}, {item['measured_reports']} measured, "
+        f"{item['unmeasured_reports']} without numbers"
+    )
     sample = (
-        "sufficient"
-        if item["sample"] == "sufficient"
-        else '<span class="muted">insufficient</span>'
+        "" if item["sample"] == "sufficient" else '<span class="muted small">small sample</span>'
     )
     return (
-        "<tr>"
-        f"<td>{_esc(item['version'])}</td><td>{_esc(item['reports'])}</td>"
-        f"<td>{_esc(item['measured_reports'])}</td><td>{_esc(item['unmeasured_reports'])}</td>"
-        f"<td>{_esc(measured(item['occurrences']))}</td>"
-        f"<td>{_esc(measured(item['lost_seconds']))}</td>"
-        f"<td>{_esc(measured(item['lost_tokens']))}</td>"
-        f"<td>{sample}</td>"
-        "</tr>"
+        f'<tr><th scope="row"><span class="ver">{_esc(item["version"])}</span></th>'
+        f'<td class="grow">{meter}</td><td class="num"{cost_title}>{cost}</td>'
+        f'<td class="num" title="{_esc(reports)}">{seen}</td><td>{sample}</td></tr>'
     )
 
 
 def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> str:
     problem = detail["problem"]
     cases = detail["evidence_cases"]
-    case_rows = "".join(_evidence_row(case) for case in cases) or (
-        '<tr><td colspan="6" class="muted">No evidence cases.</td></tr>'
+    history = detail["version_history"]
+    is_measured = problem["lost_seconds"] is not None
+    tokens = problem["lost_tokens"]
+    facts = (
+        _tile(
+            "Lost time",
+            _format_duration(problem["lost_seconds"]) if is_measured else "Not measured",
+            "summed, measured" if is_measured else "no report sent numbers",
+        ),
+        _tile(
+            "Lost tokens",
+            _short_number(tokens) if tokens is not None else "Not measured",
+            "summed, measured" if tokens is not None else "no report sent numbers",
+            title="" if tokens is None else f"{tokens:,} tokens",
+        ),
+        _tile(
+            "Reports",
+            str(problem["evidence_count"]),
+            f"{problem['measured_count']} measured, {problem['unmeasured_count']} without numbers",
+        ),
+        _tile("Hubs affected", str(problem["hub_count"]), "hubs that reported it"),
     )
-    opinions = "".join(
-        f"<li><strong>{_esc(case['hub_id'])}@{_esc(case['version'])}</strong>"
-        f'<div class="opinion">{_esc(case["opinion"])}</div></li>'
+    maximum = max(
+        (item["lost_seconds"] for item in history if item["lost_seconds"] is not None),
+        default=None,
+    )
+    history_note = (
+        f"lost time over all reports; fewer than {MIN_VERSION_OCCURRENCES} measured "
+        "occurrences is a small sample"
+    )
+    if detail["version_history_truncated"]:
+        history_note += ", oldest versions omitted"
+    history_body = (
+        '<div class="table-wrap"><table class="bars"><thead><tr><th>Version</th>'
+        '<th>Lost time</th><th></th><th class="num">Seen</th><th></th></tr></thead>'
+        f"<tbody>{''.join(_version_history_row(item, maximum) for item in history)}</tbody>"
+        "</table></div>"
+        if history
+        else '<p class="muted">No reports.</p>'
+    )
+    cases_note = _plural(len(cases), "report") + (
+        ", list truncated" if detail["evidence_truncated"] else ""
+    )
+    evidence_body = (
+        '<div class="table-wrap"><table><thead><tr><th>Hub</th><th>Version</th>'
+        '<th>Conditions</th><th class="num">Seen</th><th class="num">Lost time</th>'
+        "<th>Reported</th></tr></thead>"
+        f"<tbody>{''.join(_evidence_row(case, now) for case in cases)}</tbody></table></div>"
+        if cases
+        else '<p class="muted">No evidence cases.</p>'
+    )
+    quotes = "".join(
+        f'<figure class="quote"><blockquote>{_esc(case["opinion"])}</blockquote>'
+        f'<figcaption>{_esc(case["hub_id"])} <span class="ver">{_esc(case["version"])}</span>'
+        "</figcaption></figure>"
         for case in cases
         if case["opinion"]
-    ) or '<li class="muted">No opinion was reported.</li>'
+    ) or '<p class="muted">No suggestion was reported.</p>'
     related = "".join(
-        f"<li>{_problem_link(item['id'], item['title'])} "
-        f'<span class="muted">({_esc(item["status"])})</span></li>'
+        f"<li>{_problem_link(item['id'], item['title'])} {_state(item['status'])}</li>"
         for item in detail["related_problems"]
-    ) or '<li class="muted">No known related problems.</li>'
-    cases_note = ", list truncated" if detail["evidence_truncated"] else ""
-    history = detail["version_history"]
-    history_rows = "".join(_version_history_row(item) for item in history) or (
-        '<tr><td colspan="8" class="muted">No reports.</td></tr>'
     )
-    history_note = ", oldest versions omitted" if detail["version_history_truncated"] else ""
+    related_body = (
+        f'<ul class="links">{related}</ul>'
+        if related
+        else '<p class="muted">No known related problems.</p>'
+    )
+    related_note = "more are not shown" if detail.get("related_truncated") else ""
+    signature = str(problem["signature"])
     body = (
-        _top_bar(user)
-        + "<main>"
-        + '<p><a href="/">&larr; All problems</a></p>'
-        + '<section class="panel" aria-labelledby="problem-heading">'
-        f'<h2 id="problem-heading">{_esc(problem["title"])}</h2>'
-        f'<p><code>{_esc(problem["signature"])}</code></p>'
-        f"<p>{_severity_chip(problem['severity'])} {_measured_badge(problem)} "
-        f"Tool {_esc(problem['tool'])}, kind {_esc(problem['kind'])}, "
-        f"status <strong>{_esc(problem['status'])}</strong>"
-        f"{' (fixed in ' + _esc(problem['fixed_in_version']) + ')' if problem['fixed_in_version'] else ''}"
-        f"</p><p>Measured cost: {_esc(_cost_text(problem))}</p>"
-        f"<div>{_confirmation_html(problem)}</div></section>"
-        '<section class="panel" aria-labelledby="evidence-heading">'
-        f'<h2 id="evidence-heading">Evidence cases <span class="muted">'
-        f"({len(cases)}{cases_note})</span></h2>"
-        '<div class="table-wrap"><table><thead><tr>'
-        "<th>Hub</th><th>Version</th><th>Conditions</th><th>Occurrences</th>"
-        "<th>Cost</th><th>Reported</th>"
-        f"</tr></thead><tbody>{case_rows}</tbody></table></div></section>"
-        '<section class="panel" aria-labelledby="version-history-heading">'
-        f'<h2 id="version-history-heading">Cost by AIWorkHub version <span class="muted">'
-        f"({len(history)}{history_note})</span></h2>"
-        '<p class="muted small">Over all reports of this problem. Compare rows marked '
-        f"sufficient only; fewer than {MIN_VERSION_OCCURRENCES} measured occurrences are "
-        "insufficient.</p>"
-        '<div class="table-wrap"><table class="grid-table versionhist"><thead><tr>'
-        "<th>Version</th><th>Reports</th><th>Measured</th><th>Unmeasured</th>"
-        "<th>Occurrences</th><th>Lost seconds</th><th>Lost tokens</th><th>Sample</th>"
-        f"</tr></thead><tbody>{history_rows}</tbody></table></div></section>"
-        '<section class="panel" aria-labelledby="opinion-heading">'
-        '<h2 id="opinion-heading">Opinion <span class="muted">'
-        "(the reporting model&rsquo;s suggestion, not evidence)</span></h2>"
-        f'<ul>{opinions}</ul></section>'
-        '<section class="panel" aria-labelledby="related-heading">'
-        '<h2 id="related-heading">Related problems</h2>'
-        f"<ul>{related}</ul></section>"
-        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+        _top_bar(user, "Problems")
+        + '<main class="narrow"><p class="crumb"><a href="/">&larr; All problems</a></p>'
+        + '<section class="panel hero"><div class="p-meta">'
+        + _severity_chip(problem["severity"])
+        + f"<code>{_esc(problem['tool'])}</code><span>{_esc(problem['kind'])}</span></div>"
+        + f'<h2 class="hero-title">{_esc(problem["title"])}</h2>'
+        + _stepper(problem["status"])
+        + (
+            f'<p class="small muted">Fixed in {_esc(problem["fixed_in_version"])}</p>'
+            if problem["status"] == "fixed" and problem["fixed_in_version"]
+            else ""
+        )
+        + "</section>"
+        + f'<section class="tiles" aria-label="Summary">{"".join(facts)}</section>'
+        + '<section class="panel">'
+        + _panel_head("Cost by AIWorkHub version", history_note)
+        + history_body
+        + "</section>"
+        + _confirmation_html(problem)
+        + '<section class="panel">'
+        + _panel_head("Evidence", cases_note)
+        + evidence_body
+        + "</section>"
+        + '<section class="panel">'
+        + _panel_head("Suggestions", "what the reporting model thinks; not evidence")
+        + quotes
+        + "</section>"
+        + '<section class="panel">'
+        + _panel_head("Related problems", related_note)
+        + related_body
+        + "</section>"
+        + f'<footer class="muted small">Signature <code title="{_esc(signature)}">'
+        f"{_esc(signature[:12])}</code>. Updated {_esc(_updated_text(now))}.</footer></main>"
     )
     return _html_document(f"Problem {problem['id']} - AIWorkHub Exchange", body)
 
 
-def _hub_versions_row(hub: Mapping[str, Any]) -> str:
+def _hub_versions_row(
+    hub: Mapping[str, Any], newest: tuple[int, int, int] | None = None
+) -> str:
     if not hub["comparable"]:
-        cell = '<span class="muted">version is not X.Y.Z, cannot compare</span>'
+        cell = (
+            '<p class="uptodate">This version is not X.Y.Z, so it cannot compare with a '
+            "fix.</p>"
+        )
     elif not hub["problems"]:
-        cell = '<span class="muted">none</span>'
+        cell = '<p class="uptodate">No reported problem is waiting for an update here.</p>'
     else:
-        cell = "<br>".join(
-            f"{_problem_link(item['id'], item['title'])} "
-            f'<span class="muted">fixed in {_esc(item["fixed_in_version"])}</span>'
+        links = "".join(
+            f"<li>{_problem_link(item['id'], item['title'])} "
+            f'<span class="ver">{_esc(item["fixed_in_version"])}</span></li>'
             for item in hub["problems"]
         )
+        cell = f'<p class="small muted">Fixed by an update:</p><ul class="links">{links}</ul>'
+    # The view carries no last-seen time, so the card shows no Online/Idle/Offline state.
     return (
-        "<tr>"
-        f"<td><strong>{_esc(hub['label'])}</strong> <code>{_esc(hub['hub_id'])}</code></td>"
-        f"<td>{_esc(hub['version'])}</td><td>{cell}</td>"
-        "</tr>"
+        '<li class="hub hub-wide"><div class="hub-top">'
+        '<span class="dot" aria-hidden="true"></span>'
+        f'<strong class="hub-name" title="{_esc(hub["hub_id"])}">{_esc(hub["label"])}</strong>'
+        f'{_version_badge(hub["version"], newest)}</div>{cell}</li>'
     )
 
 
 def render_versions_page(view: Mapping[str, Any], now: str, *, user: str) -> str:
-    rows = "".join(_hub_versions_row(hub) for hub in view["hubs"]) or (
-        '<tr><td colspan="3" class="muted">No hubs yet.</td></tr>'
+    hub_list = view["hubs"]
+    newest = _newest_version([hub["version"] for hub in hub_list])
+    notes = [_plural(len(hub_list), "hub")]
+    if newest is not None:
+        notes.append("newest in use: " + ".".join(str(part) for part in newest))
+    if view["truncated"]:
+        notes.append("list truncated")
+    cards = (
+        f'<ul class="hubs hubs-wide">{"".join(_hub_versions_row(hub, newest) for hub in hub_list)}</ul>'
+        if hub_list
+        else '<p class="muted">No hubs yet.</p>'
     )
-    note = ", list truncated" if view["truncated"] else ""
     body = (
-        _top_bar(user)
-        + "<main>"
-        + '<section class="panel" aria-labelledby="versions-heading">'
-        f'<h2 id="versions-heading">Versions <span class="muted">({len(view["hubs"])} hubs{note})'
-        "</span></h2>"
-        '<p class="muted small">Per hub: problems it reported that are fixed in a newer '
-        "version than the one it runs.</p>"
-        '<div class="table-wrap"><table><thead><tr>'
-        "<th>Hub</th><th>Running</th><th>Fixed in a newer version</th>"
-        f"</tr></thead><tbody>{rows}</tbody></table></div></section>"
-        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+        _top_bar(user, "Versions")
+        + '<main class="narrow"><section class="panel">'
+        + _panel_head("Versions", ", ".join(notes))
+        + '<p class="muted">For each hub: the problems it reported that a newer version '
+        "already fixes.</p>"
+        + cards
+        + "</section>"
+        + f'<footer class="muted small">Updated {_esc(_updated_text(now))}.</footer></main>'
     )
     return _html_document("Versions - AIWorkHub Exchange", body)
 
@@ -1922,9 +2330,9 @@ def render_login_page(*, accounts: str, error: str | None = None, username: str 
         )
     alert = f'<p class="alert" role="alert">{_esc(error)}</p>' if error else ""
     body = (
-        '<main class="login"><div class="card">'
-        '<h1 class="brand">AIWorkHub Exchange</h1>'
-        '<p class="muted">Sign in to see the problems your hubs report.</p>'
+        f'<main class="login"><div class="login-art" aria-hidden="true">{LOGO_SVG}</div>'
+        f'<div class="card"><h1 class="brand">{LOGO_SVG}<span>AIWorkHub <b>Exchange</b></span></h1>'
+        '<p class="muted">Sign in to see what your hubs report.</p>'
         f"{notice}{alert}"
         '<form class="login-form" method="post" action="/login">'
         '<label for="username">Username</label>'
@@ -1935,7 +2343,7 @@ def render_login_page(*, accounts: str, error: str | None = None, username: str 
         '<input id="password" name="password" type="password" '
         f'autocomplete="current-password" maxlength="{MAX_PASSWORD_CHARS}" required>'
         '<button class="btn btn-primary" type="submit">Sign in</button></form>'
-        '<p class="muted small">The hub token is for hubs only; it never opens this page.</p>'
+        '<p class="muted small">Hubs use their own key. It never opens this page.</p>'
         "</div></main>"
     )
     return _html_document("Sign in - AIWorkHub Exchange", body, body_class="center")
@@ -2452,6 +2860,9 @@ def _busy_reply(limit: int) -> bytes:
 
 class ExchangeServer(ThreadingHTTPServer):
     daemon_threads = True
+    # HTTPServer sets SO_REUSEADDR, which on Windows lets a second server bind a port that is
+    # already served; there the second bind must fail instead. POSIX keeps the quick restart.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,

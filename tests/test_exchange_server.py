@@ -17,6 +17,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import re
 import secrets
 import socket
@@ -29,6 +30,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -242,7 +245,9 @@ def measured(lost_seconds: float, lost_tokens: int) -> dict[str, Any]:
 
 
 def row_with(page: str, text: str) -> str:
-    rows = [row for row in page.split("<tr>") if text in row]
+    # One problem or hub card of the dashboard; neither nests another list item.
+    cards = re.findall(r'<li class="(?:problem|hub)[ "].*?</li>', page, re.S)
+    rows = [row for row in cards if text in row]
     assert len(rows) == 1, f"expected one row containing {text!r}"
     return rows[0]
 
@@ -356,9 +361,12 @@ def test_ranking_sums_only_measured_reports(client: Client) -> None:
 
     page = client.page()
     never = row_with(page, "never measured")
-    assert "<td>unmeasured</td>" in never and "0 s" not in never
-    assert "110.5 s / 100 tokens" in row_with(page, "big cost")
-    assert "30 s / 1000 tokens (+1 unmeasured)" in row_with(page, "mixed cost")
+    assert "Not measured" in never and "0 s" not in never
+    big_row = row_with(page, "big cost")
+    assert "<strong>1 min 50 s</strong>" in big_row and "100 tokens" in big_row
+    mixed_row = row_with(page, "mixed cost")
+    assert "<strong>30 s</strong>" in mixed_row and "1k tokens" in mixed_row
+    assert "+1 not measured" in mixed_row
 
 
 def test_hello_upserts_hub_and_page_lists_it(client: Client) -> None:
@@ -412,10 +420,17 @@ def test_status_and_per_hub_confirmations_are_stored_and_shown(client: Client) -
     ]
     assert client.call("GET", "/api/v1/problems?status=new")["problems"] == []
 
-    row = row_with(client.page(), sig("fix")[:12])
-    for text in ("<td>fixed</td>", "<td>1.2.0</td>", "hub-b@1.2.0: confirmed_fixed",
-                 "hub-a@1.3.0: not_observed"):
-        assert text in row
+    row = row_with(client.page(), f"problem {sig('fix')[:6]}")
+    assert 'class="state state-fixed"' in row and "Fixed</span>" in row and "in 1.2.0" in row
+    # The confirmations moved from the dashboard row to the problem page.
+    assert "Works" not in row and "Not seen" not in row
+    detail_page = client.page(f"/problems/{problem_id}")
+    for text in (
+        '<li class="ok"><b>Works</b> hub-a <span class="ver">1.2.0</span></li>',
+        '<li class="ok"><b>Works</b> hub-b <span class="ver">1.2.0</span></li>',
+        '<li class="na"><b>Not seen</b> hub-a <span class="ver">1.3.0</span></li>',
+    ):
+        assert text in detail_page
 
     reopened = client.call("POST", f"{base}/status", {"status": "pulled"})
     assert reopened["fixed_in_version"] is None
@@ -608,13 +623,19 @@ def test_problem_version_history_groups_reports_per_version(client: Client) -> N
     assert status == 200
     page = body.decode("utf-8")
     assert "Cost by AIWorkHub version" in page and "dev-build" in page
-    # The evidence table above lists the versions too: check the order in the history table.
-    table = page[page.index("Cost by AIWorkHub version") :]
-    assert table.count("unmeasured</td>") == 3 and "insufficient" in table
-    assert table.index("<td>0.13.8</td>") < table.index("<td>0.13.9</td>")
-    assert table.index("<td>0.13.9</td>") < table.index("<td>0.13.10</td>")
-    assert table.index("<td>0.13.10</td>") < table.index("<td>dev-build</td>")
-    assert "<td>14</td><td>140</td><td>sufficient</td>" in table
+    # The evidence table lists the versions too: read only the history panel.
+    table = page[page.index("Cost by AIWorkHub version") : page.index("Confirmations")]
+    rows = {
+        found.group(1): found.group(0)
+        for found in re.finditer(
+            r'<tr><th scope="row"><span class="ver">([^<]+)</span></th>.*?</tr>', table, re.S
+        )
+    }
+    assert list(rows) == ["0.13.8", "0.13.9", "0.13.10", "dev-build"]
+    assert rows["0.13.8"].count("Not measured") == 2 and "small sample" in rows["0.13.8"]
+    assert 'title="140 tokens">14 s</td>' in rows["0.13.9"] and "6 times" in rows["0.13.9"]
+    assert "small sample" not in rows["0.13.9"]
+    assert "small sample" in rows["0.13.10"]
 
 
 def test_problem_version_history_is_bounded_and_keeps_the_newest(
@@ -658,7 +679,7 @@ def test_problem_detail_page_needs_a_session_and_escapes_values(client: Client) 
     assert "<script" not in page and "<img" not in page
     # Title, condition key and value, opinion and the related problem's title.
     assert page.count(HOSTILE_ESCAPED) >= 5
-    assert "Opinion" in page and "not evidence" in page
+    assert "Suggestions" in page and "not evidence" in page
     assert f'<a href="/problems/{other}">' in page
 
     for bad in ("/problems/999", "/problems/abc"):
@@ -703,7 +724,7 @@ def test_versions_view_lists_open_problems_fixed_in_a_newer_version(client: Clie
     assert status == 200 and headers["Content-Security-Policy"] == CSP
     page = body.decode("utf-8")
     assert "<script" not in page and page.count(HOSTILE_ESCAPED) >= 2
-    assert f'<a href="/problems/{fixed}">' in page and "fixed in 1.10.0" in page
+    assert f'<a href="/problems/{fixed}">' in page and "Fixed by an update" in page
     assert "cannot compare" in page
 
 
@@ -770,7 +791,8 @@ def test_rendered_values_are_escaped(client: Client) -> None:
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert "&lt;img src=x onerror=alert(1)&gt;" in page
     assert "tool&quot;&gt;&lt;b&gt;x&lt;/b&gt;" in page
-    assert "<script" not in page.lower() and "<img" not in page and "<b>" not in page
+    # The design itself uses <b> and <i>; only the injected markup must stay out.
+    assert "<script" not in page.lower() and "<img" not in page and "<b>x</b>" not in page
 
 
 def test_oversized_and_unsized_bodies_are_refused(client: Client) -> None:
@@ -954,9 +976,10 @@ def test_summed_cost_never_overflows(client: Client, tmp_path: Path) -> None:
     assert blank["measured_count"] == 0 and blank["unmeasured_count"] == 1
 
     page = client.page()
-    assert f"20 s / {2**63} tokens" in row_with(page, "huge cost")
+    huge_row = row_with(page, "huge cost")
+    assert "<strong>20 s</strong>" in huge_row and f'title="{2**63:,} tokens"' in huge_row
     blank_row = row_with(page, "no measure")
-    assert "<td>unmeasured</td>" in blank_row and "0 s" not in blank_row
+    assert "Not measured" in blank_row and "0 s" not in blank_row
 
 
 # --------------------------------------------------------------------------- browser login
@@ -1128,7 +1151,8 @@ def test_dashboard_tiles_status_pills_and_severity_chips(client: Client) -> None
     assert 'href="/?status=all" aria-current="page"' in page
     assert '<span class="chip sev-high">high</span>' in page
     assert '<span class="chip sev-other">&quot;&gt;&lt;i&gt;odd</span>' in page
-    assert '<span class="chip badge-measured">measured</span>' in page
+    assert '<span class="small muted" title="100 tokens">100 tokens</span>' in page
+    assert 'class="state state-rejected">Declined</span>' in page
 
     rejected = client.page("/?status=rejected")
     assert "dropped one" in rejected and "kept one" not in rejected
@@ -1136,6 +1160,598 @@ def test_dashboard_tiles_status_pills_and_severity_chips(client: Client) -> None
     cookie = client.session_cookie()
     for path in ("/?status=bogus", "/?status=new&status=fixed"):
         assert client.request("GET", path, auth=None, cookie=cookie)[0] == 400
+
+
+# --------------------------------------------------------------------------- page design
+
+RENDER_NOW = "2026-01-01T12:00:00Z"
+HOSTILE_ATTR = '" onmouseover="alert(1)" x="'
+HOSTILE_ALL = HOSTILE + HOSTILE_ATTR
+
+
+def _ago(seconds: int) -> str:
+    moment = datetime.strptime(RENDER_NOW, "%Y-%m-%dT%H:%M:%SZ") - timedelta(seconds=seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _problem(**over: Any) -> dict[str, Any]:
+    problem: dict[str, Any] = {
+        "id": 1,
+        "signature": "ab" * 32,
+        "title": "a problem",
+        "tool": "tool-x",
+        "kind": "stuck",
+        "severity": "high",
+        "status": "new",
+        "fixed_in_version": None,
+        "created_at": _ago(3600),
+        "updated_at": _ago(60),
+        "evidence_count": 2,
+        "hub_count": 1,
+        "measured_count": 2,
+        "unmeasured_count": 0,
+        "lost_seconds": 60.0,
+        "lost_tokens": 100,
+        "confirmations": dict.fromkeys(exchange.VERDICTS, 0),
+        "confirmation_details": [],
+        "confirmation_details_truncated": False,
+    }
+    problem.update(over)
+    return problem
+
+
+def _hub(**over: Any) -> dict[str, Any]:
+    hub: dict[str, Any] = {
+        "hub_id": "hub-1",
+        "label": "desk",
+        "version": "1.0.0",
+        "last_seen": RENDER_NOW,
+        "status": None,
+        "status_at": None,
+    }
+    hub.update(over)
+    return hub
+
+
+def _summary(hubs: int = 0, **over: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "hubs": hubs,
+        "problems_by_status": dict.fromkeys(exchange.PROBLEM_STATUSES, 0),
+        "problem_count": 0,
+        "open_problems": 0,
+        "measured_reports": 0,
+        "lost_seconds": None,
+        "lost_tokens": None,
+    }
+    summary.update(over)
+    return summary
+
+
+def _dashboard(
+    problems: Any = (),
+    hubs: Any = (),
+    *,
+    summary: dict[str, Any] | None = None,
+    hubs_truncated: bool = False,
+    problems_truncated: bool = False,
+    status_filter: str = "all",
+    offset: int = 0,
+    user: str = "owner",
+) -> str:
+    listing = {
+        "problems": list(problems),
+        "limit": 100,
+        "offset": offset,
+        "next_offset": None,
+        "truncated": problems_truncated,
+    }
+    return exchange.render_page(
+        {"hubs": list(hubs), "truncated": hubs_truncated},
+        listing,
+        summary or _summary(len(hubs)),
+        RENDER_NOW,
+        user=user,
+        status_filter=status_filter,
+    )
+
+
+def _detail(**over: Any) -> dict[str, Any]:
+    detail: dict[str, Any] = {
+        "problem": _problem(),
+        "evidence_cases": [],
+        "evidence_truncated": False,
+        "version_history": [],
+        "version_history_truncated": False,
+        "opinion_note": "opinion is the reporting model's suggestion, not evidence",
+        "related_problems": [],
+        "related_truncated": False,
+    }
+    detail.update(over)
+    return detail
+
+
+def _problem_page(**over: Any) -> str:
+    return exchange.render_problem_page(_detail(**over), RENDER_NOW, user="owner")
+
+
+class _TagCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tags: set[tuple[str, tuple[str, ...]]] = set()
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.add((tag, tuple(sorted(name for name, _value in attrs))))
+        self.urls.extend(v or "" for name, v in attrs if name in ("href", "src", "action"))
+
+
+def _audit(page: str) -> tuple[set[tuple[str, tuple[str, ...]]], list[str]]:
+    collector = _TagCollector()
+    collector.feed(page)
+    collector.close()
+    return collector.tags, collector.urls
+
+
+def test_status_words_come_from_one_fixed_table() -> None:
+    assert exchange.STATUS_WORDS == {
+        "new": "New",
+        "pulled": "Received",
+        "converted": "In work",
+        "fixed": "Fixed",
+        "rejected": "Declined",
+    }
+    assert set(exchange.STATUS_WORDS) == set(exchange.PROBLEM_STATUSES)
+    assert set(exchange.STATUS_PILL_ORDER) == set(exchange.STATUS_FILTERS)
+    assert set(exchange.VERDICT_WORDS) == set(exchange.VERDICTS)
+    problems = [
+        _problem(id=number, title=f"p-{status}", status=status)
+        for number, status in enumerate(exchange.PROBLEM_STATUSES, 1)
+    ]
+    page = _dashboard(problems)
+    for status, word in exchange.STATUS_WORDS.items():
+        row = row_with(page, f"p-{status}")
+        assert f'class="state state-{status}"' in row and f"{word}</span>" in row
+        # URLs and the filter keep the stored word.
+        assert f'href="/?status={status}"' in page
+    pills = page[page.index('aria-label="Filter problems by status"') :]
+    for word in ("All", "New", "Received", "In work", "Fixed", "Declined"):
+        assert f"{word} <span>" in pills
+
+
+@pytest.mark.parametrize(
+    ("age", "state", "word"),
+    [
+        (-60, "on", "Online"),
+        (0, "on", "Online"),
+        (900, "on", "Online"),
+        (901, "idle", "Idle"),
+        (86400, "idle", "Idle"),
+        (86401, "off", "Offline"),
+    ],
+)
+def test_hub_online_idle_offline_boundaries(age: int, state: str, word: str) -> None:
+    last_seen = _ago(age)
+    assert exchange._hub_state(last_seen, RENDER_NOW) == state
+    row = row_with(_dashboard(hubs=[_hub(last_seen=last_seen)]), "desk")
+    assert f'class="hub hub-{state}"' in row and f"{word} &middot; seen" in row
+
+
+def test_unreadable_last_seen_is_offline() -> None:
+    assert exchange._hub_state("garbage", RENDER_NOW) == "off"
+    assert exchange._hub_state(RENDER_NOW, "garbage") == "off"
+    row = row_with(_dashboard(hubs=[_hub(last_seen="garbage")]), "desk")
+    assert 'class="hub hub-off"' in row and "Offline &middot; seen garbage" in row
+
+
+def test_known_hubs_tile_says_how_many_are_online_now() -> None:
+    hubs = [
+        _hub(hub_id="a", label="a-hub"),
+        _hub(hub_id="b", label="b-hub", last_seen=_ago(600)),
+        _hub(hub_id="c", label="c-hub", last_seen=_ago(7200)),
+    ]
+    page = _dashboard(hubs=hubs)
+    assert '<div class="tile-value">3</div>' in page
+    assert (
+        '<div class="tile-note"><span class="dot dot-on" aria-hidden="true"></span>'
+        "2 online now</div>"
+    ) in page
+    assert "at least 2 online now" in _dashboard(hubs=hubs, hubs_truncated=True)
+    none = _dashboard(hubs=[_hub(last_seen=_ago(7200))])
+    assert "0 online now" in none and 'class="dot dot-on"' not in none
+
+
+def test_old_version_badge_marks_hubs_below_the_newest_comparable_version() -> None:
+    hubs = [
+        _hub(hub_id="n", label="newest", version="0.13.62"),
+        _hub(hub_id="o", label="older", version="0.13.46"),
+        _hub(hub_id="t", label="ninth", version="0.9.0"),
+        _hub(hub_id="d", label="odd", version="dev-build"),
+    ]
+    page = _dashboard(hubs=hubs)
+    assert page.count('class="ver ver-old"') == 2
+    hint = "A newer version is in use on another hub"
+    older = row_with(page, "older")
+    assert f'<span class="ver ver-old" title="{hint}">0.13.46 &uarr;</span>' in older
+    assert "0.9.0 &uarr;" in row_with(page, "ninth")
+    assert '<span class="ver">0.13.62</span>' in row_with(page, "newest")
+    assert '<span class="ver">dev-build</span>' in row_with(page, "odd")
+    same = _dashboard(hubs=[_hub(hub_id="1"), _hub(hub_id="2", label="other")])
+    assert 'class="ver ver-old"' not in same
+    odd_only = _dashboard(hubs=[_hub(version="dev-build"), _hub(hub_id="2", version="x")])
+    assert 'class="ver ver-old"' not in odd_only
+
+
+def test_hub_card_has_the_id_in_a_title_and_the_counts_it_sent() -> None:
+    hub = _hub(
+        hub_id="hub-9f31",
+        label="office",
+        status={"workers_running": 3, "cards_pending": 4},
+        status_at=_ago(120),
+    )
+    row = row_with(_dashboard(hubs=[hub]), "office")
+    assert '<strong class="hub-name" title="hub-9f31">office</strong>' in row
+    assert '<dl class="counts" title="Counts sent 2 min ago">' in row
+    assert "<dt>Workers</dt><dd>3</dd>" in row and "<dt>Pending</dt><dd>4</dd>" in row
+    assert "Roadmap" not in row and "Running" not in row
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (0, "0"),
+        (999, "999"),
+        (1000, "1k"),
+        (1200, "1.2k"),
+        (9960, "10k"),
+        (84000, "84k"),
+        (310000, "310k"),
+        (999999, "1M"),
+        (1200000, "1.2M"),
+        (2**63, "9223372T"),
+    ],
+)
+def test_short_token_form(value: int, text: str) -> None:
+    assert exchange._short_number(value) == text
+
+
+def test_dashboard_row_shows_time_tokens_bar_reports_and_fixed_version() -> None:
+    big = _problem(
+        id=1, title="cost-big", lost_seconds=7200.0, lost_tokens=1_234_567, evidence_count=9,
+        hub_count=3, status="fixed", fixed_in_version="1.2.3",
+    )
+    small = _problem(
+        id=2, title="cost-small", lost_seconds=1800.0, lost_tokens=84_000, unmeasured_count=1,
+        evidence_count=1, hub_count=1, status="converted", severity="critical",
+    )
+    none = _problem(
+        id=3, title="cost-none", lost_seconds=None, lost_tokens=None, measured_count=0,
+        unmeasured_count=1, severity='"><x>',
+    )
+    page = _dashboard([big, small, none])
+    big_row = row_with(page, "cost-big")
+    assert "<strong>2 h 0 min</strong>" in big_row and 'style="width:100%"' in big_row
+    assert '<span class="small muted" title="1,234,567 tokens">1.2M tokens</span>' in big_row
+    assert "9 reports from 3 hubs" in big_row and "in 1.2.3" in big_row
+    assert 'class="problem edge-high"' in big_row and "state-fixed" in big_row
+    small_row = row_with(page, "cost-small")
+    assert "<strong>30 min 0 s</strong>" in small_row and 'style="width:25%"' in small_row
+    assert "84k tokens" in small_row and "+1 not measured" in small_row
+    assert "1 report from 1 hub" in small_row and "in 1.2.3" not in small_row
+    assert 'class="problem edge-critical"' in small_row
+    none_row = row_with(page, "cost-none")
+    assert "<strong>Not measured</strong>" in none_row and "no numbers sent" in none_row
+    assert 'class="meter meter-none"' in none_row and 'style="width' not in none_row
+    # An unknown severity has a chip but no edge colour class.
+    assert 'class="problem"' in none_row
+    assert "Confirmations" not in page
+
+
+def test_cost_bar_handles_a_zero_or_missing_maximum() -> None:
+    assert exchange._percent(None, 10) is None
+    assert exchange._percent(5, None) == 0 and exchange._percent(5, 0) == 0
+    assert exchange._percent(0, 0) == 0
+    assert exchange._percent(5, 10) == 50 and exchange._percent(20, 10) == 100
+    assert exchange._percent(float("inf"), float("inf")) == 0
+    free = _dashboard([_problem(id=1, title="free", lost_seconds=0.0, lost_tokens=0)])
+    assert 'style="width:0%"' in free
+    missing = _dashboard(
+        [_problem(id=1, title="none", lost_seconds=None, lost_tokens=None, measured_count=0)]
+    )
+    assert 'style="width' not in missing and 'class="meter meter-none"' in missing
+
+
+def test_summary_tiles_use_short_tokens_with_the_exact_number_in_a_title() -> None:
+    by_status = dict.fromkeys(exchange.PROBLEM_STATUSES, 0)
+    by_status.update(new=2, pulled=1, rejected=1, fixed=1)
+    summary = _summary(
+        2, problems_by_status=by_status, problem_count=5, open_problems=3, measured_reports=3,
+        lost_seconds=3700.0, lost_tokens=1_234_567,
+    )
+    page = _dashboard(summary=summary)
+    assert (
+        '<div class="tile" title="1,234,567 tokens"><div class="tile-label">Lost tokens</div>'
+        '<div class="tile-value">1.2M</div>'
+    ) in page
+    assert '<div class="tile-value">1 h 1 min</div>' in page
+    assert "2 new, 1 received" in page and "summed over 3 measured reports" in page
+
+
+def test_empty_dashboard_shows_the_empty_state() -> None:
+    page = _dashboard()
+    assert '<div class="empty">' in page and "No problems reported yet." in page
+    assert '<ol class="problems">' not in page and "No hubs yet." in page
+    assert "nothing waits" in page and "none measured" in page
+    filtered = _dashboard(status_filter="rejected")
+    assert "No problems with status Declined." in filtered
+
+
+def test_dashboard_keeps_its_truncation_notes_and_pager() -> None:
+    page = _dashboard(
+        [_problem()], hubs=[_hub()], hubs_truncated=True, problems_truncated=True
+    )
+    assert "more on the next page" in page and "list truncated" in page
+    assert 'rel="next"' in page and 'rel="prev"' not in page
+    later = _dashboard([_problem()], offset=100)
+    assert 'rel="prev"' in later and 'rel="next"' not in later
+
+
+def test_problem_page_stepper_and_declined_problem() -> None:
+    page = _problem_page(problem=_problem(status="converted"))
+    assert page.count('<li class="done"><b></b>') == 2
+    assert (
+        '<li class="now" aria-current="step"><b></b>In work</li><li><b></b>Fixed</li>'
+    ) in page
+    declined = _problem_page(problem=_problem(status="rejected"))
+    assert '<span class="state state-rejected">Declined</span>' in declined
+    assert 'class="stepper"' not in declined
+
+
+def test_problem_page_tiles_and_unmeasured_problem() -> None:
+    page = _problem_page(
+        problem=_problem(
+            lost_seconds=3720.0, lost_tokens=310_000, evidence_count=4, measured_count=3,
+            unmeasured_count=1, hub_count=2,
+        )
+    )
+    assert '<div class="tile-value">1 h 2 min</div>' in page
+    assert '<div class="tile" title="310,000 tokens"><div class="tile-label">Lost tokens</div>' in page
+    assert "3 measured, 1 without numbers" in page
+    assert '<div class="tile-label">Hubs affected</div><div class="tile-value">2</div>' in page
+    blank = _problem_page(
+        problem=_problem(lost_seconds=None, lost_tokens=None, measured_count=0, unmeasured_count=2)
+    )
+    assert blank.count("<strong>Not measured") == 0 and "no report sent numbers" in blank
+    assert '<div class="tile-value">Not measured</div>' in blank
+
+
+def test_problem_page_cost_by_version_bars() -> None:
+    def item(version: str, seconds: float | None, occurrences: int | None, sample: str) -> dict:
+        measured = seconds is not None
+        return {
+            "version": version,
+            "reports": 1,
+            "measured_reports": int(measured),
+            "unmeasured_reports": int(not measured),
+            "occurrences": occurrences,
+            "lost_seconds": seconds,
+            "lost_tokens": 5000 if measured else None,
+            "sample": sample,
+        }
+
+    history = [
+        item("0.13.58", 2290.0, 14, "sufficient"),
+        item("0.13.62", 229.0, 2, "insufficient"),
+        item("0.13.70", None, None, "insufficient"),
+    ]
+    page = _problem_page(version_history=history, version_history_truncated=True)
+    rows = re.findall(r'<tr><th scope="row">.*?</tr>', page, re.S)
+    assert len(rows) == 3
+    assert 'style="width:100%"' in rows[0] and "38 min 10 s" in rows[0] and "14 times" in rows[0]
+    assert 'title="5,000 tokens"' in rows[0] and "small sample" not in rows[0]
+    assert 'style="width:10%"' in rows[1] and "3 min 49 s" in rows[1] and "2 times" in rows[1]
+    assert "small sample" in rows[1]
+    assert "Not measured" in rows[2] and 'class="meter meter-none"' in rows[2]
+    assert "oldest versions omitted" in page
+    zero = _problem_page(version_history=[item("1.0.0", 0.0, 1, "insufficient")])
+    assert 'style="width:0%"' in zero and "oldest versions omitted" not in zero
+
+
+def test_problem_page_confirmations_evidence_ages_and_suggestions() -> None:
+    def verdict(hub: str, name: str) -> dict[str, str]:
+        return {"hub_id": hub, "version": "0.13.62", "verdict": name, "created_at": _ago(5)}
+
+    problem = _problem(
+        confirmation_details=[
+            verdict("hub-b", "confirmed_fixed"),
+            verdict("hub-a", "still_present"),
+            verdict("hub-c", "not_observed"),
+        ],
+        confirmation_details_truncated=True,
+    )
+    measured_case = {
+        "hub_id": "hub-a",
+        "version": "0.13.62",
+        "conditions": {"os": "windows", "files": "40000"},
+        "occurrences": 2,
+        "cost": {"lost_seconds": 166.0, "lost_tokens": 12000},
+        "opinion": "slice it",
+        "created_at": _ago(3 * 3600),
+    }
+    blank_case = {
+        "hub_id": "hub-b",
+        "version": "0.13.60",
+        "conditions": {},
+        "occurrences": None,
+        "cost": None,
+        "opinion": "",
+        "created_at": _ago(4 * 86400),
+    }
+    related = [{"id": 9, "signature": "ef" * 32, "title": "kin", "status": "fixed"}]
+    page = _problem_page(
+        problem=problem,
+        evidence_cases=[measured_case, blank_case],
+        evidence_truncated=True,
+        related_problems=related,
+        related_truncated=True,
+    )
+    for text in (
+        '<li class="ok"><b>Works</b> hub-b <span class="ver">0.13.62</span></li>',
+        '<li class="bad"><b>Still happens</b> hub-a <span class="ver">0.13.62</span></li>',
+        '<li class="na"><b>Not seen</b> hub-c <span class="ver">0.13.62</span></li>',
+        '<li class="na"><b>&hellip;</b>',
+        '<span class="kv"><b>os</b>windows</span>',
+        '<span class="kv"><b>files</b>40000</span>',
+        f'<td class="nowrap" title="{measured_case["created_at"]}">3 h ago</td>',
+        f'<td class="nowrap" title="{blank_case["created_at"]}">4 d ago</td>',
+        '<td class="num" title="12,000 tokens">2 min 46 s</td>',
+        '<td class="num">2 times</td>',
+        '<td class="num"><span class="muted">Not measured</span></td>',
+        "<blockquote>slice it</blockquote>",
+        '<figcaption>hub-a <span class="ver">0.13.62</span></figcaption>',
+        '<a href="/problems/9">kin</a> <span class="state state-fixed">',
+        "2 reports, list truncated",
+    ):
+        assert text in page, text
+    assert page.count("<blockquote>") == 1
+    assert "Signature <code title=" + chr(34) + "ab" * 32 in page
+    assert ">abababababab</code>" in page
+
+
+def test_problem_page_empty_states() -> None:
+    page = _problem_page()
+    for text in (
+        "No evidence cases.",
+        "No reports.",
+        "No suggestion was reported.",
+        "No known related problems.",
+        "No hub has confirmed or denied the fix yet.",
+    ):
+        assert text in page, text
+
+
+def test_versions_page_is_a_list_of_hub_cards_with_old_version_badges() -> None:
+    view = {
+        "hubs": [
+            {"hub_id": "n", "label": "newest-hub", "version": "1.10.0", "comparable": True,
+             "problems": []},
+            {"hub_id": "o", "label": "older-hub", "version": "1.9.0", "comparable": True,
+             "problems": [{"id": 4, "title": "fix-me", "fixed_in_version": "1.10.0"}]},
+            {"hub_id": "d", "label": "odd-hub", "version": "dev-build", "comparable": False,
+             "problems": []},
+        ],
+        "truncated": True,
+    }
+    page = exchange.render_versions_page(view, RENDER_NOW, user="owner")
+    assert '<ul class="hubs hubs-wide">' in page
+    cards = page.split('<li class="hub hub-wide">')[1:]
+    assert len(cards) == 3
+    assert "newest in use: 1.10.0" in page and "3 hubs" in page and "list truncated" in page
+    assert "No reported problem is waiting for an update here." in cards[0]
+    assert '<span class="ver">1.10.0</span>' in cards[0]
+    assert '<span class="ver ver-old" title="A newer version' in cards[1]
+    assert '<a href="/problems/4">fix-me</a> <span class="ver">1.10.0</span>' in cards[1]
+    assert "cannot compare" in cards[2] and 'class="ver ver-old"' not in cards[2]
+    assert '<strong class="hub-name" title="o">older-hub</strong>' in cards[1]
+    # The view has no last-seen time, so no card claims a state.
+    assert not any(word in page for word in ("Online", "Idle", "Offline"))
+    assert '<a href="/versions" aria-current="page">Versions</a>' in page
+    empty = exchange.render_versions_page({"hubs": [], "truncated": False}, RENDER_NOW, user="o")
+    assert "No hubs yet." in empty and "newest in use" not in empty
+
+
+def test_only_the_dashboard_refreshes_and_the_current_tab_is_marked(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("tab")))["problem_id"]
+    refresh = '<meta http-equiv="refresh" content="60">'
+    dashboard = client.page()
+    assert refresh in dashboard
+    for path in ("/versions", f"/problems/{problem_id}"):
+        assert refresh not in client.page(path), path
+    login = client.request("GET", "/login", auth=None)[2].decode("utf-8")
+    assert refresh not in login
+    tabs = '<a href="/" aria-current="page">Problems</a><a href="/versions">Versions</a>'
+    assert tabs in dashboard
+    versions = client.page("/versions")
+    assert '<a href="/">Problems</a><a href="/versions" aria-current="page">Versions</a>' in versions
+    assert tabs in client.page(f"/problems/{problem_id}")
+    # The tab and the "All" pill.
+    assert dashboard.count('aria-current="page"') == 2
+
+
+def test_every_stored_value_is_escaped_on_every_page() -> None:
+    def pages(text: str) -> dict[str, str]:
+        created = _ago(7200)
+        problem = _problem(
+            id=7, title=text, tool=text, kind=text, severity=text, status="fixed",
+            fixed_in_version=text, signature="cd" * 32,
+            confirmation_details=[
+                {"hub_id": text, "version": text, "verdict": "confirmed_fixed", "created_at": created},
+                {"hub_id": text, "version": text, "verdict": text, "created_at": created},
+            ],
+        )
+        hubs = [
+            _hub(hub_id=text, label=text, version=text, status={"cards_pending": 3},
+                 status_at=created),
+            _hub(hub_id="old", label="old", version="0.1.0"),
+            _hub(hub_id="new", label="new", version="9.9.9", last_seen=text),
+        ]
+        case = {
+            "hub_id": text, "version": text, "conditions": {text: text}, "occurrences": 2,
+            "cost": {"lost_seconds": 5.0, "lost_tokens": 9}, "opinion": text, "created_at": text,
+        }
+        history = [
+            {"version": text, "reports": 1, "measured_reports": 1, "unmeasured_reports": 0,
+             "occurrences": 2, "lost_seconds": 5.0, "lost_tokens": 9, "sample": "insufficient"}
+        ]
+        detail = _detail(
+            problem=problem,
+            evidence_cases=[case],
+            version_history=history,
+            related_problems=[{"id": 9, "signature": "ef" * 32, "title": text, "status": text}],
+        )
+        view = {
+            "hubs": [
+                {"hub_id": text, "label": text, "version": text, "comparable": False,
+                 "problems": []},
+                {"hub_id": "h2", "label": text, "version": "1.0.0", "comparable": True,
+                 "problems": [{"id": 3, "title": text, "fixed_in_version": text}]},
+            ],
+            "truncated": False,
+        }
+        return {
+            "dashboard": _dashboard([problem], hubs, user=text),
+            "problem": exchange.render_problem_page(detail, RENDER_NOW, user=text),
+            "versions": exchange.render_versions_page(view, RENDER_NOW, user=text),
+            "login": exchange.render_login_page(accounts="missing", error=text, username=text),
+        }
+
+    benign, hostile = pages("plain"), pages(HOSTILE_ALL)
+    assert set(benign) == set(hostile) == {"dashboard", "problem", "versions", "login"}
+    for name, page in hostile.items():
+        lowered = page.lower()
+        assert "<script" not in lowered, name
+        assert "http://" not in lowered and "https://" not in lowered, name
+        assert HOSTILE_ESCAPED in page, name
+        tags, urls = _audit(page)
+        # The hostile text adds no tag and no attribute: it never left its quotes.
+        assert tags == _audit(benign[name])[0], name
+        assert not [a for _tag, attrs in tags for a in attrs if a.startswith("on")], name
+        assert all(url.startswith("/") for url in urls), name
+    assert exchange.HTML_SECURITY_HEADERS["Content-Security-Policy"] == CSP
+
+
+def test_stylesheet_is_light_dark_and_narrow_and_has_no_outside_reference() -> None:
+    css = exchange.PAGE_CSS
+    assert css.count("{") == css.count("}") and "<" not in css
+    assert "prefers-color-scheme:dark" in css and "max-width:720px" in css
+    for rule in (".top{position:sticky", ".stepper", ".meter-none", ".ver-old", ".login .notice pre{"):
+        assert rule in css, rule
+    assert "url(" not in css and "@import" not in css and "http" not in css
+
+
+def test_a_second_server_cannot_bind_a_port_in_use(tmp_path: Path) -> None:
+    assert exchange.ExchangeServer.allow_reuse_address is (os.name != "nt")
+    with _serve(tmp_path / "first") as served, pytest.raises(OSError):
+        exchange.build_server("127.0.0.1", served.port, tmp_path / "second", served.token)
 
 
 # --------------------------------------------------------------------------- set-password
@@ -1505,9 +2121,11 @@ def test_hello_status_is_stored_listed_shown_and_replaced(client: Client) -> Non
     [hub] = client.call("GET", "/api/v1/hubs")["hubs"]
     assert hub["status"] == sent and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:]{8}Z", hub["status_at"])
     row = row_with(client.page(), "statushub")
-    assert "pending 4" in row and "review 0" in row and "needfix 7" in row
-    assert "processing" not in row and "workers" not in row and "roadmap" not in row
-    assert re.search(r"\d+ s ago", row) and "no status" not in row
+    for cell in ("<dt>Pending</dt><dd>4</dd>", "<dt>Review</dt><dd>0</dd>", "<dt>NeedFix</dt><dd>7</dd>"):
+        assert cell in row
+    assert "Running" not in row and "Workers" not in row and "Roadmap" not in row
+    assert re.search(r"Online &middot; seen \d+ s ago", row)
+    assert re.search(r'title="Counts sent \d+ s ago"', row) and "No status sent yet" not in row
     client.call("POST", "/api/v1/hello", _hello("statushub", status={"cards_pending": 1}))
     [hub] = client.call("GET", "/api/v1/hubs")["hubs"]
     assert hub["status"] == {"cards_pending": 1}, "a second hello replaces the counts"
@@ -1518,12 +2136,12 @@ def test_hello_without_status_shows_no_status_or_keeps_the_earlier_one(client: C
     client.call("POST", "/api/v1/hello", _hello("keptstatus", status={"workers_running": 2}))
     first = {h["hub_id"]: h for h in client.call("GET", "/api/v1/hubs")["hubs"]}
     assert first["hub-plainhub"]["status"] is None and first["hub-plainhub"]["status_at"] is None
-    assert "no status" in row_with(client.page(), "plainhub")
+    assert "No status sent yet" in row_with(client.page(), "plainhub")
     client.call("POST", "/api/v1/hello", _hello("keptstatus"))
     after = {h["hub_id"]: h for h in client.call("GET", "/api/v1/hubs")["hubs"]}
     assert after["hub-keptstatus"]["status"] == {"workers_running": 2}
     assert after["hub-keptstatus"]["status_at"] == first["hub-keptstatus"]["status_at"]
-    assert "workers 2" in row_with(client.page(), "keptstatus")
+    assert "<dt>Workers</dt><dd>2</dd>" in row_with(client.page(), "keptstatus")
 
 
 @pytest.mark.parametrize(

@@ -176,11 +176,25 @@ Every HTML response carries
 and `X-Content-Type-Options: nosniff`. The pages contain no JavaScript and load
 nothing from the network, so they work offline.
 
-The dashboard has a top bar with your user name and a **Log out** button. Below it
-are summary tiles (known hubs, open problems, summed measured lost time, summed
-lost tokens), status filter pills, the ranked problems, and the known hubs with
-version and last-seen time. It follows the system light or dark theme, and it
-works down to 360 px wide.
+The pages share one design and need no JavaScript. A sticky header carries the logo,
+the Problems and Versions tabs (the current one is marked) and your user name with a
+**Log out** button. The dashboard has four summary tiles (known hubs with how many are
+online now, open problems, summed measured lost time, summed lost tokens), the status
+filter pills, the ranked problems and the known hubs as cards. A problem row has a
+severity edge, the lost time with a cost bar relative to the most expensive problem on
+the page, the tokens in short form (`84k`, `1.2M`, the exact number in a tooltip), the
+reports and hubs behind it, and a four-step status. A problem nobody measured shows
+`Not measured` and a dashed bar. Only the dashboard reloads itself, every 60 seconds.
+The pages follow the system light or dark theme and work down to 360 px wide.
+
+People read these words for the stored statuses: `new` is New, `pulled` is Received,
+`converted` is In work, `fixed` is Fixed and `rejected` is Declined. URLs, the API and
+the `?status=` filter keep the stored words.
+
+A hub card shows Online (last seen within 15 minutes), Idle (within 24 hours) or
+Offline (later, or the time cannot be read) as a word beside the dot, the counts the
+hub sent and its version. The version is marked as old when it is lower than the
+highest `X.Y.Z` version among the listed hubs. The hub id is the tooltip of its name.
 
 ## API
 
@@ -218,7 +232,7 @@ stored. A hello without `status` works as before.
 
 A hello with a `status` replaces that hub's stored counts and their time (`status_at`).
 A hello without one leaves them in place, so the dashboard keeps showing the earlier
-counts with their own age; a hub that never sent a status shows `no status`. A key that
+counts with their own age; a hub that never sent a status shows `No status sent yet`. A key that
 was not sent is left out, never shown as 0.
 
 An older server refuses the unknown `status` field with `400 invalid_request`. The
@@ -268,7 +282,7 @@ a reason.
   evidence count.
 - Unmeasured reports never count toward the sums; `unmeasured_count` counts them
   instead. When a problem has no measured report its sums are `null`, and the
-  page shows `unmeasured` rather than `0`.
+  page shows `Not measured` rather than `0`.
 - `opinion` is stored as an opinion only. Ranking never uses it.
 
 ### Paging
@@ -301,17 +315,23 @@ has never seen is skipped. The reply is bounded: at most 200 evidence cases
 the page is HTML-escaped and the CSP is the one above. A non-integer or unknown id
 answers `404`.
 
+The page shows the status as a four-step stepper (a rejected problem shows Declined
+instead), four tiles, the cost bars by version, the confirmations as Works, Still
+happens or Not seen, the evidence table with ages (the exact time is the tooltip), the
+suggestions and the related problems.
+
 The reply also has `version_history`, one row per reporting AIWorkHub version over
 **all** reports of the problem (not only the listed evidence cases), and the page shows
-it as the table "Cost by AIWorkHub version" under the evidence cases. Each row has
+it as the bars "Cost by AIWorkHub version". Each row has
 `version`, `reports`, `measured_reports`, `unmeasured_reports`, `occurrences`,
 `lost_seconds`, `lost_tokens` and `sample`. `occurrences`, `lost_seconds` and
 `lost_tokens` are summed over the measured reports of that version; a version with only
-unmeasured reports has them as `null` (`unmeasured` on the page), never `0`, and its
+unmeasured reports has them as `null` (`Not measured` on the page), never `0`, and its
 reports are counted in `unmeasured_reports`. `sample` is `insufficient` when the summed
 `occurrences` are below `MIN_VERSION_OCCURRENCES` (5) or `null`, otherwise
-`sufficient`; compare `sufficient` rows only. The table draws no trend, arrow or
-percentage. Rows are ordered by version: `X.Y.Z` numerically (`0.13.9` before
+`sufficient`; the page marks an `insufficient` row as a small sample, so compare the
+other rows. A bar is relative to the version with the most lost time; the page draws
+no trend or arrow. Rows are ordered by version: `X.Y.Z` numerically (`0.13.9` before
 `0.13.10`), then any other version string alphabetically. At most 200 rows are returned;
 past that the newest versions are kept and `version_history_truncated` is `true`.
 
@@ -339,6 +359,11 @@ that: for that hub the problem is still open. Each entry has `id`, `title` and
 `fixed_in_version`. A hub whose version is not `X.Y.Z` has `comparable: false` and no
 problems, so it is never reported as having none by mistake. The reply is capped
 (`truncated`).
+
+The page shows each hub as a card with its version, marked as old when a higher
+`X.Y.Z` version is in use on another hub. It has no Online, Idle or Offline word,
+because the view carries no last-seen time. The problems an update fixes are listed
+with the version that fixes them.
 
 ### Errors
 
