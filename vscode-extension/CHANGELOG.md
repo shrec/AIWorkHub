@@ -13,6 +13,7 @@
 - **A busy database no longer blocks a finished card.** When the task database was locked for a moment, a card with green tests could end as failed. Now the last step is tried again.
 - **Manager Chat keeps your message.** A message sent while the session was changing over could disappear. A provider that crashed could hold the turn for up to an hour; now you see the reason at once.
 - **A new test failure no longer passes as an old one.** Two cases of the same parametrized test could be taken for one, so a failure that the change had caused counted as already known.
+- **A restart of the computer no longer costs finished work.** When the process that watches a worker disappears, nobody sees how the worker ended, and this used to count as a failure. Now a worker that had already written its result goes to review without a second paid run, and the edits of an unfinished one are carried into its retry.
 
 ### Added
 
@@ -20,7 +21,7 @@
 - Exchange: while the server cannot be reached, a repository tries again every minute. Before, it waited 10 minutes
 - Exchange: a repository reports repeated failures of AIWorkHub's own tools once a day. It sends the name of the tool, the name of the error, the number of failures and the lost seconds, and nothing else
 - Exchange: in the AIWorkHub repository the reported problems become NeedFix rows. When a release contains the fix, the repository that reported the problem hears the version and can confirm it
-- Exchange: the manager learns at its first contact how to report a problem and how to confirm a fix. `docs/EXCHANGE.md` is the guide for people
+- Exchange: the manager learns at its first contact how to report a problem and how to confirm a fix. The Exchange tools are not in the short tool list, so the description of `aiworkhub_manager_call` now names them, and a search for "exchange" finds them. `docs/EXCHANGE.md` is the guide for people
 - The Exchange server in this repository has new pages with a light and a dark theme, and `exchange_server/autostart.py` starts it when you sign in to Windows
 - A dependent card whose launch was refused for a passing reason is launched again when its wait is over. Before, this happened only at the next accept or server start (NF-2026-03365)
 - A denied compound command says that no part of it ran (NF-2026-03330)
@@ -68,6 +69,8 @@ Validation:
 - A failed test is identified by its whole name, also when a parameter contains ` - ` (NF-2026-03350, NF-2026-03355)
 - The reasons of skipped tests are printed whatever `-r` option the command has, and a skip that was in a fixture before the change stays allowed (NF-2026-03337, NF-2026-03338)
 - When a worker's folder cannot run programs, the report names the real cause, and a cause that can pass by itself is tried once more (NF-2026-03331)
+- When a command needs files that an earlier command of the same list built, the list is not split. The result of the build used to be reused from an earlier run while the next command ran in a new tree without the built files (NF-2026-03383)
+- A card with a failed check is returned to its worker by itself also when it was launched without a named model. Python's harmless warning about a path in the sandbox no longer fills the last lines of the output, where the real error belongs (NF-2026-03386)
 - The host check notices when the target of a linked test file changed, and `.` works as its test folder (NF-2026-03353)
 - An automatic return compares with the base that was really tested, does not run during an accept of the same card, and uses a second way to wake the manager when the first one fails (NF-2026-03343)
 - A deleted module that is still in the quality baseline no longer blocks a launch (NF-2026-03347)
@@ -78,6 +81,12 @@ Starting workers:
 - A launch that fails after the worker process started ends that process. A card that was changed during its launch is not started with its old write list (NF-2026-03358)
 - A change made in the project while the worker's copy is being built is kept, and a copy that failed is cleaned up (NF-2026-03377)
 - A card whose `materialize` pattern covers a whole folder no longer copies the git-ignored files in it, such as keys and databases, into the worker's tree. They are copied only when the pattern names their place. The reply to a new card lists what was left out (NF-2026-03382)
+
+After a restart or a lost supervisor:
+
+- `aiworkhub_agent_retry_finalization` finishes a request whose worker exit nobody saw, when the worker and its supervisor are proven dead. The evidence says that the exit is unknown. A candidate without the provider's final result needs the manager's decision and is never accepted by itself (NF-2026-03384)
+- When the process that finishes a card dies together with the worker, the card is recorded as lost and keeps its edits. It used to end as `finalize_failed`, and the next attempt started from nothing (NF-2026-03387)
+- The advice for a blocked card compares the work of two cards, not only their topic. A lost card was advised to give way to another card that only had the same topic (NF-2026-03385)
 
 Task database and background service:
 
