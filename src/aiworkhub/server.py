@@ -4921,8 +4921,36 @@ def aiworkhub_manager_skill_evidence_sweep(
     return manager_skill_tools.sweep_learning_commit_evidence(limit=limit, cursor=cursor)
 
 
+# NF-2026-03363: the panel polls status and events hundreds of times an hour, and
+# each poll ran core.manager_bootstrap() in full. Only those two read-only tools
+# pass reuse_verified=True. One verified route is kept for _LOOP_GATE_REUSE_SECONDS,
+# keyed by the repository, the route environment and the bootstrap function object.
+# A refusal is never kept, and every other call drops the kept result first.
+_LOOP_GATE_REUSE_SECONDS = 10.0
+_LOOP_GATE_ROUTE_ENV = (
+    "AIWORKHUB_MANAGER_SEAT_BACKEND",
+    "AIWORKHUB_MANAGER_SEAT_TOKEN",
+    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+    "CODEX_THREAD_ID",
+    "VSCODE_IPC_HOOK_CLI",
+    "VSCODE_ESM_ENTRYPOINT",
+    "VSCODE_AGENT_FOLDER",
+)
+# One tuple (key, monotonic stamp, verified root), so one assignment is atomic.
+_loop_gate_entry: tuple[tuple[Any, ...], float, Path] | None = None
+
+
+def _loop_gate_key() -> tuple[Any, ...]:
+    route_env = tuple(os.environ.get(name, "") for name in _LOOP_GATE_ROUTE_ENV)
+    return (
+        str(core.repo_root()),
+        hashlib.sha256(repr(route_env).encode("utf-8")).hexdigest(),
+        core.manager_bootstrap,
+    )
+
+
 def _manager_loop_repo_root(
-    *, launching: bool = False
+    *, launching: bool = False, reuse_verified: bool = False
 ) -> tuple[Path | None, dict[str, Any] | None]:
     """The manager route gate every manager loop tool below shares.
 
@@ -4939,6 +4967,18 @@ def _manager_loop_repo_root(
     identity, so an unverified caller learns nothing about them.
     """
 
+    global _loop_gate_entry
+    key = _loop_gate_key() if reuse_verified else None
+    entry = _loop_gate_entry
+    if (
+        key is not None
+        and entry is not None
+        and entry[0] == key
+        and time.monotonic() - entry[1] < _LOOP_GATE_REUSE_SECONDS
+    ):
+        return entry[2], None
+    # A refusal, or any call that verifies, drops the kept result before the gate runs.
+    _loop_gate_entry = None
     route = core.manager_bootstrap()
     identity = route.get("manager_route") if isinstance(route, dict) else None
     if (
@@ -4954,7 +4994,10 @@ def _manager_loop_repo_root(
         return None, {"ok": False, "error": "launch_gate_closed"}
     if launching and not core.writes_allowed():
         return None, {"ok": False, "error": "write_gate_closed"}
-    return Path(str(route.get("repo") or core.repo_root())).resolve(), None
+    root = Path(str(route.get("repo") or core.repo_root())).resolve()
+    if key is not None:
+        _loop_gate_entry = (key, time.monotonic(), root)
+    return root, None
 
 
 @mcp.tool()
@@ -5151,7 +5194,7 @@ def aiworkhub_manager_loop_status() -> dict[str, Any]:
     it, or aiworkhub_manager_loop_events, to see a panel session.
     """
 
-    root, refusal = _manager_loop_repo_root()
+    root, refusal = _manager_loop_repo_root(reuse_verified=True)
     if refusal is not None:
         return refusal
     return manager_loop_service.status(root)
@@ -5173,7 +5216,7 @@ def aiworkhub_manager_loop_events(
         limit: Maximum events to return; default 200.
     """
 
-    root, refusal = _manager_loop_repo_root()
+    root, refusal = _manager_loop_repo_root(reuse_verified=True)
     if refusal is not None:
         return refusal
     return manager_loop_service.events(root, session_id, after_seq=after_seq, limit=limit)
