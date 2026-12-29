@@ -609,10 +609,22 @@ class SessionStore:
 
     def sessions(self) -> list[ManagerSession]:
         """Every session record, oldest first; a foreign or renamed one fails closed."""
+        return self._sessions(skip_unreadable=False)
+
+    def readable_sessions(self) -> list[ManagerSession]:
+        """Every readable session record, oldest first: a torn one is skipped, a foreign one raises."""
+        return self._sessions(skip_unreadable=True)
+
+    def _sessions(self, *, skip_unreadable: bool) -> list[ManagerSession]:
         directory = self.root / "sessions"
         found: list[ManagerSession] = []
         for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
-            session = ManagerSession.from_json(json.loads(path.read_text(encoding="utf-8")))
+            try:
+                session = ManagerSession.from_json(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                if skip_unreadable:
+                    continue
+                raise
             if session.repo_id != self.repo_id or path.name != f"{session.session_id}.json":
                 raise ManagerLoopError(f"session_record_mismatch:{path.name}")
             found.append(session)
@@ -1518,13 +1530,16 @@ class ManagerOrchestrator:
             self._consume_turn(session, turn)
             raise
 
-    def record_error(self, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Log one ``error`` event as the attached session's next turn; none attached logs nothing.
+    def record_error(
+        self, payload: Mapping[str, Any], *, fallback: ManagerSession | None = None
+    ) -> dict[str, Any] | None:
+        """Log one ``error`` event on the attached session, or on ``fallback`` when none is attached.
 
         For a turn that failed before it reached :meth:`send` (a queued owner
-        message whose route no longer binds), so the transcript still shows it.
+        message whose route no longer binds, after a rotation closed the session).
+        ``fallback`` is the last session the caller saw: the closed predecessor.
         """
-        session = self._session
+        session = self._session if self._session is not None else fallback
         if session is None:
             return None
         return self._record(session, session.turn_count + 1, "error", payload)

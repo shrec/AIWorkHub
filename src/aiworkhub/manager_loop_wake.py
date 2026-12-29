@@ -298,8 +298,14 @@ class WakeConsumer:
         # A paused consumer (a turn just failed) waits the idle poll, not the
         # retry poll: nothing can start before the backoff elapses anyway.
         with self._state_lock:
-            # Nothing can start while the hourly cap is spent: wait the idle poll.
-            if self._queue and not self._paused_locked() and self._under_cap_locked():
+            # Nothing can start while a member is in flight or the hourly cap is spent. Only the
+            # in-flight turn's done() frees the next start, so wait the idle poll in both cases.
+            if (
+                self._queue
+                and self._in_flight is None
+                and not self._paused_locked()
+                and self._under_cap_locked()
+            ):
                 return self._retry_poll_seconds
             return self._idle_poll_seconds
 

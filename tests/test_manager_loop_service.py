@@ -444,7 +444,6 @@ def test_stop_pauses_the_running_turn_and_keeps_the_wake_consumer(
     assert manager_loop_service.wait_for_idle(tmp_path, timeout=5) is True
 
     # Stop pauses the current turn only: the consumer that wakes this session stays.
-    assert entry.suspended is False
     assert entry.wake is old_wake
     assert old_wake.status()["running"] is True
 
@@ -464,7 +463,6 @@ def test_stop_when_idle_is_a_no_op(monkeypatch: Any, tmp_path: Path) -> None:
     result = manager_loop_service.stop(tmp_path)
 
     assert result == {"ok": True, "stopped": False, "armed": False, "dropped_queued": 0}
-    assert entry.suspended is False
     assert entry.wake is wake_before
     assert manager_loop_service.close(tmp_path) == {"ok": True}
 

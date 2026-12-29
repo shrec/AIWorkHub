@@ -11,14 +11,12 @@ Run: python -m pytest -q -rxX tests/test_audit_manager_loop_service.py
 
 from __future__ import annotations
 
-import json
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-import pytest
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
@@ -78,18 +76,6 @@ def test_control_a_message_queued_behind_a_rotation_runs_on_the_successor_when_i
     assert manager_loop_service.close(tmp_path) == {"ok": True}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium manager_loop_service.py:521-526,565 a send queued behind a rotation follows the "
-        "ended session's route; when that route no longer authorizes, _queued_send_action raises while "
-        "orchestrator.session is None, and ManagerOrchestrator.record_error (manager_loop.py:1521-1530) "
-        "logs nothing without a session, so the owner's words are in no event of any session although "
-        "the comment at _run_turn promises the transcript says so; the panel polling events() sees a "
-        "chat that stands still. Caller: server.aiworkhub_manager_loop_send -> send -> _dispatch_turn"
-    ),
-)
 def test_a_message_queued_behind_a_rotation_whose_route_no_longer_authorizes_is_logged_as_an_error(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -134,17 +120,6 @@ def test_control_status_answers_when_a_session_record_belongs_to_another_reposit
     assert manager_loop_service.close(tmp_path) == {"ok": True}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=json.JSONDecodeError,
-    reason=(
-        "AUDIT medium manager_loop_service.py:1016-1019,1154 _session_catalog catches only "
-        "ManagerLoopError, but SessionStore.sessions (manager_loop.py:610-619) json-decodes every "
-        "record, so one torn or hand-edited record makes status() raise across the MCP boundary the "
-        "module docstring says nothing crosses, on every poll, until the file is removed: the panel "
-        "never learns the running state. Caller: server.aiworkhub_manager_loop_status -> status"
-    ),
-)
 def test_status_answers_when_a_session_record_is_not_json(monkeypatch: Any, tmp_path: Path) -> None:
     _install_fakes(monkeypatch)
     assert manager_loop_service.ensure(tmp_path)["ok"] is True
@@ -205,17 +180,6 @@ def test_control_a_consumer_with_one_member_in_flight_waits_the_idle_poll_betwee
     assert _claims_while_a_wake_turn_runs(members=1) <= 2
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium manager_loop_wake.py:297-303 _next_wait_seconds returns the 0.2 s retry poll "
-        "whenever the queue is non-empty, also while a member is in flight and nothing can start "
-        "(_drain_queue breaks on _in_flight), so a batch of two or more members makes the consumer "
-        "run the full claim (connect, mirror, seed, rebind, claim) five times a second for the whole "
-        "wake turn instead of once a second. Caller: manager_loop_service._ensure_wake_started"
-    ),
-)
 def test_a_consumer_with_a_member_in_flight_and_another_queued_does_not_poll_at_the_retry_rate() -> None:
     assert _claims_while_a_wake_turn_runs(members=2) <= 2
 
@@ -246,16 +210,6 @@ def test_control_close_retires_the_wake_consumer(monkeypatch: Any, tmp_path: Pat
     assert entry.wake is None and consumer.status()["running"] is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low manager_loop_service.py:1295-1303 close() returns early when the backend's close "
-        "raises, but ManagerOrchestrator.close (manager_loop.py:1587-1593) has already dropped the "
-        "session, so _stop_wake never runs and a consumer thread with no session keeps polling until "
-        "some later call re-arms it. Caller: server shutdown tool -> manager_loop_service.close"
-    ),
-)
 def test_a_close_whose_backend_fails_still_retires_the_wake_consumer(monkeypatch: Any, tmp_path: Path) -> None:
     entry, consumer, result = _start_then_fail_the_backend_close(monkeypatch, tmp_path, fail=True)
     try:
@@ -286,16 +240,6 @@ def test_control_a_real_message_is_accepted_and_runs(monkeypatch: Any, tmp_path:
     assert last_turn["ok"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low manager_loop_service.py:948-981 send() refuses blank text only when images are "
-        "attached (960-962); a blank message to a bound session is answered ok/running although "
-        "ManagerOrchestrator.send raises 'the message is empty' on the turn thread, so the owner is "
-        "told it runs and nobody will run it. Caller: server.aiworkhub_manager_loop_send(text='')"
-    ),
-)
 def test_a_blank_message_is_refused_at_once_not_accepted_as_running(monkeypatch: Any, tmp_path: Path) -> None:
     result, last_turn = _send_when_bound(monkeypatch, tmp_path, "   ")
 
@@ -349,15 +293,6 @@ def test_control_status_with_the_context_graph_off_reads_the_session_records_onc
     assert counts == {"sessions": 1, "feature_enabled": 1, "thread_counts": 0, "budget": 1}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low manager_loop_service.py:1103,1154 one status() globs and json-parses every session "
-        "record twice: _session_catalog and _context_graph_health each call store.sessions(); the "
-        "panel polls status every 1.5-10 s per open repository. Caller: server.aiworkhub_manager_loop_status"
-    ),
-)
 def test_status_with_the_context_graph_on_reads_the_session_records_once(
     monkeypatch: Any, tmp_path: Path
 ) -> None:

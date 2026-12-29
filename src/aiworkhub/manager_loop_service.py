@@ -117,7 +117,6 @@ class _Entry:
     wake: manager_loop_wake.WakeConsumer | None = None
     wake_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     wake_cap_per_hour: int = manager_loop_wake.DEFAULT_CAP_PER_HOUR
-    suspended: bool = False
     # (count, client ids) a stop dropped while the turn still bound; see _flush_pending_drop.
     pending_drop: tuple[int, list[str]] | None = None
     # NF-2026-03172: items handed to the running Claude turn and not yet replayed, in injection
@@ -545,6 +544,8 @@ def _run_turn(
     *,
     record_last_turn: bool,
     queued_text: str | None,
+    queued_client_id: str = "",
+    fallback_session: ManagerSession | None = None,
 ) -> tuple[bool, list[Any]]:
     """Run one turn on the turn thread; return (delivered, the turn's errors); never raises."""
 
@@ -559,12 +560,17 @@ def _run_turn(
         if record_last_turn:
             entry.last_turn = {"turn": turn, "ok": False, "errors": [detail], "reply": ""}
         if queued_text is not None:
-            # A queued message never reached the model: the transcript says so,
-            # with the owner's words, as that turn's error event.
+            # A queued message never reached the model: the transcript says so, with the owner's
+            # words and panel id, on the last known session when a rotation has closed it.
+            payload: dict[str, Any] = {"source": "send_queue", "error": detail, "text": queued_text}
+            if queued_client_id:
+                payload["client_id"] = queued_client_id
             try:
-                entry.orchestrator.record_error(
-                    {"source": "send_queue", "error": detail, "text": queued_text}
-                )
+                if fallback_session is None:
+                    entry.orchestrator.record_error(payload)
+                else:
+                    # Logged on the session the queued message waited behind, when a route closed it.
+                    entry.orchestrator.record_error(payload, fallback=fallback_session)
             except Exception:  # noqa: BLE001 - a failing event log must not kill the turn thread
                 pass
         return False, [detail]
@@ -623,20 +629,28 @@ def _dispatch_turn(
     def run() -> None:
         # The route of the session each queued message waited behind (see _queued_send_action).
         follow_route = _bound_route(entry.orchestrator.session)
+        # The last session this run saw: a rotation can close it before a queued message runs.
+        known_session = entry.orchestrator.session
         if first is None:
-            step, finished, queued_text = action, on_finished, None
+            step, finished, queued_text, queued_id = action, on_finished, None, ""
             # Only the dispatched action may skip the last-turn record (rotate); a
             # queued send or wake after it is an ordinary turn and records its own.
             recording = record_last_turn
         else:
             step = _queued_send_action(entry, repo, first, follow_route)
-            finished, queued_text, recording = None, first.text, True
+            finished, queued_text, queued_id, recording = None, first.text, first.client_id, True
         holding = True
         try:
             while True:
                 follow_route = _bound_route(entry.orchestrator.session) or follow_route
+                known_session = entry.orchestrator.session or known_session
                 delivered, errors = _run_turn(
-                    entry, step, record_last_turn=recording, queued_text=queued_text
+                    entry,
+                    step,
+                    record_last_turn=recording,
+                    queued_text=queued_text,
+                    queued_client_id=queued_id,
+                    fallback_session=known_session,
                 )
                 recording = True
                 # A queued owner message runs next on this thread under the same
@@ -671,10 +685,10 @@ def _dispatch_turn(
                     return
                 if following is None:
                     step = _wake_turn_action(repo, wake_next.member)
-                    finished, queued_text = wake_next.done, None
+                    finished, queued_text, queued_id = wake_next.done, None, ""
                     continue
                 step = _queued_send_action(entry, repo, following, follow_route)
-                finished, queued_text = None, following.text
+                finished, queued_text, queued_id = None, following.text, following.client_id
                 # This send's resume ran when it queued, before the turn above
                 # could park the wake on an auth failure: repeat it as it runs.
                 wake = entry.wake
@@ -696,7 +710,8 @@ def _dispatch_turn(
             for item in lost:
                 with contextlib.suppress(Exception):  # a failing event log must not kill the turn thread
                     entry.orchestrator.record_error(
-                        {"source": "send_queue", "error": "manager_injected_send_abandoned", "text": item.text}
+                        {"source": "send_queue", "error": "manager_injected_send_abandoned", "text": item.text},
+                        fallback=known_session,
                     )
             # A marker a stop deferred for a turn that never named its session.
             _flush_pending_drop(entry, None)
@@ -945,6 +960,20 @@ def send(
     from the queue, on the ``queue_dropped`` event.
     """
 
+    if not text.strip():
+        # Refused before anything is queued or spawned: a blank message never reaches a turn.
+        error = "manager_image_needs_text" if images else "manager_message_empty"
+        entry, err = _entry_or_error(repo)
+        if err is None:
+            # The refusal is the last turn's outcome, so status shows what became of this send.
+            session = entry.orchestrator.session
+            entry.last_turn = {
+                "turn": session.turn_count + 1 if session is not None else 0,
+                "ok": False,
+                "errors": [error],
+                "reply": "",
+            }
+        return {"ok": False, "error": error}
     route: tuple[str, str] | None = None
     if backend_id is not None or model is not None:
         if not (backend_id or "").strip() or not (model or "").strip():
@@ -1010,14 +1039,45 @@ def rotate(repo: str | Path, reason: str, keep: str = "", drop: str = "") -> dic
     )
 
 
-def _session_catalog(store: Any) -> list[dict[str, Any]]:
+def _read_sessions(store: Any) -> tuple[list[Any], ManagerLoopError | None]:
+    """The saved sessions, read once for one status call.
+
+    A torn record is skipped by the store's tolerant scan and the rest are listed. A foreign
+    or renamed record fails closed: no rows, and the error is returned for the caller to name.
+    """
+    try:
+        try:
+            return store.sessions(), None
+        except (OSError, ValueError):
+            return store.readable_sessions(), None
+    except ManagerLoopError as exc:
+        return [], exc
+
+
+_SavedSessionsReader = Callable[[], tuple[list[Any], ManagerLoopError | None]]
+
+
+def _saved_sessions_reader(store: Any) -> _SavedSessionsReader:
+    """One read of the saved sessions per status call, made only when a caller needs them.
+
+    Memoised so the panel catalog and the Context Graph health share a single ``sessions()``
+    read. A read that raises is not memoised, so the next caller reads again and sees it.
+    """
+    memo: list[tuple[list[Any], ManagerLoopError | None]] = []
+
+    def read() -> tuple[list[Any], ManagerLoopError | None]:
+        if not memo:
+            memo.append(_read_sessions(store))
+        return memo[0]
+
+    return read
+
+
+def _session_catalog(read: _SavedSessionsReader) -> list[dict[str, Any]]:
     """Newest saved conversations first, bounded, for the panel picker."""
 
-    try:
-        rows = store.sessions()
-    except ManagerLoopError:
-        return []
     catalog: list[dict[str, Any]] = []
+    rows = read()[0]
     for session in reversed(rows):
         catalog.append({
             "session_id": session.session_id,
@@ -1090,7 +1150,11 @@ def _transcript_turns(repo: str | Path, store: Any, item: Any, indexed: int) -> 
     return turns
 
 
-def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
+def _context_graph_health(
+    repo: str | Path,
+    store: Any,
+    read: _SavedSessionsReader | None = None,
+) -> dict[str, Any]:
     """Per newest-50 session, the transcript's turns against the Context Graph's indexed turn rows.
 
     NF-2026-02532: a thread whose ``manager_loop_turn`` rows lag its turn counter lost writes
@@ -1100,7 +1164,10 @@ def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
     try:
         if not feature_settings.enabled(repo, "context_graph"):
             return {"enabled": False}
-        sessions = store.sessions()[-CONTEXT_GRAPH_HEALTH_SESSIONS:]
+        rows, unreadable = read() if read is not None else _read_sessions(store)
+        if unreadable is not None:
+            raise unreadable
+        sessions = rows[-CONTEXT_GRAPH_HEALTH_SESSIONS:]
         counts = context_graph.thread_event_counts(
             repo, [item.session_id for item in sessions], event_type=TURN_EVENT_TYPE
         )
@@ -1148,10 +1215,11 @@ def status(repo: str | Path) -> dict[str, Any]:
         pending = list(entry.send_queue)
     # One read: the turn thread can replace it between the two fields below.
     last_turn = entry.last_turn
+    read = _saved_sessions_reader(entry.orchestrator.store)
     return {
         "ok": True,
         "session": session.to_json() if session is not None else None,
-        "sessions": _session_catalog(entry.orchestrator.store),
+        "sessions": _session_catalog(read),
         "running": entry.turn_lock.locked(),
         "send_queue": [
             {
@@ -1166,7 +1234,9 @@ def status(repo: str | Path) -> dict[str, Any]:
         "provider_failure": _provider_failure(last_turn),
         "thinking_display": entry.orchestrator.thinking_display,
         "wake": _wake_status(entry),
-        "context_graph_health": _context_graph_health(repo, entry.orchestrator.store),
+        "context_graph_health": _context_graph_health(
+            repo, entry.orchestrator.store, read
+        ),
         "budget": _budget_status(entry.orchestrator, session),
     }
 
@@ -1265,6 +1335,8 @@ def events(
         found = bool(last_seq) or store.has_session(session_id)
     except ManagerLoopError as exc:
         return _error(exc)
+    except OSError as exc:
+        return {"ok": False, "error": f"manager_loop_unavailable:{type(exc).__name__}"}
     reached = int(filtered[-1]["seq"]) if filtered else floor
     return {
         "ok": True,
@@ -1293,14 +1365,17 @@ def close(repo: str | Path) -> dict[str, Any]:
     if not entry.turn_lock.acquire(blocking=False):
         return {"ok": False, "error": "manager_turn_in_progress"}
     try:
-        entry.orchestrator.close()
-    except ManagerLoopError as exc:
-        return _error(exc)
-    except Exception as exc:  # noqa: BLE001 - close must never cross the MCP boundary
-        return {"ok": False, "error": f"manager_loop_unavailable:{type(exc).__name__}"}
+        try:
+            entry.orchestrator.close()
+        except ManagerLoopError as exc:
+            return _error(exc)
+        except Exception as exc:  # noqa: BLE001 - close must never cross the MCP boundary
+            return {"ok": False, "error": f"manager_loop_unavailable:{type(exc).__name__}"}
+        finally:
+            entry.turn_lock.release()
     finally:
-        entry.turn_lock.release()
-    _stop_wake(entry)
+        # Retired even if the backend's close failed: the session is already dropped.
+        _stop_wake(entry)
     return {"ok": True}
 
 
@@ -1471,8 +1546,6 @@ def _ensure_wake_started(entry: _Entry, repo: str | Path) -> None:
     once the attached session is no longer bound.
     """
 
-    if entry.suspended:
-        return
     with entry.wake_lock:
         if not _session_is_bound(entry.orchestrator.session):
             retired = _detach_wake(entry)
@@ -1524,7 +1597,6 @@ def _stop_wake(entry: _Entry) -> None:
 def _clear_suspension(entry: _Entry) -> None:
     """The owner is acting again: lift a stop's suspension and un-park an auth-failed wake."""
 
-    entry.suspended = False
     wake = entry.wake
     if wake is not None:
         wake.resume()
