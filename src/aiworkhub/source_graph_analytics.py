@@ -1166,6 +1166,120 @@ def lookahead_honored(mode: str, rows: int) -> bool:
     return rows <= _LOOKAHEAD_ROW_CAPS.get(mode, 0)
 
 
+# NF-2026-03336: the ranked modes answer with the numbers they rank by, page by the
+# rows they actually returned, and resolve a folder or file query to its scope.
+RANKED_MODES: tuple[str, ...] = ("hotspots", "complexity", "bottlenecks")
+RANKED_ROW_FIELDS: tuple[str, ...] = (
+    "file_path", "kind", "name", "qualname", "line_start", "line_end", "line_span",
+    "incoming_calls", "outgoing_calls", "loop_count", "branch_count",
+    "priority_score", "risk_reasons",
+)
+_RANKED_TEXT_FIELDS = frozenset({"file_path", "kind", "name", "qualname"})
+
+
+def ranked_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Project one symbol metric onto the ranked row contract."""
+
+    projected: dict[str, Any] = {}
+    for field in RANKED_ROW_FIELDS:
+        if field == "risk_reasons":
+            projected[field] = list(row.get(field) or [])
+        elif field in _RANKED_TEXT_FIELDS:
+            projected[field] = row.get(field)
+        elif field == "line_span" and not row.get(field):
+            span = int(row.get("line_end") or 0) - int(row.get("line_start") or 0) + 1
+            projected[field] = max(0, span)
+        else:
+            projected[field] = int(row.get(field) or 0)
+    return projected
+
+
+def ranked_reply(
+    base: dict[str, Any], score_contract: str, ranked: list[dict[str, Any]], *, has_matches: bool,
+) -> dict[str, Any]:
+    """Assemble a ranked reply; an empty ranking over real matches says so."""
+
+    rows = [ranked_row(row) for row in ranked]
+    if has_matches and not rows:
+        base = {**base, "scope": "no_ranked_symbols_in_matches"}
+    return {**base, "score_contract": score_contract, "ranked_symbols": rows}
+
+
+def ranked_scope_target(
+    conn: sqlite3.Connection, mode: str, query: str, target: str, count: Any,
+) -> str:
+    """A ranked mode given a folder or file as its query, with no target, ranks that scope.
+
+    ``count`` is the engine's scoped-row counter, so the promoted scope selects rows
+    exactly as an explicit target does. A symbol name never qualifies: it has no path
+    separator and is not an indexed file path.
+    """
+
+    candidate = str(query or "").strip().replace("\\", "/").strip("/")
+    if mode not in RANKED_MODES or target or not candidate or "\x00" in candidate:
+        return target
+    if ".." in candidate.split("/") or count(conn, candidate) <= 0:
+        return target
+    indexed_file = conn.execute(
+        "SELECT 1 FROM entities WHERE file_path = ? LIMIT 1", (candidate,),
+    ).fetchone()
+    return candidate if "/" in candidate or indexed_file else target
+
+
+def page_has_more(mode: str, has_more: bool, byte_trimmed: bool, returned: int) -> bool:
+    """Whether a lookahead page has rows after it, counting rows the byte cap cut off."""
+
+    if mode not in RANKED_MODES:
+        return has_more
+    return returned > 0 and (has_more or byte_trimmed)
+
+
+def next_offset(
+    mode: str, lookahead: bool, offset: int, budget: int, returned: int, pending: int,
+) -> int:
+    """The offset the next page starts at: after the rows this page actually returned."""
+
+    if lookahead and mode in RANKED_MODES:
+        return offset + returned
+    return offset + budget if lookahead else pending
+
+
+def finish_reply(
+    payload: dict[str, Any], mode: str, *, target: str, budget: int, offset: int,
+) -> dict[str, Any]:
+    """Stamp the scope and, for ranked modes, the caller's budget rather than the look-ahead."""
+
+    payload["target"] = target or None
+    if mode in RANKED_MODES:
+        payload["budget"] = budget
+        payload["page_offset"] = offset
+    return payload
+
+
+def reconcile_ranked_page(payload: dict[str, Any], encode: Any) -> None:
+    """Re-sync a ranked page's coverage and cursor after a byte cut of its rows.
+
+    The reply carries its own ``page_offset``, so the new cursor starts right after
+    the last row still delivered and decodes for the same (mode, query, target,
+    budget). A cut always leaves rows past it, so the cursor is minted here even when
+    the uncut page had none.
+    """
+
+    coverage = payload.get("coverage")
+    if payload.get("mode") not in RANKED_MODES or not isinstance(coverage, dict):
+        return
+    rows = payload.get("ranked_symbols") or []
+    coverage["returned"] = len(rows)
+    coverage["effective_budget"] = len(rows)
+    payload["next_cursor"] = encode(
+        int(payload.get("page_offset") or 0) + len(rows),
+        mode=str(payload["mode"]),
+        query=str(payload.get("query") or ""),
+        target=str(payload.get("target") or ""),
+        budget=int(payload.get("budget") or 0),
+    )
+
+
 def trim_lookahead_row(payload: dict[str, Any], key: str, keep: int) -> bool:
     """Cut ``payload[key]`` to ``keep`` rows; True when a row beyond them existed."""
 
@@ -1264,7 +1378,7 @@ def query(
                 key=lambda row: (-int(row.get("priority_score") or 0), str(row.get("qualname") or "")),
             )
             score_contract = "graph_fanout_branches_loops_span_and_security_risk"
-        return {**base, "score_contract": score_contract, "ranked_symbols": ranked[:budget]}
+        return ranked_reply(base, score_contract, ranked[:budget], has_matches=bool(matches))
 
     if mode in {"coverage", "testmap", "auditmap"}:
         test_map = _test_map(conn, repo_root, files, matches or scoped_matches, budget=budget)

@@ -8174,7 +8174,7 @@ def _fit_payload_bytes(payload: dict[str, Any], byte_cap: int) -> dict[str, Any]
             continue
 
         # 4. metric decorations on primary rows, once
-        if not stripped_row_metrics:
+        if not stripped_row_metrics and mode not in sganalytics.RANKED_MODES:
             stripped_row_metrics = True
             stripped = False
             for key in primary_keys:
@@ -8206,6 +8206,7 @@ def _fit_payload_bytes(payload: dict[str, Any], byte_cap: int) -> dict[str, Any]
         if primary:
             _, target = max(primary, key=lambda item: item[0])
             del target[len(target) // 2:]
+            sganalytics.reconcile_ranked_page(payload, _encode_analytics_cursor)
             payload["truncated"] = True
             continue
 
@@ -10002,6 +10003,7 @@ def analytics_query(
     )
     conn = connect(resolve_db_path(repo_root), read_only=True)
     try:
+        normalized_target = sganalytics.ranked_scope_target(conn, mode, query, normalized_target, _scoped_entity_count)
         cursor_provided = bool(cursor is not None and str(cursor).strip())
         offset = _decode_analytics_cursor(
             cursor, mode=mode, query=query, target=normalized_target, budget=budget,
@@ -10174,7 +10176,7 @@ def analytics_query(
         has_more = lookahead and sganalytics.trim_lookahead_row(
             payload, _ANALYTICS_RESULT_KEYS[mode][0], budget,
         )
-        payload["target"] = normalized_target or None
+        payload = sganalytics.finish_reply(payload, mode, target=normalized_target, budget=budget, offset=offset)
         # Reserve room for the coverage/cursor block BEFORE fitting content
         # to the byte cap, then fit the fully assembled payload (content
         # plus coverage/cursor) to the cap again as a final guarantee --
@@ -10228,12 +10230,12 @@ def analytics_query(
         # A lookahead page knows from the one extra row it fetched whether more
         # exists; the corpus count over-reports for a mode whose rows are a
         # subset of the corpus (NF-2026-03247).
-        more = has_more if lookahead else (
+        more = sganalytics.page_has_more(mode, has_more, byte_trimmed, returned) if lookahead else (
             is_pageable_mode and paginates_corpus and pending_next_offset < total_eligible
         )
         next_cursor = (
             _encode_analytics_cursor(
-                offset + budget if lookahead else pending_next_offset, mode=mode,
+                sganalytics.next_offset(mode, lookahead, offset, budget, returned, pending_next_offset), mode=mode,
                 query=query, target=normalized_target, budget=budget,
             )
             if more
