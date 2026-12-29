@@ -5475,10 +5475,20 @@ def manager_candidate_tree_view(
         _root, worktree, _head = source_graph_diff.registered_worktree(repo, request_id)
     except source_graph_diff.SourceGraphDiffError as exc:
         reason = str(exc)
-        if reason == "invalid_request_id" or reason.startswith("worktree_not_registered"):
+        if reason == "invalid_request_id":
             return {
                 **base, "source": None, "ok": False, "error": f"{TREE_NOT_RETAINED}{suffix}",
             }
+        if reason.startswith("worktree_not_registered"):
+            refusal = {
+                **base, "source": None, "ok": False, "error": f"{TREE_NOT_RETAINED}{suffix}",
+            }
+            from . import sealed_copy_view
+
+            sealed = sealed_copy_view.find_sealed_copy(repo, request_id)
+            if sealed is not None:
+                refusal["sealed_copy"] = sealed
+            return refusal
         return {**base, "ok": False, "error": f"{TREE_DIFF_REFUSED}:{reason}"}
     try:
         page = source_graph_diff.diff_registered_worktree(repo, request_id)
