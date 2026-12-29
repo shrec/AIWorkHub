@@ -2063,10 +2063,14 @@ def replay_sources(
         str(contract_identity_sha256 or "")
     ):
         return {}
-    conn = _connect(db_path)
+    # A lookup that cannot take the write lease answers no replay (fail closed):
+    # the caller then launches a fresh reviewer, as it does for any miss.
     try:
-        ensure_schema(conn)
-        conn.commit()
+        _ensure_schema_released(db_path)
+    except db_writer.WriteLeaseTimeout:
+        return {}
+    conn = _read_connection(db_path)
+    try:
         chains = conn.execute(
             "SELECT chain_id, target_request_id, claim_epoch, packet_sha256 "
             "FROM review_chains WHERE target_task_id=? AND candidate_sha256=? "

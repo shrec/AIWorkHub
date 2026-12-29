@@ -114,7 +114,7 @@ def _connect(root: Path | str, *, readonly: bool = False) -> sqlite3.Connection:
         connection = connect_readonly(path)
         connection.execute("PRAGMA query_only=ON")
     else:
-        connection = sqlite3.connect(str(path))
+        connection = task_store._connect(path)
     connection.row_factory = sqlite3.Row
     return connection
 

@@ -164,18 +164,6 @@ def _age_current_hold(db: Path, seconds: float) -> None:
 # ---------------------------------------------------------------------------
 # 1. task_retention writes the task database without taking the lease
 # ---------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium task_retention.py:117 task_retention._connect opens the canonical "
-        "task DB with a bare sqlite3.connect, so quarantine (:241 BEGIN IMMEDIATE, "
-        "DELETE tasks/task_events/callback_outbox), restore (:383) and purge (:437) "
-        "write while another process holds the lease: the claim CAS and every leased "
-        "writer race it into 'database is locked' and a PRAGMA journal_mode retry; "
-        "operator-triggered, deletes rows; caller=dashboard_mcp_app.py:5045"
-    ),
-)
 def test_quarantine_takes_the_write_lease(tmp_path: Path) -> None:
     repo, db, digest = _archived_repo(tmp_path)
 
@@ -228,19 +216,6 @@ def _replay_lookup(db: Path) -> dict[str, dict[str, Any]]:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium review_lifecycle.py:2066 replay_sources only SELECTs and parses "
-        "stored receipts, yet opens review_lifecycle._connect (the write lease) where "
-        "its read-only siblings use _ensure_schema_released + _read_connection: every "
-        "review chain registration queues up to DEFAULT_LEASE_TIMEOUT_S behind task "
-        "writers for a lookup that may only remove a duplicate run, and a "
-        "WriteLeaseTimeout is not caught by the caller; "
-        "caller=review_orchestrator.py:4598"
-    ),
-)
 def test_replay_sources_does_not_wait_for_the_write_lease(tmp_path: Path) -> None:
     db = _review_db(tmp_path)
 
@@ -274,17 +249,6 @@ def test_replay_sources_answers_on_a_free_lease_control(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 3. the hold budget equals the wait timeout
 # ---------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low db_writer.py:89 WRITE_LEASE_HOLD_BUDGET_S (30 s) equals "
-        "DEFAULT_LEASE_TIMEOUT_S (30 s): a holder that stalls every writer for 17-29 s "
-        "is neither logged by the watchdog nor named by dispatcher health, and the "
-        "first default-timeout waiter gives up before the hold is reportable, so a "
-        "stall that waiters survive leaves no trace; caller=callback_bridge.py:2660"
-    ),
-)
 def test_hold_is_reportable_before_default_waiters_give_up(tmp_path: Path) -> None:
     db = tmp_path / "task_queue.sqlite"
     age = db_writer.DEFAULT_LEASE_TIMEOUT_S - 2.0 * db_writer._watchdog_interval_s()

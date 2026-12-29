@@ -85,8 +85,11 @@ DEFAULT_LEASE_TIMEOUT_S: float = 30.0
 
 # How long a non-reentrant holder may keep the lease before the hold watchdog
 # logs its stack (once per hold) and dispatcher health names it. Observation
-# only: exceeding it never releases or breaks the lease.
-WRITE_LEASE_HOLD_BUDGET_S: float = 30.0
+# only: exceeding it never releases or breaks the lease. It must stay well
+# below DEFAULT_LEASE_TIMEOUT_S: at an equal budget the first default-timeout
+# waiter gives up before a hold is reportable, so a stall that waiters survive
+# leaves no trace.
+WRITE_LEASE_HOLD_BUDGET_S: float = 10.0
 
 _LOCK_SUFFIX = ".writer.lock"
 _HOLDER_SUFFIX = ".writer.holder.json"
