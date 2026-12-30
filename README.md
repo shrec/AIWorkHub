@@ -40,7 +40,9 @@
 
 <!-- mcp-name: io.github.shrec/aiworkhub -->
 
-![AIWorkHub task and review loop](docs/assets/demo/aiworkhub-task-review-loop.gif)
+![AIWorkHub dashboard: tasks with the manager chat, a card, NeedFix and workforce](docs/assets/demo/aiworkhub-task-review-loop.gif)
+
+<p align="center"><em>The dashboard on AIWorkHub's own cards: tasks with the manager chat, one card, NeedFix and workforce. The chat text is an example.</em></p>
 
 ## What AIWorkHub is
 
@@ -56,28 +58,33 @@ account, and the MCP server speaks stdio only.
 
 ```mermaid
 flowchart LR
+    N[NeedFix ledger] --> A
     A[Task card] --> B[Isolated worker worktree]
-    B --> C[Validation gates]
-    C --> D[Reviewer lenses]
-    D --> E{Accept or reject}
-    E -->|accept| F[Promoted into your tree]
-    E -->|reject| G[NeedFix ledger]
-    G --> A
+    B --> C{Validation gates}
+    C -->|red, once| B
+    C -->|green| D[Reviewer lenses]
+    D -->|clean| F[Merge and check the combined tree]
+    D -->|findings| E{Manager decides}
+    E -->|accept| F
+    E -->|reject with findings| B
+    F --> G[Committed to your tree]
 ```
 
 1. **Card.** The manager writes a bounded card: objective, acceptance criteria,
-   dependencies, allowed writes and validation.
+   dependencies, allowed writes and validation. Problems found earlier wait in
+   the **NeedFix ledger** and become cards from there.
 2. **Isolated worker.** A worker runs the exact card in its own worktree, with
    Source Graph and repository context. It never finalizes its own work.
 3. **Validation gates.** Mechanical checks and the card's declared tests run
-   first.
+   first. A red result goes back to the same worker once, on its own.
 4. **Reviewer lenses.** Independent correctness, security and code-quality
-   reviewers read the candidate. One aggregate decision packet reaches the
-   manager.
-5. **Accept or reject.** The manager promotes verified work, or rejects it with
-   exact residual work.
-6. **NeedFix ledger.** Findings are tracked as NeedFix records until a verified
-   fix resolves them.
+   reviewers read the candidate, as many of them as its measured risk requires.
+5. **Accept or reject.** A clean low or medium-risk candidate is accepted
+   automatically (high risk only when the repository opts in). For everything
+   else a callback wakes the manager, who accepts the work or returns it to the
+   worker with the exact findings.
+6. **Merge and check.** An accepted candidate is merged with whatever landed in
+   the meantime, and the combined tree is validated again before the commit.
 
 ### Architecture at a glance
 
@@ -264,7 +271,7 @@ take the newest version from there:
       "command": "uvx",
       "args": [
         "--from",
-        "https://github.com/shrec/AIWorkHub/releases/download/v0.13.57/aiworkhub-0.13.57-py3-none-any.whl",
+        "https://github.com/shrec/AIWorkHub/releases/download/v0.13.61/aiworkhub-0.13.61-py3-none-any.whl",
         "aiworkhub"
       ],
       "env": {

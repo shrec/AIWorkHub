@@ -9,7 +9,7 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/shrec/AIWorkHub/main/docs/assets/demo/aiworkhub-task-review-loop.gif" alt="AIWorkHub task, worker, evidence and review loop" width="100%">
   <br>
-  <em>Create a bounded task, launch a model worker, inspect its evidence and accept or rework it.</em>
+  <em>The dashboard on AIWorkHub's own cards: tasks with the manager chat, one card, NeedFix and workforce. The chat text is an example.</em>
 </div>
 
 ## What AIWorkHub is
@@ -27,19 +27,20 @@ listener on a host and port you name.
 ## How it works
 
 1. **Card.** The manager writes a bounded card: objective, acceptance criteria,
-   dependencies, allowed writes and validation.
+   dependencies, allowed writes and validation. Problems found earlier wait in
+   the **NeedFix ledger** and become cards from there.
 2. **Isolated worker worktree.** A worker runs the exact card in its own
    worktree with repository-scoped Source Graph, Session, Memory and KB context.
 3. **Validation gates.** Mechanical checks and the card's declared tests run
-   first.
+   first. A red result goes back to the same worker once, on its own.
 4. **Reviewer lenses.** Independent correctness, security and code-quality
-   reviewers read the candidate; one aggregate decision packet reaches the
-   manager.
-5. **Accept or reject.** Clean low/medium-risk candidates are accepted
-   automatically; the manager decides the rest: it promotes verified work, or
-   rejects it with exact residual work.
-6. **NeedFix ledger.** Findings are tracked as NeedFix records until a verified
-   fix resolves them.
+   reviewers read the candidate, as many of them as its measured risk requires.
+5. **Accept or reject.** A clean low or medium-risk candidate is accepted
+   automatically (high risk only when the repository opts in). For everything
+   else a callback wakes the manager, who accepts the work or returns it to the
+   worker with the exact findings.
+6. **Merge and check.** An accepted candidate is merged with whatever landed in
+   the meantime, and the combined tree is validated again before the commit.
 
 ### Review automation
 
@@ -93,7 +94,7 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
 <div align="center">
   <img src="https://raw.githubusercontent.com/shrec/AIWorkHub/main/docs/assets/screenshots/aiworkhub-self-hosted-dashboard.png" alt="AIWorkHub repository dashboard" width="100%">
   <br>
-  <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
+  <em>Tasks, the manager chat, callback health, source coverage and context stores in one retained editor tab. The chat text is an example.</em>
 </div>
 
 ## What's new in 0.13.62

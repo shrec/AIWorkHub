@@ -90,7 +90,7 @@
     </g>
     <g font-family="ui-monospace, 'Cascadia Code', Consolas, Menlo, monospace" font-size="15" fill="#e2e8f0">
       <text x="268" y="356">focus · slice · context</text>
-      <text x="268" y="392">file · function · class · body · bodygrep · deps</text>
+      <text x="268" y="392">file · lines · function · class · body · bodygrep · deps</text>
       <text x="268" y="428">impact · trace · calls · diff</text>
       <text x="268" y="464">testmap · coverage · auditmap</text>
       <text x="268" y="500">bundle · pipeline</text>
@@ -139,7 +139,7 @@
     <!-- language coverage -->
     <rect x="60" y="768" width="1480" height="96" rx="14" fill="#0f1f35" stroke="#1687e8" stroke-width="1.5"/>
     <g font-size="15" fill="#e2e8f0">
-      <text x="84" y="806">Semantic adapters: Python (standard-library AST) · PHP · C, C++, CUDA, OpenCL, Metal · JavaScript, TypeScript (JSX/TSX) · Rust · Go · Java · C#</text>
+      <text x="84" y="806">Semantic adapters: Python (standard-library AST) · PHP · C, C++, CUDA, OpenCL, Metal · JavaScript, TypeScript (JSX/TSX) · Rust · Go · Java · C# · Dart · SQL · CMake</text>
       <text x="84" y="840" fill="#94a3b8">Other registered families (JSON, XML, YAML, TOML, Markdown/MDX and more) are indexed as truthful file evidence, never fabricated symbols.</text>
     </g>
 
