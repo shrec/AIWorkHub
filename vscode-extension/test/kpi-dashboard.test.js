@@ -139,10 +139,10 @@ test("dashboard labels queue, canonical outcomes, bounded failures, and effectiv
   assert.match(extensionSource, /metric-accepted/);
   assert.match(extensionSource, /metric-rejected/);
   assert.match(appSource, /Actionable passed review/);
-  assert.match(appSource, /finished runs passed review \(accepted or review ready\)/);
+  assert.match(appSource, /worker runs passed review \(accepted or review ready\)/);
   assert.match(appSource, /Worker effectiveness \(passed review\)/);
   assert.match(appSource, /Validation failure \(recent window\)/);
-  assert.match(appSource, /finished runs failed validation/);
+  assert.match(appSource, /worker runs failed validation/);
   assert.match(appSource, /Callback delivery \/ backlog/);
   assert.match(appSource, /no invocation evidence; efficacy unavailable/);
 });
@@ -2777,4 +2777,163 @@ test("Models names a disabled adapter gate on the route whose toggle lifts it (N
     "claude_cli adapter disabled · enabling this model lifts the adapter gate",
   ]);
   assert.deepEqual(warnings(renderModelSettings(catalog, { anthropic: { claude_cli: true } }).families), ["", ""]);
+});
+
+// Extracts one named top-level function from app.js by brace matching, so the
+// assertions run the shipped KPI renderer rather than a copy of it.
+function extractAppFunction(source, name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.notEqual(start, -1, `function ${name} not found in app.js`);
+  const open = source.indexOf("{", start);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    else if (source[index] === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index + 1);
+    }
+  }
+  throw new Error(`unterminated function ${name} in app.js`);
+}
+
+function makeRenderElement(tag) {
+  const element = makeFakeElement(tag);
+  element.insertBefore = function insertBefore(node) {
+    this.children.unshift(node);
+    return node;
+  };
+  element.replaceChildren = function replaceChildren(...nodes) {
+    this.children = nodes;
+  };
+  return element;
+}
+
+function walkNodes(node, visit) {
+  visit(node);
+  for (const child of node.children || []) {
+    if (child && typeof child === "object") walkNodes(child, visit);
+  }
+}
+
+function renderKpisFromApp(snapshot) {
+  const helpersStart = appSource.indexOf("const NO_MEASUREMENT_STATES");
+  const helpersEnd = appSource.indexOf("function formatRelativeTime(", helpersStart);
+  assert.notEqual(helpersStart, -1, "NO_MEASUREMENT_STATES not found in app.js");
+  assert.notEqual(helpersEnd, -1, "formatRelativeTime not found in app.js");
+  const harness = `
+    "use strict";
+    ${appSource.slice(helpersStart, helpersEnd)}
+    ${extractAppFunction(appSource, "createElement")}
+    ${extractAppFunction(appSource, "asArray")}
+    ${extractAppFunction(appSource, "numberValue")}
+    ${extractAppFunction(appSource, "kpiPercent")}
+    ${extractAppFunction(appSource, "kpiBarRow")}
+    ${extractAppFunction(appSource, "renderKpis")}
+    renderKpis(snapshot);
+  `;
+  const elements = { kpiDashboard: makeRenderElement("div") };
+  const context = vm.createContext({
+    document: {
+      createElement: (tag) => makeRenderElement(tag),
+      createDocumentFragment: () => makeRenderElement("#fragment"),
+      createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+    },
+    // Byte and duration formatters only label the context cards, which these
+    // assertions do not read.
+    formatBytes: (value) => String(value),
+    formatMoney: (value) => String(value),
+    formatDuration: (value) => String(value),
+    snapshot,
+    elements,
+  });
+  vm.runInContext(harness, context);
+  return elements.kpiDashboard;
+}
+
+function kpiCards(root) {
+  const cards = [];
+  walkNodes(root, (node) => {
+    if (typeof node.className === "string" && node.className.split(" ").includes("kpi-card")) {
+      const [label, value, detail] = node.children;
+      cards.push({ label: label.textContent, value: value.textContent, detail: detail.textContent });
+    }
+  });
+  return cards;
+}
+
+function kpiNotes(root) {
+  const notes = [];
+  walkNodes(root, (node) => {
+    if (typeof node.className === "string" && node.className.split(" ").includes("kpi-chart-note")) {
+      notes.push(node.textContent);
+    }
+  });
+  return notes;
+}
+
+function kpiSnapshot(extra = {}) {
+  return {
+    kpi_analytics: {
+      schema_id: "aiworkhub.kpi.dashboard.v4",
+      window: { label: "latest 50 process runs", observed_runs: 4, truncated: false },
+      headline: {
+        terminal_runs: 3,
+        review_ready_runs: 2,
+        validation_failed_runs: 1,
+        actionable_terminal_runs: 2,
+        actionable_review_ready_runs: 1,
+        actionable_review_ready_rate: 50,
+        actionable_validation_failed_runs: 1,
+        validation_failed_rate: 50,
+      },
+      daily_state_order: DAILY_TERMINAL_STATE_ORDER,
+      daily: [],
+      outcome_mix: [
+        { state: "review_ready", count: 1 },
+        { state: "validation_failed", count: 1 },
+        { state: "running", count: 1 },
+      ],
+      adapters: [],
+      source_graph_stages: [],
+      source_graph_modes: [],
+      source_graph_index_revisions: [],
+      tool_use_cohorts: [],
+    },
+    ...extra,
+  };
+}
+
+function cardNamed(cards, label) {
+  const card = cards.find((item) => item.label === label);
+  assert.ok(card, `KPI card "${label}" not rendered`);
+  return card;
+}
+
+test("KPI page worker cards and failure note use worker and finished-run populations", () => {
+  const root = renderKpisFromApp(kpiSnapshot({ skills: { count: 7, lifecycle: { proposed: 1, active: 2, retired: 0 } } }));
+  const cards = kpiCards(root);
+
+  assert.deepEqual(cardNamed(cards, "Actionable passed review"), {
+    label: "Actionable passed review",
+    value: "50.0%",
+    detail: "1/2 worker runs passed review (accepted or review ready) in latest 50 process runs, reviewer runs not counted",
+  });
+  assert.equal(
+    cardNamed(cards, "Validation failure (recent window)").detail,
+    "1/2 worker runs failed validation in latest 50 process runs",
+  );
+  assert.deepEqual(kpiNotes(root), ["1 of 2 finished runs failed"]);
+  assert.match(cardNamed(cards, "Skill lifecycle").detail, /^1 proposed · 2 active · 0 retired · /);
+});
+
+test("KPI skill tile shows the skill count and no zeros when skills.lifecycle is absent", () => {
+  const withCount = kpiCards(renderKpisFromApp(kpiSnapshot({ skills: { count: 7 } })));
+  const detail = cardNamed(withCount, "Skill lifecycle").detail;
+  assert.match(detail, /^7 skills · /);
+  assert.doesNotMatch(detail, /proposed|active|retired/);
+
+  const withoutCount = kpiCards(renderKpisFromApp(kpiSnapshot({ skills: { count: "unknown" } })));
+  const bare = cardNamed(withoutCount, "Skill lifecycle").detail;
+  assert.doesNotMatch(bare, /proposed|active|retired|skills/);
+  assert.match(bare, /^0 selections · /);
 });

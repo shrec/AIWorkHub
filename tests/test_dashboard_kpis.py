@@ -479,7 +479,8 @@ def test_kpis_separate_actionable_review_from_reviewer_receipts():
     assert result["headline"]["review_ready_runs"] == 2
     assert result["headline"]["actionable_review_ready_runs"] == 1
     assert result["headline"]["reviewer_receipt_runs"] == 1
-    assert result["headline"]["actionable_review_ready_rate"] == 33.3
+    assert result["headline"]["actionable_terminal_runs"] == 2
+    assert result["headline"]["actionable_review_ready_rate"] == 50.0
     assert result["headline"]["reviewer_receipt_rate"] == 33.3
 
 
@@ -496,7 +497,10 @@ def test_kpis_reviewer_receipts_do_not_inflate_actionable_review():
     assert result["headline"]["review_ready_runs"] == 3
     assert result["headline"]["actionable_review_ready_runs"] == 0
     assert result["headline"]["reviewer_receipt_runs"] == 3
-    assert result["headline"]["actionable_review_ready_rate"] == 0.0
+    assert result["headline"]["actionable_terminal_runs"] == 0
+    assert result["headline"]["actionable_review_ready_rate"] is None
+    assert result["headline"]["actionable_validation_failed_runs"] == 0
+    assert result["headline"]["validation_failed_rate"] is None
 
 
 def test_kpis_reviewer_receipt_in_daily_buckets():
@@ -528,6 +532,49 @@ def test_kpis_no_false_reviewer_receipts_from_implementation_tasks():
     assert result["headline"]["reviewer_receipt_runs"] == 0
     assert result["headline"]["actionable_review_ready_rate"] == 100.0
     assert result["headline"]["reviewer_receipt_rate"] == 0.0
+
+
+def test_kpis_worker_rates_use_worker_population_only():
+    passed = _run("IMPL_E1", "review_ready", "2026-08-01T12:00:00Z")
+    passed["topic"] = "task_mcp"
+    failed = _run("VAL_E1", "validation_failed", "2026-08-01T12:01:00Z")
+    failed["topic"] = "task_mcp"
+    reviewer = _run("REV_E1", "review_ready", "2026-08-01T12:02:00Z")
+    reviewer["topic"] = "quality_review"
+    running = _run("RUN_E1", "running", "2026-08-01T12:03:00Z")
+    running["topic"] = "task_mcp"
+
+    headline = _build([passed, failed, reviewer, running])["headline"]
+
+    assert headline["terminal_runs"] == 3
+    assert headline["actionable_terminal_runs"] == 2
+    assert headline["actionable_review_ready_runs"] == 1
+    assert headline["actionable_review_ready_rate"] == 50.0
+    assert headline["actionable_validation_failed_runs"] == 1
+    assert headline["validation_failed_runs"] == 1
+    assert headline["validation_failed_rate"] == 50.0
+
+
+def test_kpis_actionable_rate_matches_worker_only_acceptance_window():
+    rows = []
+    for index in range(20):
+        row = _run(f"REV_F{index}", "accepted", "2026-08-01T12:00:00Z")
+        row["topic"] = "quality_review"
+        rows.append(row)
+    for index in range(10):
+        row = _run(f"IMPL_F{index}", "accepted", "2026-08-01T12:00:00Z")
+        row["topic"] = "task_mcp"
+        rows.append(row)
+    for index in range(6):
+        row = _run(f"VAL_F{index}", "validation_failed", "2026-08-01T12:00:00Z")
+        row["topic"] = "task_mcp"
+        rows.append(row)
+
+    headline = _build(rows)["headline"]
+
+    assert headline["actionable_review_ready_rate"] == 62.5
+    assert headline["actionable_validation_failed_runs"] == 6
+    assert headline["validation_failed_rate"] == 37.5
 
 
 def test_kpis_daily_states_cover_every_terminal_state_and_observed_nonterminal_states():

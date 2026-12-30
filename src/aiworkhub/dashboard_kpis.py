@@ -374,6 +374,21 @@ def build_kpi_snapshot(
         and str(row.get("topic") or "") == QUALITY_REVIEW_TOPIC
     )
     actionable_review_ready = max(0, review_ready - reviewer_receipt)
+    # Worker-run population: every run whose topic is not the reviewer's own
+    # quality review. Worker-output rates are divided by this population, and
+    # the numerators above are counted over the same runs.
+    actionable_runs = [
+        row for row in runs
+        if str(row.get("topic") or "") != QUALITY_REVIEW_TOPIC
+    ]
+    actionable_terminal = sum(
+        1 for row in actionable_runs
+        if str(row.get("state") or "") in TERMINAL_STATES
+    )
+    actionable_validation_failed = sum(
+        1 for row in actionable_runs
+        if str(row.get("state") or "") == "validation_failed"
+    )
 
     daily: dict[str, dict[str, int]] = defaultdict(
         lambda: {
@@ -864,11 +879,13 @@ def build_kpi_snapshot(
             "review_ready_runs": review_ready,
             "review_ready_rate": _rate(review_ready, terminal_runs),
             "actionable_review_ready_runs": actionable_review_ready,
-            "actionable_review_ready_rate": _rate(actionable_review_ready, terminal_runs),
+            "actionable_terminal_runs": actionable_terminal,
+            "actionable_review_ready_rate": _rate(actionable_review_ready, actionable_terminal),
             "reviewer_receipt_runs": reviewer_receipt,
             "reviewer_receipt_rate": _rate(reviewer_receipt, terminal_runs),
             "validation_failed_runs": validation_failed,
-            "validation_failed_rate": _rate(validation_failed, terminal_runs),
+            "actionable_validation_failed_runs": actionable_validation_failed,
+            "validation_failed_rate": _rate(actionable_validation_failed, actionable_terminal),
             "process_failure_population": f"latest {process_limit} process runs",
             "other_non_green_runs": max(0, non_green - validation_failed),
             "source_graph_live_rate": source_graph.get("live_rate"),
