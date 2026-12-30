@@ -315,7 +315,7 @@ class _FakeReaders:
 
 
 def test_the_lane_fact_carries_the_section_for_a_returned_card(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(guard, "_returned_outcomes", lambda repo, task_id: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
+    monkeypatch.setattr(guard, "_returned_outcomes", lambda repo, task_id, *_a: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
     monkeypatch.setattr(guard, "_Readers", _FakeReaders)
     monkeypatch.setattr(task_store, "get_task", lambda repo, task_id: dict(_CARD))
     facts = lane.returned_test_packet_facts(types.SimpleNamespace(repo=Path(".")), "T")
@@ -359,7 +359,7 @@ def test_the_readers_read_the_base_blob_and_the_contained_candidate(
     assert readers.candidate("tests/test_gone.py") is None
     with pytest.raises(OSError):
         readers.candidate("../escape.py")
-    monkeypatch.setattr(guard, "_returned_outcomes", lambda r, t: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
+    monkeypatch.setattr(guard, "_returned_outcomes", lambda r, t, *_a: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
     section = guard.returned_test_section(repo, card)
     assert section is not None and section["state"] == guard.STATE_CHANGED
     # A workspace the card does not record is unavailable, never clean.
@@ -391,7 +391,7 @@ def test_the_managers_own_packet_call_carries_the_section(monkeypatch: pytest.Mo
     seen: dict[str, Any] = {}
     manager = types.SimpleNamespace(repo=Path("."), accept_preview=lambda *_a, **_k: {})
     monkeypatch.setattr(process_launcher, "default_manager", lambda: manager)
-    monkeypatch.setattr(guard, "_returned_outcomes", lambda repo, task_id: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
+    monkeypatch.setattr(guard, "_returned_outcomes", lambda repo, task_id, *_a: _returns(f"{_FILE}::test_forced_snapshot_reruns"))
     monkeypatch.setattr(guard, "_Readers", _FakeReaders)
     monkeypatch.setattr(task_store, "get_task", lambda repo, task_id: dict(_CARD))
     monkeypatch.setattr(completion_inbox, "review_packet", lambda _rid, **facts: seen.update(facts))

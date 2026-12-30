@@ -376,20 +376,27 @@ def changed_returned_tests(
 # --- gathering the inputs for the lane ---------------------------------------
 
 
-def _returned_outcomes(repo: Path, task_id: str) -> list[dict[str, Any]]:
-    """Terminal outcomes of the requests that were rejected; raises when unreadable.
+def _returned_outcomes(repo: Path, task_id: str, under_review: str = "") -> list[dict[str, Any]]:
+    """Terminal outcomes that returned the card; raises when unreadable or none.
 
     ``launch_replay_guard``'s readers fail open (an unreadable store is ``[]``),
     which here would read as "nothing returned this card", so this one raises.
+
+    With ``under_review`` (the request id the card's current terminal evidence
+    names) every recorded terminal outcome of another request returned the card:
+    a ``retry_terminal`` or blocked-rework continuation leaves no reject event
+    (NF-2026-03402). Without it only the rejected requests count.
     """
     from . import launch_replay_guard, sqlite_readonly, task_store, validation_auto_rework
 
-    rejected = {
-        str(payload.get("request_id") or "")
-        for payload in validation_auto_rework._reject_history(repo, task_id)
-    } - {""}
-    if not rejected:
-        raise ValueError("reject_history_empty_for_a_returned_card")
+    rejected: set[str] = set()
+    if not under_review:
+        rejected = {
+            str(payload.get("request_id") or "")
+            for payload in validation_auto_rework._reject_history(repo, task_id)
+        } - {""}
+        if not rejected:
+            raise ValueError("reject_history_empty_for_a_returned_card")
     events = launch_replay_guard._TERMINAL_OUTCOME_EVENTS
     conn = sqlite_readonly.connect_readonly(task_store.canonical_db_path(repo))
     try:
@@ -405,9 +412,33 @@ def _returned_outcomes(repo: Path, task_id: str) -> list[dict[str, Any]]:
         payload = json.loads(str(row[0] or "{}"))
         if not isinstance(payload, dict):
             raise ValueError("terminal_event_unparsable")
-        if str(payload.get("request_id") or "") in rejected:
+        request_id = str(payload.get("request_id") or "")
+        if (request_id != under_review) if under_review else (request_id in rejected):
             outcomes.append(payload)
+    if under_review and not outcomes:
+        raise ValueError("no_earlier_outcome_for_a_returned_card")
     return outcomes
+
+
+def _under_review(card: Mapping[str, Any]) -> str:
+    """The request id the card's latest ``terminal_review`` names; ``""`` when unreadable."""
+    from . import launch_replay_guard
+
+    terminal = launch_replay_guard._latest_recorded(card.get("terminal_review"))
+    return str(_mapping(terminal).get("request_id") or "").strip()
+
+
+def _without_request(card: Mapping[str, Any], request_id: str) -> Mapping[str, Any]:
+    """``card`` minus the ``terminal_failure`` rows of the request under review (not a return)."""
+    held = card.get("terminal_failure")
+    if not request_id or held is None:
+        return card
+    items = held if isinstance(held, list) else [held]
+    kept = [
+        item for item in items
+        if not (isinstance(item, Mapping) and str(item.get("request_id") or "").strip() == request_id)
+    ]
+    return {**card, "terminal_failure": kept}
 
 
 class _Readers:
@@ -465,11 +496,14 @@ def returned_test_section(repo: str | Path, card: Mapping[str, Any]) -> dict[str
     if not any(card.get(key) for key in RETURNED_MARKERS):
         return None
     try:
-        returns = _returned_outcomes(Path(repo), str(card.get("task_id") or ""))
+        under_review = _under_review(card)
+        returns = _returned_outcomes(Path(repo), str(card.get("task_id") or ""), under_review)
     except Exception as exc:  # noqa: BLE001 -- unknown history refuses
         return unavailable_section(f"history_unreadable:{type(exc).__name__}:{str(exc)[:80]}")
     readers = _Readers(Path(repo), card)
     try:
-        return changed_returned_tests(card, readers.base, readers.candidate, returns=returns)
+        return changed_returned_tests(
+            _without_request(card, under_review), readers.base, readers.candidate, returns=returns
+        )
     except Exception as exc:  # noqa: BLE001 -- unknown input refuses
         return unavailable_section(f"internal_error:{type(exc).__name__}:{str(exc)[:80]}")
