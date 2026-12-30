@@ -289,28 +289,30 @@ def test_run_executes_the_planned_order_then_skips_finished_units(mu, world, tmp
     out = tmp_path / "out"
     calls: list[str] = []
     monkeypatch.setattr(mu, "ARM_RUNNERS", _fake_runners(calls))
-    assert mu.main(_run_args(task_path, out)) == 0
+    # One repeat: every unit builds a real git repository, and 25 of them passed the 10-minute limit on a busy host.
+    args = _run_args(task_path, out, repeats="1")
+    assert mu.main(args) == 0
     first = _summary(capsys)
-    plan = mu.plan_units([mu.load_task(task_path)], [{"model": "m-a", "runner": "r"}, {"model": "m-b", "runner": "r"}], 3, 7)
+    plan = mu.plan_units([mu.load_task(task_path)], [{"model": "m-a", "runner": "r"}, {"model": "m-b", "runner": "r"}], 1, 7)
     assert calls == [u["unit_id"] for u in plan]
-    assert first["ran"] == 12 and first["skipped"] == 0 and first["stopped"] is None
-    assert len(list((out / "units").glob("*.json"))) == 12
+    assert first["ran"] == 4 and first["skipped"] == 0 and first["stopped"] is None
+    assert len(list((out / "units").glob("*.json"))) == 4
     assert not mu.rooms_base().exists() or not any(mu.rooms_base().iterdir())
     # A second run starts nothing.
-    assert mu.main(_run_args(task_path, out)) == 0
+    assert mu.main(args) == 0
     second = _summary(capsys)
-    assert second["ran"] == 0 and second["skipped"] == 12 and len(calls) == 12
+    assert second["ran"] == 0 and second["skipped"] == 4 and len(calls) == 4
     # One missing file is the only unit that runs again.
     victim = next((out / "units").glob("*.json"))
     victim.unlink()
-    assert mu.main(_run_args(task_path, out)) == 0
+    assert mu.main(args) == 0
     third = _summary(capsys)
-    assert third["ran"] == 1 and len(calls) == 13 and calls[-1] == victim.stem
+    assert third["ran"] == 1 and len(calls) == 5 and calls[-1] == victim.stem
     # A changed input (the unit budget) never reuses a stored result.
-    changed = _run_args(task_path, out)
+    changed = list(args)
     changed[changed.index("--unit-budget") + 1] = "6"
     assert mu.main(changed) == 0
-    assert _summary(capsys)["ran"] == 12
+    assert _summary(capsys)["ran"] == 4
 
 
 def test_max_cost_stops_new_units_and_counts_earlier_cost(mu, world, tmp_path, monkeypatch, capsys):
