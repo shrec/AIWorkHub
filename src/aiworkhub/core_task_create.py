@@ -64,6 +64,54 @@ CREATE_TASK_SEAM_NAMES: tuple[str, ...] = (
 )
 
 
+def _forward_slash_entries(values: Any) -> Any:
+    """A path list with one separator, ``/``: only an entry containing a backslash changes.
+
+    A non-list passes through unchanged so ``bounded_strings`` refuses it exactly as before.
+    """
+    if not isinstance(values, list):
+        return values
+    return [
+        item.replace("\\", "/") if isinstance(item, str) and "\\" in item else item
+        for item in values
+    ]
+
+
+def _coordinator_runner_refusal(runner: str) -> dict[str, Any]:
+    """The one refusal for a card aimed at the coordinator runner, create and validate_only alike."""
+    from . import core as _core  # lazy: create_task rebinds the seam names, so the module has no _core
+
+    result = _core._lifecycle_error("worker_runner_required:coordinator_codex_forbidden", 2)
+    result.update({
+        "received_runner": runner,
+        "contract_hint": (
+            "Use the selected workforce decision's launch_contract.runner for both "
+            "task_create and agent_launch_task. The exact runner 'codex' is the "
+            "manager identity and cannot own or claim worker cards."
+        ),
+    })
+    return result
+
+
+def _create_receipt_notes(
+    result: dict[str, Any],
+    *,
+    warnings: list[Any],
+    validation_normalization: list[Any],
+    validation_auto_appended: list[Any],
+) -> None:
+    """The advisory notes a create answers with; an identical retry answers with the same ones.
+
+    Each field is written only when non-empty, as create has always written them.
+    """
+    if validation_normalization:
+        result["validation_normalization"] = validation_normalization
+    if validation_auto_appended:  # NF-2026-02780: rows already in the stored validation
+        result["validation_auto_appended"] = validation_auto_appended
+    if warnings:
+        result["warnings"] = warnings
+
+
 def _create_payload_from_card(existing_card: Mapping[str, Any]) -> dict[str, Any]:
     """The create-time contract payload an existing card reads back as."""
     from . import host_validation_stage, manager_card_amend, quality_evidence
@@ -96,18 +144,21 @@ def _create_payload_from_card(existing_card: Mapping[str, Any]) -> dict[str, Any
             existing_card.get("work_kind")
             or quality_evidence.WORK_KIND_GENERIC
         ),
-        # Read back the DECLARED tier, mirroring requested_payload. A card
-        # whose tier this module derived carries origin "derived" and was
-        # never declared, so it reads back as None; a card written before
-        # create-time derivation carries no origin at all and keeps the
-        # original behaviour exactly.
+        # The DECLARED tier. ``declared_risk_tier`` is stored only when the
+        # declared tier differs from the effective one (a declared tier raised
+        # to the derived floor), so it is read first. Otherwise: a card this
+        # module derived carries origin "derived" and was never declared, so it
+        # reads back as None; a card written before create-time derivation
+        # carries no origin at all and keeps the original behaviour exactly.
         "risk_tier": (
-            None
-            if str(existing_card.get("risk_tier_origin") or "").strip().lower()
-            == "derived"
-            else (
-                str(existing_card.get("risk_tier") or "").strip().lower()
-                or None
+            str(existing_card.get("declared_risk_tier") or "").strip().lower()
+            or (
+                None
+                if str(existing_card.get("risk_tier_origin") or "").strip().lower()
+                == "derived"
+                else (
+                    str(existing_card.get("risk_tier") or "").strip().lower() or None
+                )
             )
         ),
         # Read back the DECLARED difficulty, mirroring requested_payload. A
@@ -444,7 +495,7 @@ def create_task(
     # ``task_templates._bounded_text`` does.
     # ONE shared limit for both creation paths. These used to be two inline
     # numbers here (300/4000) beside ``task_templates.MAX_OBJECTIVE_LENGTH``'s
-    # 2000, so 18 of the 66 measured refusals were an objective the raw create
+    # 2000 when measured (4000 now), so 18 of the 66 refusals were an objective the raw create
     # accepted and the template create refused -- the same text, two answers,
     # neither of them stating that a second limit existed. The constants now
     # live in exactly one module and both paths read them.
@@ -619,15 +670,17 @@ def create_task(
 
     try:
         acceptance2 = bounded_strings(acceptance, "acceptance", required=True)
-        writes2 = bounded_strings(allowed_writes, "allowed_writes")
+        writes2 = bounded_strings(_forward_slash_entries(allowed_writes), "allowed_writes")
         forbidden2 = bounded_strings(forbidden or [], "forbidden")
-        outputs2 = bounded_strings(required_outputs or [], "required_outputs")
+        outputs2 = bounded_strings(
+            _forward_slash_entries(required_outputs or []), "required_outputs"
+        )
         allow_empty_outputs2 = bounded_strings(
-            allow_empty_required_outputs or [],
+            _forward_slash_entries(allow_empty_required_outputs or []),
             "allow_empty_required_outputs",
         )
         allow_unchanged_outputs2 = bounded_strings(
-            allow_unchanged_required_outputs or [],
+            _forward_slash_entries(allow_unchanged_required_outputs or []),
             "allow_unchanged_required_outputs",
         )
         validation2 = bounded_strings(validation or [], "validation")
@@ -1324,6 +1377,14 @@ def create_task(
         # it, so a reader never has to guess whether a tier was declared.
         "risk_tier": risk_tier,
         "risk_tier_origin": risk_tier_origin,
+        # The declared tier, stored only when it differs from the effective one
+        # (a declared tier below the derived floor). The readback and the
+        # create-idempotency comparison read this field first.
+        **(
+            {"declared_risk_tier": declared_risk_tier}
+            if declared_risk_tier is not None and declared_risk_tier != risk_tier
+            else {}
+        ),
         "risk_signals": list(risk_signals),
         # The caller-declared difficulty, or None. It is never derived here:
         # ``difficulty_origin`` says whether the value was declared, so a reader
@@ -1595,6 +1656,13 @@ def create_task(
                 "reconciled": True,
                 "receipt_state": "existing_identical",
             })
+            from .worker_materialize import checkout_create_warnings  # NF-2026-02553, advisory only
+            _create_receipt_notes(
+                result,
+                warnings=[*title_warnings, *checkout_create_warnings(checkout2, repo_root())],
+                validation_normalization=validation_normalization,
+                validation_auto_appended=validation_auto_appended,
+            )
             if existing_card.get(MODULE_DESTINATION_GRANTS_KEY):
                 result[MODULE_DESTINATION_GRANTS_KEY] = existing_card[
                     MODULE_DESTINATION_GRANTS_KEY
@@ -1630,6 +1698,10 @@ def create_task(
         return result
 
     if validate_only:
+        # The coordinator-runner refusal needs no store, so a preview refuses
+        # exactly what create refuses instead of answering "validated" first.
+        if coordinator_worker_runner:
+            return _coordinator_runner_refusal(runner)
         # Every check above has run and passed. Nothing below is decided here:
         # existence of the id, sibling/external dependencies and a wave binding
         # that moves after a first create are all judged against the store, so
@@ -1666,18 +1738,7 @@ def create_task(
             return reconcile_existing(existing_row)
         if coordinator_worker_runner:
             conn.rollback()
-            result = _lifecycle_error(
-                "worker_runner_required:coordinator_codex_forbidden", 2
-            )
-            result.update({
-                "received_runner": runner,
-                "contract_hint": (
-                    "Use the selected workforce decision's launch_contract.runner for both "
-                    "task_create and agent_launch_task. The exact runner 'codex' is the "
-                    "manager identity and cannot own or claim worker cards."
-                ),
-            })
-            return result
+            return _coordinator_runner_refusal(runner)
         if wave_binding_refusal is not None:
             # Decided only for a NEW card: an identical retry of an existing
             # card reconciled above and reports its own recorded verdict.
@@ -1783,16 +1844,16 @@ def create_task(
         repo_root(), {**card, MODULE_DESTINATION_GRANTS_KEY: destination_grants}
     )
     result.update(_task_create_warnings.objective_network_advisory_fields(objective, acceptance))  # NF-2026-02514
-    if validation_normalization:
-        result["validation_normalization"] = validation_normalization
-    if validation_auto_appended:  # NF-2026-02780: rows already in the stored validation
-        result["validation_auto_appended"] = validation_auto_appended
-    if validation_head_warnings:
-        result["validation_head_warnings"] = sorted(set(validation_head_warnings))
     from .worker_materialize import checkout_create_warnings  # NF-2026-02553, advisory only
 
-    if create_warnings := [*title_warnings, *checkout_create_warnings(checkout2, repo_root())]:
-        result["warnings"] = create_warnings
+    _create_receipt_notes(
+        result,
+        warnings=[*title_warnings, *checkout_create_warnings(checkout2, repo_root())],
+        validation_normalization=validation_normalization,
+        validation_auto_appended=validation_auto_appended,
+    )
+    if validation_head_warnings:
+        result["validation_head_warnings"] = sorted(set(validation_head_warnings))
     if forbidden_overlap_warnings_found:  # NF-2026-02764: advisory, the card is already created
         result["forbidden_overlap_warnings"] = forbidden_overlap_warnings_found
     if contract_warnings:

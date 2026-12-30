@@ -3839,15 +3839,35 @@ def task_card_path_conflicts(card: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def bounded_strings(value: list[str] | None, name: str, *, required: bool = False) -> list[str]:
-    if not isinstance(value, list) or (required and not value) or len(value) > 128:
+    if not isinstance(value, list) or (required and not value):
         raise ValueError(f"invalid_{name}")
+    if len(value) > 128:
+        raise _bounded_refusal(name, {"limit": 128, "limit_unit": "items", "item_count": len(value)})
     result: list[str] = []
-    for item in value:
+    for index, item in enumerate(value):
         text = str(item or "").strip()
         if not text or len(text) > 1000:
-            raise ValueError(f"invalid_{name}")
+            fields: dict[str, Any] = {
+                f"{name}_index": index,
+                f"{name}_length": len(text),
+                name: text[:80],
+            }
+            if text:
+                fields.update({"limit": 1000, "limit_unit": "characters"})
+            raise _bounded_refusal(name, fields)
         result.append(text)
     return result
+
+
+def _bounded_refusal(name: str, fields: dict[str, Any]) -> ValueError:
+    """``invalid_<name>`` with the limit that broke and the item that broke it, as ``fields``.
+
+    create_task merges ``fields`` into the refusal reply, so the caller learns the
+    limit and the item's index and length without parsing the message.
+    """
+    exc = ValueError(f"invalid_{name}")
+    exc.fields = fields  # type: ignore[attr-defined]
+    return exc
 
 
 def _invalid_allowed_write_path_error(item: str) -> dict[str, Any]:

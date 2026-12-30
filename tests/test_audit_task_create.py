@@ -103,16 +103,6 @@ def test_control_validate_only_agrees_with_create_for_a_worker_runner(repo: Path
     assert created["ok"] is True and created["created"] is True, created
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/core_task_create.py:1632-1642 validate_only returns "
-        "'validated' before the coordinator-runner refusal at :1667-1680, so "
-        "aiworkhub_task_create_plan's check stage passes a card whose create is then "
-        "refused after earlier plan cards exist, breaking its 'nothing exists afterwards' promise"
-    ),
-)
 def test_validate_only_refuses_the_coordinator_runner_like_create(repo: Path) -> None:
     preview = _create(runner="codex", validate_only=True)
     assert preview["ok"] is False, preview  # create refuses this same card (see the control)
@@ -129,16 +119,6 @@ def test_control_identical_retry_of_a_short_title_reconciles(repo: Path) -> None
     assert "warnings" not in retry
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/core_task_create.py:1592-1613 reconcile_existing answers an "
-        "identical retry without the title_truncated warning (and validation_auto_appended / "
-        "validation_normalization), so a manager whose first aiworkhub_task_create answer was "
-        "lost never learns the title was clipped"
-    ),
-)
 def test_identical_retry_repeats_the_title_truncated_warning(repo: Path) -> None:
     long_title = " ".join(["abcdefghi"] * 50)
     first = _create(task_id="AUDIT-RETRY-LONG", title=long_title)
@@ -162,17 +142,6 @@ def test_control_retry_with_a_declared_tier_equal_to_the_floor_reconciles(repo: 
     assert retry["reconciled"] is True, retry
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/core_task_create.py:1400 requested_payload compares the "
-        "DECLARED tier while the card stores the raised EFFECTIVE tier (:1325) and "
-        "_create_payload_from_card:104-112 reads that back, so an identical retry of "
-        "aiworkhub_task_create / aiworkhub_task_create_plan (declared low on an auth path) is "
-        "answered task_already_exists with conflict_fields ['risk_tier']"
-    ),
-)
 def test_identical_retry_with_a_declared_tier_below_the_floor_reconciles(repo: Path) -> None:
     first = _create(task_id="AUDIT-TIER-LOW", **_AUTH, risk_tier="low")
     assert first["ok"] is True, first
@@ -191,16 +160,6 @@ def test_control_acceptance_item_at_the_limit_is_created(repo: Path) -> None:
     assert json.loads(result["stdout"])["acceptance"] == ["x" * 1000]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/core_task_create.py:620-652 (core.py:3841-3850 raises the bare "
-        "ValueError) refuses a 1001-character acceptance item as plain invalid_acceptance with no "
-        "limit and no item index, the exact one-word refusal the :435-444 comment measured for "
-        "title/objective; aiworkhub_task_create managers must guess which of up to 128 items"
-    ),
-)
 def test_over_long_list_item_refusal_names_the_limit(repo: Path) -> None:
     result = _create(acceptance=["it works", "x" * 1001])
     assert result["ok"] is False and result["stderr"] == "invalid_acceptance"
@@ -221,17 +180,6 @@ def test_control_unchanged_output_exception_in_canonical_spelling_is_created(rep
     assert result["ok"] is True, result
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/core_task_create.py:1004-1011,1019-1026 compare the normalized "
-        "exception path with the RAW required_outputs/allowed_writes text, so a Windows manager "
-        "spelling src\\kept.py identically in both lists is refused as "
-        "allow_unchanged_required_output_not_in_required_outputs although it is the same file "
-        "(process_launcher.py:2235-2236 repeats the comparison)"
-    ),
-)
 def test_unchanged_output_exception_spelled_with_backslashes_is_the_same_file(repo: Path) -> None:
     result = _create(
         **_EXC,
