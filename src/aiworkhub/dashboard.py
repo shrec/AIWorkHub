@@ -725,6 +725,11 @@ def _compact_ai_infra(event: Mapping[str, Any]) -> dict[str, Any]:
             verification = {}
         calls = verification.get("call_count_by_tool")
         successful = verification.get("successful_call_count_by_tool")
+        # NF-2026-03396: ``successful_call_count_by_tool`` is the gates' evidence
+        # counter (canonical/semantic-edit authority only), not call outcomes.
+        # The real failures are carried separately; a verification that predates
+        # the field has NO failure number (None), which is not zero failures.
+        failed = verification.get("failed_call_count_by_tool")
         bytes_by_tool = verification.get("bounded_bytes_by_tool")
         cache_by_tool = verification.get("cache_hits_by_tool")
         satisfaction = gate.get("satisfaction_by_tool")
@@ -830,6 +835,9 @@ def _compact_ai_infra(event: Mapping[str, Any]) -> dict[str, Any]:
             ],
             "call_count_by_tool": bounded_counter(calls),
             "successful_call_count_by_tool": bounded_counter(successful),
+            "failed_call_count_by_tool": (
+                bounded_counter(failed) if isinstance(failed, Mapping) else None
+            ),
             "bounded_bytes_by_tool": bounded_counter(bytes_by_tool),
             "cache_hits_by_tool": bounded_counter(cache_by_tool),
             "policy_violations": int(verification.get("policy_violations") or 0),
@@ -1124,6 +1132,11 @@ def _source_graph_telemetry(process_report: Mapping[str, Any]) -> dict[str, Any]
         "source_graph_index_sequence": [],
         "tool_call_counts": {},
         "tool_success_counts": {},
+        # Real call failures per tool, summed over runs whose verification
+        # carries the field; calls of runs without it are counted apart so the
+        # page never presents an unmeasured run as having zero failures.
+        "tool_failure_counts": {},
+        "tool_failure_unmeasured_calls": {},
         "tool_bytes": {},
         "tool_cache_hits": {},
         "policy_violation_tasks": 0,
@@ -1249,6 +1262,21 @@ def _source_graph_telemetry(process_report: Mapping[str, Any]) -> dict[str, Any]
                         int(adapter_destination.get(safe_name) or 0)
                         + max(0, int(value or 0))
                     )
+        failed_values = tool_use.get("failed_call_count_by_tool")
+        call_values = tool_use.get("call_count_by_tool")
+        if isinstance(call_values, Mapping):
+            if isinstance(failed_values, Mapping):
+                failure_destination = totals["tool_failure_counts"]
+                source_values = failed_values
+            else:
+                failure_destination = totals["tool_failure_unmeasured_calls"]
+                source_values = call_values
+            for tool_name, value in source_values.items():
+                safe_name = str(tool_name)[:64]
+                failure_destination[safe_name] = (
+                    int(failure_destination.get(safe_name) or 0)
+                    + max(0, int(value or 0))
+                )
         mode_counts = tool_use.get("source_graph_mode_counts")
         if isinstance(mode_counts, Mapping):
             totals["source_graph_mode_eligible_calls"] += calls

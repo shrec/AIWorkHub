@@ -1890,6 +1890,28 @@ function renderUsage(snapshot) {
   elements.usageList.replaceChildren(fragment);
 }
 
+// NF-2026-03396: real call outcomes. ``calls - failures`` of ``calls`` is the
+// successful count; the gates' evidence counter (tool_success_counts) is NOT
+// a call outcome and is not read here. ``unmeasured`` is the number of calls
+// whose run carried no failure number: those are never presented as successful.
+function toolCallOutcomeLabel(calls, failed, unmeasured) {
+  const total = Math.max(0, numberValue(calls));
+  const notMeasured = Math.min(total, Math.max(0, numberValue(unmeasured)));
+  const measured = total - notMeasured;
+  if (total > 0 && measured === 0) {
+    return "failures not measured";
+  }
+  const failures = Math.min(measured, Math.max(0, numberValue(failed)));
+  let label = `${measured - failures}/${measured} successful`;
+  if (failures > 0) {
+    label += ` · ${failures} failed`;
+  }
+  if (notMeasured > 0) {
+    label += ` · ${notMeasured} calls not measured for failures`;
+  }
+  return label;
+}
+
 function renderToolUse(snapshot) {
   const telemetry = snapshot && snapshot.source_graph_telemetry
     && typeof snapshot.source_graph_telemetry === "object"
@@ -1990,9 +2012,15 @@ function renderToolUse(snapshot) {
   ));
 
   const toolCounts = observedToolCounts;
-  const toolSuccess = telemetry.tool_success_counts && typeof telemetry.tool_success_counts === "object"
-    ? telemetry.tool_success_counts
+  const toolFailures = telemetry.tool_failure_counts && typeof telemetry.tool_failure_counts === "object"
+    ? telemetry.tool_failure_counts
     : {};
+  // A snapshot without the unmeasured map predates the failure field: every
+  // call is then unmeasured, never zero failures.
+  const toolUnmeasured = telemetry.tool_failure_unmeasured_calls
+    && typeof telemetry.tool_failure_unmeasured_calls === "object"
+    ? telemetry.tool_failure_unmeasured_calls
+    : null;
   const toolBytes = telemetry.tool_bytes && typeof telemetry.tool_bytes === "object"
     ? telemetry.tool_bytes
     : {};
@@ -2003,7 +2031,8 @@ function renderToolUse(snapshot) {
     .map(([name, calls]) => ({
       name,
       calls: numberValue(calls),
-      success: numberValue(toolSuccess[name]),
+      failed: numberValue(toolFailures[name]),
+      unmeasured: toolUnmeasured ? numberValue(toolUnmeasured[name]) : numberValue(calls),
       bytes: numberValue(toolBytes[name]),
       cache: numberValue(toolCache[name]),
     }))
@@ -2019,7 +2048,7 @@ function renderToolUse(snapshot) {
         createElement(
           "span",
           "stat-breakdown",
-          `${item.success}/${item.calls} successful · ${formatBytes(item.bytes)} · ${item.cache} cache`,
+          `${toolCallOutcomeLabel(item.calls, item.failed, item.unmeasured)} · ${formatBytes(item.bytes)} · ${item.cache} cache`,
         ),
       );
       main.appendChild(labels);

@@ -300,3 +300,59 @@ def test_provider_denial_parser_reports_unobserved_not_false_zero(tmp_path) -> N
     assert result["evidence_observed"] is False
     assert result["permission_denials_total"] == 0
     assert result["raw_discovery_denials"] == 0
+
+
+def _compact_tool_use(verification: dict) -> dict:
+    compact = dashboard._compact_ai_infra({
+        "worker_mcp_gate": {"gated": True, "satisfied": True, "verification": verification},
+    })
+    return compact["tool_use"]
+
+
+def test_tool_failures_reach_the_snapshot_beside_the_unchanged_gate_counter() -> None:
+    # NF-2026-03396: 248 calls, 83 under canonical authority, 2 failed.
+    tool_use = _compact_tool_use({
+        "call_count_by_tool": {"source_graph": 248, "validation_command": 51},
+        "successful_call_count_by_tool": {"source_graph": 83, "validation_command": 0},
+        "failed_call_count_by_tool": {"source_graph": 2},
+    })
+    assert tool_use["failed_call_count_by_tool"] == {"source_graph": 2}
+    assert tool_use["successful_call_count_by_tool"] == {
+        "source_graph": 83, "validation_command": 0,
+    }
+
+    result = dashboard._source_graph_telemetry({"processes": [_row("RUN", "claude_cli", tool_use)]})
+
+    assert result["tool_call_counts"] == {"source_graph": 248, "validation_command": 51}
+    assert result["tool_failure_counts"] == {"source_graph": 2}
+    assert result["tool_failure_unmeasured_calls"] == {}
+    calls = result["tool_call_counts"]
+    failures = result["tool_failure_counts"]
+    assert calls["source_graph"] - failures.get("source_graph", 0) == 246
+    assert calls["validation_command"] - failures.get("validation_command", 0) == 51
+    # The gate's evidence counter is untouched.
+    assert result["tool_success_counts"] == {"source_graph": 83, "validation_command": 0}
+
+
+def test_run_without_failure_field_is_unmeasured_not_zero_failures() -> None:
+    legacy = _compact_tool_use({
+        "call_count_by_tool": {"source_graph": 10},
+        "successful_call_count_by_tool": {"source_graph": 10},
+    })
+    assert legacy["failed_call_count_by_tool"] is None
+
+    measured = _compact_tool_use({
+        "call_count_by_tool": {"source_graph": 6, "kb": 1},
+        "successful_call_count_by_tool": {"source_graph": 6, "kb": 1},
+        "failed_call_count_by_tool": {},
+    })
+    assert measured["failed_call_count_by_tool"] == {}
+
+    result = dashboard._source_graph_telemetry({"processes": [
+        _row("LEGACY", "claude_cli", legacy),
+        _row("MEASURED", "claude_cli", measured),
+    ]})
+
+    assert result["tool_failure_counts"] == {}
+    assert result["tool_failure_unmeasured_calls"] == {"source_graph": 10}
+    assert result["tool_call_counts"] == {"source_graph": 16, "kb": 1}
