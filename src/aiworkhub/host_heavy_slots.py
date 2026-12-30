@@ -469,7 +469,9 @@ def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
         return None
     try:
         try:
-            if time.time() - stamp.stat().st_mtime < ELASTIC_COOLDOWN_SECONDS:
+            # A negative age is a wall clock stepped back, not a cooldown (NF-2026-03404).
+            age = time.time() - stamp.stat().st_mtime
+            if 0 <= age < ELASTIC_COOLDOWN_SECONDS:
                 return None
         except FileNotFoundError:
             pass
@@ -682,6 +684,7 @@ def live_tickets(
     *,
     kinds: tuple[str, ...] = _TICKET_KINDS,
     exclude: str = "",
+    priority: str | None = None,
 ) -> list[TicketInfo]:
     """Live tickets of ``kinds`` in service order; dead ones are removed on the way.
 
@@ -701,6 +704,8 @@ def live_tickets(
     for name in names:
         info = _parse_ticket(name)
         if info is None or info.kind not in kinds or name == exclude:
+            continue
+        if priority is not None and info.priority != priority:
             continue
         if _ticket_alive(folder / name, info, now_ns):
             live.append(info)
@@ -769,9 +774,49 @@ def _benchmark_active(directory: Path) -> bool:
     """
 
     try:
-        return any(info.priority == BENCHMARK for info in live_tickets(directory))
+        return bool(live_tickets(directory, priority=BENCHMARK))
     except OSError:
         return False
+
+
+def _benchmark_slots(total: int) -> list[tuple[str, int]]:
+    """Every slot a benchmark takes, fixed then elastic, in lock order (NF-2026-03022)."""
+
+    fixed = [("slot", index) for index in range(max(total, slot_count() + SHORT_BATCH_EXTRA_SLOTS))]
+    return fixed + [("elastic", index) for index in range(elastic_slot_count())]
+
+
+def _older_benchmark_waits(directory: Path, ticket: _Ticket | None) -> bool:
+    """True while a live ``benchmark`` wait ticket served before ``ticket`` exists (NF-2026-03404).
+
+    No own ticket, or a ticket-dir error, reads as no older waiter: the gate is then
+    tried as before, so an unknown queue never makes a benchmark wait.
+    """
+
+    if ticket is None:
+        return False
+    try:
+        older = live_tickets(
+            directory, kinds=("wait",), priority=BENCHMARK, exclude=ticket.info.name
+        )
+    except OSError:
+        return False
+    return any(info.key < ticket.info.key for info in older)
+
+
+def _holds_every_benchmark_slot(
+    info: TicketInfo, held: dict[tuple[int, int], set[tuple[str, int]]]
+) -> bool:
+    """True when a benchmark ``wait`` ticket's pid and thread hold every slot it needs.
+
+    A running benchmark keeps its wait ticket (NF-2026-03041) beside its hold tickets;
+    one still short of a slot holds fewer and stays a waiter.
+    """
+
+    owned = held.get((info.pid, info.thread), set())
+    return all(
+        (_HOLDER_KINDS[prefix], index) in owned for prefix, index in _benchmark_slots(info.number)
+    )
 
 
 class _ExclusiveSlot(HostSlot):
@@ -826,8 +871,7 @@ def _wait_exclusive(
 
     started = clock()
     started_ns = time.time_ns()
-    needed = [("slot", index) for index in range(max(total, slot_count() + SHORT_BATCH_EXTRA_SLOTS))]
-    needed += [("elastic", index) for index in range(elastic_slot_count())]
+    needed = _benchmark_slots(total)
     held: list[HostSlot] = []
     gate: HostSlot | None = None
     ticket: _Ticket | None = None
@@ -840,7 +884,7 @@ def _wait_exclusive(
             ticket = None
         while True:
             try:
-                if gate is None:
+                if gate is None and not _older_benchmark_waits(directory, ticket):
                     gate = try_acquire(directory, 1, prefix=_GATE_PREFIX)
                 while gate is not None and len(held) < len(needed):
                     prefix, index = needed[len(held)]
@@ -1103,10 +1147,16 @@ def status(slots_dir: Path | None = None) -> dict[str, Any]:
         error = f"slots_dir_unusable:{type(exc).__name__}:{exc}"[:300]
         return {**reply, "ok": False, "error": error}
     now_ns = time.time_ns()
+    benchmark_held: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    for info in tickets:
+        if info.kind != "wait" and info.priority == BENCHMARK:
+            benchmark_held.setdefault((info.pid, info.thread), set()).add((info.kind, info.number))
     for info in tickets:
         since = _iso_utc(info.started_ns)
         seconds = round(max(0.0, (now_ns - info.started_ns) / 1e9), 3)
         if info.kind == "wait":
+            if info.priority == BENCHMARK and _holds_every_benchmark_slot(info, benchmark_held):
+                continue  # NF-2026-03041: a running benchmark keeps its wait ticket; it is a holder
             waiters.append({
                 "priority": info.priority, "pid": info.pid, "eligible_slots": info.number,
                 "wait_started_at": since, "waited_seconds": seconds,

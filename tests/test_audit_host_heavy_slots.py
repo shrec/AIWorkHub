@@ -79,16 +79,6 @@ def test_elastic_admission_resumes_after_the_cooldown_when_the_clock_moves_on(
     assert _second_elastic_index(tmp_path, monkeypatch, hs.ELASTIC_COOLDOWN_SECONDS + 1) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_heavy_slots.py:472 the elastic cooldown reads "
-        "time.time() - stamp mtime, so a wall clock stepped back by H seconds reads a "
-        "negative age and refuses every elastic admission for H seconds; the head waiter "
-        "of each neighbour hold (neighbour_runner.py:288) stays on fixed slots while idle"
-    ),
-)
 def test_elastic_admission_is_not_frozen_by_a_backward_clock_step(
     tmp_path: Path, roomy_host: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -140,15 +130,6 @@ def test_status_lists_a_benchmark_still_waiting_as_a_waiter(tmp_path: Path) -> N
     assert [row["priority"] for row in waiting["waiters"]] == [hs.BENCHMARK]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_heavy_slots.py:1106-1119 status() reads kind 'wait' "
-        "as a queued waiter, but a running benchmark keeps its wait ticket (lines 858-861, "
-        "NF-2026-03041) so hub_resource_queue.py:199 lists it as a waiter beside its slots"
-    ),
-)
 def test_status_does_not_list_a_running_benchmark_as_a_waiter(tmp_path: Path) -> None:
     _waiting, held = _status_mid_wait_and_once_held(tmp_path)
     assert held["ok"] is True
@@ -182,15 +163,6 @@ def test_a_benchmark_goes_ahead_of_an_older_service_class_waiter(tmp_path: Path)
         _release_all(slot)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/host_heavy_slots.py:844 benchmark waiters are ordered by "
-        "whichever polls the free gate lock first, not by ticket age, so a benchmark that "
-        "queued minutes earlier is passed by a later one (process_launcher.py:965 cards)"
-    ),
-)
 def test_a_benchmark_does_not_pass_an_older_benchmark_waiter(tmp_path: Path) -> None:
     slot, reason = _benchmark_acquire_behind(tmp_path, hs.BENCHMARK)
     try:
@@ -257,10 +229,10 @@ def test_heavy_forms_are_not_taken_for_light(command: str) -> None:
 # --- 6. counted cost of waiting ---------------------------------------------------------
 
 
-def test_one_poll_probes_every_live_waiter_ticket_twice(
+def test_one_poll_probes_every_live_waiter_ticket_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Characterization: ``_waiters_ahead`` and ``_benchmark_active`` each probe them all."""
+    """One poll reads each live waiter ticket once; ``_benchmark_active`` reads none of them."""
 
     holders = [hs.try_acquire(tmp_path, 2) for _ in range(2)]
     waiters = [
@@ -286,7 +258,7 @@ def test_one_poll_probes_every_live_waiter_ticket_twice(
             waiter.close()
         _release_all(*holders)
     assert slot is None and reason == "wait_timeout"
-    assert len(opened) <= 2 * len(waiters)  # measured today: exactly 2 * len(waiters)
+    assert len(opened) == len(waiters)  # one probe per live waiter ticket
     assert sorted(set(opened)) == sorted(w.info.name for w in waiters if w is not None)
 
 
