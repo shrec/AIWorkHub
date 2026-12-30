@@ -55,7 +55,8 @@ then off in that repository: nothing is read, written or sent. Emptying the addr
 while the box is ticked turns Exchange off in every repository that shares the server.
 
 **The server was not running:** nothing to do. A repository tries again every minute
-until the server answers, and every 10 minutes after that.
+until the server answers. After that it sends its counts every 30 seconds and does a
+full sync every 10 minutes.
 
 ## 4. What is sent, exactly
 

@@ -37,7 +37,7 @@ import threading
 import time
 import traceback
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -159,8 +159,12 @@ ACCOUNTS_PRESENT = "present"
 ACCOUNTS_MISSING = "missing"
 ACCOUNTS_UNREADABLE = "unreadable"
 
-STATUS_FILTER_ALL = "all"
-STATUS_FILTERS = (*PROBLEM_STATUSES, STATUS_FILTER_ALL)
+STATUS_FILTER_OPEN = "open"
+# "all" and the closed statuses were pages once: an old bookmark shows the open problems.
+STATUS_FILTERS = (STATUS_FILTER_OPEN, *PROBLEM_STATUSES, "all")
+DECLINED_STATUS = "rejected"
+# A closed problem is not on the page, and is deleted once no hub reported it this long.
+CLOSED_RETENTION_DAYS = 30
 OPEN_STATUSES = ("new", "pulled", "converted")
 SEVERITY_CHIP_CLASSES = {
     "critical": "sev-critical",
@@ -185,8 +189,8 @@ STATUS_WORDS = {
 }
 # The four steps of a problem's life, in order; "rejected" is a side exit, not a step.
 STATUS_STEPS = ("new", "pulled", "converted", "fixed")
-STATUS_PILL_ORDER = (STATUS_FILTER_ALL, *STATUS_STEPS, "rejected")
-STATUS_PILL_WORDS = {STATUS_FILTER_ALL: "All", **STATUS_WORDS}
+STATUS_PILL_ORDER = (STATUS_FILTER_OPEN, *OPEN_STATUSES)
+STATUS_PILL_WORDS = {STATUS_FILTER_OPEN: "Open", **STATUS_WORDS}
 # Only these severities have an edge colour in the stylesheet; any other gets none.
 SEVERITY_EDGE_CLASSES = {
     "sev-critical": "edge-critical",
@@ -207,7 +211,8 @@ VERDICT_WORDS = {
     "not_observed": ("Not seen", "na"),
 }
 TOP_TABS = (("/", "Problems"), ("/versions", "Versions"))
-REFRESH_SECONDS = 60
+# As often as a hub sends its counts (exchange_sync.EXCHANGE_SYNC_POLL_SECONDS).
+REFRESH_SECONDS = 30
 
 LOGO_SVG = (
     '<svg class="logo" viewBox="0 0 256 256" aria-hidden="true"><g fill="none" '
@@ -932,9 +937,27 @@ class ExchangeStore:
                 )
         return {**hub, "last_seen": now}
 
+    @staticmethod
+    def _drop_old_closed(conn: sqlite3.Connection, now: str) -> None:
+        """Delete the closed problems nobody reported for CLOSED_RETENTION_DAYS, rows included."""
+        today = _parse_utc(now)
+        if today is None:
+            return
+        cutoff = (today - timedelta(days=CLOSED_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = (
+            f"SELECT id FROM problems WHERE status NOT IN ({_sql_in_list(OPEN_STATUSES)}) "
+            "AND updated_at < ?"
+        )
+        conn.execute(f"DELETE FROM reports WHERE problem_id IN ({old})", (cutoff,))
+        conn.execute(f"DELETE FROM confirmations WHERE problem_id IN ({old})", (cutoff,))
+        conn.execute(f"DELETE FROM problems WHERE id IN ({old})", (cutoff,))
+
     def add_report(self, report: Mapping[str, Any], now: str) -> dict[str, Any]:
         measured = report["measured"]
         with self._write() as conn:
+            # Only a report makes the store grow, so a report is when it is tidied; before
+            # the insert, so an old closed problem that comes back is a new one.
+            self._drop_old_closed(conn, now)
             self._touch_hub(
                 conn, report["hub_id"], report["aiworkhub_version"], now, update_version=True
             )
@@ -954,13 +977,15 @@ class ExchangeStore:
                 ),
             )
             merged = created.rowcount == 0
-            problem_id = int(
-                conn.execute(
-                    "SELECT id FROM problems WHERE signature = ?", (report["signature"],)
-                ).fetchone()[0]
-            )
+            stored = conn.execute(
+                "SELECT id, status FROM problems WHERE signature = ?", (report["signature"],)
+            ).fetchone()
+            problem_id = int(stored["id"])
             if merged:
                 conn.execute("UPDATE problems SET updated_at = ? WHERE id = ?", (now, problem_id))
+            if stored["status"] == DECLINED_STATUS:
+                # Still seen, still declined: the time moves, the evidence does not pile up.
+                return {"problem_id": problem_id, "merged": merged}
             conn.execute(
                 "INSERT INTO reports(problem_id, hub_id, version, conditions_json, measured_json, "
                 "unmeasured, lost_seconds, lost_tokens, related_signatures_json, opinion, "
@@ -1149,14 +1174,19 @@ class ExchangeStore:
         return {"hubs": hubs, "truncated": len(rows) > MAX_LISTED_HUBS}
 
     def list_problems(
-        self, status: str | None, *, limit: int = DEFAULT_PAGE_LIMIT, offset: int = 0
+        self,
+        status: str | Sequence[str] | None,
+        *,
+        limit: int = DEFAULT_PAGE_LIMIT,
+        offset: int = 0,
     ) -> dict[str, Any]:
+        """One ranked page of the problems with ``status`` (one or several; None is all)."""
         if not 1 <= limit <= MAX_PAGE_LIMIT:
             raise ValueError(f"limit must be 1..{MAX_PAGE_LIMIT}; got {limit}")
         if not 0 <= offset <= MAX_PAGE_OFFSET:
             raise ValueError(f"offset must be 0..{MAX_PAGE_OFFSET}; got {offset}")
-        where = "WHERE p.status = ?" if status is not None else ""
-        params: tuple[Any, ...] = (status,) if status is not None else ()
+        params = (status,) if isinstance(status, str) else tuple(status or ())
+        where = f"WHERE p.status IN ({', '.join('?' * len(params))})" if params else ""
         # Ranking: problems with any measured report first, then summed measured
         # lost_seconds, summed measured lost_tokens, evidence count, oldest id.
         # TOTAL skips the NULL cost columns of unmeasured reports; opinion is never read.
@@ -1361,7 +1391,10 @@ class ExchangeStore:
         }
 
     def summary(self) -> dict[str, Any]:
-        """Exact totals for the page tiles, independent of the listing caps and filters."""
+        """Exact totals for the page tiles, independent of the listing caps and filters.
+
+        The cost is that of the open problems only, so the tiles add up to what is listed.
+        """
         with self._connect() as conn:
             hub_count = int(conn.execute("SELECT COUNT(*) FROM hubs").fetchone()[0])
             by_status = {status: 0 for status in PROBLEM_STATUSES}
@@ -1370,13 +1403,13 @@ class ExchangeStore:
             cost = conn.execute(
                 "SELECT COALESCE(SUM(unmeasured = 0), 0) AS n_measured, "
                 "TOTAL(lost_seconds) AS lost_seconds, TOTAL(lost_tokens) AS lost_tokens "
-                "FROM reports"
+                "FROM reports WHERE problem_id IN "
+                f"(SELECT id FROM problems WHERE status IN ({_sql_in_list(OPEN_STATUSES)}))"
             ).fetchone()
         measured = int(cost["n_measured"])
         return {
             "hubs": hub_count,
             "problems_by_status": by_status,
-            "problem_count": sum(by_status.values()),
             "open_problems": sum(by_status[status] for status in OPEN_STATUSES),
             "measured_reports": measured,
             # Same rule as list_problems: no measured report means None, never 0.
@@ -1936,7 +1969,7 @@ def _summary_tiles(summary: Mapping[str, Any], online: int = 0, hubs_cut: bool =
 
 
 def _status_pills(active: str, summary: Mapping[str, Any]) -> str:
-    counts = {**summary["problems_by_status"], STATUS_FILTER_ALL: summary["problem_count"]}
+    counts = {**summary["problems_by_status"], STATUS_FILTER_OPEN: summary["open_problems"]}
     links = []
     for name in STATUS_PILL_ORDER:
         current = ' aria-current="page"' if name == active else ""
@@ -2014,8 +2047,8 @@ def _pager(problems: Mapping[str, Any], status_filter: str) -> str:
 
 
 def _empty_problems(status_filter: str) -> str:
-    if status_filter == STATUS_FILTER_ALL:
-        headline = "No problems reported yet."
+    if status_filter == STATUS_FILTER_OPEN:
+        headline = "No open problems."
         hint = "Hubs send a report when AIWorkHub itself gets in the way. It appears here at once."
     else:
         word = STATUS_WORDS.get(status_filter, status_filter)
@@ -2033,7 +2066,7 @@ def render_page(
     now: str,
     *,
     user: str,
-    status_filter: str = STATUS_FILTER_ALL,
+    status_filter: str = STATUS_FILTER_OPEN,
 ) -> str:
     listed = problems["problems"]
     hub_list = hubs["hubs"]
@@ -2078,7 +2111,7 @@ def render_page(
         + hub_cards
         + "</section></div>"
         + f'<footer class="muted small">Updated {_esc(_updated_text(now))}. '
-        "This page refreshes every minute.</footer></main>"
+        f"This page refreshes every {REFRESH_SECONDS} seconds.</footer></main>"
     )
     return _html_document("AIWorkHub Exchange", body, refresh=True)
 
@@ -2225,7 +2258,7 @@ def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> st
     signature = str(problem["signature"])
     body = (
         _top_bar(user, "Problems")
-        + '<main class="narrow"><p class="crumb"><a href="/">&larr; All problems</a></p>'
+        + '<main class="narrow"><p class="crumb"><a href="/">&larr; Open problems</a></p>'
         + '<section class="panel hero"><div class="p-meta">'
         + _severity_chip(problem["severity"])
         + f"<code>{_esc(problem['tool'])}</code><span>{_esc(problem['kind'])}</span></div>"
@@ -2509,11 +2542,12 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             query = self._parse_query(raw_query)
             self._only_query(query, ("status", "limit", "offset"))
             status_filter = self._single_choice(query, "status", STATUS_FILTERS)
-            status_filter = status_filter or STATUS_FILTER_ALL
+            if status_filter not in OPEN_STATUSES:
+                status_filter = STATUS_FILTER_OPEN
             limit, offset = self._paging(query)
             store = self.server.store
             problems = store.list_problems(
-                None if status_filter == STATUS_FILTER_ALL else status_filter,
+                OPEN_STATUSES if status_filter == STATUS_FILTER_OPEN else status_filter,
                 limit=limit,
                 offset=offset,
             )

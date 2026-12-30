@@ -372,6 +372,7 @@ def test_only_an_unreachable_server_is_tried_again_soon(
         return reply if len(calls) == 1 else {"ok": True}
 
     monkeypatch.setattr(exchange_client, "sync", fake)
+    monkeypatch.setattr(exchange_client, "say_hello", lambda root: {"ok": True})
     monkeypatch.setattr(exchange_sync.exchange_auto_report, "run", lambda root: None)
     monkeypatch.setattr(exchange_sync.time, "monotonic", lambda: clock[0])
     _configure(repo, "http://exchange-host:9", "t" * 32)
@@ -382,6 +383,62 @@ def test_only_an_unreachable_server_is_tried_again_soon(
         runner._cycle()
 
     assert calls == [1000.0, 1000.0 + next_after], "one more try, then the usual interval again"
+
+
+def test_the_counts_reach_the_server_between_two_syncs(
+    live: Live, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = [1]
+    monkeypatch.setattr(exchange_client, "_hello_status", lambda root: {"cards_pending": pending[0]})
+    monkeypatch.setattr(exchange_sync.exchange_auto_report, "run", lambda root: None)
+    hub_id = _hub_id(_configure(repo, live.url, live.token))
+    runner = exchange_sync.ExchangeSync(repo)
+    runner._cycle()
+    assert live.hubs()[hub_id]["status"] == {"cards_pending": 1}
+
+    def no_sync(root: Any) -> Any:
+        raise AssertionError("a sync ran before its interval")
+
+    monkeypatch.setattr(exchange_client, "sync", no_sync)
+    pending[0] = 7
+    runner._cycle()
+    assert live.hubs()[hub_id]["status"] == {"cards_pending": 7}, "ten minutes was the old wait"
+
+
+@pytest.mark.parametrize(
+    ("reply", "hellos", "next_after"),
+    [
+        ({"ok": True}, 3, exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS),
+        ({"ok": False, "error": "exchange_unreachable"}, 1, exchange_sync.EXCHANGE_SYNC_RETRY_SECONDS),
+        ({"ok": False, "error": "exchange_http_401"}, 1, exchange_sync.EXCHANGE_SYNC_INTERVAL_SECONDS),
+    ],
+)
+def test_a_refused_hello_waits_for_the_next_sync(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, reply: dict[str, Any], hellos: int, next_after: float
+) -> None:
+    clock = [1000.0]
+    syncs: list[float] = []
+    said: list[float] = []
+
+    def sync(root: Any) -> dict[str, Any]:
+        syncs.append(clock[0])
+        return {"ok": True}
+
+    def hello(root: Any) -> dict[str, Any]:
+        said.append(clock[0])
+        return reply
+
+    monkeypatch.setattr(exchange_client, "sync", sync)
+    monkeypatch.setattr(exchange_client, "say_hello", hello)
+    monkeypatch.setattr(exchange_sync.exchange_auto_report, "run", lambda root: None)
+    monkeypatch.setattr(exchange_sync.time, "monotonic", lambda: clock[0])
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    runner = exchange_sync.ExchangeSync(repo)
+    for at in (0.0, 1.0, 2.0, 3.0, next_after):
+        clock[0] = 1000.0 + at
+        runner._cycle()
+
+    assert len(said) == hellos and syncs == [1000.0, 1000.0 + next_after]
 
 
 def test_the_production_cadence_and_the_server_starts_the_thread() -> None:

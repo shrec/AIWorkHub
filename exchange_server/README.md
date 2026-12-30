@@ -182,17 +182,23 @@ nothing from the network, so they work offline.
 The pages share one design and need no JavaScript. A sticky header carries the logo,
 the Problems and Versions tabs (the current one is marked) and your user name with a
 **Log out** button. The dashboard has four summary tiles (known hubs with how many are
-online now, open problems, summed measured lost time, summed lost tokens), the status
-filter pills, the ranked problems and the known hubs as cards. A problem row has a
+online now, open problems, and the measured lost time and lost tokens of those), the
+filter pills (Open, New, Received, In work), the ranked open problems and the known hubs
+as cards. A problem row has a
 severity edge, the lost time with a cost bar relative to the most expensive problem on
 the page, the tokens in short form (`84k`, `1.2M`, the exact number in a tooltip), the
 reports and hubs behind it, and a four-step status. A problem nobody measured shows
-`Not measured` and a dashed bar. Only the dashboard reloads itself, every 60 seconds.
+`Not measured` and a dashed bar. Only the dashboard reloads itself, every 30 seconds.
 The pages follow the system light or dark theme and work down to 360 px wide.
 
 People read these words for the stored statuses: `new` is New, `pulled` is Received,
 `converted` is In work, `fixed` is Fixed and `rejected` is Declined. URLs, the API and
 the `?status=` filter keep the stored words.
+
+**Closed problems do not pile up.** A fixed or declined problem is not on the dashboard;
+its own page `/problems/<id>` and the API still show it. The server deletes it, with its
+reports and confirmations, 30 days after its last change or report. A declined problem
+that hubs keep reporting stays declined and stores no further report.
 
 A hub card shows Online (last seen within 15 minutes), Idle (within 24 hours) or
 Offline (later, or the time cannot be read) as a word beside the dot, the counts the
@@ -220,7 +226,8 @@ missing type answers 415. Only `POST /login` takes a form
 
 ### Hub status
 
-A hub's periodic hello may carry an optional `status` object of a few counts, so the
+A hub says hello every 30 seconds while the server answers, and pulls the problem list
+every 10 minutes. The hello may carry an optional `status` object of a few counts, so the
 hub table shows more than a version and a last-seen time. **Integers only**: every
 value must be a whole number from 0 up, so nothing private (a title, a name, a path)
 can leave the hub through it. The allowed keys are one fixed list, and each is
@@ -249,7 +256,7 @@ The browser pages use the login session instead of the token:
 | `GET /login` | none | The login form. |
 | `POST /login` | form `username`, `password` | `303` to `/` with the session cookie, `401` on a wrong login, `429` when throttled. |
 | `POST /logout` | none | Drops the session, `303` to `/login`. |
-| `GET /` | optional `?status=new\|pulled\|converted\|rejected\|fixed\|all`, `limit`, `offset` | The dashboard (HTML, no JavaScript): one page of problems with Previous and Next links. Without a session: `303` to `/login`. |
+| `GET /` | optional `?status=open\|new\|pulled\|converted` (default `open`), `limit`, `offset` | The dashboard (HTML, no JavaScript): one page of open problems with Previous and Next links. An old bookmark with `all`, `fixed` or `rejected` shows the open problems. Without a session: `303` to `/login`. |
 | `GET /problems/<id>` | none | The problem detail page. Without a session: `303` to `/login`. |
 | `GET /versions` | none | Per hub, the problems fixed in a newer version. Without a session: `303` to `/login`. |
 
@@ -302,8 +309,8 @@ a reason.
 - Ties keep a stable order (oldest problem id first), so walking the pages with
   `next_offset` visits each problem once while no report arrives in between.
 - Confirmations are read only for the problems on the returned page.
-- The dashboard takes the same `limit` and `offset` beside `status`, and shows
-  Previous page and Next page links.
+- The dashboard pages the open problems the same way, with `limit` and `offset` beside
+  `status`, and links to the Previous page and the Next page.
 
 ### Problem detail
 

@@ -7,6 +7,8 @@ One daemon thread per MCP server process, started from ``server.main()``. Its lo
   (size, mtime_ns; a missing file is off) and sync when it changed;
 * sync when ``EXCHANGE_SYNC_INTERVAL_SECONDS`` have passed since the last one, so a server
   restarted with an empty database relearns the hub;
+* on every other poll send the hello alone (``exchange_client.say_hello``, about 20 ms), so
+  the counts on the server's page are never older than one poll;
 * after a sync that could not reach the server (``exchange_client.TRANSPORT_ERRORS``) sync
   again after ``EXCHANGE_SYNC_RETRY_SECONDS``, so hubs join soon after the server starts.
 
@@ -181,6 +183,7 @@ class ExchangeSync:
         self._last_fingerprint: Fingerprint | None = None
         self._last_sync: float | None = None
         self._unreachable = False
+        self._answered = False  # the server took the last sync or hello
         tag = abs(hash(str(self._repo))) & 0xFFFF
         self._thread = threading.Thread(
             target=self._run, name=f"aiworkhub-exchange-sync-{tag:x}", daemon=True
@@ -199,9 +202,22 @@ class ExchangeSync:
             self._thread.join(STOP_JOIN_SECONDS if timeout is None else timeout)
         return not self._thread.is_alive()
 
+    def _say_counts(self) -> bool:
+        """The hello alone, between two syncs, so the server's page shows this hub's counts
+        as they are now; True when the server could not be reached. Any refusal ends the
+        light hellos until the next sync answers."""
+
+        try:
+            reply = exchange_client.say_hello(self._repo)
+        except Exception:  # noqa: BLE001 - nothing may end the thread; the next sync names it
+            reply = {}
+        self._answered = reply.get("ok") is True
+        return reply.get("error") in exchange_client.TRANSPORT_ERRORS
+
     def _sync_once(self) -> bool:
         """Sync now; True when the server could not be reached, so the next try is soon."""
 
+        self._answered = False
         try:
             reply = exchange_client.sync(self._repo)
         except Exception:  # noqa: BLE001 - nothing may end the thread; the status names it
@@ -211,6 +227,7 @@ class ExchangeSync:
         if not isinstance(reply, dict):
             return False
         if reply.get("ok") is True:
+            self._answered = True
             try:
                 exchange_auto_report.run(self._repo)  # the daily self-report of tool failures
             except Exception:  # noqa: BLE001 - a report fault changes neither the thread nor the status
@@ -233,8 +250,12 @@ class ExchangeSync:
             or fingerprint != self._last_fingerprint
             or now - self._last_sync >= interval
         )
-        if not due or (fingerprint is not None and not held):
-            return  # not due, or another process syncs: stay due so a takeover syncs at once
+        if fingerprint is not None and not held:
+            return  # another process syncs: stay due so a takeover syncs at once
+        if not due:
+            if held and self._answered:
+                self._unreachable = self._say_counts()
+            return
         # The fingerprint is taken before the sync: a hub_id the sync writes into
         # client.json shows up as one more change and one more (harmless) sync.
         self._last_fingerprint, self._last_sync = fingerprint, now

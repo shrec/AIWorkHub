@@ -420,11 +420,10 @@ def test_status_and_per_hub_confirmations_are_stored_and_shown(client: Client) -
     ]
     assert client.call("GET", "/api/v1/problems?status=new")["problems"] == []
 
-    row = row_with(client.page(), f"problem {sig('fix')[:6]}")
-    assert 'class="state state-fixed"' in row and "Fixed</span>" in row and "in 1.2.0" in row
-    # The confirmations moved from the dashboard row to the problem page.
-    assert "Works" not in row and "Not seen" not in row
+    # A fixed problem leaves the dashboard; its own page keeps the evidence.
+    assert f"problem {sig('fix')[:6]}" not in client.page()
     detail_page = client.page(f"/problems/{problem_id}")
+    assert "Fixed in 1.2.0" in detail_page
     for text in (
         '<li class="ok"><b>Works</b> hub-a <span class="ver">1.2.0</span></li>',
         '<li class="ok"><b>Works</b> hub-b <span class="ver">1.2.0</span></li>',
@@ -1140,26 +1139,76 @@ def test_dashboard_tiles_status_pills_and_severity_chips(client: Client) -> None
     client.call("POST", f"/api/v1/problems/{dropped['problem_id']}/status", {"status": "rejected"})
     assert kept["merged"] is False
 
+    odd = client.call(
+        "POST", "/api/v1/reports",
+        report("hub-b", sig("odd"), title="odd one", severity='"><i>odd'),
+    )
+    client.call("POST", f"/api/v1/problems/{odd['problem_id']}/status", {"status": "pulled"})
+
     page = client.page()
-    assert "kept one" in page and "dropped one" in page
-    assert 'Open problems</div><div class="tile-value">1</div>' in page
+    assert "kept one" in page and "odd one" in page
+    assert "dropped one" not in page, "a closed problem is not on the page"
+    assert 'Open problems</div><div class="tile-value">2</div>' in page
     assert 'Known hubs</div><div class="tile-value">2</div>' in page
+    # The cost is that of the listed problems: the declined one is not in it.
     assert 'Measured lost time</div><div class="tile-value">20 s</div>' in page
     assert 'Lost tokens</div><div class="tile-value">200</div>' in page
-    for name in ("new", "pulled", "converted", "rejected", "fixed", "all"):
-        assert f'href="/?status={name}"' in page
-    assert 'href="/?status=all" aria-current="page"' in page
+    assert 'href="/?status=open" aria-current="page"' in page
+    for name in ("rejected", "fixed", "all"):
+        assert f'href="/?status={name}"' not in page
     assert '<span class="chip sev-high">high</span>' in page
     assert '<span class="chip sev-other">&quot;&gt;&lt;i&gt;odd</span>' in page
     assert '<span class="small muted" title="100 tokens">100 tokens</span>' in page
-    assert 'class="state state-rejected">Declined</span>' in page
 
-    rejected = client.page("/?status=rejected")
-    assert "dropped one" in rejected and "kept one" not in rejected
-    assert 'href="/?status=rejected" aria-current="page"' in rejected
+    pulled = client.page("/?status=pulled")
+    assert "odd one" in pulled and "kept one" not in pulled
+    assert 'href="/?status=pulled" aria-current="page"' in pulled
+    for old in ("all", "fixed", "rejected"):  # bookmarks of pages that are gone
+        bookmarked = client.page(f"/?status={old}")
+        assert "kept one" in bookmarked and "dropped one" not in bookmarked, old
+        assert 'href="/?status=open" aria-current="page"' in bookmarked
+    # The API still lists the closed ones: hubs ask it for their fixes.
+    rejected = client.call("GET", "/api/v1/problems?status=rejected")["problems"]
+    assert [problem["title"] for problem in rejected] == ["dropped one"]
     cookie = client.session_cookie()
     for path in ("/?status=bogus", "/?status=new&status=fixed"):
         assert client.request("GET", path, auth=None, cookie=cookie)[0] == 400
+
+
+def test_closed_problems_do_not_pile_up(tmp_path: Path) -> None:
+    store = exchange.ExchangeStore(tmp_path / "data")
+    start = datetime(2026, 1, 1)
+
+    def day(number: int) -> str:
+        return (start + timedelta(days=number)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def add(name: str, number: int) -> dict[str, Any]:
+        return store.add_report(exchange.validate_report(report("hub-a", sig(name))), day(number))
+
+    def rows(table: str) -> int:
+        with store._connect() as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    ids = {name: add(name, 0)["problem_id"] for name in ("open", "fixed", "declined", "seen")}
+    verdict = {"hub_id": "hub-a", "version": "9.0.0", "verdict": "confirmed_fixed"}
+    store.confirm(ids["fixed"], verdict, day(0))
+    store.set_status(ids["fixed"], {"status": "fixed", "fixed_in_version": "9.0.0"}, day(0))
+    for name in ("declined", "seen"):
+        store.set_status(ids[name], {"status": "rejected", "fixed_in_version": None}, day(0))
+    assert rows("reports") == 4
+
+    # A declined problem that is still reported stays declined and adds no evidence row.
+    assert add("seen", 29) == {"problem_id": ids["seen"], "merged": True}
+    assert rows("reports") == 4 and rows("problems") == 4
+
+    add("open", 31)  # any report tidies: 'fixed' and 'declined' were quiet for 31 days
+    left = {problem["id"]: problem["status"] for problem in store.list_problems(None)["problems"]}
+    assert left == {ids["open"]: "new", ids["seen"]: "rejected"}
+    assert rows("reports") == 3 and rows("confirmations") == 0
+
+    # Reported again after that, it is a new problem under a new id.
+    again = add("fixed", 32)
+    assert again["merged"] is False and again["problem_id"] not in ids.values()
 
 
 # --------------------------------------------------------------------------- page design
@@ -1217,7 +1266,6 @@ def _summary(hubs: int = 0, **over: Any) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "hubs": hubs,
         "problems_by_status": dict.fromkeys(exchange.PROBLEM_STATUSES, 0),
-        "problem_count": 0,
         "open_problems": 0,
         "measured_reports": 0,
         "lost_seconds": None,
@@ -1234,7 +1282,7 @@ def _dashboard(
     summary: dict[str, Any] | None = None,
     hubs_truncated: bool = False,
     problems_truncated: bool = False,
-    status_filter: str = "all",
+    status_filter: str = "open",
     offset: int = 0,
     user: str = "owner",
 ) -> str:
@@ -1301,7 +1349,7 @@ def test_status_words_come_from_one_fixed_table() -> None:
         "rejected": "Declined",
     }
     assert set(exchange.STATUS_WORDS) == set(exchange.PROBLEM_STATUSES)
-    assert set(exchange.STATUS_PILL_ORDER) == set(exchange.STATUS_FILTERS)
+    assert set(exchange.STATUS_PILL_ORDER) < set(exchange.STATUS_FILTERS)
     assert set(exchange.VERDICT_WORDS) == set(exchange.VERDICTS)
     problems = [
         _problem(id=number, title=f"p-{status}", status=status)
@@ -1311,11 +1359,14 @@ def test_status_words_come_from_one_fixed_table() -> None:
     for status, word in exchange.STATUS_WORDS.items():
         row = row_with(page, f"p-{status}")
         assert f'class="state state-{status}"' in row and f"{word}</span>" in row
-        # URLs and the filter keep the stored word.
-        assert f'href="/?status={status}"' in page
-    pills = page[page.index('aria-label="Filter problems by status"') :]
-    for word in ("All", "New", "Received", "In work", "Fixed", "Declined"):
-        assert f"{word} <span>" in pills
+    # URLs keep the stored word; the closed statuses have no filter.
+    pills = page[page.index('aria-label="Filter problems by status"') :].split("</nav>")[0]
+    assert re.findall(r'href="/\?status=(\w+)"[^>]*>([^<]+) <span>', pills) == [
+        ("open", "Open"),
+        ("new", "New"),
+        ("pulled", "Received"),
+        ("converted", "In work"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1464,7 +1515,7 @@ def test_summary_tiles_use_short_tokens_with_the_exact_number_in_a_title() -> No
     by_status = dict.fromkeys(exchange.PROBLEM_STATUSES, 0)
     by_status.update(new=2, pulled=1, rejected=1, fixed=1)
     summary = _summary(
-        2, problems_by_status=by_status, problem_count=5, open_problems=3, measured_reports=3,
+        2, problems_by_status=by_status, open_problems=3, measured_reports=3,
         lost_seconds=3700.0, lost_tokens=1_234_567,
     )
     page = _dashboard(summary=summary)
@@ -1478,11 +1529,11 @@ def test_summary_tiles_use_short_tokens_with_the_exact_number_in_a_title() -> No
 
 def test_empty_dashboard_shows_the_empty_state() -> None:
     page = _dashboard()
-    assert '<div class="empty">' in page and "No problems reported yet." in page
+    assert '<div class="empty">' in page and "No open problems." in page
     assert '<ol class="problems">' not in page and "No hubs yet." in page
     assert "nothing waits" in page and "none measured" in page
-    filtered = _dashboard(status_filter="rejected")
-    assert "No problems with status Declined." in filtered
+    filtered = _dashboard(status_filter="converted")
+    assert "No problems with status In work." in filtered
 
 
 def test_dashboard_keeps_its_truncation_notes_and_pager() -> None:
@@ -1661,7 +1712,7 @@ def test_versions_page_is_a_list_of_hub_cards_with_old_version_badges() -> None:
 
 def test_only_the_dashboard_refreshes_and_the_current_tab_is_marked(client: Client) -> None:
     problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("tab")))["problem_id"]
-    refresh = '<meta http-equiv="refresh" content="60">'
+    refresh = '<meta http-equiv="refresh" content="30">'
     dashboard = client.page()
     assert refresh in dashboard
     for path in ("/versions", f"/problems/{problem_id}"):
@@ -1673,7 +1724,7 @@ def test_only_the_dashboard_refreshes_and_the_current_tab_is_marked(client: Clie
     versions = client.page("/versions")
     assert '<a href="/">Problems</a><a href="/versions" aria-current="page">Versions</a>' in versions
     assert tabs in client.page(f"/problems/{problem_id}")
-    # The tab and the "All" pill.
+    # The tab and the "Open" pill.
     assert dashboard.count('aria-current="page"') == 2
 
 
@@ -2093,11 +2144,11 @@ def test_dashboard_pages_with_limit_and_offset(client: Client) -> None:
     first = client.page("/?limit=1")
     assert "paged 0" in first and "paged 1" not in first
     assert 'rel="next"' in first and 'rel="prev"' not in first
-    assert 'href="/?status=all&amp;limit=1&amp;offset=1"' in first
+    assert 'href="/?status=open&amp;limit=1&amp;offset=1"' in first
     middle = client.page("/?limit=1&offset=1")
     assert "paged 1" in middle and "paged 0" not in middle and "paged 2" not in middle
-    assert 'href="/?status=all&amp;limit=1&amp;offset=0"' in middle
-    assert 'href="/?status=all&amp;limit=1&amp;offset=2"' in middle
+    assert 'href="/?status=open&amp;limit=1&amp;offset=0"' in middle
+    assert 'href="/?status=open&amp;limit=1&amp;offset=2"' in middle
     last = client.page("/?status=new&limit=1&offset=2")
     assert "paged 2" in last and 'rel="next"' not in last and 'rel="prev"' in last
     whole = client.page("/")

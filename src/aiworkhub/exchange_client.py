@@ -106,6 +106,7 @@ __all__ = [
     "signature",
     "push_report",
     "pull_problems",
+    "say_hello",
     "sync",
     "confirm_fix",
     "inbox_summary",
@@ -1575,6 +1576,17 @@ def _developer_counts(root: Path) -> dict[str, int]:
     except Exception:  # best effort by design: sync's own reply stands
         return {"imported": 0, "fixed": 0}
     return counts
+
+
+def say_hello(repo: str | os.PathLike[str]) -> dict[str, Any]:
+    """One hello with this hub's current counts and nothing else: ``{ok: true}`` or the
+    refusal. Same guard as ``sync``; it pulls nothing and writes no ``sync_status.json``."""
+
+    root = Path(repo)
+    config = load_config(root)
+    if not isinstance(config, ExchangeConfig):
+        return config
+    return _greet(root, config, force=True, status=_hello_status(root)) or {"ok": True}
 
 
 def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
