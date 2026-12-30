@@ -348,7 +348,7 @@ def test_status_lists_a_session_whose_context_graph_rows_are_gone(harness, repo,
     ]
     assert health["lagging_count"] == 1
 
-    # status() carries the same report beside its other fields.
+    # NF-2026-03392: status() no longer carries the health; doctor.diagnose reads it on demand.
     entry = SimpleNamespace(
         orchestrator=SimpleNamespace(session=None, store=harness.store, thinking_display=False),
         queue_lock=threading.Lock(), send_queue=[], last_turn=None, turn_lock=threading.Lock(),
@@ -356,7 +356,7 @@ def test_status_lists_a_session_whose_context_graph_rows_are_gone(harness, repo,
     monkeypatch.setattr(manager_loop_service, "_entry_or_error", lambda _repo: (entry, None))
     monkeypatch.setattr(manager_loop_service, "_wake_status", lambda _entry: {})
     status = manager_loop_service.status(repo)
-    assert status["ok"] is True and status["context_graph_health"] == health
+    assert status["ok"] is True and "context_graph_health" not in status
 
 
 def test_health_is_one_group_by_over_at_most_50_sessions(harness, repo, monkeypatch) -> None:

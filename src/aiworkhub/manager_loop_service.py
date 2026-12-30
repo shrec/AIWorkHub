@@ -1060,7 +1060,7 @@ _SavedSessionsReader = Callable[[], tuple[list[Any], ManagerLoopError | None]]
 def _saved_sessions_reader(store: Any) -> _SavedSessionsReader:
     """One read of the saved sessions per status call, made only when a caller needs them.
 
-    Memoised so the panel catalog and the Context Graph health share a single ``sessions()``
+    Memoised so every reader within one status call shares a single ``sessions()`` read.
     read. A read that raises is not memoised, so the next caller reads again and sees it.
     """
     memo: list[tuple[list[Any], ManagerLoopError | None]] = []
@@ -1159,7 +1159,7 @@ def _context_graph_health(
 
     NF-2026-02532: a thread whose ``manager_loop_turn`` rows lag its turn counter lost writes
     silently. One read-only ``GROUP BY`` answers for every checked session; any failure is
-    reported as ``{"ok": False, "error": ...}`` and never fails ``status``.
+    reported as ``{"ok": False, "error": ...}`` and never fails the doctor report.
     """
     try:
         if not feature_settings.enabled(repo, "context_graph"):
@@ -1194,6 +1194,24 @@ def _context_graph_health(
         "lagging_count": len(lagging),
         "lagging": lagging,
     }
+
+
+def context_graph_health(repo: str | Path) -> dict[str, Any]:
+    """NF-2026-03392: the Context Graph health of ``repo``, read by ``doctor.diagnose`` only.
+
+    ``status`` never reads it: the panel polls status and must not open the transcript
+    database. The saved-session store comes from the repository root alone, never from a loop
+    entry, so a doctor report starts no manager orchestrator. Never raises.
+    """
+    from . import repository_state  # lazy: only the doctor report calls this
+    from .manager_loop import SessionStore
+
+    try:
+        state = repository_state.inspect_repository(repo)
+        store = SessionStore.for_repository(state)
+    except Exception as exc:  # noqa: BLE001 -- a health probe never fails the doctor report
+        return {"ok": False, "error": f"context_graph_health_failed:{type(exc).__name__}"[:240]}
+    return _context_graph_health(state.root, store)
 
 
 def _budget_status(orchestrator: Any, session: Any) -> dict[str, Any]:
@@ -1234,9 +1252,6 @@ def status(repo: str | Path) -> dict[str, Any]:
         "provider_failure": _provider_failure(last_turn),
         "thinking_display": entry.orchestrator.thinking_display,
         "wake": _wake_status(entry),
-        "context_graph_health": _context_graph_health(
-            repo, entry.orchestrator.store, read
-        ),
         "budget": _budget_status(entry.orchestrator, session),
     }
 

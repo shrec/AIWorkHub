@@ -291,7 +291,12 @@ def loop_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         context_graph, "thread_event_counts", lambda _repo, ids, **_kw: {sid: 0 for sid in ids}
     )
     repo = tmp_path / "repo"
-    return store, (lambda: manager_loop_service.status(repo))
+    # NF-2026-03392: the health no longer rides status(); read it through the function
+    # doctor.diagnose calls, with the same shape the panel-facing assertions expect.
+    def health() -> dict[str, Any]:
+        return {"context_graph_health": manager_loop_service._context_graph_health(repo, store)}
+
+    return store, health
 
 
 def _lagging(result: dict[str, Any]) -> dict[str, int]:

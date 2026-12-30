@@ -118,7 +118,9 @@ def test_recovery_is_attempted_once_and_failure_names_sqlite_message(
     db = _transcript(repo)
     _leave_hot_journal(db, tmp_path / "scratch")
     calls: list[Path] = []
-    monkeypatch.setattr(context_graph, "_recover_hot_journal", calls.append)
+    monkeypatch.setattr(
+        context_graph, "_recover_hot_journal", lambda path, _timeout: calls.append(path)
+    )
 
     with pytest.raises(context_graph.ContextGraphError) as raised:
         context_graph.search(repo, "committed")
@@ -137,7 +139,9 @@ def test_non_readonly_error_raises_without_recovery(
     db = _transcript(repo)
     db.write_bytes(b"this is not a sqlite database file " * 64)
     calls: list[Path] = []
-    monkeypatch.setattr(context_graph, "_recover_hot_journal", calls.append)
+    monkeypatch.setattr(
+        context_graph, "_recover_hot_journal", lambda path, _timeout: calls.append(path)
+    )
 
     with pytest.raises(context_graph.ContextGraphError) as searched:
         context_graph.search(repo, "committed")

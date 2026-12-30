@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -207,50 +208,96 @@ def storage_failure(prefix: str, exc: sqlite3.Error) -> ContextGraphError:
     return ContextGraphError(f"{prefix}:{type(exc).__name__}:{message}")
 
 
-def _open_writable(path: Path, *, must_exist: bool = False) -> sqlite3.Connection:
+def _open_writable(
+    path: Path, *, must_exist: bool = False, timeout: float = 5
+) -> sqlite3.Connection:
     """The module's one read-write open; ``must_exist`` uses ``mode=rw`` so nothing is created."""
     target = f"{path.resolve().as_uri()}?mode=rw" if must_exist else str(path)
-    return sqlite3.connect(target, uri=must_exist, timeout=5)
+    return sqlite3.connect(target, uri=must_exist, timeout=timeout)
 
 
-def _recover_hot_journal(path: Path) -> None:
+def _busy_ms(seconds: float) -> int:
+    """SQLite's busy wait in milliseconds; a spent budget is 0, never negative."""
+    return max(0, int(seconds * 1000))
+
+
+def _recover_hot_journal(path: Path, timeout: float = 5.0) -> None:
     """Let SQLite roll back a hot ``-journal`` left by a writer that died mid-transaction.
 
     A ``mode=ro`` reader cannot do it and fails ``attempt to write a readonly database``.
     One short ``mode=rw`` open (never create) whose first read rolls the journal back; a
-    journal a live writer still holds is not hot, so this read just reads.
+    journal a live writer still holds is not hot, so this read just reads. ``timeout`` is the
+    most the open may wait, so the caller's shared deadline still holds (NF-2026-03392).
     """
-    con = _open_writable(path, must_exist=True)
+    con = _open_writable(path, must_exist=True, timeout=timeout)
     try:
-        con.execute("PRAGMA busy_timeout=5000")
+        con.execute(f"PRAGMA busy_timeout={_busy_ms(timeout)}")
         con.execute(_PROBE_SQL).fetchone()
     finally:
         con.close()
 
 
-def _open_reader(path: Path) -> sqlite3.Connection:
-    """A read-only connection; a hot rollback journal is recovered once, never in a loop.
+# One read-only open waits at most this long in total: connect, probe and one recovery share it.
+READER_OPEN_DEADLINE_SECONDS = 5.0
+# A reader's later queries keep the busy window they have always had.
+READER_BUSY_SECONDS = 5.0
+# A locked open re-probes on this cadence until the deadline. SQLite's busy wait sums the sleeps
+# it requests, not the wall clock, and a Windows sleep overshoots, so it can outlive the deadline.
+READER_LOCK_POLL_SECONDS = 0.05
+_LOCKED_REFUSAL = "database is locked"
 
-    Recovery runs when ``<db>-journal`` exists, or when the first read is refused as a
-    write to a read-only database. Any other probe failure is left on the connection, so
-    it surfaces from the caller's own first query inside the caller's error handling.
-    """
-    recovered = False
+
+def _probe_reader(con: sqlite3.Connection, budget: float) -> sqlite3.Error | None:
+    """Run the probe with ``budget`` seconds as its busy wait; return its error, never raise it."""
+    con.execute(f"PRAGMA busy_timeout={_busy_ms(budget)}")
     try:
-        if path.with_name(path.name + "-journal").exists():
-            _recover_hot_journal(path)
-            recovered = True
-        con = connect_readonly(path, timeout=5)
-        try:
-            con.execute(_PROBE_SQL).fetchone()
-        except sqlite3.Error as exc:
-            if recovered or _READONLY_REFUSAL not in str(exc).lower():
-                return con
+        con.execute(_PROBE_SQL).fetchone()
+    except sqlite3.Error as exc:
+        return exc
+    return None
+
+
+def _probe_until_deadline(
+    con: sqlite3.Connection, left: Callable[[], float]
+) -> sqlite3.Error | None:
+    """Probe with no busy wait; re-probe a held lock on the wall clock while ``left()`` remains."""
+    while True:
+        error = _probe_reader(con, 0.0)
+        if error is None or _LOCKED_REFUSAL not in str(error).lower():
+            return error
+        remaining = left()
+        if remaining <= 0.0:
+            return error
+        time.sleep(min(READER_LOCK_POLL_SECONDS, remaining))
+
+
+def _open_reader(path: Path) -> sqlite3.Connection:
+    """A read-only connection, opened and probed within one shared deadline (NF-2026-03392).
+
+    A live writer's ``-journal`` is not hot: it is read through and never recovered. Only the
+    read-only refusal of a hot rollback journal triggers recovery: once, then one retry. Any
+    other probe error, including a lock that outlives the deadline, stays on the connection
+    with no time left to wait, so the caller's first query raises it under its own prefix.
+    """
+    deadline = time.monotonic() + READER_OPEN_DEADLINE_SECONDS
+
+    def left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    try:
+        con = connect_readonly(path, timeout=0.0)
+        error = _probe_until_deadline(con, left)
+        if error is not None and _READONLY_REFUSAL in str(error).lower():
             con.close()
-            _recover_hot_journal(path)
-            con = connect_readonly(path, timeout=5)
+            _recover_hot_journal(path, left())
+            con = connect_readonly(path, timeout=0.0)
+            error = _probe_until_deadline(con, left)
     except sqlite3.Error as exc:
         raise storage_failure("context_graph_hot_journal_recovery_failed", exc) from exc
+    if error is None:
+        con.execute(f"PRAGMA busy_timeout={_busy_ms(READER_BUSY_SECONDS)}")
+    else:
+        con.execute(f"PRAGMA busy_timeout={_busy_ms(left())}")
     return con
 
 
@@ -264,8 +311,8 @@ def _connect(repo: Path | str, *, read_only: bool = False) -> tuple[sqlite3.Conn
         con = _open_reader(path)
     else:
         con = _open_writable(path)
+        con.execute("PRAGMA busy_timeout=5000")
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=5000")
     return con, registry.repo.manifest.repo_id
 
 

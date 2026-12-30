@@ -62,6 +62,8 @@ def owned_here(entry):
 
 def diagnosed(limit):
     doctor.task_db_holders = lambda: {}
+    # NF-2026-03392: the health row reads the real transcript; a fixed row keeps the byte fits exact.
+    doctor._context_graph_health_row = lambda: {"enabled": False}
     doctor.REPLY_MAX_BYTES = limit
     return doctor.diagnose({"probe": lambda: {"ok": True}}, heap_census=True)
 """
@@ -116,8 +118,10 @@ def test_default_server_process_shape_is_unchanged() -> None:
 
 def test_default_diagnose_reply_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor, "task_db_holders", lambda: {})
+    monkeypatch.setattr(doctor, "_context_graph_health_row", lambda: {"enabled": False})
     reply = doctor.diagnose({"probe": lambda: {"ok": True}}, timeout_seconds=5.0)
     # NF-2026-03279 deliberately adds the stored-snapshot ``storage`` row.
+    # NF-2026-03392 deliberately adds the on-demand ``context_graph_health`` row.
     assert set(reply) == {
         "schema_id",
         "verdict",
@@ -125,6 +129,7 @@ def test_default_diagnose_reply_is_unchanged(monkeypatch: pytest.MonkeyPatch) ->
         "probes",
         "task_db_holders",
         "storage",
+        "context_graph_health",
     }
     assert "server_process" not in reply
 

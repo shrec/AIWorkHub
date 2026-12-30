@@ -290,7 +290,8 @@ def test_control_status_with_the_context_graph_off_reads_the_session_records_onc
 ) -> None:
     counts = _count_status_reads(monkeypatch, tmp_path, context_graph_on=False, polls=1)
 
-    assert counts == {"sessions": 1, "feature_enabled": 1, "thread_counts": 0, "budget": 1}
+    # NF-2026-03392: status no longer reads the Context Graph settings or its database.
+    assert counts == {"sessions": 1, "feature_enabled": 0, "thread_counts": 0, "budget": 1}
 
 
 def test_status_with_the_context_graph_on_reads_the_session_records_once(
@@ -301,13 +302,13 @@ def test_status_with_the_context_graph_on_reads_the_session_records_once(
     assert counts["sessions"] == 1
 
 
-def test_two_idle_status_polls_repeat_the_settings_the_database_and_the_budget_reads(
+def test_two_idle_status_polls_repeat_only_the_budget_read(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    # Measured, not judged: nothing changed between the polls and each one re-reads all three.
+    # Measured, not judged: nothing changed between the polls, and each one re-reads the budget only.
     counts = _count_status_reads(monkeypatch, tmp_path, context_graph_on=True, polls=2)
 
-    assert counts["feature_enabled"] == 2 and counts["thread_counts"] == 2 and counts["budget"] == 2
+    assert counts["feature_enabled"] == 0 and counts["thread_counts"] == 0 and counts["budget"] == 2
 
 
 def test_one_events_call_reads_the_log_tail_twice(monkeypatch: Any, tmp_path: Path) -> None:

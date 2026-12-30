@@ -268,6 +268,7 @@ def diagnose(
     }
     reply["task_db_holders"] = task_db_holders()
     reply["storage"] = _storage_check()
+    reply["context_graph_health"] = _context_graph_health_row()
     if heap_census:
         reply["server_process"] = server_process(heap_census=True)
         census = reply["server_process"]["heap_census"]
@@ -291,6 +292,9 @@ def diagnose(
         for entry in entries:
             entry["summary"] = ""
         reply["summaries_dropped"] = True
+    if _encoded_size(reply) > REPLY_MAX_BYTES and "context_graph_health" in reply:
+        reply.pop("context_graph_health")
+        reply["context_graph_health_dropped"] = True
     if _encoded_size(reply) > REPLY_MAX_BYTES:
         # Still oversized: drop the holder cmdlines (pid, role and generation stay).
         for holder in reply["task_db_holders"].get("entries", []):
@@ -368,6 +372,17 @@ def _storage_check() -> dict[str, Any]:
         return storage_row(_stored_storage_snapshot())
     except Exception as exc:  # noqa: BLE001 -- the doctor reply must survive
         return {"status": STORAGE_NOT_MEASURED, "reason": _bounded(f"snapshot_failed:{type(exc).__name__}")}
+
+
+def _context_graph_health_row() -> dict[str, Any]:
+    """NF-2026-03392: the Context Graph health, on demand in the doctor report only; never raises."""
+    try:
+        from . import manager_loop_service, repository_state
+
+        root = repository_state.inspect_repository().root
+        return manager_loop_service.context_graph_health(root)
+    except Exception as exc:  # noqa: BLE001 -- the doctor reply must survive
+        return {"ok": False, "error": _bounded(f"context_graph_health_failed:{type(exc).__name__}")}
 
 
 def _or_none(call: Callable[[], Any]) -> Any:
