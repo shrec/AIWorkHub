@@ -1279,7 +1279,11 @@ def derive_risk_signals(
 
     if path_has("/__init__.py", "/api/", "server.py", "runtime_adapters.py", "public/"):
         signals.add("public_api")
-    if path_has("authority", "permission", "policy", "sandbox", "credential", "identity") or any(
+    # What a worker may read or call is a sandbox boundary, whatever the file is named.
+    confinement = ("landlock", "appcontainer", "seccomp", "read_roots")
+    if path_has(
+        "authority", "permission", "policy", "sandbox", "credential", "identity", *confinement
+    ) or any(
         # NF-2026-02257: "route" as a whole path token (manager_route.py), never a
         # substring, so a UI router.dart or lib/routes/ link stays out of high tier.
         token in {"route", "routing"}
@@ -1307,7 +1311,9 @@ def derive_risk_signals(
             _TOKEN_USAGE_METER_WORDS.intersection(words)
         )
 
-    if path_has("security", "crypto", "secret", "credential", "auth", "sandbox", "permission") or any(
+    if path_has(
+        "security", "crypto", "secret", "credential", "auth", "sandbox", "permission", *confinement
+    ) or any(
         # NF-2026-00601: plain substring "token" (fails closed on fused names such
         # as apitoken.py / accesstoken.ts / csrftoken.py); the only exemption is
         # a basename that names a model-token usage meter (token_usage.py).

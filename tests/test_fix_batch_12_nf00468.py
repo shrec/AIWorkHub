@@ -92,6 +92,18 @@ def test_auth_token_paths_remain_security_sensitive(card) -> None:
     assert _security(card, "src/aiworkhub/secret_store.py")
 
 
+def test_worker_confinement_files_are_a_sandbox_boundary(card) -> None:
+    for path in (
+        "src/aiworkhub/linux_read_roots.py",
+        "src/aiworkhub/windows_appcontainer.py",
+        "src/x/landlock_rules.py",
+        "src/x/seccomp_filter.c",
+    ):
+        assert {"security_sensitive", "authority_boundary"} <= set(
+            qe.derive_risk_signals(card, [path])
+        ), path
+
+
 # NF-2026-00663 -------------------------------------------------------------
 
 
