@@ -267,8 +267,9 @@ def _file_needfix(root: Path, info: Mapping[str, Any]) -> dict[str, Any]:
 
     failing = list(info["failing_ids"])
     sha = str(info["sha"])
-    title = f"post-land bisect: {sha[:12]} broke {len(failing)} test(s)"
-    description = (
+    # A caller with no commit to blame (the first suite run) brings its own wording.
+    title = str(info.get("title") or "") or f"post-land bisect: {sha[:12]} broke {len(failing)} test(s)"
+    description = str(info.get("description") or "") or (
         f"Commit {sha} ({info['subject']}) turned these tests red after landing:\n\n"
         + "\n".join(f"- {node}" for node in failing)
     )

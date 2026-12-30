@@ -588,34 +588,215 @@ def _complete(root: Path, run_rec: Mapping[str, Any]) -> dict[str, Any]:
 # --- naming the guilty commit ------------------------------------------------------
 
 
-def _name_guilty(root: Path, previous: Any, record: dict[str, Any]) -> None:
-    """Bisect each newly red test to the landed commit that broke it and file it (NF-2026-03293).
+WAKE_SOURCE = "post_land_suite"
+# The class posix_card_replay wakes with: a failure the manager has to look at.
+WAKE_SUBSTATUS = "blocked"
+WAKE_MAX_IDS = 20
+WAKE_SCAN_COMMITS = 50
+_SHORT_SHA = 12
 
-    Only a command with ``files`` takes test ids as arguments. The report is kept in
-    ``last.json`` under ``bisect``; the NeedFix is filed by ``post_land_bisect``.
-    """
+
+def _fresh_ids(previous: Any, record: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Per command, the red ids that were not red in the previous run."""
+    before = (previous or {}).get("commands") or {}
+    fresh: dict[str, list[str]] = {}
+    for name, entry in record["commands"].items():
+        known = set((before.get(name) or {}).get("failed_ids") or ())
+        new = [node for node in entry["failed_ids"] if node not in known]
+        if new:
+            fresh[name] = new
+    return fresh
+
+
+def _bisect_fresh(
+    root: Path, run_rec: Mapping[str, Any], fresh: Mapping[str, Sequence[str]], record: Mapping[str, Any]
+) -> dict[str, Any]:
     from . import post_land_bisect
 
-    good = record.get("previous_commit")
-    run_rec = _read_json(run_dir(root) / RUN_FILE)
-    if not good or run_rec is None:
-        return  # the first run has nothing to compare with
-    before = (previous or {}).get("commands") or {}
     reports: dict[str, Any] = {}
     for cmd in run_rec["commands"]:
-        known = set((before.get(cmd["name"]) or {}).get("failed_ids") or ())
-        fresh = [node for node in record["commands"][cmd["name"]]["failed_ids"] if node not in known]
-        if not fresh or "files" not in cmd:
+        ids = fresh.get(cmd["name"])
+        if not ids or "files" not in cmd:  # only a command with files takes test ids as arguments
             continue
 
-        def run_ids(commit: str, ids: Sequence[str], argv: Sequence[str] = cmd["argv"]) -> dict[str, str]:
-            return post_land_bisect.run_ids_in_tree(root, commit, ids, argv, BISECT_TIMEOUT_SECONDS)
+        def run_ids(commit: str, nodes: Sequence[str], argv: Sequence[str] = cmd["argv"]) -> dict[str, str]:
+            return post_land_bisect.run_ids_in_tree(root, commit, nodes, argv, BISECT_TIMEOUT_SECONDS)
 
         reports[cmd["name"]] = post_land_bisect.attribute(
-            root, good_commit=str(good), bad_commit=record["commit"], failed_ids=fresh, run_ids=run_ids
+            root, good_commit=str(record["previous_commit"]), bad_commit=record["commit"],
+            failed_ids=ids, run_ids=run_ids,
         )
-    if reports:
-        _write_json(run_dir(root) / LAST_FILE, {**record, "bisect": reports})
+    return reports
+
+
+def _guilty_entries(reports: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    entries: list[Mapping[str, Any]] = []
+    for report in reports.values():
+        guilty = report.get("guilty") if isinstance(report, Mapping) else None
+        entries.extend(e for e in (guilty if isinstance(guilty, list) else ()) if isinstance(e, Mapping))
+    return entries
+
+
+def _file_first_run_needfix(root: Path, record: Mapping[str, Any], ids: Sequence[str]) -> dict[str, Any]:
+    """The first run has no earlier run to blame: one NeedFix lists its red tests."""
+    from . import post_land_bisect
+
+    commit = str(record["commit"])
+    return post_land_bisect._file_needfix(root, {
+        "repo": str(root), "sha": commit, "subject": "", "task_id": None, "request_id": None,
+        "failing_ids": list(ids),
+        "title": f"post-land suite: first run is red, {len(ids)} test(s)",
+        "description": (
+            f"The first whole-suite run (commit {commit}) found these tests red; no earlier run"
+            " exists to say which commit broke them:\n\n" + "\n".join(f"- {node}" for node in ids)
+        ),
+    })
+
+
+def _wake_subject(
+    root: Path, record: Mapping[str, Any], guilty: Sequence[Mapping[str, Any]]
+) -> tuple[str, Mapping[str, Any]] | None:
+    """The card to wake the manager on: a guilty commit's, the tested commit's, the newest in range."""
+    from . import post_land_bisect, task_store
+
+    def card_of(task_id: str) -> Mapping[str, Any] | None:
+        if not task_id:
+            return None
+        card = task_store.get_task(root, task_id)
+        return card if isinstance(card, Mapping) else None
+
+    for entry in guilty:
+        task_id = str(entry.get("task_id") or "").strip()
+        card = card_of(task_id)
+        if card is not None:
+            return task_id, card
+    commit, previous = str(record["commit"]), record.get("previous_commit")
+    listing = post_land_bisect._git(
+        ["git", "rev-list", "--first-parent", f"--max-count={WAKE_SCAN_COMMITS}",
+         f"{previous}..{commit}" if previous else commit],
+        root, phase="post_land_suite_wake",
+    )
+    shas = [commit]  # the tested commit first, then the newest of the range
+    if listing is not None and listing.returncode == 0:
+        shas += [s for s in (line.strip() for line in (listing.stdout or "").splitlines()) if s and s != commit]
+    for sha in shas:
+        task_id = str(post_land_bisect._commit_info(root, sha).get("task_id") or "").strip()
+        card = card_of(task_id)
+        if card is not None:
+            return task_id, card
+    return None
+
+
+def _wake_facts(
+    record: Mapping[str, Any], ids: Sequence[str], guilty: Sequence[Mapping[str, Any]], needfix_id: Any
+) -> str:
+    """What the manager reads in the wait reply (the wake's ``event_id``): the run, not a search."""
+    shown = list(ids[:WAKE_MAX_IDS])
+    prev = str(record.get("previous_commit") or "")
+    parts = [
+        f"post_land_suite {record.get('state')}: range {prev[:_SHORT_SHA] or 'first-run'}.."
+        f"{str(record['commit'])[:_SHORT_SHA]}",
+        f"new failing tests ({len(ids)}): " + "; ".join(shown)
+        + (f"; +{len(ids) - len(shown)} not shown" if len(ids) > len(shown) else ""),
+    ]
+    if guilty:
+        parts.append("guilty: " + ", ".join(
+            f"{str(g.get('sha') or '')[:_SHORT_SHA]} {g.get('needfix_id') or 'no-needfix'}" for g in guilty))
+    if needfix_id:
+        parts.append(f"needfix: {needfix_id}")
+    parts.append("all failing ids: " + "/".join((*RUNTIME_PARTS, LAST_FILE)))
+    return " | ".join(parts).replace("\x00", "")
+
+
+def _wake_connection(root: Path) -> Any:
+    """A writer on the canonical store; the repository root is explicit, no AIWORKHUB_* needed."""
+    from . import task_store
+
+    return task_store._connect(task_store.canonical_db_path(root))
+
+
+def _enqueue_red_run_wake(root: Path, task_id: str, card: Mapping[str, Any], record: Mapping[str, Any],
+                          facts: str) -> bool:
+    """One manager callback per run (commit + tree id), in its own decision-outcome episode.
+
+    That episode keeps it apart from the card's review wakes: neither deduplicates or
+    supersedes the other, and it stays deliverable after the card is finished.
+    """
+    from . import callback_store
+
+    run_key = f"{record['commit']}:{record['tree_id']}"
+    conn = _wake_connection(root)
+    try:
+        callback_store.init_db(conn)
+        thread = str(callback_store.read_origin_thread(conn, task_id) or card.get("origin_thread_id") or "").strip()
+        return bool(callback_store.enqueue_callback(
+            conn, task_id, thread, callback_store.resolve_callback_transition(WAKE_SUBSTATUS),
+            provider=str(card.get("coordinator_provider") or "").strip().lower(),
+            episode_id=callback_store.decision_outcome_episode(WAKE_SOURCE, run_key),
+            event_id=facts, request_id=run_key,
+        ))
+    finally:
+        conn.close()
+
+
+def _wake_manager(
+    root: Path, previous: Any, record: Mapping[str, Any],
+    fresh: Mapping[str, Sequence[str]], reports: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Tell the manager about a red run; the outcome is ``last.json``'s ``wake``. Never raises."""
+    outcome: dict[str, Any] = {"sent": False, "task_id": None, "reason": ""}
+    try:
+        ids = sorted({node for nodes in fresh.values() for node in nodes})
+        if record.get("state") != STATE_FAILED:
+            outcome["reason"] = "not_red"
+        elif not ids:
+            outcome["reason"] = "no_new_failures"  # a green run, or only the previous run's failures
+        else:
+            guilty = _guilty_entries(reports)
+            needfix_id = None
+            if previous is None:
+                filed = _file_first_run_needfix(root, record, ids)
+                needfix_id = filed.get("id") if filed.get("ok") else None
+                outcome["needfix_id"] = needfix_id
+                if not filed.get("ok"):
+                    outcome["needfix_error"] = str(filed.get("error") or "")
+            subject = _wake_subject(root, record, guilty)
+            if subject is None:
+                outcome["reason"] = "no_subject_card"
+            else:
+                task_id, card = subject
+                outcome["task_id"] = task_id
+                sent = _enqueue_red_run_wake(root, task_id, card, record,
+                                             _wake_facts(record, ids, guilty, needfix_id))
+                outcome.update(sent=sent, reason="enqueued" if sent else "not_enqueued")
+    except Exception as exc:  # noqa: BLE001 -- the finished run stays finished; the cause is recorded
+        outcome["sent"] = False
+        outcome["reason"] = "wake_failed"
+        outcome["error"] = type(exc).__name__
+    return outcome
+
+
+def _name_guilty(root: Path, previous: Any, record: dict[str, Any]) -> None:
+    """Bisect each newly red test to the landed commit that broke it, then wake the manager.
+
+    NF-2026-03293 files one NeedFix per guilty commit (``post_land_bisect``); NF-2026-03381
+    sends the one manager callback of the run. Only a command with ``files`` takes test ids
+    as arguments. ``last.json`` keeps the bisect report under ``bisect`` and the wake under
+    ``wake``; a failing bisect never prevents the wake.
+    """
+    fresh = _fresh_ids(previous, record)
+    reports: dict[str, Any] = {}
+    bisect_error = ""
+    try:
+        run_rec = _read_json(run_dir(root) / RUN_FILE)
+        if record.get("previous_commit") and run_rec is not None:  # the first run has nothing to compare with
+            reports = _bisect_fresh(root, run_rec, fresh, record)
+    except Exception as exc:  # noqa: BLE001 -- the wake still goes out
+        bisect_error = type(exc).__name__
+    wake = _wake_manager(root, previous, record, fresh, reports)
+    if bisect_error:
+        wake["bisect_error"] = bisect_error
+    _write_json(run_dir(root) / LAST_FILE, {**record, **({"bisect": reports} if reports else {}), "wake": wake})
 
 
 # --- command line (the host job's step) ------------------------------------------
