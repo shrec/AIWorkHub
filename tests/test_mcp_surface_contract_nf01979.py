@@ -193,8 +193,16 @@ def _listed_on(profile: str) -> set:
 def _reference_problems(listed: Mapping, known: set) -> dict:
     """For each listed tool, the known tool names its description names that ``listed`` does not hold."""
     problems = {}
+    # The router may name what it reaches: the manager profile's callable-only tools, and nothing else.
+    routed = {
+        name
+        for name, entry in mcp_tool_metadata.MCP_TOOL_PROFILES.items()
+        if entry.get(mcp_tool_metadata.MCP_PROFILE_MANAGER) == mcp_tool_metadata.MCP_VISIBILITY_CALLABLE
+    }
     for name, description in listed.items():
         referenced = set(_TOOL_TOKEN.findall(description or "")) - {name}
+        if name == mcp_tool_metadata.MANAGER_ROUTER_TOOL:
+            referenced -= routed
         unlisted = sorted(ref for ref in referenced if ref in known and ref not in listed)
         if unlisted:
             problems[name] = unlisted
@@ -273,6 +281,10 @@ def test_reference_helper_flags_a_description_naming_an_unlisted_tool() -> None:
     listed = {"aiworkhub_a": "Then call aiworkhub_b or needfix_c; needfix_id is a parameter."}
     assert _reference_problems(listed, known) == {"aiworkhub_a": ["aiworkhub_b", "needfix_c"]}
     assert _reference_problems({**listed, "aiworkhub_b": "", "needfix_c": "see aiworkhub_a"}, known) == {}
+    # The router may name a callable-only manager tool, and still no other unlisted one.
+    push = "aiworkhub_manager_exchange_push"
+    router = {mcp_tool_metadata.MANAGER_ROUTER_TOOL: f"Reaches {push}, not aiworkhub_b."}
+    assert _reference_problems(router, known | {push}) == {mcp_tool_metadata.MANAGER_ROUTER_TOOL: ["aiworkhub_b"]}
 
 
 @pytest.mark.parametrize("label", list(_RUNS))

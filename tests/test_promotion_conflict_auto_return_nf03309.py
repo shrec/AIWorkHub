@@ -191,9 +191,10 @@ def test_caps_repeat_signature_and_identity_hold_the_card_in_review(
     assert "auto_return=2" in moved["reason"].splitlines()[0]
     # another path against the same digest is a new signature too
     assert _plan(tmp_path, _err(path="src/y.py"))["validation_auto_rework"]["signature"] != first["signature"]
-    # no launch identity
-    held = _plan(tmp_path, _err(observed=_H4), model="")["validation_auto_rework"]
+    # no launch identity: no adapter holds the card, an empty model is the adapter's own default
+    held = _plan(tmp_path, _err(observed=_H4), adapter_id="")["validation_auto_rework"]
     assert (held["decision"], held["cause"]) == ("manager", "launch_identity_missing")
+    assert _plan(tmp_path, _err(observed=_H4), model="")["validation_auto_rework"]["decision"] == "auto_return"
     # reject depth cap
     seams["counted"] = ["r"] * (launch_replay_guard.REJECT_DEPTH_CAP - 1)
     capped = _plan(tmp_path, _err(observed=_H4))["validation_auto_rework"]
