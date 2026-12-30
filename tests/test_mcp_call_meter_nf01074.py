@@ -181,6 +181,13 @@ def test_stdlib_backend_tools_call_is_metered(tmp_path: Path) -> None:
         ({"ok": False, "reason": "stale_lease detail", "code": "other_code"}, "stale_lease"),
         ({"ok": False, "code": "rate_limited", "status": "stale"}, "rate_limited"),
         ({"ok": False, "status": "stale"}, "stale"),
+        ({"ok": False, "blocked_reason": "serialized_behind:card-7", "status": "pending"}, "serialized_behind"),
+        ({"ok": False, "blocked_reason": "", "status": "stale"}, "stale"),
+        ({"ok": False, "outcome": {"error": "finding_path_open: a.py"}, "status": "failed"}, "finding_path_open"),
+        ({"ok": False, "outcome": {"error": None}, "status": "failed"}, "failed"),
+        ({"ok": False, "stderr": "template_unclassified:x", "status": "failed"}, "template_unclassified"),
+        ({"ok": False, "stderr": "Traceback (most recent call last)", "status": "failed"}, "failed"),
+        ({"ok": False, "stderr": "warning: C:\\vault\\secret.txt", "returncode": 1}, "unnamed"),
         ({"ok": False}, "unnamed"),
     ],
 )

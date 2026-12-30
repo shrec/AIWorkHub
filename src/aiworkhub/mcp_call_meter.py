@@ -85,14 +85,26 @@ def error_name(value: Any) -> str:
 def result_error(result: Any) -> str | None:
     """``None`` for a successful result, else the failure's bounded identifier.
 
-    The first of ``error``, ``reason``, ``code`` and ``status`` that is a string is cut at its first
+    The first string of ``error``, ``reason``, ``code``, ``blocked_reason``, ``outcome.error``,
+    a ``stderr`` that starts with a code, and ``status`` is cut at its first
     character outside letters, digits and ``_`` (so ``"code: free text"`` stores ``code``);
     it is kept only when 3..64 characters starting with a lowercase letter, else ``unnamed``.
     """
     if result_ok(result):
         return None
-    for key in ("error", "reason", "code", "status"):
-        value = result.get(key)
+    outcome = result.get("outcome")
+    stderr = result.get("stderr")
+    lead = _LEADING_NAME_RE.match(stderr) if isinstance(stderr, str) else None
+    for value in (
+        result.get("error"),
+        result.get("reason"),
+        result.get("code"),
+        result.get("blocked_reason") or None,
+        (outcome.get("error") or None) if isinstance(outcome, dict) else None,
+        # stderr is often free text: only a word with "_" in it is a refusal code.
+        stderr if lead and "_" in lead.group(0) else None,
+        result.get("status"),
+    ):
         if isinstance(value, str):
             lead = _LEADING_NAME_RE.match(value)
             name = lead.group(0) if lead else ""
