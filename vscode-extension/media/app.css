@@ -4466,7 +4466,9 @@ tbody tr.is-selected td:first-child {
   display: flex;
   height: clamp(130px, 20vh, 200px);
   align-items: flex-end;
-  gap: clamp(2px, 0.6cqi, 6px);
+  /* A share of the width, like the columns (min-width 0): up to 400 days have
+     to fit the card, and a pixel gap or floor pushes them out of it. */
+  gap: 0.3%;
   padding: 12px 0 0;
 }
 
@@ -4474,7 +4476,7 @@ tbody tr.is-selected td:first-child {
   container-type: inline-size;
   display: flex;
   height: 100%;
-  min-width: 5px;
+  min-width: 0;
   flex: 1 1 0;
   flex-direction: column;
   align-items: stretch;
@@ -4523,19 +4525,28 @@ tbody tr.is-selected td:first-child {
 .history-column:nth-child(5n + 1) .history-column-label { visibility: visible; }
 .history-diverging-column:nth-child(5n + 1) .history-column-label { visibility: visible; }
 
+/* Months of columns: five of them are narrower than one date, so every
+   twentieth column keeps its label. */
+@container (max-width: 7px) {
+  .history-column:nth-child(n) .history-column-label,
+  .history-diverging-column:nth-child(n) .history-column-label { visibility: hidden; }
+  .history-column:nth-child(20n + 1) .history-column-label,
+  .history-diverging-column:nth-child(20n + 1) .history-column-label { visibility: visible; }
+}
+
 /* Accepted above the axis, rejected below. Same unit, same scale, one chart. */
 .history-diverging {
   display: flex;
   height: clamp(140px, 22vh, 210px);
   align-items: stretch;
-  gap: clamp(2px, 0.6cqi, 6px);
+  gap: 0.3%;
   padding: 8px 0 0;
 }
 
 .history-diverging-column {
   container-type: inline-size;
   display: flex;
-  min-width: 5px;
+  min-width: 0;
   flex: 1 1 0;
   flex-direction: column;
 }
