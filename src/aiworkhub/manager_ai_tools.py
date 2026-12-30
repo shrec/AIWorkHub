@@ -2412,26 +2412,25 @@ def semantic_edit_apply(
             )
             and not worker_tools._invalid_apply_text_fields(new, idempotency_key)
         ):
-            return _manager_edit_result(
-                _one_call_config_apply(
+            with semantic_edit.edge_drop_allowed(True):
+                config_result = _one_call_config_apply(
                     session, relative=relative, start_line=start_line,
                     end_line=end_line, expected_first_line=expected_first_line,
                     expected_last_line=expected_last_line, new=new,
                     idempotency_key=idempotency_key,
                     allow_escape_level_change=allow_escape_level_change,
-                ),
-                manager,
-            )
-    return _manager_edit_result(
-        session.apply_or_one_shot(
+                )
+            return _manager_edit_result(config_result, manager)
+    # One call carries both anchors, so the caller has named the lines it leaves out.
+    with semantic_edit.edge_drop_allowed(not target_id):
+        result = session.apply_or_one_shot(
             target_id=target_id, new=new, idempotency_key=idempotency_key,
             allow_escape_level_change=allow_escape_level_change,
             file_path=file_path, start_line=start_line, end_line=end_line,
             expected_first_line=expected_first_line,
             expected_last_line=expected_last_line,
-        ),
-        manager,
-    )
+        )
+    return _manager_edit_result(result, manager)
 
 
 def _manager_edit_file_lines(root: Path, relative: str) -> int | None:

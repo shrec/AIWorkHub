@@ -91,6 +91,29 @@ def test_two_call_form_behaves_as_before(tmp_path, monkeypatch):
     assert path.read_text(encoding="utf-8") == "alpha\nBETA\ngamma\n"
 
 
+def test_one_call_may_leave_out_an_edge_line_it_named_and_two_calls_may_not(tmp_path, monkeypatch):
+    _seat(monkeypatch, tmp_path)
+    path = _write(tmp_path, "src/a.txt", _PLAIN)
+    prepared = manager_ai_tools.semantic_edit_prepare(
+        file_path="src/a.txt", start_line=1, end_line=3,
+        expected_first_line="alpha", expected_last_line="gamma",
+    )
+    refused = manager_ai_tools.semantic_edit_apply(
+        target_id=prepared["target_id"], new="beta\ngamma\n", idempotency_key="edge-two",
+    )
+    assert refused["reason"] == "semantic_edit_range_edge_dropped:0:head"
+    assert path.read_text(encoding="utf-8") == _PLAIN
+
+    applied = manager_ai_tools.semantic_edit_apply(
+        file_path="src/a.txt", start_line=1, end_line=3,
+        expected_first_line="alpha", expected_last_line="gamma",
+        new="beta\ngamma\n", idempotency_key="edge-one",
+    )
+    assert applied["ok"] is True, applied
+    assert applied["edge_dropped"] == [{"range_index": 0, "edge": "head", "dropped_lines": ["1\talpha"]}]
+    assert path.read_text(encoding="utf-8") == "beta\ngamma\n"
+
+
 def test_missing_and_mixed_inputs_are_refused_naming_the_fields(tmp_path, monkeypatch):
     _seat(monkeypatch, tmp_path)
     path = _write(tmp_path, "src/a.txt", _PLAIN)

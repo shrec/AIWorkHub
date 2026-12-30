@@ -57,6 +57,26 @@ def escape_level_change_allowed(allowed: bool) -> Iterator[None]:
         _ESCAPE_LEVEL_CHANGE_DEFAULT.reset(token)
 
 
+_EDGE_DROP_ALLOWED: ContextVar[bool] = ContextVar(
+    "aiworkhub_semantic_edit_edge_drop_allowed", default=False
+)
+
+
+@contextmanager
+def edge_drop_allowed(allowed: bool) -> Iterator[None]:
+    """Apply a range whose first or last old lines are left out of ``new``.
+
+    For a caller that typed both edge lines as anchors in the same call: of 40 such
+    refusals to managers (2026-12-30) none was an accident, each cost a second call.
+    The dropped lines are listed in the receipt as ``edge_dropped``.
+    """
+    token = _EDGE_DROP_ALLOWED.set(allowed)
+    try:
+        yield
+    finally:
+        _EDGE_DROP_ALLOWED.reset(token)
+
+
 class SemanticEditError(RuntimeError):
     """Fail-closed semantic edit contract violation."""
 
@@ -722,7 +742,7 @@ def _edge_dropped_indexes(old_c: list[str], new_c: list[str]) -> list[int]:
     return [i for i in range(k) if old_c[i] and old_c[i] not in kept]
 
 
-def _raise_if_edge_dropped(index: int, start: int, old: str, new: str) -> None:
+def _edge_drops(index: int, start: int, old: str, new: str) -> Iterator[SemanticEditEdgeDropped]:
     old_raw = [_line_content(line) for line in _split_lines(old)]
     old_c = [line.strip() for line in old_raw]
     new_c = [_line_content(line).strip() for line in _split_lines(new)]
@@ -735,7 +755,7 @@ def _raise_if_edge_dropped(index: int, start: int, old: str, new: str) -> None:
                 last - i for i in _edge_dropped_indexes(old_c[::-1], new_c[::-1])
             )
         if dropped:
-            raise SemanticEditEdgeDropped(
+            yield SemanticEditEdgeDropped(
                 index,
                 edge,
                 [
@@ -796,6 +816,7 @@ def apply_line_ranges(
     normalized: list[tuple[int, int, str, int, int, bool]] = []
     trailing_blank_lines_dropped: list[dict[str, Any]] = []
     escape_level_changed_lines: list[dict[str, Any]] = []
+    edge_dropped: list[dict[str, Any]] = []
     for index, item in enumerate(ranges):
         if not isinstance(item, dict):
             raise SemanticEditError(f"semantic_edit_range_invalid:{index}")
@@ -865,7 +886,10 @@ def apply_line_ranges(
                     "new_trailing_blank_lines": new_blank,
                 }
             )
-        _raise_if_edge_dropped(index, start, old, replacement)
+        for drop in _edge_drops(index, start, old, replacement):
+            if not _EDGE_DROP_ALLOWED.get():
+                raise drop
+            edge_dropped.append({key: drop.detail[key] for key in ("range_index", "edge", "dropped_lines")})
         range_escape_changes = _escape_level_changes(old, replacement)
         allow_escape_level_change = item.get(
             "allow_escape_level_change", _ESCAPE_LEVEL_CHANGE_DEFAULT.get()
@@ -923,6 +947,7 @@ def apply_line_ranges(
         "preimage_verified": unverified_range_count == 0,
         "trailing_blank_lines_dropped": trailing_blank_lines_dropped,
         "escape_level_changed_lines": escape_level_changed_lines,
+        **({"edge_dropped": edge_dropped} if edge_dropped else {}),
     }
 
 
