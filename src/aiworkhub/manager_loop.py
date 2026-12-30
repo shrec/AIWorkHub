@@ -1880,8 +1880,16 @@ class ManagerOrchestrator:
             self._activate_selected(chosen, explicit=True)
             chosen = loaded
         else:
-            self._drop_backend()
-            chosen = self._activate_selected(chosen, explicit=True)
+            # The repository lock comes before any record changes: a seat another process drives
+            # refuses here with manager_session_already_active and nothing was touched. A lock this
+            # orchestrator already holds (its own backend) is kept until the pick is done.
+            if self._lock_fd is None:
+                self._acquire_lock()
+            try:
+                self._drop_backend(keep_lock=True)
+                chosen = self._activate_selected(chosen, explicit=True)
+            finally:
+                self._release_lock()
         route = {"backend_id": backend_id, "model": model} if backend_id else {}
         chosen = self._owner_picked(chosen, **route)
         self.store.write_selection(chosen.session_id)
@@ -1899,14 +1907,24 @@ class ManagerOrchestrator:
         return session
 
     def _begin_new(self) -> ManagerSession:
-        self._drop_backend()
-        for current in [item for item in self.store.sessions() if item.status == "active"]:
-            handoff = self._mechanical_handoff(
-                current, "new_session", "the owner started another conversation"
-            )
-            self._finish(current, handoff, "new_session", mechanical=True)
-        self.store.clear_selection()
-        return self._ensure()
+        # The lock is held over the retire loop, the selection clear and the ensure itself: a seat
+        # another process drives refuses here, before any record is closed (_acquire_lock is not
+        # re-entrant, so the ensure body runs as ``_ensure_held`` under this same hold).
+        if self._lock_fd is None:
+            self._acquire_lock()
+        try:
+            self._drop_backend(keep_lock=True)
+            for current in [item for item in self.store.sessions() if item.status == "active"]:
+                handoff = self._mechanical_handoff(
+                    current, "new_session", "the owner started another conversation"
+                )
+                self._finish(current, handoff, "new_session", mechanical=True)
+            self.store.clear_selection()
+            session = self._ensure_held()
+        finally:
+            self._release_lock()
+        self._session = session
+        return session
 
     def _latest_session(self) -> ManagerSession | None:
         rows = self.store.sessions()
@@ -1968,17 +1986,16 @@ class ManagerOrchestrator:
             brief = self.brief_builder.build(handoff)
             backend = self._backend_factory(backend_id, model)
             provider_ref = backend.start(brief)
-            if session.passive or (session.backend_id, session.model) != (backend_id, model):
-                # NF-2026-02318: another route is a new provider conversation that starts from
-                # this brief; carrying the old route's estimate over rotated it early.
-                session = dataclasses.replace(
-                    session,
-                    backend_id=backend_id,
-                    model=model,
-                    status="active",
-                    closed_at=None,
-                    context_estimate_bytes=len(brief.encode("utf-8")),
-                )
+            # NF-2026-02318: a rebind, on this route or another, is a new provider conversation
+            # that starts from this brief; carrying the old estimate over rotated it early.
+            session = dataclasses.replace(
+                session,
+                backend_id=backend_id,
+                model=model,
+                status="active",
+                closed_at=None,
+                context_estimate_bytes=len(brief.encode("utf-8")),
+            )
             # A started backend is a new provider conversation: its first turn sets a new baseline.
             session = self._owner_picked(session, context_baseline_tokens=None)
             if not any(event.get("type") == "session_start" for event in self.store.events(session.session_id)):
@@ -1999,7 +2016,7 @@ class ManagerOrchestrator:
         self.store.write_selection(session.session_id)
         return session
 
-    def _drop_backend(self) -> None:
+    def _drop_backend(self, *, keep_lock: bool = False) -> None:
         backend = self._backend
         self._backend = None
         self._session = None
@@ -2007,7 +2024,8 @@ class ManagerOrchestrator:
             if backend is not None:
                 backend.close()
         finally:
-            self._release_lock()
+            if not keep_lock:
+                self._release_lock()
 
     def _selected_session(self) -> ManagerSession | None:
         session_id = self.store.read_selection()
@@ -2200,15 +2218,18 @@ class ManagerOrchestrator:
         """
         self._acquire_lock()
         try:
-            selected = self._selected_session()
-            if selected is not None:
-                session = self._activate_selected(selected)
-            else:
-                session = self._retire_stale(keep_passive=True) or self._create_passive()
+            session = self._ensure_held()
         finally:
             self._release_lock()
         self._session = session
         return session
+
+    def _ensure_held(self) -> ManagerSession:
+        """The body of ``_ensure``; the caller holds the session lock."""
+        selected = self._selected_session()
+        if selected is not None:
+            return self._activate_selected(selected)
+        return self._retire_stale(keep_passive=True) or self._create_passive()
 
     def _create_passive(self) -> ManagerSession:
         """Persist a route-less conversation attached to the latest handoff; no provider runs."""
@@ -2267,82 +2288,83 @@ class ManagerOrchestrator:
                 failed = {"source": "loop", "error": EMPTY_TURN_ERROR}
                 events.append(self._record(session, turn, "error", failed))
                 errors.append(events[-1]["payload"])
+            # NF-2026-03172: owner messages and callbacks injected mid-turn were asked of this turn too.
+            asked_text = "\n\n".join(
+                [message, *(str(e["payload"].get("text", "")) for e in events if e["type"] in INJECTED_EVENT_TYPES)]
+            )
+            turn_content = _clip(f"{asked_text}\n\n{reply}", MAX_TURN_EVENT_BYTES)
+            written = self._call(
+                self._event_writer,
+                role="manager",
+                event_type=TURN_EVENT_TYPE,
+                content=turn_content,
+                source_ref=f"manager_loop:{session.session_id}:turn:{turn}",
+                # NF-2026-02532: a turn number reused after a restore carries other content, so the
+                # key names the content too; the same content retried stays one idempotent row.
+                idempotency_key=f"manager-loop-{session.session_id}-turn-{turn}-{_content_tag(turn_content)}",
+                task_id=task_id,
+                thread_id=session.session_id,
+                session_id=session.session_id,
+                provider=session.backend_id or "manager_chat",
+                user_text=asked_text,
+                assistant_text=reply,
+                metadata={"backend_id": session.backend_id, "model": session.model, "errors": len(errors)},
+            )
+            if not written.get("ok"):
+                events.append(self._record(session, turn, "error", _not_ok("context_graph_event_write", written)))
+                errors.append(events[-1]["payload"])
+            elif written.get("content_conflict"):
+                conflict = {"source": "context_graph_event_write", "error": "context_graph_content_conflict"}
+                events.append(self._record(session, turn, "error", conflict))
+                errors.append(events[-1]["payload"])
+            for failed in written.get("chat_message_errors") or ():
+                # A chat_message row that did not land is a failed write, never a silent skip.
+                chat = {"source": "context_graph_chat_message", "error": str(failed)[:240]}
+                events.append(self._record(session, turn, "error", chat))
+                errors.append(events[-1]["payload"])
+            # NF-2026-03154: charge this turn's cost to the session record and to today's spend;
+            # a failing spend write is an error event, never a failed turn.
+            session, spend_failures = self._charge(session, turn, events)
+            events.extend(spend_failures)
+            errors.extend(failure["payload"] for failure in spend_failures)
+            grown += len(message.encode("utf-8"))
+            tokens = _measured_tokens(events)
+            baseline = _stored_baseline(session)
+            if baseline is None:
+                # NF-2026-03188: the baseline is the session's first context reading, the first model
+                # call of its first turn; a provider that reports none falls back to this turn's end.
+                baseline = self._first_reading if self._first_reading is not None else tokens
+            # NF-2026-02420: the provider's observed auto-compaction point bounds the usable context,
+            # paired with the context_window it was observed under. This turn's observation wins;
+            # else the carried pair; else, once per session, the newest bound the store already
+            # holds for this turn's window.
+            window = _measured_window(events)
+            if window is not None:
+                self._window_seen = (session.backend_id, session.model, window)
+            observed = _compaction_observation(events)
+            if observed is not None:
+                bound, bound_window = observed
+            else:
+                bound, bound_window = _carried_bound(session)
+                # A turn that reports no window cannot key the seed, so it leaves it for the next turn.
+                if bound is None and window is not None and self._bound_seeded != session.session_id:
+                    self._bound_seeded = session.session_id
+                    bound = self.store.latest_compaction_pre_tokens(window)
+                    bound_window = window if bound is not None else None
+            session = dataclasses.replace(
+                session,
+                turn_count=turn,
+                context_estimate_bytes=session.context_estimate_bytes + grown,
+                context_baseline_tokens=baseline,
+                provider_compact_tokens=bound,
+                provider_compact_window=bound_window,
+            )
+            self.store.save(session)
         except BaseException:
-            # NF-2026-02318: a turn that died in the event log still used its number.
+            # NF-2026-02318: a turn that died in the event log or the store, before or after its
+            # exchange, still used its number; this is the one place that consumes it.
             self._consume_turn(session, turn)
             raise
-        # NF-2026-03172: owner messages and callbacks injected mid-turn were asked of this turn too.
-        asked_text = "\n\n".join(
-            [message, *(str(e["payload"].get("text", "")) for e in events if e["type"] in INJECTED_EVENT_TYPES)]
-        )
-        turn_content = _clip(f"{asked_text}\n\n{reply}", MAX_TURN_EVENT_BYTES)
-        written = self._call(
-            self._event_writer,
-            role="manager",
-            event_type=TURN_EVENT_TYPE,
-            content=turn_content,
-            source_ref=f"manager_loop:{session.session_id}:turn:{turn}",
-            # NF-2026-02532: a turn number reused after a restore carries other content, so the
-            # key names the content too; the same content retried stays one idempotent row.
-            idempotency_key=f"manager-loop-{session.session_id}-turn-{turn}-{_content_tag(turn_content)}",
-            task_id=task_id,
-            thread_id=session.session_id,
-            session_id=session.session_id,
-            provider=session.backend_id or "manager_chat",
-            user_text=asked_text,
-            assistant_text=reply,
-            metadata={"backend_id": session.backend_id, "model": session.model, "errors": len(errors)},
-        )
-        if not written.get("ok"):
-            events.append(self._record(session, turn, "error", _not_ok("context_graph_event_write", written)))
-            errors.append(events[-1]["payload"])
-        elif written.get("content_conflict"):
-            conflict = {"source": "context_graph_event_write", "error": "context_graph_content_conflict"}
-            events.append(self._record(session, turn, "error", conflict))
-            errors.append(events[-1]["payload"])
-        for failed in written.get("chat_message_errors") or ():
-            # A chat_message row that did not land is a failed write, never a silent skip.
-            chat = {"source": "context_graph_chat_message", "error": str(failed)[:240]}
-            events.append(self._record(session, turn, "error", chat))
-            errors.append(events[-1]["payload"])
-        # NF-2026-03154: charge this turn's cost to the session record and to today's spend;
-        # a failing spend write is an error event, never a failed turn.
-        session, spend_failures = self._charge(session, turn, events)
-        events.extend(spend_failures)
-        errors.extend(failure["payload"] for failure in spend_failures)
-        grown += len(message.encode("utf-8"))
-        tokens = _measured_tokens(events)
-        baseline = _stored_baseline(session)
-        if baseline is None:
-            # NF-2026-03188: the baseline is the session's first context reading, the first model
-            # call of its first turn; a provider that reports none falls back to this turn's end.
-            baseline = self._first_reading if self._first_reading is not None else tokens
-        # NF-2026-02420: the provider's observed auto-compaction point bounds the usable context,
-        # paired with the context_window it was observed under. This turn's observation wins;
-        # else the carried pair; else, once per session, the newest bound the store already
-        # holds for this turn's window.
-        window = _measured_window(events)
-        if window is not None:
-            self._window_seen = (session.backend_id, session.model, window)
-        observed = _compaction_observation(events)
-        if observed is not None:
-            bound, bound_window = observed
-        else:
-            bound, bound_window = _carried_bound(session)
-            # A turn that reports no window cannot key the seed, so it leaves it for the next turn.
-            if bound is None and window is not None and self._bound_seeded != session.session_id:
-                self._bound_seeded = session.session_id
-                bound = self.store.latest_compaction_pre_tokens(window)
-                bound_window = window if bound is not None else None
-        session = dataclasses.replace(
-            session,
-            turn_count=turn,
-            context_estimate_bytes=session.context_estimate_bytes + grown,
-            context_baseline_tokens=baseline,
-            provider_compact_tokens=bound,
-            provider_compact_window=bound_window,
-        )
-        self.store.save(session)
         self._session = session
         result: dict[str, Any] = {
             "ok": not errors,
@@ -2567,6 +2589,10 @@ class ManagerOrchestrator:
                 # Inside a continue chain the chain loop runs the next continue, not this call.
                 if self._continuing:
                     rotation["continue"] = {"ok": False, "skipped": "nested_rotation"}
+                elif self._stop_pending():
+                    # The owner's Stop arrived while the handoff was written; the continue turn's
+                    # _exchange would reset it, so it is read here and the model is not called.
+                    rotation["continue"] = {"ok": False, "skipped": "owner_stop"}
                 else:
                     rotation["continue"] = self._continue_successor(reason, handoff, mechanical=mechanical)
                 # A nested rotation closed this successor and moved _session on: name the closed record.
@@ -2601,10 +2627,14 @@ class ManagerOrchestrator:
         finally:
             self._continuing = False
 
+    def _stop_pending(self) -> bool:
+        """Whether the owner's Stop is armed or was requested and no exchange has consumed it yet."""
+        return bool(self._stop_armed or self._stop_requested)
+
     def _chain_link(self, result: Mapping[str, Any]) -> dict[str, Any] | None:
         """The rotation whose successor must continue, or ``None`` when the chain ends here."""
         rotation = result.get("rotation")
-        if not result.get("ok") or not isinstance(rotation, dict) or self._stop_armed or self._stop_requested:
+        if not result.get("ok") or not isinstance(rotation, dict) or self._stop_pending():
             return None
         if rotation.get("successor") is None or rotation.get("successor_error"):
             return None

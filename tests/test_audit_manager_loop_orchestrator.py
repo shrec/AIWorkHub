@@ -46,17 +46,6 @@ def _stopped_handoff(holder: list[Harness], text: str) -> Iterator[dict[str, Any
 # ------------------------------------------------ 1. the owner's Stop during the first handoff
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop.py:2455 a Stop pressed while the FIRST rotation's handoff is "
-        "written is forgotten: _rotate runs _continue_successor unconditionally and the continue turn's "
-        "_exchange (:2306-2312) resets _stop_requested, so the successor makes a model call after the owner "
-        "stopped; only the nested link checks it (_chain_link :2494). Caller: manager_loop_service.stop "
-        "(:1425) -> interrupt() during manager_loop_service.send -> ManagerOrchestrator.send"
-    ),
-)
 def test_a_stop_during_the_first_handoff_starts_no_continue_turn(tmp_path: Path) -> None:
     holder: list[Harness] = []
     with _running(tmp_path, [[_compacting(), _stopped_handoff(holder, "H1")], []]) as harness:
@@ -98,16 +87,6 @@ def _status(harness: Harness, session_id: str) -> str:
     return {item.session_id: item.status for item in harness.store.sessions()}[session_id]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/manager_loop.py:1769-1771 attach never takes the session lock: "
-        "_activate_selected (:1939-1945) closes every other active record, so a dashboard attach retires "
-        "the LIVE session another process still drives (its next turns append to a closed record). "
-        "Caller: manager_loop_service.py:1271 (the owner's conversation pick)"
-    ),
-)
 def test_attach_leaves_a_session_another_process_holds_live(make) -> None:
     seat, live, dashboard, picked = _live_seat_and_a_picked_record(make)
 
@@ -127,16 +106,6 @@ def test_control_attach_retires_the_record_a_dead_owner_left_active(make) -> Non
     assert _status(dashboard, live.session_id) == "closed"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/manager_loop.py:1788-1796 begin_new retires every active record BEFORE "
-        "_ensure takes the session lock (:2088): beside a live seat it closes the seat's session and only "
-        "then refuses with manager_session_already_active. Caller: manager_loop_service.begin_new (:1284) "
-        "from server.py"
-    ),
-)
 def test_begin_new_leaves_a_session_another_process_holds_live(make) -> None:
     seat, live, dashboard, _picked = _live_seat_and_a_picked_record(make)
 
@@ -155,6 +124,67 @@ def test_control_begin_new_retires_the_record_a_dead_owner_left_active(make) -> 
     assert fresh.passive and _status(dashboard, live.session_id) == "closed"
 
 
+def _store_state(harness: Harness) -> dict[str, Any]:
+    """Every record, the selection and every non-lock file of one store, for a before/after compare."""
+    root = harness.store.root
+    files = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and "lock" not in path.name
+    }
+    return {
+        "sessions": harness.store.sessions(),
+        "selection": harness.store.read_selection(),
+        "files": files,
+    }
+
+
+@pytest.mark.parametrize("refused", ["attach", "begin_new"])
+def test_a_refused_pick_changes_no_record_selection_or_file_of_the_live_session(make, refused: str) -> None:
+    seat, live, dashboard, picked = _live_seat_and_a_picked_record(make)
+    dashboard.store.write_selection(live.session_id)
+    before = _store_state(dashboard)
+    session_before = dashboard.orch.session
+
+    with pytest.raises(ml.ManagerLoopError, match="manager_session_already_active"):
+        if refused == "attach":
+            dashboard.orch.attach(picked.session_id)
+        else:
+            dashboard.orch.begin_new()
+
+    assert _store_state(dashboard) == before
+    assert dashboard.orch.session == session_before
+
+
+def test_a_refused_orchestrator_holds_no_lock_and_works_once_the_other_owner_closes(make) -> None:
+    seat, live, dashboard, picked = _live_seat_and_a_picked_record(make)
+    for refused in (lambda: dashboard.orch.attach(picked.session_id), dashboard.orch.begin_new):
+        with pytest.raises(ml.ManagerLoopError, match="manager_session_already_active"):
+            refused()
+        assert dashboard.orch._lock_fd is None
+    seat.orch.close()  # the other owner is gone: its lock is released
+
+    attached = dashboard.orch.attach(picked.session_id)
+    fresh = dashboard.orch.begin_new()
+
+    assert attached.session_id == picked.session_id
+    assert fresh.passive and fresh.session_id != picked.session_id
+    assert dashboard.orch._lock_fd is None
+    assert _status(dashboard, live.session_id) == "closed"
+
+
+def test_a_stop_during_the_first_handoff_names_why_the_continue_was_skipped(tmp_path: Path) -> None:
+    holder: list[Harness] = []
+    with _running(tmp_path, [[_compacting(), _stopped_handoff(holder, "H1")], []]) as harness:
+        holder.append(harness)
+
+        rotation = harness.orch.send("hello")["rotation"]
+
+        _require(rotation is not None and len(harness.backends) == 2, "the turn must rotate once")
+        assert rotation["successor"] is not None
+        assert rotation["continue"] == {"ok": False, "skipped": "owner_stop"}
+
+
 # ------------------------------------------------ 3. a turn that failed after its exchange keeps its number
 
 
@@ -171,17 +201,6 @@ def _fail_the_next_append_of(monkeypatch: pytest.MonkeyPatch, kind: str) -> None
     monkeypatch.setattr(ml.SessionStore, "append_event", append)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_loop.py:2183-2232 only :2142-2160 consumes the turn number on a raise; "
-        "a log or store write that fails after the exchange (the context-graph error event :2184, the save "
-        ":2232) leaves turn_count unchanged, so the owner's next send reuses the number and the log holds two "
-        "turns numbered alike (NF-2026-02318 says such a turn still used its number). Caller: "
-        "manager_loop_service turn runner -> ManagerOrchestrator.send"
-    ),
-)
 def test_a_write_failing_after_the_exchange_still_consumes_the_turn_number(make, monkeypatch) -> None:
     harness = make()
     harness.orch.start("fake", "model-a")
@@ -235,18 +254,6 @@ def _nearly_full_then_restarted(make: Any) -> Harness:
     return again
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_loop.py:1858-1868 _bind_existing starts a NEW provider conversation "
-        "from the brief (and resets the baseline :1870) but keeps the old context_estimate_bytes when the route "
-        "is unchanged (only a route change resets it, NF-2026-02318): after a restart the first small turn "
-        "crosses the byte threshold and pays a needless handoff whenever the turn reports no context_fill "
-        "(manager_loop_backends._usage :171 gives None for a provider without a window; _turn :2256-2258 then "
-        "decides on bytes). Caller: manager_loop_service turn runner -> send -> _rebind_for_send (:1522)"
-    ),
-)
 def test_a_same_route_rebind_starts_the_byte_estimate_from_the_new_brief(make) -> None:
     again = _nearly_full_then_restarted(make)
 
