@@ -5258,6 +5258,21 @@ def _reviewer_finding_path(finding: Mapping[str, Any], finding_id: str) -> str:
     return ""
 
 
+def _hand_finding_entry(entry: str, known: Mapping[str, Any]) -> tuple[str, str | None]:
+    """``(finding id, fix path or None)`` of one hand ``finding_ids`` entry (NF-2026-03389).
+
+    ``reviewer:<lens>:<id>@<repo path>`` names the file in which the commit fixed
+    the finding. The split is at the LAST ``@`` and only when the whole entry is
+    not itself a known finding id.
+    """
+    if entry in known:
+        return entry, None
+    head, separator, tail = entry.rpartition("@")
+    if separator and head.strip() and tail.strip():
+        return head.strip(), tail.strip().replace("\\", "/").removeprefix("./")
+    return entry, None
+
+
 def _hand_promotion_finding_correction(
     finding_ids: Sequence[str],
     *,
@@ -5269,22 +5284,43 @@ def _hand_promotion_finding_correction(
 ) -> tuple[dict[str, Any], str]:
     """NF-2026-03275: the reviewer findings a verified hand commit fixed.
 
-    Returns ``({finding_ids, implicitly_confirmed_finding_ids}, "")`` -- the
-    record shape ``_refinement_blockers`` already lifts from, so no second
-    lifting rule exists -- or ``({}, reason)``. Each id passes the ONE
+    Returns ``({finding_ids, implicitly_confirmed_finding_ids, finding_fix_paths},
+    "")`` -- the record shape ``_refinement_blockers`` already lifts from, so no
+    second lifting rule exists -- or ``(detail, reason)``. Each id passes the ONE
     correctability policy ``manager_correction.finding_ids`` passes
     (:func:`_correctable_finding_refusal`: unknown, ambiguous, critical,
     dismissed, lens/severity) and must cite a path the commit touched; a
     finding citing no path is refused, never assumed fixed.
+
+    NF-2026-03389: an entry may be ``<finding id>@<path>``, the commit's file that
+    fixed it (it must be a commit path); ``finding_fix_paths`` records those.
+    The same finding named with two different paths is refused. Every entry is
+    judged before the first refusal is returned, so ``detail`` names every
+    untouched finding (``untouched_findings``), the commit's ``touched_paths``
+    and the ``next_call`` to send back, each bounded.
     """
-    from .process_launcher_acceptance import HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED
+    from .process_launcher_acceptance import (
+        HAND_PROMOTION_FINDING_PATH_CONFLICT,
+        HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED,
+        hand_promotion_bounded,
+    )
 
     findings, counts = _correctable_findings(reviewers, reviewer_request_ids)
     stored = _stored_dispositions_by_finding(dispositions)
     touched = set(commit_paths)
-    named = sorted({str(value) for value in finding_ids})
+    named: dict[str, set[str | None]] = {}
+    for entry in finding_ids:
+        finding_id, fix_path = _hand_finding_entry(str(entry), findings)
+        named.setdefault(finding_id, set()).add(fix_path)
     implicit: list[str] = []
-    for finding_id in named:
+    fix_paths: dict[str, str] = {}
+    untouched: list[dict[str, str]] = []
+    first = ""
+    for finding_id in sorted(named):
+        if len(named[finding_id]) > 1:
+            first = first or f"{HAND_PROMOTION_FINDING_PATH_CONFLICT}:{finding_id}"[:200]
+            continue
+        (fix_path,) = named[finding_id]
         refusal, is_implicit = _correctable_finding_refusal(
             finding_id,
             findings,
@@ -5293,12 +5329,42 @@ def _hand_promotion_finding_correction(
             confirm_high_risk=confirm_high_risk,
         )
         if refusal:
-            return {}, refusal
-        if _reviewer_finding_path(findings[finding_id], finding_id) not in touched:
-            return {}, f"{HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED}:{finding_id}"[:200]
+            first = first or refusal
+            continue
+        cited = (
+            fix_path
+            if fix_path is not None
+            else _reviewer_finding_path(findings[finding_id], finding_id)
+        )
+        if cited not in touched:
+            first = first or f"{HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED}:{finding_id}"[:200]
+            untouched.append({"finding_id": finding_id, "cited_path": cited})
+            continue
+        if fix_path is not None:
+            fix_paths[finding_id] = fix_path
         if is_implicit:
             implicit.append(finding_id)
-    return {"finding_ids": named, "implicitly_confirmed_finding_ids": implicit}, ""
+    if first:
+        if not untouched:
+            return {}, first
+        lost = {row["finding_id"] for row in untouched}
+        resend = []
+        for finding_id in sorted(named):
+            only = next(iter(named[finding_id])) if len(named[finding_id]) == 1 else None
+            if finding_id in lost:
+                resend.append(f"{finding_id}@<path>")
+            else:
+                resend.append(f"{finding_id}@{only}" if only else finding_id)
+        return {
+            **hand_promotion_bounded("untouched_findings", untouched),
+            **hand_promotion_bounded("touched_paths", sorted(touched)),
+            "next_call": hand_promotion_bounded("finding_ids", resend),
+        }, first
+    return {
+        "finding_ids": sorted(named),
+        "implicitly_confirmed_finding_ids": implicit,
+        "finding_fix_paths": fix_paths,
+    }, ""
 
 
 def _hand_promotion_review_gate(
@@ -5318,6 +5384,7 @@ def _hand_promotion_review_gate(
     confirm_destructive_change: bool,
     hand_finding_ids: Sequence[str] = (),
     hand_promotion: Mapping[str, Any] | None = None,
+    hand_outcome: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """NF-2026-02524: the reviewer/risk decision ``accept_review`` makes, for a hand commit.
 
@@ -5434,7 +5501,13 @@ def _hand_promotion_review_gate(
             confirm_high_risk=bool(confirm_high_risk),
         )
         if finding_refusal:
-            return refuse(finding_refusal)
+            # NF-2026-03389: ``hand_correction`` is then the refusal's detail lists.
+            return refuse(finding_refusal, **hand_correction)
+        # The fold's lift reads the plain ids; the fix paths are recorded, never folded.
+        fix_paths = hand_correction.pop("finding_fix_paths", {})
+        if hand_outcome is not None:
+            hand_outcome["finding_ids"] = list(hand_correction["finding_ids"])
+            hand_outcome["finding_fix_paths"] = dict(fix_paths)
     fold = accept_reviewer_verdict(
         self,
         task_id=task_id,
@@ -6182,6 +6255,8 @@ def accept_review(
                         "request_id": request_id,
                         "task_id": task_id,
                     }
+            # NF-2026-03389: the gate hands the plain finding ids and fix paths back here.
+            hand_outcome: dict[str, Any] = {}
             return accept_hand_promotion(
                 self,
                 request_id=request_id,
@@ -6201,6 +6276,7 @@ def accept_review(
                     assert_gc_safe_workspace_shape=assert_gc_safe_workspace_shape,
                     utcnow=_utcnow,
                     enter_promotion_lock=_enter_promotion_lock,
+                    hand_outcome=hand_outcome,
                     run_declared_validations=_run_declared_validations,
                     review_gate=partial(
                         _hand_promotion_review_gate,
@@ -6218,6 +6294,7 @@ def accept_review(
                         confirm_destructive_change=confirm_destructive_change,
                         hand_finding_ids=tuple(hand_promotion.get("finding_ids") or ()),
                         hand_promotion=hand_promotion,
+                        hand_outcome=hand_outcome,
                     ),
                 ),
             )

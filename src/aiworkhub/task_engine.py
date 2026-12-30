@@ -1444,6 +1444,8 @@ def accept_review(
     request_id: str,
     evidence: dict[str, Any] | None = None,
     accepted_outcome_receipt: dict[str, Any] | None = None,
+    allowed_writes_amendment: list[str] | None = None,
+    amendment_actor: str = "",
 ) -> dict[str, Any]:
     """Coordinator-only promotion finalize: ``review`` -> ``finished``.
 
@@ -1458,6 +1460,10 @@ def accept_review(
     already-finished request returns ``ok: True`` with ``already_accepted``;
     a different request retried against an already-finished task fails
     closed instead of silently re-finishing it.
+
+    ``allowed_writes_amendment`` (NF-2026-03389) adds exact, already judged paths
+    to the card before the receipt is checked and is stored by the same UPDATE:
+    a refusal widens nothing.
     """
     command = [
         "accept-review", task_id, "--runner", runner, "--topic", topic,
@@ -1565,6 +1571,18 @@ def accept_review(
                 "ok": False, "returncode": 1, "command": command, "stdout": "",
                 "stderr": f"task_not_reviewable:status={status}:worker_status={worker_status}",
             }
+        if allowed_writes_amendment:
+            try:
+                task_store.apply_allowed_writes_amendment(
+                    card, allowed_writes_amendment,
+                    actor=amendment_actor or runner, request_id=request_id,
+                )
+            except ValueError as exc:
+                conn.rollback()
+                return {
+                    "ok": False, "returncode": 1, "command": command, "stdout": "",
+                    "stderr": str(exc),
+                }
         # The sealed validation_failed evidence omits the attempt-artifact
         # manifest, which the launcher verified from disk and passes here; it
         # is persisted in accept_evidence, where the readiness predicate

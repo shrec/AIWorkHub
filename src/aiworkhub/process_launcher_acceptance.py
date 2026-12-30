@@ -451,12 +451,19 @@ def finished_acceptance_result(
 # NF-2026-02524: a review-first card whose candidate the manager landed by hand
 # is finished through ``aiworkhub_agent_accept_review(hand_promotion=...)``.
 # Every refusal below is named and leaves card, request and canonical untouched.
-HAND_PROMOTION_KEYS = frozenset({"commit_sha", "reason", "finding_ids"})
+HAND_PROMOTION_KEYS = frozenset(
+    {"commit_sha", "reason", "finding_ids", "allowed_writes_amendment"}
+)
 HAND_PROMOTION_REASON_MAX_CHARS = 2000
-# NF-2026-03275: the optional ``finding_ids`` list is bounded like every payload.
-HAND_PROMOTION_FINDING_IDS_MAX = 50
-HAND_PROMOTION_FINDING_ID_MAX_CHARS = 300
+# NF-2026-03275: the optional lists of one payload are bounded like every payload.
+HAND_PROMOTION_LIST_ENTRIES_MAX = 50
+HAND_PROMOTION_ENTRY_MAX_CHARS = 300
 HAND_PROMOTION_FINDING_PATH_NOT_TOUCHED = "hand_promotion_finding_path_not_touched"
+# NF-2026-03389: one finding named twice with different paths; an amended path
+# the commit did not change; the bound of every list one refusal carries.
+HAND_PROMOTION_FINDING_PATH_CONFLICT = "hand_promotion_finding_path_conflict"
+HAND_PROMOTION_AMENDMENT_UNTOUCHED = "allowed_writes_amendment_path_untouched"
+HAND_PROMOTION_LIST_MAX = 32
 HAND_PROMOTION_INVALID = "hand_promotion_invalid"
 HAND_PROMOTION_REASON_REQUIRED = "hand_promotion_reason_required"
 HAND_PROMOTION_WITH_MANAGER_CORRECTION = "hand_promotion_with_manager_correction"
@@ -469,6 +476,37 @@ HAND_PROMOTION_HEAD_UNREADABLE = "hand_promotion_canonical_head_unreadable"
 HAND_PROMOTION_NOT_AFTER_BASE = "hand_promotion_commit_not_after_base"
 HAND_PROMOTION_BASE_UNREADABLE = "hand_promotion_base_oid_unreadable"
 HAND_PROMOTION_MANAGER_UNVERIFIED = "hand_promotion_manager_unverified"
+
+
+def hand_promotion_bounded(name: str, values: Any) -> dict[str, Any]:
+    """``{name: first 32 values}``, plus ``{name}_omitted`` when more were cut."""
+    rows = list(values)
+    kept = rows[:HAND_PROMOTION_LIST_MAX]
+    omitted = len(rows) - len(kept)
+    return {name: kept, **({f"{name}_omitted": omitted} if omitted else {})}
+
+
+def hand_promotion_path_refusal_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    """The reply fields of a path refusal: what the commit touched, what is outside, what to send.
+
+    ``detail`` is what :func:`verify_hand_promotion` filled; empty when it
+    refused before it knew the commit's paths. Every list is bounded.
+    """
+    if not detail:
+        return {}
+    outside = list(detail.get("outside_paths") or ())
+    untouched = list(detail.get("untouched_amendment_paths") or ())
+    reply = hand_promotion_bounded("touched_paths", detail.get("touched_paths") or ())
+    reply.update(hand_promotion_bounded("outside_paths", outside))
+    if untouched:
+        reply.update(hand_promotion_bounded("untouched_amendment_paths", untouched))
+    if outside or untouched:
+        # The whole amendment to send back: what was sent and the commit changed,
+        # plus every outside path; ``<path>`` when nothing is left to name.
+        kept = [path for path in detail.get("amended_paths") or () if path not in untouched]
+        resend = sorted({*kept, *outside}) or ["<path>"]
+        reply["next_call"] = hand_promotion_bounded("allowed_writes_amendment", resend)
+    return reply
 
 
 def hand_promotion_payload_refusal(
@@ -489,27 +527,36 @@ def hand_promotion_payload_refusal(
         return HAND_PROMOTION_REASON_REQUIRED
     if len(reason) > HAND_PROMOTION_REASON_MAX_CHARS:
         return f"{HAND_PROMOTION_INVALID}:reason_over_{HAND_PROMOTION_REASON_MAX_CHARS}_chars"
-    # NF-2026-03275: optional; absent behaves exactly as before. The ids are
-    # judged against the sealed reviewer findings later, here only their shape.
-    if "finding_ids" in hand_promotion:
-        ids = hand_promotion["finding_ids"]
+    # Both optional lists share one shape and one bound; absent behaves exactly as
+    # before. Later the ids are judged against the sealed reviewer findings
+    # (NF-2026-03275) and the paths by the card's path rules (NF-2026-03389).
+    for key in ("finding_ids", "allowed_writes_amendment"):
+        if key not in hand_promotion:
+            continue
+        entries = hand_promotion[key]
         if (
-            not isinstance(ids, list)
-            or not ids
-            or len(ids) > HAND_PROMOTION_FINDING_IDS_MAX
+            not isinstance(entries, list)
+            or not entries
+            or len(entries) > HAND_PROMOTION_LIST_ENTRIES_MAX
             or any(
                 not isinstance(value, str)
                 or not value.strip()
-                or len(value) > HAND_PROMOTION_FINDING_ID_MAX_CHARS
-                for value in ids
+                or len(value) > HAND_PROMOTION_ENTRY_MAX_CHARS
+                for value in entries
             )
         ):
-            return f"{HAND_PROMOTION_INVALID}:finding_ids"
+            return f"{HAND_PROMOTION_INVALID}:{key}"
     return ""
 
 
 def verify_hand_promotion(
-    repo: Path, commit_sha: Any, allowed_writes: Any, base_oid: Any = ""
+    repo: Path,
+    commit_sha: Any,
+    allowed_writes: Any,
+    base_oid: Any = "",
+    *,
+    amendment: Any = (),
+    detail: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Prove one hand commit landed the candidate on canonical, fail closed.
 
@@ -521,7 +568,11 @@ def verify_hand_promotion(
     own clean filter -- ``git diff --quiet HEAD -- <path>``, so a CRLF checkout
     of an LF blob is clean -- or absent in both for a deletion.
     ``changed_path_hashes`` records each path's on-disk sha256. Every git call
-    is an argument list through ``sdlc_attribution.git_run``.
+    is an argument list through ``sdlc_attribution.git_run``. NF-2026-03389:
+    ``amendment`` (exact paths, already judged) widens ``allowed_writes`` for
+    this judgement only and each of its paths must be in the commit; ``detail``
+    receives ``touched_paths``, ``outside_paths`` and ``untouched_amendment_paths``
+    so one refusal can name every path, not the first.
     """
     from . import sdlc_attribution as attribution
     from .semantic_edit import path_is_allowed
@@ -565,11 +616,27 @@ def verify_hand_promotion(
         return None, HAND_PROMOTION_PATHS_UNREADABLE
     if not paths:
         return None, HAND_PROMOTION_COMMIT_EMPTY
-    for relative in paths:
-        if not attribution.safe_repo_relative_path(relative) or not path_is_allowed(
-            relative, allowed_writes
-        ):
-            return None, f"{HAND_PROMOTION_PATH_OUTSIDE}:{relative}"
+    scope = allowed_writes
+    if amendment:
+        held = list(allowed_writes) if isinstance(allowed_writes, (list, tuple)) else []
+        scope = [*held, *amendment]
+    outside = [
+        relative
+        for relative in paths
+        if not (attribution.safe_repo_relative_path(relative) and path_is_allowed(relative, scope))
+    ]
+    untouched = [path for path in amendment if path not in paths]
+    if detail is not None:
+        detail.update(
+            touched_paths=list(paths),
+            outside_paths=outside,
+            untouched_amendment_paths=untouched,
+            amended_paths=list(amendment),
+        )
+    if outside:
+        return None, f"{HAND_PROMOTION_PATH_OUTSIDE}:{outside[0]}"
+    if untouched:
+        return None, f"{HAND_PROMOTION_AMENDMENT_UNTOUCHED}:{untouched[0]}"[:200]
     rc, out = attribution.git_run(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     head = out.decode("ascii", "replace").strip() if rc == 0 else ""
     if not attribution.safe_git_oid(head):
@@ -749,8 +816,19 @@ def accept_hand_promotion(
         return {"ok": False, "error": error, "request_id": request_id, "task_id": task_id}
 
     # Imported here, as the siblings do, to avoid an import cycle. Timing only.
+    from . import manager_card_amend
     from .process_launcher_accept_review import accept_phase
 
+    # NF-2026-03389: the optional amendment is judged by the ONE rule
+    # ``manager_correction`` applies (exact paths, reserved roots, the card's
+    # forbidden list), before anything is locked or read.
+    amended: list[str] = []
+    if hand_promotion.get("allowed_writes_amendment") is not None:
+        amended, amendment_refusal = manager_card_amend.correction_allowed_writes_amendment(
+            hand_promotion["allowed_writes_amendment"], card=card, root=manager.repo
+        )
+        if amendment_refusal:
+            return refuse(amendment_refusal)
     with accept_phase("promotion_lock_wait"):
         busy = seams.enter_promotion_lock()
     if busy is not None:
@@ -758,13 +836,14 @@ def accept_hand_promotion(
     # The request's claim-time base from its sealed workspace; a missing one is refused.
     workspace_meta = evidence.get("workspace")
     base_oid = str(workspace_meta.get("base_oid") or "") if isinstance(workspace_meta, dict) else ""
+    path_detail: dict[str, Any] = {}
     with accept_phase("hand_promotion_verify"):
         verified, error = verify_hand_promotion(
             manager.repo, hand_promotion.get("commit_sha"), card.get("allowed_writes"),
-            base_oid,
+            base_oid, amendment=amended, detail=path_detail,
         )
     if verified is None:
-        return refuse(error)
+        return {**refuse(error), **hand_promotion_path_refusal_detail(path_detail)}
     # NF-2026-03285: the one predicate (``task_engine``) that admits a
     # promotion_conflict card -- whose declared validations never ran.
     terminal_review = card.get("terminal_review")
@@ -799,6 +878,11 @@ def accept_hand_promotion(
             "validation": proof_rows,
             **({"validation_workspace_cleanup_error": proof_cleanup_error} if proof_cleanup_error else {}),
         }
+    # NF-2026-03389: the gate reports the plain finding ids and the file each
+    # named entry said fixed it; without a gate outcome the payload's own ids stand.
+    gate_outcome = getattr(seams, "hand_outcome", None) or {}
+    named_ids = gate_outcome.get("finding_ids") or hand_promotion.get("finding_ids")
+    fix_paths = dict(gate_outcome.get("finding_fix_paths") or {})
     record = {
         "commit_sha": verified["commit_sha"],
         "reason": str(hand_promotion.get("reason") or "").strip(),
@@ -808,11 +892,9 @@ def accept_hand_promotion(
         # fixed. The receipt's own ``hand_promotion`` identity stays the four
         # fields ``task_engine.HAND_PROMOTION_FIELDS`` pins; the ids are recorded
         # here, in the accept evidence and the reply, and only when named.
-        **(
-            {"finding_ids": sorted({str(value) for value in hand_promotion["finding_ids"]})}
-            if hand_promotion.get("finding_ids")
-            else {}
-        ),
+        **({"finding_ids": sorted({str(value) for value in named_ids})} if named_ids else {}),
+        **({"finding_fix_paths": fix_paths} if fix_paths else {}),
+        **({"allowed_writes_amendment": list(amended)} if amended else {}),
     }
     manifest = evidence.get("attempt_artifact_manifest")
     # NF-2026-03327: the acceptance evidence record a lesson for this card is
@@ -848,7 +930,9 @@ def accept_hand_promotion(
                 promoted_paths=verified["commit_paths"],
                 changed_path_hashes=verified["changed_path_hashes"],
                 attempt_artifact_manifest=manifest,
-                hand_promotion={key: value for key, value in record.items() if key != "finding_ids"},
+                hand_promotion={
+                    key: record[key] for key in ("commit_sha", "reason", "actor", "commit_paths")
+                },
             )
     except (OSError, TypeError, ValueError, WorkspaceError) as exc:
         return {**refuse(f"accepted_outcome_receipt_failed:{exc}"), "promoted_paths": []}
@@ -868,6 +952,9 @@ def accept_hand_promotion(
                 **proof,  # NF-2026-03285: review_basis + validation rows, promotion_conflict only
             },
             accepted_outcome_receipt=receipt,
+            # NF-2026-03389: widened in the finalize's own transaction, so a
+            # refused finalize leaves the card's allowed_writes as they were.
+            **({"allowed_writes_amendment": amended, "amendment_actor": actor} if amended else {}),
         )
     if not accept_result.get("ok"):
         detail = str(accept_result.get("stderr") or accept_result.get("stdout") or "")
