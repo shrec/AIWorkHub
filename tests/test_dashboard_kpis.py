@@ -1,4 +1,11 @@
-from aiworkhub.dashboard_kpis import DAILY_STATE_ORDER, TERMINAL_STATES, build_kpi_snapshot
+from aiworkhub import dashboard_kpis
+from aiworkhub.dashboard_kpis import (
+    DAILY_STATE_ORDER,
+    NON_GREEN_STATES,
+    PASSED_REVIEW_STATES,
+    TERMINAL_STATES,
+    build_kpi_snapshot,
+)
 from aiworkhub.dashboard import _compact_ai_infra, _merge_ai_infra
 
 
@@ -534,6 +541,8 @@ def test_kpis_daily_states_cover_every_terminal_state_and_observed_nonterminal_s
         _run("G", "scope_rejected", "2026-08-01T12:06:00Z"),
         _run("H", "blocked", "2026-08-01T12:07:00Z"),
         _run("I", "exited", "2026-08-01T12:08:00Z"),
+        _run("X", "accepted", "2026-08-01T12:11:00Z"),
+        _run("Y", "rejected", "2026-08-01T12:12:00Z"),
         _run("J", "processing", "2026-08-01T12:09:00Z"),
         _run("K", "pending", "2026-08-01T12:10:00Z"),
     ]
@@ -544,18 +553,20 @@ def test_kpis_daily_states_cover_every_terminal_state_and_observed_nonterminal_s
     order = [entry["state"] for entry in aug1["states"]]
     counts = {entry["state"]: entry["count"] for entry in aug1["states"]}
 
-    assert order[:9] == [
+    assert order[:11] == [
         "review_ready",
+        "accepted",
         "validation_failed",
         "worker_failed",
         "launch_failed",
         "timed_out",
         "cancelled",
         "scope_rejected",
+        "rejected",
         "blocked",
         "exited",
     ]
-    assert order[9:] == ["pending", "processing"]
+    assert order[11:] == ["pending", "processing"]
     assert all(counts[state] == 1 for state in order)
     assert sum(counts.values()) == len(processes)
     assert set(counts) == set(order)
@@ -576,7 +587,9 @@ def test_kpis_daily_states_default_unobserved_terminal_states_to_zero():
     assert states["scope_rejected"] == 0
     assert states["blocked"] == 0
     assert states["exited"] == 0
-    assert len(states) == 9
+    assert states["accepted"] == 0
+    assert states["rejected"] == 0
+    assert len(states) == 11
 
 
 def test_kpis_daily_states_ordering_is_stable_across_days_with_different_states():
@@ -592,9 +605,9 @@ def test_kpis_daily_states_ordering_is_stable_across_days_with_different_states(
     aug1_order = [entry["state"] for entry in daily["2026-08-01"]["states"]]
     aug2_order = [entry["state"] for entry in daily["2026-08-02"]["states"]]
 
-    assert aug1_order[9:] == ["custom_nonterminal_alpha", "custom_nonterminal_beta"]
-    assert aug1_order[:9] == aug2_order[:9]
-    assert aug2_order[9:] == []
+    assert aug1_order[11:] == ["custom_nonterminal_alpha", "custom_nonterminal_beta"]
+    assert aug1_order[:11] == aug2_order[:11]
+    assert aug2_order[11:] == []
 
 
 def test_kpis_daily_states_do_not_change_outcome_mix_or_headline_semantics():
@@ -622,12 +635,14 @@ def test_kpis_expose_canonical_daily_state_order_for_the_webview_to_consume():
     assert result["daily_state_order"] == list(DAILY_STATE_ORDER)
     assert result["daily_state_order"] == [
         "review_ready",
+        "accepted",
         "validation_failed",
         "worker_failed",
         "launch_failed",
         "timed_out",
         "cancelled",
         "scope_rejected",
+        "rejected",
         "blocked",
         "exited",
     ]
@@ -644,6 +659,8 @@ def test_kpis_daily_states_account_exactly_for_more_than_twelve_observed_states(
         _run("G", "scope_rejected", "2026-08-01T12:06:00Z"),
         _run("H", "blocked", "2026-08-01T12:07:00Z"),
         _run("I", "exited", "2026-08-01T12:08:00Z"),
+        _run("N", "accepted", "2026-08-01T12:13:00Z"),
+        _run("O", "rejected", "2026-08-01T12:14:00Z"),
         _run("J", "custom_nonterminal_delta", "2026-08-01T12:09:00Z"),
         _run("K", "custom_nonterminal_charlie", "2026-08-01T12:10:00Z"),
         _run("L", "custom_nonterminal_bravo", "2026-08-01T12:11:00Z"),
@@ -656,19 +673,21 @@ def test_kpis_daily_states_account_exactly_for_more_than_twelve_observed_states(
     order = [entry["state"] for entry in aug1["states"]]
     counts = {entry["state"]: entry["count"] for entry in aug1["states"]}
 
-    assert len(order) == 13
-    assert order[:9] == [
+    assert len(order) == 15
+    assert order[:11] == [
         "review_ready",
+        "accepted",
         "validation_failed",
         "worker_failed",
         "launch_failed",
         "timed_out",
         "cancelled",
         "scope_rejected",
+        "rejected",
         "blocked",
         "exited",
     ]
-    assert order[9:] == [
+    assert order[11:] == [
         "custom_nonterminal_alpha",
         "custom_nonterminal_bravo",
         "custom_nonterminal_charlie",
@@ -706,3 +725,150 @@ def test_kpis_every_terminal_state_is_accounted_for_in_daily_rows_via_live_looku
     for state in TERMINAL_STATES:
         assert counts.get(state) == 1, f"terminal state {state!r} missing from daily states"
     assert result["headline"]["terminal_runs"] == len(TERMINAL_STATES)
+
+
+def _with_topic(row, topic):
+    return {**row, "topic": topic}
+
+
+def test_passed_review_and_terminal_definitions_live_once_in_dashboard_kpis():
+    assert PASSED_REVIEW_STATES == frozenset({"review_ready", "accepted"})
+    assert PASSED_REVIEW_STATES <= TERMINAL_STATES
+    assert {"accepted", "rejected"} <= TERMINAL_STATES
+    assert "rejected" not in PASSED_REVIEW_STATES
+    assert NON_GREEN_STATES == TERMINAL_STATES - PASSED_REVIEW_STATES
+    assert "rejected" in NON_GREEN_STATES
+
+
+def test_kpis_count_accepted_runs_as_finished_and_passed_review():
+    states = (
+        ["accepted"] * 19
+        + ["validation_failed"] * 3
+        + ["cancelled"] * 2
+        + ["blocked"]
+        + ["processing"] * 4
+    )
+    processes = [
+        _run(f"T{index}", state, "2026-08-01T12:00:00Z")
+        for index, state in enumerate(states)
+    ]
+    assert len(processes) == 29
+
+    headline = _build(processes)["headline"]
+
+    assert headline["terminal_runs"] == 25
+    assert headline["review_ready_runs"] == 19
+    assert headline["review_ready_rate"] == 76.0
+    assert headline["actionable_review_ready_runs"] == 19
+    assert headline["actionable_review_ready_rate"] == 76.0
+    assert headline["validation_failed_runs"] == 3
+    assert headline["validation_failed_rate"] == 12.0
+    assert headline["other_non_green_runs"] == 3
+
+
+def test_kpis_rejected_run_is_in_the_denominator_but_never_a_success_or_validation_failure():
+    headline = _build([_run("A", "rejected", "2026-08-01T12:00:00Z")])["headline"]
+
+    assert headline["terminal_runs"] == 1
+    assert headline["review_ready_runs"] == 0
+    assert headline["review_ready_rate"] == 0.0
+    assert headline["actionable_review_ready_runs"] == 0
+    assert headline["validation_failed_runs"] == 0
+    assert headline["validation_failed_rate"] == 0.0
+    assert headline["other_non_green_runs"] == 1
+
+    mixed = _build(
+        [
+            _run("A", "accepted", "2026-08-01T12:00:00Z"),
+            _run("B", "rejected", "2026-08-01T12:01:00Z"),
+        ]
+    )["headline"]
+    assert mixed["terminal_runs"] == 2
+    assert mixed["review_ready_rate"] == 50.0
+    assert mixed["validation_failed_rate"] == 0.0
+
+
+def test_kpis_accepted_reviewer_receipt_is_not_actionable():
+    processes = [
+        _with_topic(_run("A", "accepted", "2026-08-01T12:00:00Z"), "quality_review"),
+        _with_topic(_run("B", "accepted", "2026-08-01T12:01:00Z"), "dashboard"),
+    ]
+
+    headline = _build(processes)["headline"]
+
+    assert headline["review_ready_runs"] == 2
+    assert headline["actionable_review_ready_runs"] == 1
+    assert headline["reviewer_receipt_runs"] == 1
+
+
+def test_kpis_adapter_topic_cohort_and_daily_rows_count_accepted_like_the_headline():
+    stages = {"orientation": 1, "implementation": 1}
+    processes = [
+        _with_topic(
+            _run("T0", "accepted", "2026-08-01T12:00:00Z", adapter="alpha",
+                 calls=2, live_calls=2, stages=stages),
+            "one",
+        ),
+        _with_topic(_run("T1", "rejected", "2026-08-01T12:01:00Z", adapter="alpha"), "one"),
+        _with_topic(
+            _run("T2", "validation_failed", "2026-08-01T12:02:00Z", adapter="alpha"), "one"
+        ),
+        _with_topic(_run("T3", "processing", "2026-08-01T12:03:00Z", adapter="alpha"), "one"),
+        _with_topic(_run("T4", "accepted", "2026-08-01T12:04:00Z", adapter="beta"), "two"),
+    ]
+
+    result = _build(processes)
+
+    adapters = {row["name"]: row for row in result["adapters"]}
+    assert adapters["alpha"]["terminal_runs"] == 3
+    assert adapters["alpha"]["review_ready_runs"] == 1
+    assert adapters["alpha"]["validation_failed_runs"] == 1
+    assert adapters["alpha"]["other_non_green_runs"] == 1
+    assert adapters["alpha"]["review_ready_rate"] == 33.3
+    assert adapters["beta"]["terminal_runs"] == 1
+    assert adapters["beta"]["review_ready_rate"] == 100.0
+
+    topics = {row["name"]: row for row in result["topics"]}
+    assert topics["one"]["terminal_runs"] == 3
+    assert topics["one"]["review_ready_runs"] == 1
+    assert topics["one"]["validation_failed_runs"] == 1
+    assert topics["one"]["review_ready_rate"] == 33.3
+    assert topics["two"]["review_ready_rate"] == 100.0
+
+    cohorts = {row["name"]: row for row in result["tool_use_cohorts"]}
+    assert cohorts["continuous_use"]["terminal_runs"] == 1
+    assert cohorts["continuous_use"]["review_ready_runs"] == 1
+    assert cohorts["continuous_use"]["review_ready_rate"] == 100.0
+    assert cohorts["missing"]["terminal_runs"] == 3
+    assert cohorts["missing"]["review_ready_runs"] == 1
+    assert cohorts["missing"]["validation_failed_runs"] == 1
+    assert cohorts["missing"]["review_ready_rate"] == 33.3
+
+    day = {row["date"]: row for row in result["daily"]}["2026-08-01"]
+    assert day["runs"] == 5
+    assert day["terminal"] == 4
+    assert day["review_ready"] == 2
+    assert day["actionable_review_ready"] == 2
+    assert day["validation_failed"] == 1
+    assert day["other_non_green"] == 1
+    counts = {entry["state"]: entry["count"] for entry in day["states"]}
+    assert counts["accepted"] == 2
+    assert counts["rejected"] == 1
+
+
+def test_friction_rollup_kpi_uses_the_shared_terminal_definition(monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        dashboard_kpis.friction_rollup,
+        "rollup",
+        lambda attempts: captured.extend(attempts) or {},
+    )
+    runs = [
+        _run("A", "accepted", "2026-08-01T12:00:00Z"),
+        _run("B", "rejected", "2026-08-01T12:01:00Z"),
+        _run("C", "processing", "2026-08-01T12:02:00Z"),
+    ]
+
+    dashboard_kpis._friction_rollup_kpi(runs)
+
+    assert sorted(item["state"] for item in captured) == ["accepted", "rejected"]

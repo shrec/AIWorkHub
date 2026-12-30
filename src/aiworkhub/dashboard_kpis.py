@@ -22,12 +22,14 @@ from . import context_economics, friction_rollup
 # aggregate while silently missing from daily_rows[*]["states"].
 DAILY_STATE_ORDER = (
     "review_ready",
+    "accepted",
     "validation_failed",
     "worker_failed",
     "launch_failed",
     "timed_out",
     "cancelled",
     "scope_rejected",
+    "rejected",
     "blocked",
     "exited",
 )
@@ -36,8 +38,15 @@ if len(DAILY_STATE_ORDER) != len(set(DAILY_STATE_ORDER)):
         "DAILY_STATE_ORDER contains a duplicate state; fix the tuple above"
     )
 
+# ``accepted`` and ``rejected`` are terminal: a run that was accepted (clean
+# candidates are auto-accepted) or returned by review is a finished run and
+# stays in every denominator. Only PASSED_REVIEW_STATES are successes;
+# ``rejected`` is neither a success nor a validation failure.
 TERMINAL_STATES = frozenset(DAILY_STATE_ORDER)
-NON_GREEN_STATES = TERMINAL_STATES - {"review_ready"}
+PASSED_REVIEW_STATES = frozenset({"review_ready", "accepted"})
+if not PASSED_REVIEW_STATES <= TERMINAL_STATES:
+    raise AssertionError("PASSED_REVIEW_STATES must be terminal states")
+NON_GREEN_STATES = TERMINAL_STATES - PASSED_REVIEW_STATES
 QUALITY_REVIEW_TOPIC = "quality_review"
 MAX_DAILY_BUCKETS = 30
 
@@ -309,7 +318,7 @@ def _friction_rollup_kpi(runs: list[Mapping[str, Any]]) -> dict[str, Any]:
     Runs without verified ``ai_infra_context.friction`` telemetry are passed
     through as unmeasured; the rollup excludes and counts them.
     """
-    decided_states = TERMINAL_STATES | {"accepted", "rejected"}
+    decided_states = TERMINAL_STATES
     attempts = []
     for row in runs:
         state = str(row.get("state") or "")
@@ -355,13 +364,13 @@ def build_kpi_snapshot(
         decision_authority = "canonical_task_event_ledger"
     manager_decisions = accepted + rejected
     terminal_runs = sum(outcome_counts[state] for state in TERMINAL_STATES)
-    review_ready = outcome_counts["review_ready"]
+    review_ready = sum(outcome_counts[state] for state in PASSED_REVIEW_STATES)
     validation_failed = outcome_counts["validation_failed"]
     non_green = sum(outcome_counts[state] for state in NON_GREEN_STATES)
 
     reviewer_receipt = sum(
         1 for row in runs
-        if str(row.get("state") or "") == "review_ready"
+        if str(row.get("state") or "") in PASSED_REVIEW_STATES
         and str(row.get("topic") or "") == QUALITY_REVIEW_TOPIC
     )
     actionable_review_ready = max(0, review_ready - reviewer_receipt)
@@ -436,7 +445,7 @@ def build_kpi_snapshot(
         adapter_row["runs"] += 1
         if state in TERMINAL_STATES:
             adapter_row["terminal_runs"] += 1
-        if state == "review_ready":
+        if state in PASSED_REVIEW_STATES:
             adapter_row["review_ready_runs"] += 1
         elif state == "validation_failed":
             adapter_row["validation_failed_runs"] += 1
@@ -465,7 +474,7 @@ def build_kpi_snapshot(
         topic_row["runs"] += 1
         if state in TERMINAL_STATES:
             topic_row["terminal_runs"] += 1
-        if state == "review_ready":
+        if state in PASSED_REVIEW_STATES:
             topic_row["review_ready_runs"] += 1
         elif state == "validation_failed":
             topic_row["validation_failed_runs"] += 1
@@ -492,7 +501,7 @@ def build_kpi_snapshot(
         cohort["runs"] += 1
         if state in TERMINAL_STATES:
             cohort["terminal_runs"] += 1
-        if state == "review_ready":
+        if state in PASSED_REVIEW_STATES:
             cohort["review_ready_runs"] += 1
         elif state == "validation_failed":
             cohort["validation_failed_runs"] += 1
@@ -604,7 +613,7 @@ def build_kpi_snapshot(
         bucket["runs"] += 1
         if state in TERMINAL_STATES:
             bucket["terminal"] += 1
-        if state == "review_ready":
+        if state in PASSED_REVIEW_STATES:
             bucket["review_ready"] += 1
             if topic == QUALITY_REVIEW_TOPIC:
                 bucket["reviewer_receipt"] += 1

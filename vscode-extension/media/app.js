@@ -2239,8 +2239,8 @@ function renderKpis(snapshot) {
   const skillLifecycleDetail = `${formatCount(skillLifecycle.proposed)} proposed · ${formatCount(skillLifecycle.active)} active · ${formatCount(skillLifecycle.retired)} retired`;
   const cardValues = [
     ["Manager acceptance rate", kpiPercent(headline.manager_acceptance_rate), `${measuredCount(headline.accepted_decisions)}/${measuredCount(headline.manager_decisions)} all-time explicit manager decisions accepted`, "good"],
-    ["Actionable review-ready", kpiPercent(headline.actionable_review_ready_rate), `${measuredCount(headline.actionable_review_ready_runs)}/${measuredCount(headline.terminal_runs)} terminal outcomes in ${windowInfo.label || "bounded process window"}`, "good"],
-    ["Validation failure (recent window)", kpiPercent(headline.validation_failed_rate), `${measuredCount(headline.validation_failed_runs)}/${measuredCount(headline.terminal_runs)} terminal outcomes in ${windowInfo.label || "bounded process window"}`, numberValue(headline.validation_failed_runs) ? "bad" : "good"],
+    ["Actionable passed review", kpiPercent(headline.actionable_review_ready_rate), `${measuredCount(headline.actionable_review_ready_runs)}/${measuredCount(headline.terminal_runs)} finished runs passed review (accepted or review ready) in ${windowInfo.label || "bounded process window"}`, "good"],
+    ["Validation failure (recent window)", kpiPercent(headline.validation_failed_rate), `${measuredCount(headline.validation_failed_runs)}/${measuredCount(headline.terminal_runs)} finished runs failed validation in ${windowInfo.label || "bounded process window"}`, numberValue(headline.validation_failed_runs) ? "bad" : "good"],
     ["Callback delivery / backlog", kpiPercent(headline.callback_delivery_rate), `${measuredCount(headline.callback_backlog)} current backlog · ${measuredCount(headline.callback_dead_letters)} dead letters`, numberValue(headline.callback_dead_letters) ? "bad" : "good"],
     ["Skill lifecycle", skillSample ? formatCount(skillInvocations) : "No sample", skillSample ? `${skillLifecycleDetail} · ${formatCount(skillSelections)} selections · ${formatCount(skillInvocations)} invocations · ${formatCount(skillOutcomes)} outcomes` : `${skillLifecycleDetail} · ${formatCount(skillSelections)} selections · no invocation evidence; efficacy unavailable`, skillSample ? "accent" : "neutral"],
     ["Source Graph live", kpiPercent(headline.source_graph_live_rate), "authenticated live-task rate", "accent"],
@@ -2376,7 +2376,15 @@ function renderKpis(snapshot) {
   // naming convention the backend already uses for every failure it emits
   // (`*_failed`). Anything else takes the neutral slot rather than being
   // guessed into a red one -- a wrong alarm is worse than an honest "other".
+  // accepted and rejected are terminal states the backend now publishes in
+  // the daily order. They are folded into existing series on purpose rather
+  // than given a slot of their own: an accepted run passed review, so it
+  // wears the success colour (it stays its own legend row, so it is counted
+  // and named), and a rejected run was returned by review, which is a
+  // decision, not a machine failure. The slot list above stays untouched.
+  const SLOT_ALIAS = new Map([["accepted", "review_ready"], ["rejected", "decided"]]);
   const slotForState = (name) => SLOT_OF_STATE.get(name)
+    || SLOT_ALIAS.get(name)
     || (/_failed$/.test(String(name)) ? "run_failed" : "other");
   const isFailureState = (name) => FAILURE_SLOTS.has(slotForState(name));
 
@@ -2521,7 +2529,7 @@ function renderKpis(snapshot) {
     failurePanel.appendChild(createElement(
       "p",
       "kpi-chart-note",
-      `${failureTotal} of ${outcomeTotal} terminal outcomes did not reach review ready`,
+      `${failureTotal} of ${outcomeTotal} outcomes did not pass review (accepted or review ready)`,
     ));
     // Shares are of the failures, not of everything: this panel answers "which
     // way does it break", and measuring each mode against the successful runs
@@ -2572,7 +2580,7 @@ function renderKpis(snapshot) {
   chartGrid.insertBefore(failurePanel, chartGrid.firstChild);
 
   const adapterPanel = createElement("section", "kpi-chart-panel");
-  adapterPanel.appendChild(createElement("h3", "kpi-chart-title", "Worker effectiveness"));
+  adapterPanel.appendChild(createElement("h3", "kpi-chart-title", "Worker effectiveness (passed review)"));
   const adapters = asArray(kpis.adapters).slice(0, 8);
   if (adapters.length) {
     for (const item of adapters) {
@@ -2582,7 +2590,7 @@ function renderKpis(snapshot) {
         100,
         "good",
         kpiPercent(item.review_ready_rate),
-        `${formatCount(item.terminal_runs)} terminal`,
+        `${formatCount(item.review_ready_runs)}/${formatCount(item.terminal_runs)} passed review`,
       ));
     }
   } else {
@@ -2645,7 +2653,7 @@ function renderKpis(snapshot) {
         100,
         item.name === "continuous_use" ? "good" : "neutral",
         kpiPercent(item.review_ready_rate),
-        `${formatCount(item.terminal_runs)} terminal`,
+        `${formatCount(item.review_ready_runs)}/${formatCount(item.terminal_runs)} passed review`,
       ));
     }
   } else {

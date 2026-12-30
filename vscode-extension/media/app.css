@@ -824,6 +824,9 @@ th {
    past the stack it belongs to. */
 .kpi-day-segment + .kpi-day-segment { box-shadow: inset 0 2px 0 var(--surface-subtle); }
 
+/* app.js folds the terminal states `accepted` (passed review) and `rejected`
+   (returned by review) into the review_ready and decided slots below, so they
+   reuse these classes instead of adding a series and a colour. */
 .kpi-day-segment.state-review_ready { background: var(--outcome-good); }
 .kpi-day-segment.state-decided { background: var(--outcome-decided); }
 .kpi-day-segment.state-validation_failed { background: var(--outcome-failed); }

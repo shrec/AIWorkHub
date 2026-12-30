@@ -12,12 +12,14 @@ const cssSource = require("./helpers/source-text").appCss();
 
 const DAILY_TERMINAL_STATE_ORDER = [
   "review_ready",
+  "accepted",
   "validation_failed",
   "worker_failed",
   "launch_failed",
   "timed_out",
   "cancelled",
   "scope_rejected",
+  "rejected",
   "blocked",
   "exited",
 ];
@@ -136,8 +138,11 @@ test("dashboard labels queue, canonical outcomes, bounded failures, and effectiv
   assert.doesNotMatch(extensionSource, /Accepted and rejected are all-time manager ledger decisions/);
   assert.match(extensionSource, /metric-accepted/);
   assert.match(extensionSource, /metric-rejected/);
-  assert.match(appSource, /Actionable review-ready/);
+  assert.match(appSource, /Actionable passed review/);
+  assert.match(appSource, /finished runs passed review \(accepted or review ready\)/);
+  assert.match(appSource, /Worker effectiveness \(passed review\)/);
   assert.match(appSource, /Validation failure \(recent window\)/);
+  assert.match(appSource, /finished runs failed validation/);
   assert.match(appSource, /Callback delivery \/ backlog/);
   assert.match(appSource, /no invocation evidence; efficacy unavailable/);
 });
@@ -382,6 +387,27 @@ test("Daily worker outcomes chart renders every observed state as its own labell
   assert.deepEqual(sharedBand.map((i) => i.attrs["aria-label"].split(":")[0]),
     ["launch failed", "timed out", "exited"],
     "three modes share one lightness band and keep three separate identities");
+});
+
+test("Daily worker outcomes chart draws accepted runs in the success colour and rejected runs in the decision colour, each named", () => {
+  const counts = dayStates({ accepted: 3, rejected: 1, validation_failed: 1 });
+  const kpis = buildKpis([{ date: "2026-08-01", runs: 5, states: statesList(counts) }]);
+
+  const [, chart, legend] = renderDailyPanel(kpis).children;
+  const [column] = chart.children;
+  const [stack] = column.children;
+
+  assert.equal(stack.children.length, 3, "an accepted run must be visible in the daily chart");
+  const classOf = Object.fromEntries(
+    stack.children.map((s) => [s.attrs["aria-label"].split(":")[0], s.className]),
+  );
+  assert.match(classOf.accepted, /state-review_ready/, "accepted passed review: it wears the success colour");
+  assert.match(classOf.rejected, /state-decided/, "rejected was returned by review: a decision, not a machine failure");
+  assert.match(classOf["validation failed"], /state-validation_failed/);
+
+  const legendLabels = legend.children.map((item) => item.attrs["aria-label"]);
+  assert.ok(legendLabels.includes("accepted: 3 outcomes, 60%"), `legend names accepted: ${legendLabels.join(" | ")}`);
+  assert.ok(legendLabels.includes("rejected: 1 outcomes, 20%"), `legend names rejected: ${legendLabels.join(" | ")}`);
 });
 
 test("Daily worker outcomes chart still renders 13+ observed states, folding the unrecognised ones rather than inventing hues", () => {
