@@ -11844,13 +11844,19 @@ def source_graph_ensure_started() -> dict[str, Any]:
     # One canonical projection: ensure_started and source_graph_health must
     # hydrate generation metadata from the same committed database snapshot.
     health = module.daemon_health(root)
-    return {
+    reply = {
         "ok": True,
         "status": "started" if health.get("running") else "start_failed",
         "daemon_started": bool(health.get("running")),
         "repo": str(root),
         **health,
     }
+    # This call answers "does the daemon run". A running daemon refreshes a stale,
+    # degraded or half-built index by itself, so that is ``index_ok``, never a failed
+    # start; a corrupt index and a builder this process does not own stay failures.
+    if health.get("registered") and health.get("running") and health.get("status") != module.STATUS_CORRUPT:
+        reply.update(ok=True, index_ok=health.get("ok") is True)
+    return reply
 
 
 def source_graph_health() -> dict[str, Any]:

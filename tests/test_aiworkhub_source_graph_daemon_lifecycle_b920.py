@@ -374,6 +374,31 @@ def test_core_source_graph_ensure_started_uninitialized_repo_not_degraded(tmp_pa
     assert source_graph_daemon.get_daemon(root) is None
 
 
+@pytest.mark.parametrize(
+    ("health", "ok", "index_ok"),
+    [
+        ({"ok": False, "status": "stale", "running": True, "registered": True}, True, False),
+        ({"ok": False, "status": "degraded", "running": True, "registered": True}, True, False),
+        ({"ok": True, "status": "ready", "running": True, "registered": True}, True, True),
+        ({"ok": False, "status": "corrupt", "running": True, "registered": True}, False, None),
+        ({"ok": False, "status": "indexing", "running": True, "registered": False}, False, None),
+        ({"ok": False, "status": "degraded", "running": False, "registered": True}, False, None),
+    ],
+)
+def test_ensure_started_is_ok_when_the_daemon_runs_whatever_its_index_says(
+    tmp_path, monkeypatch, health, ok, index_ok,
+):
+    root = _init_repo(tmp_path)
+    monkeypatch.setenv("AIWORKHUB_REPO_ROOT", str(root))
+    monkeypatch.setenv("AIWORKHUB_REPO", str(root))
+    monkeypatch.setattr(source_graph_daemon, "ensure_started", lambda *_a, **_k: None)
+    monkeypatch.setattr(source_graph_daemon, "daemon_health", lambda _root: dict(health))
+
+    result = core.source_graph_ensure_started()
+
+    assert (result["ok"], result.get("index_ok"), result["status"]) == (ok, index_ok, health["status"])
+
+
 def test_core_source_graph_ensure_started_then_stop(tmp_path, monkeypatch, cleanup_daemons):
     root = _init_repo(tmp_path)
     monkeypatch.setenv("AIWORKHUB_REPO_ROOT", str(root))
