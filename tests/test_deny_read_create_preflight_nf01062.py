@@ -114,7 +114,8 @@ def test_other_scan_failures_surface_at_create_with_their_code(repo, monkeypatch
     monkeypatch.setattr(lrr, "scan_deny_read", capped)
     result = _create(["*.env"])
     assert result["stderr"] == "deny_read_refused:too_many_denied_files:>1"
-    assert "deny_read_hint" not in result
+    # NF-2026-03388: the refusal now names the pattern and the way out.
+    assert "'*.env'" in result["deny_read_hint"] and "dir/**" in result["deny_read_hint"]
 
 
 def test_empty_deny_read_runs_no_scan(repo, monkeypatch):

@@ -31,7 +31,12 @@ the kernel or by the NTFS DACL; none of it is prompt prose.
     ``outside_link_unreachable``.  The scan is bounded by ``MAX_SCAN_ENTRIES``
     entries (links reached twice are scanned twice and count twice) and
     ``MAX_DENIED_FILES`` hits; past either the launch is refused with
-    ``deny_read_refused:<reason>:<limit>``.
+    ``deny_read_refused:<reason>:<limit>``, with a ``hint`` naming the pattern
+    or folder that used the most entries.  A real directory that a glob ending
+    in ``**`` or ``**/*`` covers whole (``src/**``, ``**/out/**``) is ONE denied
+    entry, its real path, decided from the glob and never from the files
+    present; the walk still descends it, so every link rule is unchanged, and a
+    file link inside it whose target lies outside it adds that target too.
 
     Declared limitation: ``deny_read`` hides only working-tree bytes; tracked
     content stays readable via ``.git`` objects (the receipt says so with
@@ -175,6 +180,7 @@ _ECHO_CHARS = 240
 _GLOB_CHARS = frozenset("*?[")
 _APPCONTAINER_SID = re.compile(r"S-1-15-2(?:-\d{1,10}){1,15}")
 _APPCONTAINER_DENY_TIMEOUT_SECONDS = 30.0
+_GIT_IGNORED_TIMEOUT_SECONDS = 30.0
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # a Windows junction (stat module, nt only)
 # NF-2026-01004: host system roots every Landlock worker, its MCP server and its
 # validation read; a host data mount (/mnt, /srv, /data, /media, /home/...) is
@@ -337,7 +343,14 @@ def validate_read_surface(
         try:
             # fresh_worktree: the launch scans a new checkout, where an absolute
             # in-repo link no longer resolves inside the tree (NF-2026-01072).
-            scan_deny_read([repo_root], globs, fresh_worktree=True)
+            # skip_dirs: a git-ignored directory is absent from that checkout
+            # (NF-2026-03388); the launch scan stays the authority.
+            scan_deny_read(
+                [repo_root],
+                globs,
+                fresh_worktree=True,
+                skip_dirs=_git_ignored_dirs(repo_root),
+            )
         except SandboxVisibilityError as exc:
             if exc.code in _LINK_HINTS:
                 link = str(exc).partition(":")[2]
@@ -579,6 +592,57 @@ def _stored_target_absolute(link: str) -> bool:
     return True
 
 
+def _git_ignored_dirs(repo_root: str | os.PathLike[str]) -> frozenset[str]:
+    """Normcased repo-relative directories git ignores whole; empty when git cannot say."""
+    argv = [
+        "git", "-C", os.fspath(repo_root), "ls-files",
+        "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+    ]  # fmt: skip
+    try:
+        done = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_IGNORED_TIMEOUT_SECONDS,
+            check=False,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset()
+    if done.returncode != 0:
+        return frozenset()
+    names = os.fsdecode(done.stdout).split("\0")
+    return frozenset(os.path.normcase(name.rstrip("/")) for name in names if name.endswith("/"))
+
+
+def _folder_cover(glob: str) -> re.Pattern[str] | None:
+    """Regex over ``<dir>/`` that holds when ``glob`` matches every path beneath ``<dir>``.
+
+    Only a glob whose last segments are ``**`` or ``**/*`` can; ``dir/*.py``
+    never does, whatever files happen to be present.
+    """
+    parts = _glob_parts(glob)
+    for tail in (["**"], ["**", "*"]):
+        if len(parts) >= len(tail) and parts[-len(tail) :] == tail:
+            body = "".join(
+                "(?:[^/]+/)*" if part == "**" else _segment_regex(part) + "/"
+                for part in parts[: -len(tail)]
+            )
+            return re.compile(body + "(?:[^/]+/)*", _glob_flags())
+    return None
+
+
+def _inside_denied(path: str, denied_set: set[str]) -> bool:
+    """``path`` is a denied entry or lies beneath a denied directory."""
+    while True:
+        if path in denied_set:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
 class _Scan:
     """One bounded deny_read scan over a fixed set of resolved roots."""
 
@@ -602,11 +666,33 @@ class _Scan:
         self.unreachable: dict[str, None] = {}
         self.link_roots: Sequence[str] = roots
         self.fresh_worktree = False
+        self.covers: list[re.Pattern[str] | None] = [None] * len(globs)
+        self.skip_dirs: frozenset[str] = frozenset()
+        self.usage: dict[str, int] = {}  # entries added, by the glob that denied them
+        self.scanned: dict[str, int] = {}  # entries walked, by top-level folder
 
-    def add(self, path: str) -> None:
-        self.found.setdefault(path, None)
+    def add(self, path: str, origin: str) -> None:
+        if path not in self.found:
+            self.found[path] = None
+            self.usage[origin] = self.usage.get(origin, 0) + 1
         if len(self.found) > self.max_files:
-            raise _refused("too_many_denied_files", f">{self.max_files}")
+            exc = _refused("too_many_denied_files", f">{self.max_files}")
+            worst = max(self.usage, key=self.usage.__getitem__)
+            exc.hint = (
+                f"pattern '{worst}' denied the most entries ({self.usage[worst]}); deny a "
+                "whole folder as 'dir/**' (one entry, however many files) or narrow the pattern"
+            )
+            raise exc
+
+    def cap_error(self) -> SandboxVisibilityError:
+        exc = _refused("scan_cap_exceeded", f">{self.max_entries}")
+        if self.scanned:
+            worst = max(self.scanned, key=self.scanned.__getitem__)
+            exc.hint = (
+                f"folder '{worst}' holds the most scanned entries ({self.scanned[worst]}); "
+                f"deny it as '{worst}/**' or narrow the pattern so it does not reach it"
+            )
+        return exc
 
     def resolved(self, path: str) -> str:
         """``realpath``, spelled under its root when inside one."""
@@ -650,60 +736,102 @@ class _Scan:
         return None
 
     def walk(self, root: str, start: str) -> None:
-        patterns = self.patterns
+        def rel_of(path: str) -> str:
+            return os.path.relpath(path, root).replace(os.sep, "/")
 
-        def matches(path: str) -> bool:
-            rel = os.path.relpath(path, root).replace(os.sep, "/")
-            return any(pattern.fullmatch(rel) for pattern in patterns)
+        def origin_of(path: str) -> str | None:
+            """The first glob matching ``path``."""
+            rel = rel_of(path)
+            for pattern, glob in zip(self.patterns, self.globs):
+                if pattern.fullmatch(rel):
+                    return glob
+            return None
 
-        start_hit = start != root and matches(start)
+        def covering(path: str) -> str | None:
+            """The glob that matches every path beneath directory ``path``."""
+            rel = rel_of(path) + "/"
+            for cover, glob in zip(self.covers, self.globs):
+                if cover is not None and cover.fullmatch(rel):
+                    return glob
+            return None
+
+        def skipped(path: str) -> bool:
+            return bool(self.skip_dirs) and os.path.normcase(rel_of(path)) in self.skip_dirs
+
+        if start != root and skipped(start):
+            return
+        via = origin_of(start) if start != root else None
         key: str | None = os.path.normcase(os.path.normpath(start))
         chain = frozenset({os.path.normcase(root)})
+        cover: str | None = None
         # A static scan base reached through a link is checked like any link.
         if os.path.normcase(os.path.realpath(start)) != key:
-            key = self.follow(root, start, start_hit, chain)
+            key = self.follow(root, start, via is not None, chain)
             if key is None:
                 return
-        stack: list[tuple[str, str, bool, frozenset[str]]] = [
-            (start, key, start_hit, chain | {key})
+        elif start != root:  # a scan root itself is never collapsed
+            folder = covering(start)
+            if folder is not None:
+                via = via or folder
+                cover = self.resolved(start)
+                self.add(cover, folder)
+        stack: list[tuple[str, str, str | None, frozenset[str], str | None]] = [
+            (start, key, via, chain | {key}, cover)
         ]
         while stack:
-            directory, real_key, inherited, ancestors = stack.pop()
+            directory, real_key, inherited, ancestors, cover = stack.pop()
             try:
                 with os.scandir(directory) as iterator:
                     entries = list(iterator)
             except OSError as exc:
                 raise _refused("unlistable_directory", directory) from exc
+            top = os.path.relpath(directory, root).split(os.sep)[0]
+            if top != os.curdir:
+                self.scanned[top] = self.scanned.get(top, 0) + len(entries)
             for entry in entries:
                 self.budget -= 1
                 if self.budget < 0:
-                    raise _refused("scan_cap_exceeded", f">{self.max_entries}")
-                hit = inherited or matches(entry.path)
+                    raise self.cap_error()
+                via = inherited or origin_of(entry.path)
                 try:
                     if _entry_is_link(entry):
                         if os.path.isdir(entry.path):
-                            if hit or entry.name != ".git":
-                                followed = self.follow(root, entry.path, hit, ancestors)
+                            if via or entry.name != ".git":
+                                followed = self.follow(
+                                    root, entry.path, via is not None, ancestors
+                                )
                                 if followed is not None:
                                     stack.append(
-                                        (entry.path, followed, hit, ancestors | {followed})
+                                        (entry.path, followed, via, ancestors | {followed}, cover)
                                     )
                             continue
                         target = self.resolved(entry.path)
-                        if not hit or not os.path.isfile(target):
+                        if not via or not os.path.isfile(target):
                             continue
                     elif entry.is_dir(follow_symlinks=False):
-                        if hit or entry.name != ".git":
+                        if skipped(entry.path):
+                            continue
+                        child_cover = cover
+                        if cover is None:
+                            folder = covering(entry.path)
+                            if folder is not None:
+                                via = via or folder
+                                child_cover = self.resolved(entry.path)
+                                self.add(child_cover, folder)
+                        if via or entry.name != ".git":
                             child = os.path.join(real_key, os.path.normcase(entry.name))
-                            stack.append((entry.path, child, hit, ancestors | {child}))
+                            stack.append(
+                                (entry.path, child, via, ancestors | {child}, child_cover)
+                            )
                         continue
-                    elif hit and entry.is_file(follow_symlinks=False):
+                    elif via and entry.is_file(follow_symlinks=False):
                         target = self.resolved(entry.path)
                     else:
                         continue
                 except OSError as exc:
                     raise _refused("unreadable_entry", entry.path) from exc
-                self.add(target)
+                if via and (cover is None or not _within(target, cover)):
+                    self.add(target, via)
 
 
 def scan_deny_read(
@@ -715,15 +843,20 @@ def scan_deny_read(
     max_entries: int = MAX_SCAN_ENTRIES,
     max_files: int = MAX_DENIED_FILES,
     fresh_worktree: bool = False,
+    skip_dirs: frozenset[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """``(denied real paths, outside_link_unreachable relative link paths)``.
 
+    A denied path is a regular file or, for a folder a glob covers whole, the
+    folder's real path (one entry; nothing beneath it is listed).
     ``granted`` lists the trees the worker can read beyond ``roots``; the
     default ``None`` (fail closed) treats every path as readable, so a
     directory link leaving the roots with a glob that could match beneath it
     is refused instead of recorded.  ``link_roots`` (default ``roots``) are
     the trees a directory link may be followed into; AppContainer passes only
     the worktree, so every link resolving outside it is an outside link.
+    ``skip_dirs`` (normcased root-relative directories) are not walked; only
+    the create-time preflight passes it.
     """
     if not globs:
         return [], []
@@ -742,6 +875,8 @@ def scan_deny_read(
     scan = _Scan(patterns, valid, real_roots, real_granted, max_entries, max_files)
     scan.link_roots = real_links
     scan.fresh_worktree = fresh_worktree
+    scan.covers = [_folder_cover(glob) for glob in valid]
+    scan.skip_dirs = skip_dirs or frozenset()
     for root in real_roots:
         if not os.path.isdir(root):
             raise _refused("root_not_a_directory", root)
@@ -749,7 +884,10 @@ def scan_deny_read(
             start = os.path.join(root, *base.split("/")) if base else root
             if os.path.isdir(start):
                 scan.walk(root, start)
-    return sorted(scan.found), sorted(scan.unreachable)
+    # A folder entry reached after files beneath it (a link elsewhere) makes them redundant.
+    entries = set(scan.found)
+    kept = [p for p in scan.found if not _inside_denied(os.path.dirname(p), entries)]
+    return sorted(kept), sorted(scan.unreachable)
 
 
 def denied_files(
@@ -823,7 +961,7 @@ def _allow_list_rules(
             add(path, rights)
 
     for root in sorted(dict.fromkeys(os.path.realpath(r) for r in roots)):
-        if root in denied_set:
+        if _inside_denied(root, denied_set):  # a root inside a denied folder is never granted
             continue
         if root not in split:
             grant(root, full if os.path.isdir(root) else LANDLOCK_ACCESS_FS_READ_FILE)
@@ -863,6 +1001,10 @@ def plan_read_layer(
     """
     cap = MAX_LAYER_RULES if max_rules is None else max_rules
     full = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+    # NF-2026-03388: a denied directory is one entry that gets no rule and is not
+    # split; whatever lies beneath it is redundant and would only split it.
+    listed = set(denied)
+    denied = [path for path in denied if not _inside_denied(os.path.dirname(path), listed)]
     denied_set = set(denied)
     split = _split_dirs(denied)
     rules: list[tuple[str, int]] = []
@@ -892,7 +1034,7 @@ def plan_read_layer(
             add(child.path, LANDLOCK_ACCESS_FS_READ_FILE)
     for root in read_roots:
         real = os.path.realpath(root)
-        if real not in split:
+        if real not in split and not _inside_denied(real, denied_set):
             add(real, full)
     return rules
 
@@ -1054,7 +1196,9 @@ def appcontainer_deny_argv(
     path: str, sid: str, *, system_root: str | None = None
 ) -> list[str]:
     _checked(path, sid)
-    return [_icacls(system_root), path, "/deny", f"*{sid}:(R)", "/Q"]
+    # A folder entry is one inheritable deny; a file entry carries its own ACE.
+    rights = "(OI)(CI)(R)" if os.path.isdir(path) else "(R)"
+    return [_icacls(system_root), path, "/deny", f"*{sid}:{rights}", "/Q"]
 
 
 def _run_icacls(argv: list[str], run: Callable[..., Any], timeout: float) -> Any:
@@ -1081,6 +1225,31 @@ def _write_deny_ace(path: str, sid: str, run: Callable[..., Any], timeout: float
         raise SandboxVisibilityError(f"deny_read_ace_failed:exit={result.returncode}", path)
 
 
+def _protected_descendant_dirs(path: str) -> list[str]:
+    """Directories beneath ``path`` whose DACL is protected from inheritance.
+
+    Only Windows has DACLs; anywhere else there are none.  A walk that cannot
+    finish refuses (never skips), since an unseen protected directory could
+    keep its own allow ACE.
+    """
+    if not platform_io.is_windows():
+        return []
+    try:
+        from . import windows_appcontainer
+
+        return windows_appcontainer._protected_descendants(
+            path, windows_appcontainer._load_win32().dacl_protected
+        )
+    except Exception as exc:  # noqa: BLE001 - re-raised as the typed refusal
+        raise SandboxVisibilityError(
+            "deny_read_ace_failed:protected_walk", f"{type(exc).__name__}:{path}"
+        ) from exc
+
+
+def _directory_count(paths: Iterable[str]) -> int:
+    return sum(1 for path in paths if os.path.isdir(path))
+
+
 def apply_appcontainer_deny(
     paths: Sequence[str],
     sid: str,
@@ -1088,6 +1257,7 @@ def apply_appcontainer_deny(
     roots: Sequence[str | os.PathLike[str]],
     run: Callable[..., Any] = subprocess.run,
     timeout: float = _APPCONTAINER_DENY_TIMEOUT_SECONDS,
+    protected_dirs: Callable[[str], Sequence[str]] = _protected_descendant_dirs,
 ) -> list[str]:
     """Write one explicit deny-read ACE for ``sid`` on every contained path.
 
@@ -1096,12 +1266,22 @@ def apply_appcontainer_deny(
     path is resolved first and must stay under ``roots``; a path whose
     realpath escapes is never handed to icacls and is returned as refused
     (the supervisor then refuses the launch).
+
+    NF-2026-03388: a directory entry gets one inheritable deny.  The launch
+    grants the worktree with one inheritable allow on its root (children hold
+    it inherited, so the nearer inherited deny wins) and HOME/temp lie outside
+    it; the only path beneath the folder that can carry its own explicit allow
+    is a directory with a protected DACL, which inherits nothing and receives
+    its own grant.  Each such directory therefore gets its own deny too.
     """
     if len(paths) > MAX_DENIED_FILES:
         raise _refused("too_many_denied_files", f">{MAX_DENIED_FILES}")
     contained, refused = contained_paths(paths, roots)
     for path in contained:
         _write_deny_ace(path, sid, run, timeout)
+        if os.path.isdir(path):
+            for inner in protected_dirs(path):
+                _write_deny_ace(inner, sid, run, timeout)
     return refused
 
 
@@ -1668,6 +1848,7 @@ def prepare_launch_visibility(
         "deny_read": list(deny_read),
         "deny_read_enforcement": "none",
         "denied_file_count": 0,
+        "denied_directory_count": 0,
         "deny_read_refused_count": 0,
         "read_layer_rule_count": 0,
         # Declared limitation: deny_read hides working-tree bytes only.
@@ -1745,6 +1926,7 @@ def prepare_launch_visibility(
             read_roots_enforcement="landlock_read_layer" if read_roots else "none",
             deny_read_enforcement="landlock_read_layer" if deny_read else "none",
             denied_file_count=len(denied),
+            denied_directory_count=_directory_count(denied),
             read_layer_rule_count=len(rules),
             read_layer_plan=os.fspath(plan_path),
             **_link_receipt(unreachable),
@@ -1778,6 +1960,7 @@ def prepare_launch_visibility(
             ),
             deny_read_enforcement="appcontainer_deny_ace" if deny_read else "none",
             denied_file_count=len(contained),
+            denied_directory_count=_directory_count(contained),
             deny_read_refused_count=len(refused),
             deny_read_refused=[path[:_ECHO_CHARS] for path in refused[:16]],
         )
