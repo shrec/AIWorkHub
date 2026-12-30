@@ -26,6 +26,7 @@ from aiworkhub import (  # noqa: E402
     worker_materialize,
     worker_workspace as ww,
 )
+from aiworkhub import process_launcher_validation as plv  # noqa: E402
 
 _REQ = "req-red-main-0001"
 _TASK = "TASK_RED_MAIN"
@@ -280,5 +281,111 @@ def test_the_recorded_stage_result_carries_the_validated_head_to_the_auto_return
     card = {**_CARD, "terminal_review": {"evidence": _evidence(None, claim)}}
     triage, _packet = auto._base_triage(repo, card, {"adapter_id": _ADAPTER})
     assert triage["outcome"] == vbt.BASE_FAILED
+    assert judged == [head]
+    assert replay.replays == [head]
+
+
+# NF-2026-03400: a sandbox run (no host stage) records the combined tree's HEAD on its failure.
+
+
+def _combined_tree_failure(tmp_path: Path, monkeypatch, snapshot) -> tuple[ww.ValidationRunError, list]:
+    """Run the real run_full_snapshot_validations over a red combined tree; return what it raised."""
+    monkeypatch.setattr(plv, "combined_tree_identity", lambda *_a, **_k: None)
+    workspace = SimpleNamespace(
+        request_id=_REQ,
+        repo=tmp_path / "repo",
+        base_oid="c" * 40,
+        path=tmp_path / "worktree",
+        home=tmp_path / "home",
+    )
+    cleaned: list = []
+    red_row = {**_candidate_row(), "command": _CMD}
+
+    def run_validations(_workspace, _commands, **_route):
+        raise ww.ValidationRunError("validation_failed:red", [dict(red_row)])
+
+    def baseline_comparer(*_a, **_k):
+        raise ww.WorkspaceError("baseline_unavailable")
+
+    with pytest.raises(ww.ValidationRunError) as caught:
+        plv.run_full_snapshot_validations(
+            workspace,
+            {"validation": [_CMD]},
+            {},
+            ["tests/test_x.py"],
+            create_snapshot=lambda *_a: (snapshot, {"merged_paths": {}}),
+            cleanup_workspace=lambda *a, **_k: cleaned.append(a),
+            run_validations=run_validations,
+            route_resolver=lambda _metadata: {},
+            baseline_comparer=baseline_comparer,
+        )
+    return caught.value, cleaned
+
+
+def _snapshot(tmp_path: Path, head: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        base_oid=head, repo=tmp_path / "repo", path=tmp_path / "snap", home=tmp_path / "snap-home"
+    )
+
+
+def test_a_red_combined_tree_run_raises_the_same_error_carrying_the_validated_head(
+    claim_and_head, monkeypatch, tmp_path
+):
+    _repo, _claim, head = claim_and_head
+    exc, cleaned = _combined_tree_failure(tmp_path, monkeypatch, _snapshot(tmp_path, head))
+    assert exc.results and exc.results[0]["command"] == _CMD  # rows are untouched
+    assert "baseline_comparison_failed" in str(exc)  # text is untouched
+    assert plv.validated_base_evidence(exc) == {vbt.VALIDATED_OID_FIELD: head}
+    assert len(cleaned) == 1  # the combined tree is still cleaned up
+
+
+def test_a_snapshot_with_an_empty_base_oid_adds_no_field_and_no_new_error(monkeypatch, tmp_path):
+    exc, _cleaned = _combined_tree_failure(tmp_path, monkeypatch, _snapshot(tmp_path, ""))
+    assert not hasattr(exc, vbt.VALIDATED_OID_FIELD)
+    assert plv.validated_base_evidence(exc) == {}
+
+
+def test_tagging_a_double_without_a_base_oid_never_raises():
+    exc = ww.WorkspaceError("x")
+    plv._tag_validated_base(exc, SimpleNamespace())  # the run's own reads of base_oid are not this helper's
+    assert plv.validated_base_evidence(exc) == {}
+
+
+def test_a_failure_that_did_not_come_from_the_combined_tree_adds_no_field():
+    assert plv.validated_base_evidence(ww.WorkspaceError("quality_gate_blocked")) == {}
+    assert plv.validated_base_evidence(ww.ValidationRunError("validation_failed:x", [])) == {}
+
+
+def test_the_finalizer_adds_the_field_before_the_auto_return_plans():
+    source = (_SRC / "aiworkhub" / "process_launcher.py").read_text(encoding="utf-8")
+    wired = source.index("validated_base_evidence(exc)")
+    assert wired < source.index("validation_auto_rework.plan(self.repo, metadata, terminal_state")
+    assert source.count("validated_base_evidence(") == 1
+
+
+def test_red_on_the_validated_head_is_base_failed_when_the_oid_came_from_the_run(
+    claim_and_head, monkeypatch, tmp_path
+):
+    repo, claim, head = claim_and_head
+    exc, _cleaned = _combined_tree_failure(tmp_path, monkeypatch, _snapshot(tmp_path, head))
+    replay, judged = _install_replay(monkeypatch, {head})
+    evidence = {**_evidence(None, claim), **plv.validated_base_evidence(exc)}
+    card = {**_CARD, "terminal_review": {"evidence": evidence}}
+    triage, _packet = auto._base_triage(repo, card, {"adapter_id": _ADAPTER})
+    assert triage["outcome"] == vbt.BASE_FAILED
+    assert judged == [head]
+    assert replay.replays == [head]
+
+
+def test_green_on_the_validated_head_stays_the_candidates_when_the_oid_came_from_the_run(
+    claim_and_head, monkeypatch, tmp_path
+):
+    repo, claim, head = claim_and_head
+    exc, _cleaned = _combined_tree_failure(tmp_path, monkeypatch, _snapshot(tmp_path, head))
+    replay, judged = _install_replay(monkeypatch, {claim})
+    evidence = {**_evidence(None, claim), **plv.validated_base_evidence(exc)}
+    card = {**_CARD, "terminal_review": {"evidence": evidence}}
+    triage, _packet = auto._base_triage(repo, card, {"adapter_id": _ADAPTER})
+    assert triage["outcome"] == vbt.BASE_PASSED
     assert judged == [head]
     assert replay.replays == [head]

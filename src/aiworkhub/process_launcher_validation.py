@@ -1625,6 +1625,9 @@ def run_full_snapshot_validations(
                 if refusal is not None:
                     raise refusal
         return validations, record
+    except WorkspaceError as exc:
+        _tag_validated_base(exc, snapshot)  # NF-2026-03400: the HEAD these rows ran on
+        raise
     finally:
         cleanup_workspace(snapshot.repo, snapshot.path, snapshot.home, background=True)
 
@@ -2345,6 +2348,31 @@ def refusal_attempt_evidence(
     )
     record = getattr(exc, "neighbour_record", None)
     return rows, (dict(record) if isinstance(record, Mapping) else None)
+
+
+def _tag_validated_base(exc: BaseException, snapshot: Any) -> None:
+    """NF-2026-03400: name the combined tree's HEAD on the failure that leaves its run.
+
+    The same exception is re-raised by the caller; a snapshot without a string
+    ``base_oid`` (a test double) tags nothing and never raises.
+    """
+    from .validation_base_triage import VALIDATED_OID_FIELD
+
+    oid = getattr(snapshot, "base_oid", None)
+    if isinstance(oid, str) and oid.strip():
+        setattr(exc, VALIDATED_OID_FIELD, oid.strip())
+
+
+def validated_base_evidence(exc: BaseException) -> dict[str, str]:
+    """NF-2026-03400: the terminal-evidence field a combined-tree failure carries, else ``{}``.
+
+    Only a failure tagged by ``run_full_snapshot_validations`` yields the field, so a
+    failure from the worker's own tree keeps the replay on the claim commit.
+    """
+    from .validation_base_triage import VALIDATED_OID_FIELD
+
+    oid = getattr(exc, VALIDATED_OID_FIELD, None)
+    return {VALIDATED_OID_FIELD: oid} if isinstance(oid, str) and oid.strip() else {}
 
 
 def validation_environment_evidence(

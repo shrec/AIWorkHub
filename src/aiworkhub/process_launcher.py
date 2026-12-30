@@ -10980,6 +10980,7 @@ class ProcessManager:
                         **retained_candidate,
                         **({"worker_final_text": worker_final_text} if worker_final_text else {}),
                         **process_launcher_ext23.exit_evidence(latest),  # NF-2026-03384
+                        **_launcher_validation.validated_base_evidence(exc),  # NF-2026-03400
                         **_launcher_validation.validation_environment_evidence(terminal_state, metadata, validations, required_output_records),
                     }
                     # ``worker_failed``: an attempt that produced no new work is blocked, never sent to review (NF-2026-01370).
