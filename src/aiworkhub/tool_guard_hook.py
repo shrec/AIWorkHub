@@ -2795,6 +2795,15 @@ ACCEPT_IN_FLIGHT_PARTS = (
     "processes",
     ".accept-in-flight",
 )
+# NF-2026-03401: between two host-stage polls of a detached accept the marker is
+# absent, but its job directory holds ``running.lock`` and a ``job.json`` whose
+# owner pid is alive and whose heartbeat (``updated_at``) is recent. The hook stays
+# stdlib-light, so these restate accept_job.JOB_ROOT / JOB_FILE / ACCEPT_JOB_STALL_S
+# and hvs.RUNNING_FILE; tests/test_accept_job_host_wait_visible_nf03401.py pins them.
+ACCEPT_JOB_ROOT_PARTS = (".aiworkhub", "runtime", "accept_jobs")
+ACCEPT_JOB_FILE = "job.json"
+ACCEPT_JOB_RUNNING_FILE = "running.lock"
+ACCEPT_JOB_STALL_SECONDS = 120.0
 # Claude passive Context Graph capture: ``--stop`` runs CLAUDE_CAPTURE_MODULE as a
 # bounded child before its decision. The child stops itself after
 # CLAUDE_CAPTURE_RUN_SECONDS; CLAUDE_CAPTURE_TIMEOUT_SECONDS is the kill
@@ -3032,32 +3041,94 @@ def _accept_marker_task_id(path: Path, now: datetime) -> str | None:
         return None
     if not isinstance(started_at, str):
         return None
+    age = _stamp_age_seconds(started_at, now)
+    if age is None or not -_ACCEPT_IN_FLIGHT_CLOCK_SKEW_SECONDS <= age < _ACCEPT_IN_FLIGHT_MAX_AGE_SECONDS:
+        return None
+    return task_id if _pid_alive(pid) else None
+
+
+def _stamp_age_seconds(text: str, now: datetime) -> float | None:
+    """Seconds since an ISO stamp with a UTC offset; None for anything else."""
+
     try:
-        stamp = datetime.fromisoformat(started_at.strip().replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     if stamp.tzinfo is None:
         return None
-    age = (now - stamp).total_seconds()
-    if not -_ACCEPT_IN_FLIGHT_CLOCK_SKEW_SECONDS <= age < _ACCEPT_IN_FLIGHT_MAX_AGE_SECONDS:
+    return (now - stamp).total_seconds()
+
+
+def _accept_job_task_id(directory: Path, now: datetime) -> str | None:
+    """The task id of one live detached accept job, or None for anything else.
+
+    NF-2026-03401: live is ``running.lock`` present, a parseable ``job.json`` (byte
+    cap as the markers) naming a task id, an alive owner pid and a recent
+    ``updated_at``. ``running.lock`` is tested before any file is opened: a real
+    repository holds hundreds of finished job directories.
+    """
+
+    if not os.path.exists(directory / ACCEPT_JOB_RUNNING_FILE):
+        return None
+    try:
+        with open(directory / ACCEPT_JOB_FILE, "rb") as handle:
+            raw = handle.read(_HEARTBEAT_MAX_BYTES + 1)
+        if len(raw) > _HEARTBEAT_MAX_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    task_id = data.get("task_id")
+    owner = data.get("owner")
+    updated_at = data.get("updated_at")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    pid = owner.get("pid") if isinstance(owner, dict) else None
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return None
+    if not isinstance(updated_at, str):
+        return None
+    age = _stamp_age_seconds(updated_at, now)
+    if age is None or not -_ACCEPT_IN_FLIGHT_CLOCK_SKEW_SECONDS <= age <= ACCEPT_JOB_STALL_SECONDS:
         return None
     return task_id if _pid_alive(pid) else None
 
 
 def _accept_in_flight_task_ids(root: str | Path, now: datetime) -> set[str]:
     """Task ids whose accept is running now: a parseable, recent marker whose
-    process is alive. A missing directory or a bad file contributes nothing."""
+    process is alive, or a live detached accept job (NF-2026-03401: between two
+    host-stage polls no marker stands). A missing directory or a bad file
+    contributes nothing."""
 
     live: set[str] = set()
     try:
         names = sorted(os.listdir(Path(root).joinpath(*ACCEPT_IN_FLIGHT_PARTS)))
     except OSError:
-        return live
+        names = []
     directory = Path(root).joinpath(*ACCEPT_IN_FLIGHT_PARTS)
     for name in names[:_ACCEPT_MARKERS_MAX]:
         if not name.endswith(".json"):
             continue
         task_id = _accept_marker_task_id(directory / name, now)
+        if task_id is not None:
+            live.add(task_id)
+    jobs = Path(root).joinpath(*ACCEPT_JOB_ROOT_PARTS)
+    try:
+        job_names = sorted(os.listdir(jobs))
+    except OSError:
+        return live
+    opened = 0
+    for name in job_names:
+        # Every name is checked for running.lock (one stat); the cap bounds only the
+        # job.json files opened, so finished directories cannot hide a live job.
+        if not os.path.exists(jobs / name / ACCEPT_JOB_RUNNING_FILE):
+            continue
+        if opened >= _ACCEPT_MARKERS_MAX:
+            break
+        opened += 1
+        task_id = _accept_job_task_id(jobs / name, now)
         if task_id is not None:
             live.add(task_id)
     return live

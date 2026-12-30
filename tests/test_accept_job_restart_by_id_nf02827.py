@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import json
 import sys
+import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -173,7 +174,8 @@ def test_a_validating_job_is_reported_and_nothing_starts(
 ):
     # NF-2026-02994: the heartbeat rewrites job.json on its own clock (tested in
     # its own file); this test proves a restart writes nothing, so it is off here.
-    monkeypatch.setattr(accept_job, "_Heartbeat", lambda *_args: contextlib.nullcontext())
+    off = contextlib.nullcontext(types.SimpleNamespace(sleeping=lambda fn: fn))
+    monkeypatch.setattr(accept_job, "_Heartbeat", lambda *_args: off)
     runs.accept = _Accept(hold=True)
     _start()
     try:

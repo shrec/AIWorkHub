@@ -121,6 +121,9 @@ STAGE_UNREPORTED = "unreported"
 # NF-2026-03332: the stage of a job whose accept was seen with a phase and whose
 # marker is gone: the accept has decided, only follow-up steps still run.
 STAGE_FINISHING = "finishing"
+# NF-2026-03401: the stage while ``wait_out_host_pending`` sleeps between two polls of
+# the host stage: no marker stands, yet the accept has not decided.
+STAGE_WAITING_HOST = "waiting_host_stage"
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -351,8 +354,12 @@ def _validating(
     phase = _accept_phase(marker)
     # NF-2026-03332: a marker present now wins; only a run whose heartbeat saw a
     # phase and now finds no marker reads as finishing.
-    if not isinstance(marker, Mapping) and view["progress"].get("stage") == STAGE_FINISHING:
+    stage = view["progress"].get("stage")
+    if not isinstance(marker, Mapping) and stage == STAGE_FINISHING:
         return {**reply, **phase, "phase": STAGE_FINISHING, "hint": FINISHING_HINT}
+    # NF-2026-03401: between two host-stage polls the accept has decided nothing yet.
+    if not isinstance(marker, Mapping) and stage == STAGE_WAITING_HOST:
+        return {**reply, **phase, "phase": STAGE_WAITING_HOST}
     return {**reply, **phase}
 
 
@@ -1271,13 +1278,40 @@ class _Heartbeat:
         self.stage = ""
         self.phase_seen = False
         self.stage_started_at: Any = None
+        # NF-2026-03401: set while ``wait_out_host_pending`` sleeps between two polls.
+        self.waiting = threading.Event()
+        self._beat_lock = threading.Lock()
         self.stop = threading.Event()
         self.thread = threading.Thread(
             target=self._loop, name=f"accept-job-heartbeat-{directory.name[:12]}", daemon=True
         )
 
+    def sleeping(self, sleep_fn: Callable[[float], None]) -> Callable[[float], None]:
+        """``sleep_fn`` wrapped so the record names the wait while it sleeps.
+
+        NF-2026-03401: the poll sleep (15 s) is shorter than the beat (30 s), so the
+        wait writes its own beat on entry. The flag is cleared when the sleep ends:
+        the next beat then reads the probe again, ``finishing`` after the last poll.
+        """
+
+        def _sleep(seconds: float) -> None:
+            self.waiting.set()
+            try:
+                # A beat that cannot be written leaves the last one; the loop names the cause.
+                with contextlib.suppress(Exception):
+                    self.beat()
+                sleep_fn(seconds)
+            finally:
+                self.waiting.clear()
+
+        return _sleep
+
     def beat(self) -> bool:
         """One beat; False once the record belongs to another run (stop beating)."""
+        with self._beat_lock:
+            return self._beat_locked()
+
+    def _beat_locked(self) -> bool:
         from .process_launcher_accept_review import _seconds_since
 
         path = self.directory / JOB_FILE
@@ -1289,6 +1323,8 @@ class _Heartbeat:
         stage, since = _probe_stage(self.in_flight, phase_seen=self.phase_seen)
         if stage not in (STAGE_UNREPORTED, STAGE_FINISHING):
             self.phase_seen = True
+        if self.waiting.is_set():
+            stage, since = STAGE_WAITING_HOST, None
         now = hvs._now()
         if stage != self.stage or self.stage_started_at is None:
             self.stage = stage
@@ -1387,13 +1423,14 @@ def run_job(
     detached = _IN_DETACHED_JOB.set(True)
     try:
         try:
-            with _Heartbeat(directory, token, in_flight):
+            with _Heartbeat(directory, token, in_flight) as heartbeat:
                 # NF-2026-03171: this job has its own heartbeat, so it may outwait a queued or
                 # long stage; a stage that died is already refused by ``accept_step`` itself.
+                # NF-2026-03401: only the sleep between two polls is the named wait.
                 outcome = hvs.wait_out_host_pending(
                     run,
                     wait_seconds=hvs.DEFAULT_RESOURCE_WAIT_SECONDS,
-                    sleep_fn=sleep_fn,
+                    sleep_fn=heartbeat.sleeping(sleep_fn),
                     clock_fn=clock_fn,
                 )
         except Exception as exc:  # noqa: BLE001 -- recorded by name below
