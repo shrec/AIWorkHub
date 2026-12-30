@@ -68,7 +68,9 @@ def fenced_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(dashboard, "_snapshot_read_worker_limit", dashboard._snapshot_read_worker_limit)
     monkeypatch.setattr(repo_policy, "_POLLED_PROBE_THREAD_CLASS", None)
     repo_policy.reset_provider_probe_caches()
-    # Cold, exactly as after a reader restart.
+    # Cold, exactly as after a reader restart, and with no ok verdict shared by
+    # another process: initialize_repository above has just written that stamp.
+    monkeypatch.setattr(task_store, "_quick_check_stamp_path", lambda path: None)
     task_store.reset_storage_readiness_cache()
     dashboard_reader.install_single_thread_fence()
     try:
