@@ -31,6 +31,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from itertools import islice
@@ -254,15 +255,25 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
 
 
+def _utf8(text: str) -> bytes:
+    """``text`` as UTF-8; a lone surrogate becomes ``?`` instead of raising (NF-2026-03397)."""
+    return text.encode("utf-8", "replace")
+
+
+def _one_line(text: str) -> str:
+    """``text`` with every line break collapsed to a space."""
+    return " ".join(text.splitlines())
+
+
 def keep_tail(text: str, limit: int) -> str:
     """The last ``limit`` UTF-8 bytes of ``text``."""
-    data = text.encode("utf-8")
+    data = _utf8(text)
     return text if len(data) <= limit else data[-limit:].decode("utf-8", "ignore")
 
 
 def _clip(text: str, limit: int) -> str:
     """Cut ``text`` to at most ``limit`` UTF-8 bytes, marking whatever was cut."""
-    data = text.encode("utf-8")
+    data = _utf8(text)
     if len(data) <= limit:
         return text
     keep = limit - len(_CLIP_MARK)
@@ -280,10 +291,11 @@ def _bounded_field(value: object, limit: int) -> tuple[object, int]:
     A non-string is serialized first, so a list, dict or None is bounded by its
     JSON text; a value that already fits is kept as it was, with size 0.
     """
-    text = value if isinstance(value, str) else _json(value)
-    size = len(text.encode("utf-8"))
+    data = _utf8(value if isinstance(value, str) else _json(value))
+    text = data.decode("utf-8")  # a lone surrogate is stored as ``?``, so the log stays valid UTF-8
+    size = len(data)
     if size <= limit:
-        return (value if isinstance(value, str) else json.loads(text)), 0
+        return (text if isinstance(value, str) else json.loads(text)), 0
     return _clip(text, limit), size
 
 
@@ -296,8 +308,9 @@ def _bounded_payload(payload: Mapping[str, Any], shrink: int = 0) -> dict[str, A
     ``shrink`` halves every field bound that many times.
     """
     rest = {key: value for key, value in payload.items() if key not in FIELD_BOUNDS}
-    text = _json(rest)
-    size = len(text.encode("utf-8"))
+    data = _utf8(_json(rest))
+    text = data.decode("utf-8")
+    size = len(data)
     if size <= MAX_EVENT_PAYLOAD_BYTES:
         bounded: dict[str, Any] = dict(json.loads(text))
         cut = 0
@@ -328,14 +341,14 @@ def _parsed(lines: Iterable[str]) -> list[dict[str, Any]]:
     return records
 
 
-def _tail_records(path: Path, enough: Callable[[list[dict[str, Any]]], bool]) -> list[dict[str, Any]]:
-    """The newest records of the log at ``path``, read from its end.
+def _tail_windows(path: Path) -> Iterator[tuple[list[str], bool]]:
+    """The whole lines of ``path``'s tail, in windows that double until the file is read whole.
 
-    NF-2026-01233: the window starts at :data:`_TAIL_READ_BYTES` and doubles
-    until ``enough`` holds for the whole lines inside it or the file is read whole.
+    NF-2026-01233: each window is ``(lines, whole_file)``, starting at :data:`_TAIL_READ_BYTES`;
+    a window that begins mid-file drops its first, partial line. Nothing when ``path`` is no file.
     """
     if not path.is_file():
-        return []
+        return
     window = _TAIL_READ_BYTES
     with path.open("rb") as handle:
         size = handle.seek(0, os.SEEK_END)
@@ -345,15 +358,38 @@ def _tail_records(path: Path, enough: Callable[[list[dict[str, Any]]], bool]) ->
             data = handle.read()
             if start:
                 data = data[data.find(b"\n") + 1:] if b"\n" in data else b""
-            records = _parsed(data.decode("utf-8", "ignore").splitlines())
-            if not start or enough(records):
-                return records
+            yield data.decode("utf-8", "ignore").splitlines(), not start
             window *= 2
 
 
+def _tail_records(path: Path, enough: Callable[[list[dict[str, Any]]], bool]) -> list[dict[str, Any]]:
+    """The newest records of the log at ``path``, read from its end.
+
+    The window grows until ``enough`` holds for the records inside it or the file is read whole.
+    """
+    with contextlib.closing(_tail_windows(path)) as windows:
+        for lines, whole in windows:
+            records = _parsed(lines)
+            if whole or enough(records):
+                return records
+    return []
+
+
 def _last_seq(path: Path) -> int:
-    """The highest ``seq`` in the log at ``path``, read from its tail; 0 when none."""
-    return max((int(item["seq"]) for item in _tail_records(path, bool)), default=0)
+    """The ``seq`` of the newest whole record of the log at ``path``; 0 when none.
+
+    Walks the tail from its end and stops at the first valid line, so a torn last line falls
+    back to the line before it and one append parses a line, not the whole tail.
+    """
+    with contextlib.closing(_tail_windows(path)) as windows:
+        for lines, whole in windows:
+            for line in reversed(lines):
+                found = _parsed([line])
+                if found:
+                    return int(found[0]["seq"])
+            if whole:
+                break
+    return 0
 
 
 def _ends_with_newline(path: Path) -> bool:
@@ -504,15 +540,69 @@ def _not_ok(source: str, result: Mapping[str, Any]) -> dict[str, str]:
     return {"source": source, "error": str(result.get("error") or "not_ok")[:240]}
 
 
-def _publish(path: Path, text: str) -> None:
-    """Stage ``text`` beside ``path``, then swap it in through the atomic writer."""
+def _publish(path: Path, text: str | Callable[[], str]) -> None:
+    """Stage ``text`` beside ``path``, then swap it in through the atomic writer.
+
+    A callable is evaluated at the moment of staging, so what it reads of ``path`` is as
+    current as the swap allows.
+    """
+    body = text() if callable(text) else text
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        staging.write_text(text, encoding="utf-8", newline="\n")
+        staging.write_text(body, encoding="utf-8", newline="\n")
         platform_io.atomic_replace(staging, path)
     finally:
         staging.unlink(missing_ok=True)
+
+
+# NF-2026-03397: one lock file per event log serializes seq read, line write and compaction
+# across processes. It is not the turn lock (``active.lock``), which a running turn holds for
+# minutes. The wait is bounded: past it the event is appended without the lock, so a stuck
+# holder never costs an event or the turn.
+EVENT_LOCK_WAIT_SECONDS = 3.0
+_EVENT_LOCK_POLL_SECONDS = 0.01
+# Lock files this thread is inside of: a nested append from the same thread must not wait on itself.
+_event_locks_held = threading.local()
+
+
+def _lock_within(path: Path, wait: float) -> int | None:
+    """The descriptor holding the exclusive lock on ``path``, or None when ``wait`` ran out."""
+    try:
+        fd = platform_io.open_lock_file(path)
+    except OSError:
+        return None
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            platform_io.lock_fd(fd, blocking=False)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(_EVENT_LOCK_POLL_SECONDS)
+
+
+@contextlib.contextmanager
+def _event_lock(path: Path, wait: float) -> Iterator[None]:
+    """Hold the lock file ``path`` for the block, waiting at most ``wait`` seconds for it."""
+    held: set[str] = _event_locks_held.__dict__.setdefault("paths", set())
+    key = str(path)
+    if key in held:
+        yield
+        return
+    fd = _lock_within(path, wait)
+    held.add(key)
+    try:
+        yield
+    finally:
+        held.discard(key)
+        if fd is not None:
+            try:
+                platform_io.unlock_fd(fd)
+            finally:
+                os.close(fd)
 
 
 class SessionStore:
@@ -543,6 +633,7 @@ class SessionStore:
         max_events: int = MAX_LOG_EVENTS,
         keep_closed: int = KEEP_CLOSED_SESSIONS,
         max_bytes: int = MAX_LOG_BYTES,
+        event_lock_wait: float = EVENT_LOCK_WAIT_SECONDS,
     ) -> None:
         if max_events < 1 or keep_closed < 1:
             raise ValueError("max_events and keep_closed must be at least 1")
@@ -551,6 +642,7 @@ class SessionStore:
         self.max_events = max_events
         self.max_bytes = max_bytes
         self.keep_closed = keep_closed
+        self.event_lock_wait = event_lock_wait
 
     @classmethod
     def for_repository(
@@ -704,8 +796,15 @@ class SessionStore:
         ``seq`` reaches a multiple of ``max_events`` or the file would outgrow
         ``max_bytes`` is the log compacted to its newest ``max_events`` records
         within half of ``max_bytes`` and replaced whole through :func:`_publish`.
+        The seq read, the write and the compaction run under the log's own lock file,
+        waited for at most ``event_lock_wait`` seconds; past that the event is still appended.
         """
         path = self._path("events", session_id)
+        with _event_lock(path.with_suffix(".lock"), self.event_lock_wait):
+            return self._append_locked(path, event)
+
+    def _append_locked(self, path: Path, event: Mapping[str, Any]) -> dict[str, Any]:
+        torn = not _ends_with_newline(path)
         seq = _last_seq(path) + 1
         payload = event.get("payload") or {}
         # NF-2026-01233: one shrink per bit of the largest bound reaches empty fields.
@@ -718,21 +817,24 @@ class SessionStore:
             raise ValueError("manager_event_envelope_over_line_cap")
         size = path.stat().st_size if path.is_file() else 0
         if seq % self.max_events == 0 or size + len(line) + 1 > self.max_bytes:
-            lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-            prior = [json.dumps(item, sort_keys=True) for item in _parsed(lines)]
-            kept, room = [line], self.max_bytes // 2 - len(line) - 1
-            for item in reversed(prior[max(0, len(prior) - (self.max_events - 1)):]):
-                room -= len(item) + 1
-                if room < 0:
-                    break
-                kept.append(item)
-            _publish(path, "\n".join(reversed(kept)) + "\n")
+            _publish(path, lambda: self._compacted(path, line))
             return record
         path.parent.mkdir(parents=True, exist_ok=True)
-        torn = not _ends_with_newline(path)
         with path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(("\n" if torn else "") + line + "\n")
         return record
+
+    def _compacted(self, path: Path, line: str) -> str:
+        """The log text after compaction: the newest records that fit, then ``line``."""
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        prior = [json.dumps(item, sort_keys=True) for item in _parsed(lines)]
+        kept, room = [line], self.max_bytes // 2 - len(line) - 1
+        for item in reversed(prior[max(0, len(prior) - (self.max_events - 1)):]):
+            room -= len(item) + 1
+            if room < 0:
+                break
+            kept.append(item)
+        return "\n".join(reversed(kept)) + "\n"
 
     def prune(self) -> list[str]:
         """Delete the oldest closed sessions beyond ``keep_closed``; return their ids."""
@@ -751,6 +853,8 @@ class SessionStore:
             raise ManagerLoopError("session_id_invalid")
         for kind in ("events", "handoffs", "sessions"):
             self._path(kind, session_id).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self._path("events", session_id).with_suffix(".lock").unlink(missing_ok=True)
         if self.read_selection() == session_id:
             self.clear_selection()
 
@@ -915,7 +1019,9 @@ def _render(source: Source) -> str:
 # Handoff ledger: a handoff that carries a ``decisions:`` or ``archive:`` section is cut by
 # section, so a long archive never costs a decision. Anything else (the old done/open/next
 # layout, free text) is not a ledger and keeps today's single-block clip.
-_LEDGER_CUT_ORDER = ("archive", "done", "next", "open", "decisions")
+# NF-2026-03397: the text before the first header is cut after the notes and before any open item.
+_LEDGER_PREAMBLE = "preamble"
+_LEDGER_CUT_ORDER = ("archive", "done", "next", _LEDGER_PREAMBLE, "open", "decisions")
 _LEDGER_HEADER_RE = re.compile(r"^[#*\s]*(decisions|open|next|done|archive):[*\s]*(.*)$", re.IGNORECASE)
 _LEDGER_DECISION_RE = re.compile(r"^[\s*-]*D-(\d+)\s*:")
 _LEDGER_SUPERSEDES_RE = re.compile(r"\(\s*supersedes\s+([^)]*)\)", re.IGNORECASE)
@@ -1017,11 +1123,17 @@ def _ledger_supersede(text: str, ledger: _Ledger) -> str:
 
 
 def _ledger_render(ledger: _Ledger, keep: Mapping[str, int]) -> str:
-    """The ledger with ``keep[name]`` units per section; a cut section ends in ``[truncated]``."""
-    head = list(ledger.head)
+    """The ledger with ``keep[name]`` units per section; a cut section ends in ``[truncated]``.
+
+    ``keep["preamble"]`` is how many lines of the text before the first header stay.
+    """
+    kept_head = keep.get(_LEDGER_PREAMBLE, len(ledger.head))
+    head = list(ledger.head)[:kept_head]
     while head and not head[-1].strip():
         head.pop()
     out = head
+    if head and kept_head < len(ledger.head):
+        out.append("[truncated]")
     for name in ledger.order:
         items = ledger.units[name]
         kept = keep[name]
@@ -1035,8 +1147,9 @@ def _ledger_render(ledger: _Ledger, keep: Mapping[str, int]) -> str:
 
 
 def _ledger_cut(ledger: _Ledger, limit: int) -> str:
-    """Cut ledger lines from the tail of archive, then done, next, open and decisions."""
+    """Cut ledger lines from the tail of archive, done, next, then the preamble, open and decisions."""
     keep = {name: len(ledger.units[name]) for name in ledger.order}
+    keep[_LEDGER_PREAMBLE] = len(ledger.head)
 
     def fits() -> bool:
         return len(_ledger_render(ledger, keep).encode("utf-8")) <= limit
@@ -1044,7 +1157,7 @@ def _ledger_cut(ledger: _Ledger, limit: int) -> str:
     for name in _LEDGER_CUT_ORDER:
         if fits():
             break
-        total = len(ledger.units.get(name, ()))
+        total = len(ledger.head) if name == _LEDGER_PREAMBLE else len(ledger.units.get(name, ()))
         if not total:
             continue
         best, low, high = 0, 1, total - 1
@@ -2584,9 +2697,10 @@ class ManagerOrchestrator:
             f"Mechanical handoff for {session.session_id} ({route}), "
             f"rotated for {reason} after {session.turn_count} turns: {cause}",
             "done:",
-            *([f"- handled: {_clip(text, 300)}" for text in handled[-5:]] or ["- no turns ran"]),
+            # NF-2026-03397: quoted owner text stays on its line, so a pasted `decisions:` is no header.
+            *([f"- handled: {_clip(_one_line(text), 300)}" for text in handled[-5:]] or ["- no turns ran"]),
             "open:",
-            f"- last reply: {_clip(replies[-1], 600)}" if replies else "- no reply was recorded",
+            f"- last reply: {_clip(_one_line(replies[-1]), 600)}" if replies else "- no reply was recorded",
             "next:",
             "- Rebuild the picture from the open cards and state below before acting.",
         ])

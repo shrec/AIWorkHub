@@ -311,8 +311,9 @@ def test_two_idle_status_polls_repeat_the_settings_the_database_and_the_budget_r
 
 
 def test_one_events_call_reads_the_log_tail_twice(monkeypatch: Any, tmp_path: Path) -> None:
-    # events() = SessionStore.events (one tail read) + seq_range (_last_seq, a second tail read, then
-    # the log's first line) + has_session (stat) when the log is empty; counted, update if it is merged.
+    # events() = SessionStore.events (one _tail_records read) + seq_range (_last_seq, which since the
+    # NF-2026-03397 defect 6 fix walks the tail lines itself and no longer goes through _tail_records,
+    # then the log's first line) + has_session (stat) when the log is empty; counted, update if it is merged.
     _install_fakes(monkeypatch)
     assert manager_loop_service.start(tmp_path, "fake", "model-a")["ok"] is True
     assert manager_loop_service.send(tmp_path, "hello")["ok"] is True
@@ -330,5 +331,5 @@ def test_one_events_call_reads_the_log_tail_twice(monkeypatch: Any, tmp_path: Pa
     result = manager_loop_service.events(tmp_path, session_id)
 
     assert result["ok"] is True and result["events"]
-    assert len(tail_reads) == 2
+    assert len(tail_reads) == 1
     assert manager_loop_service.close(tmp_path) == {"ok": True}

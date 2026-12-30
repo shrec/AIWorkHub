@@ -1,6 +1,6 @@
 """Audit of manager_loop's session store, event log, handoff ledger and restart brief.
 
-Each ``xfail(strict=True)`` test asserts the CORRECT behaviour of one proven defect and has a
+Each ``test_audit_*`` test asserts the CORRECT behaviour of one defect (NF-2026-03397) and has a
 passing ``control`` twin with the same setup and a neighbouring input that already works.
 The remaining tests pin branches no other test covers. Everything runs under ``tmp_path``.
 """
@@ -8,6 +8,8 @@ The remaining tests pin branches no other test covers. Everything runs under ``t
 from __future__ import annotations
 
 import json
+import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +17,7 @@ from typing import Any
 import pytest
 
 from aiworkhub import manager_loop as ml
+from aiworkhub import platform_io
 
 REPO_ID = "repo_audit_manager_loop_store"
 SID = "session-0001"
@@ -71,15 +74,6 @@ def _other_writer_before(monkeypatch: pytest.MonkeyPatch, name: str, writer: Any
     monkeypatch.setattr(ml, name, hooked)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "AUDIT high src/aiworkhub/manager_loop.py:721-729 compaction reads the whole log at 721 and "
-        "swaps it in at 729 with no lock: an event another process appends in between (the "
-        "dashboard server and the chat seat's server both write this store) is replaced away "
-        "without a mark; caller ManagerOrchestrator._record_to (:1998) holds only an in-process lock"
-    ),
-)
 def test_audit_compaction_keeps_an_event_a_second_writer_appended_meanwhile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,15 +101,6 @@ def test_control_compaction_keeps_an_event_a_second_writer_appends_afterwards(tm
     assert _seqs(chat_seat)[-2:] == [4, 5]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop.py:709-734 seq is read at 709 and the line written "
-        "at 733 with no cross-process lock: two writers issue the same seq, so a panel poll whose "
-        "cursor already holds that seq (events(after_seq=...), manager_loop_service) never sees "
-        "the second event; caller ManagerOrchestrator._record_to (:1998)"
-    ),
-)
 def test_audit_two_writers_never_share_a_seq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     chat_seat = ml.SessionStore(tmp_path, REPO_ID)
     dashboard = ml.SessionStore(tmp_path, REPO_ID)
@@ -144,15 +129,6 @@ def test_control_two_writers_taking_turns_never_share_a_seq(tmp_path: Path) -> N
 # --- 3. a text that breaks a bound or a reader ---------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True, raises=UnicodeEncodeError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop.py:283-284 _bounded_field measures a field with "
-        "str.encode('utf-8'), which raises on a lone surrogate (a provider JSON string holding a "
-        "split emoji escape such as \\ud83d): append_event (:713) loses the event and the turn "
-        "fails; caller ManagerOrchestrator._record_to (:1998) for every assistant_text event"
-    ),
-)
 def test_audit_a_lone_surrogate_in_a_reply_is_still_logged(tmp_path: Path) -> None:
     store = ml.SessionStore(tmp_path, REPO_ID)
 
@@ -174,16 +150,6 @@ def test_control_a_whole_emoji_in_a_reply_is_logged_and_read_back(tmp_path: Path
 PASTED = "plan\ndecisions:\nD-1: old plan\nD-2: new plan (supersedes D-1)"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "AUDIT medium src/aiworkhub/manager_loop.py:919-962 any line of a handoff that starts with "
-        "'decisions:', 'open:', 'next:', 'done:' or 'archive:' is a ledger header, and "
-        "ManagerOrchestrator._mechanical_handoff (:2587) pastes the owner's raw multi-line text "
-        "under '- handled:': a pasted list turns the handoff into a ledger and _fit_handoff "
-        "(:2518, called by _finish) silently drops the owner's 'D-1' line as 'superseded'"
-    ),
-)
 def test_audit_a_pasted_owner_message_does_not_become_ledger_structure(tmp_path: Path) -> None:
     store = ml.SessionStore(tmp_path, REPO_ID)
     handoff = _mechanical(store, PASTED)
@@ -204,15 +170,6 @@ def test_control_the_same_owner_words_on_one_line_stay_in_the_handoff(tmp_path: 
     assert stored == handoff and "D-1: old plan" in stored
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_loop.py:1021-1034,1059 the text before the first header "
-        "is never cut by section: when a model's preamble alone outgrows the limit every "
-        "decision is dropped first and only the clipped preamble survives; caller _finish (:2518) "
-        "with MAX_HANDOFF_BYTES and BriefBuilder.build (:1155) with the handoff room"
-    ),
-)
 def test_audit_a_long_preamble_does_not_cost_the_decisions() -> None:
     decisions = _decisions(3)
     handoff = "\n".join(["Preamble " + "p" * 600, "decisions:", *decisions, "open:", "- x"])
@@ -255,15 +212,6 @@ def _parsed_lines_for_one_append(
     return sum(parsed)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "AUDIT low src/aiworkhub/manager_loop.py:354-356 appending one event parses the whole "
-        "256 KiB tail (up to max_events lines) only to learn the last seq: 400 JSON parses to "
-        "append one line to a 400-line log, on every event of every turn; caller "
-        "ManagerOrchestrator._record_to (:1998)"
-    ),
-)
 def test_audit_an_append_parses_only_the_last_line_for_its_seq(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,3 +327,76 @@ def test_manager_authority_names_each_refusal(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(manager_ai_tools, "_manager_context", lambda: (None, {"error": "no_identity"}))
     with pytest.raises(ml.ManagerLoopError, match="no_identity"):
         ml._manager_authority(tmp_path)
+
+
+# --- the cross-process event lock (NF-2026-03397) -----------------------------------------------
+
+
+def _event_lock_file(tmp_path: Path) -> Path:
+    return tmp_path / "events" / f"{SID}.lock"
+
+
+def test_two_writers_appending_while_the_log_compacts_never_share_a_seq(tmp_path: Path) -> None:
+    issued: list[list[int]] = [[], []]
+
+    def writer(index: int) -> None:
+        # Separate store, separate lock handle: the same contention two processes would have.
+        store = ml.SessionStore(tmp_path, REPO_ID, max_events=50, event_lock_wait=60.0)
+        for number in range(200):
+            issued[index].append(store.append_event(SID, _event(f"w{index}-{number}"))["seq"])
+
+    threads = [threading.Thread(target=writer, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(issued[0] + issued[1]) == list(range(1, 401))
+    assert all(own == sorted(own) for own in issued)
+    logged = _seqs(ml.SessionStore(tmp_path, REPO_ID))
+    assert logged == sorted(set(logged)) and logged[-1] == 400
+
+
+def test_a_lock_held_past_the_wait_still_lets_the_event_through(tmp_path: Path) -> None:
+    store = ml.SessionStore(tmp_path, REPO_ID, event_lock_wait=0.2)
+    holder = platform_io.open_lock_file(_event_lock_file(tmp_path))
+    platform_io.lock_fd(holder, blocking=False)
+    try:
+        record = store.append_event(SID, _event("through"))
+    finally:
+        platform_io.unlock_fd(holder)
+        os.close(holder)
+
+    assert record["seq"] == 1
+    assert _texts(store) == ["through"]
+
+
+def test_the_event_lock_is_not_the_turn_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ml.SessionStore(tmp_path, REPO_ID, event_lock_wait=0.0)  # one attempt, no wait
+    acquired: list[int | None] = []
+    real = ml._lock_within
+
+    def spy(path: Path, wait: float) -> int | None:
+        acquired.append(real(path, wait))
+        return acquired[-1]
+
+    monkeypatch.setattr(ml, "_lock_within", spy)
+    turn = platform_io.open_lock_file(store.lock_path)
+    platform_io.lock_fd(turn, blocking=False)
+    try:
+        store.append_event(SID, _event("during the turn"))
+    finally:
+        platform_io.unlock_fd(turn)
+        os.close(turn)
+
+    assert len(acquired) == 1 and acquired[0] is not None  # the event lock was free while the turn ran
+    assert _texts(store) == ["during the turn"]
+
+
+def test_a_lone_surrogate_is_stored_replaced_and_the_log_stays_valid_utf8(tmp_path: Path) -> None:
+    store = ml.SessionStore(tmp_path, REPO_ID)
+
+    store.append_event(SID, _event("half an emoji: \ud83d"))
+
+    raw = (tmp_path / "events" / f"{SID}.jsonl").read_bytes()
+    assert json.loads(raw.decode("utf-8"))["payload"]["text"] == "half an emoji: ?"
