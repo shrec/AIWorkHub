@@ -1581,7 +1581,7 @@ def _delete_quick_check_stamp(path: Path) -> None:
         pass
 
 
-def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int) -> None:
+def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int, write_stamp: bool) -> None:
     """Background re-scan for one identity; never raises."""
     global _READINESS_MEMO_GENERATION
     started = time.monotonic()
@@ -1592,7 +1592,7 @@ def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int)
         result = None
     if result != "ok":
         _delete_quick_check_stamp(path)
-    elif generation == _QUICK_CHECK_GENERATION:
+    elif write_stamp and generation == _QUICK_CHECK_GENERATION:
         # Before this thread deregisters: a write that lands later would put an
         # ok stamp back over whatever a newer scan or a reset left there.
         _write_quick_check_stamp(path, key, started_wall)
@@ -1616,7 +1616,7 @@ def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int)
             _READINESS_MEMO_GENERATION += 1
 
 
-def _schedule_quick_check_refresh(path: Path, key: tuple[str, int, int]) -> bool:
+def _schedule_quick_check_refresh(path: Path, key: tuple[str, int, int], write_stamp: bool) -> bool:
     """Start the single background re-scan for ``key``; caller holds the lock.
 
     Returns False only when no thread could be started, so the caller scans
@@ -1626,7 +1626,7 @@ def _schedule_quick_check_refresh(path: Path, key: tuple[str, int, int]) -> bool
         return True
     thread = threading.Thread(
         target=_refresh_quick_check,
-        args=(path, key, _QUICK_CHECK_GENERATION),
+        args=(path, key, _QUICK_CHECK_GENERATION, write_stamp),
         name="aiworkhub-quick-check-refresh",
         daemon=True,
     )
@@ -1650,6 +1650,8 @@ def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
 
     NF-2026-03394: an identity with no verdict in this process but a valid
     shared stamp is served as a stale ok verdict plus the background re-scan.
+    A read-only caller (``wait=False``) never writes the stamp: a hook process
+    often exits mid-write and left an empty temporary file behind.
     """
 
     try:
@@ -1669,17 +1671,17 @@ def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
         cached = _QUICK_CHECK_CACHE.get(key)
         if cached is not None:
             _QUICK_CHECK_CACHE.move_to_end(key)
-            if now - cached[0] <= _QUICK_CHECK_TTL_SECONDS or _schedule_quick_check_refresh(path, key):
+            if now - cached[0] <= _QUICK_CHECK_TTL_SECONDS or _schedule_quick_check_refresh(path, key, wait):
                 return cached[1]
         elif key not in _QUICK_CHECK_FAILED:
             if stamp_ok:
                 # Stored before the thread starts so its fresh verdict is not
                 # overwritten by this stale one.
                 _store_quick_check_ok(key, now - _QUICK_CHECK_TTL_SECONDS - 1.0)
-                if _schedule_quick_check_refresh(path, key):
+                if _schedule_quick_check_refresh(path, key, wait):
                     return "ok"
                 _QUICK_CHECK_CACHE.pop(key, None)
-            if not wait and _schedule_quick_check_refresh(path, key):
+            if not wait and _schedule_quick_check_refresh(path, key, wait):
                 return None
     scan_wall = time.time()
     try:
@@ -1694,7 +1696,8 @@ def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
         return result
     with _QUICK_CHECK_LOCK:
         _store_quick_check_ok(key, now)
-    _write_quick_check_stamp(path, key, scan_wall)
+    if wait:
+        _write_quick_check_stamp(path, key, scan_wall)
     return result
 
 

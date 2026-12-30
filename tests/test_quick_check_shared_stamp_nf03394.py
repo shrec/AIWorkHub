@@ -227,6 +227,23 @@ def test_refresh_stays_registered_until_its_stamp_is_written(
     assert registered, "the ok stamp was still being written after the re-scan had deregistered"
 
 
+@pytest.mark.parametrize("case", ["served_from_stamp", "no_stamp"])
+def test_read_only_caller_never_writes_the_stamp(tmp_path: Path, case: str) -> None:
+    repo, stamp = _ready_repo_with_stamp(tmp_path)
+    if case == "no_stamp":
+        stamp.unlink()
+
+    def files() -> dict[str, tuple[int, bytes]]:
+        return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in stamp.parent.iterdir() if p.is_file()}
+
+    before = files()
+    with task_store.read_only_readiness():
+        assert task_store.storage_readiness(repo).ready
+    _join_refreshes()
+
+    assert files() == before
+
+
 def test_foreground_scan_that_is_not_ok_deletes_stamp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
