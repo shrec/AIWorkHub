@@ -1503,14 +1503,99 @@ def _record_quick_check_failure(key: tuple[str, int, int]) -> None:
         _QUICK_CHECK_FAILED.popitem(last=False)
 
 
+# NF-2026-03394: the ok verdict is shared between processes through a small
+# stamp under the repository's ``.aiworkhub/runtime``: the resolved database path,
+# st_dev, st_ino and the wall-clock start of the scan. A process with no verdict
+# in memory serves a matching stamp as a STALE ok verdict (the background re-scan
+# starts exactly as for an expired in-memory verdict and replaces both). Fail
+# closed: a missing, malformed, mismatched, future, older than 24 h or pre-boot
+# stamp means the foreground scan of today; a scan that is not ok deletes the
+# stamp; a non-ok verdict is never written or served. A failed write or delete
+# is ignored (read-only sandboxed workers). ``quick_check`` called directly
+# (explicit health/repair paths) never reads the stamp.
+_QUICK_CHECK_STAMP_NAME = "task_db_quick_check_ok.json"
+_QUICK_CHECK_STAMP_MAX_AGE_SECONDS = 24 * 3600.0
+
+
+def _quick_check_stamp_path(path: Path) -> Path | None:
+    """The stamp file of the repository owning database ``path`` (None: unknown)."""
+    for parent in path.parents:
+        if parent.name == ".aiworkhub":
+            return parent / "runtime" / _QUICK_CHECK_STAMP_NAME
+    return None
+
+
+def _boot_wall_time() -> float:
+    """Wall-clock time of the last boot (no stdlib boot-time API; Windows and Linux).
+
+    A suspend makes the monotonic clock lag on Linux, which only moves this
+    estimate later and so rejects more stamps: the safe direction.
+    """
+    return time.time() - time.monotonic()
+
+
+def _quick_check_stamp_valid(path: Path, key: tuple[str, int, int]) -> bool:
+    """True only for a readable, well-formed stamp of exactly this database identity."""
+    stamp = _quick_check_stamp_path(path)
+    if stamp is None:
+        return False
+    try:
+        data = json.loads(stamp.read_text(encoding="utf-8"))
+        recorded = (data["path"], data["st_dev"], data["st_ino"])
+        scanned = data["scanned_at"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(data, dict) or data.get("verdict") != "ok":
+        return False
+    if recorded != key or isinstance(scanned, bool) or not isinstance(scanned, (int, float)):
+        return False
+    if any(isinstance(item, bool) for item in recorded):
+        return False
+    now = time.time()
+    # NaN fails every comparison, so it is refused as well.
+    return _boot_wall_time() < scanned <= now and now - scanned <= _QUICK_CHECK_STAMP_MAX_AGE_SECONDS
+
+
+def _write_quick_check_stamp(path: Path, key: tuple[str, int, int], scanned_at: float) -> None:
+    """Record an ok verdict for other processes; a failed write is ignored."""
+    stamp = _quick_check_stamp_path(path)
+    if stamp is None:
+        return
+    payload = {
+        "verdict": "ok", "path": key[0], "st_dev": key[1], "st_ino": key[2], "scanned_at": scanned_at,
+    }
+    try:
+        _atomic_write_json(stamp, payload)
+    except Exception:  # noqa: BLE001 -- the stamp is an optimization, never a failure
+        pass
+
+
+def _delete_quick_check_stamp(path: Path) -> None:
+    """Drop the stamp after a scan that was not ok; a failed delete is ignored."""
+    stamp = _quick_check_stamp_path(path)
+    if stamp is None:
+        return
+    try:
+        stamp.unlink()
+    except OSError:
+        pass
+
+
 def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int) -> None:
     """Background re-scan for one identity; never raises."""
     global _READINESS_MEMO_GENERATION
     started = time.monotonic()
+    started_wall = time.time()
     try:
         result: str | None = quick_check(path)
     except Exception:  # noqa: BLE001 -- an unreadable database is a non-ok verdict
         result = None
+    if result != "ok":
+        _delete_quick_check_stamp(path)
+    elif generation == _QUICK_CHECK_GENERATION:
+        # Before this thread deregisters: a write that lands later would put an
+        # ok stamp back over whatever a newer scan or a reset left there.
+        _write_quick_check_stamp(path, key, started_wall)
     failed = False
     with _QUICK_CHECK_LOCK:
         if _QUICK_CHECK_REFRESHING.get(key) is threading.current_thread():
@@ -1562,6 +1647,9 @@ def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
     returns None ("not verified yet"). It still scans synchronously when the
     last scan of this identity was not ok or no thread could be started, so a
     known-bad database is refused rather than served (fail closed).
+
+    NF-2026-03394: an identity with no verdict in this process but a valid
+    shared stamp is served as a stale ok verdict plus the background re-scan.
     """
 
     try:
@@ -1570,20 +1658,43 @@ def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
         return quick_check(path)
     key = (str(path), info.st_dev, info.st_ino)
     now = time.monotonic()
+    # The stamp is read outside the lock (file IO); the checks below re-verify
+    # under the lock that no verdict or failure appeared meanwhile.
+    stamp_ok = (
+        key not in _QUICK_CHECK_CACHE
+        and key not in _QUICK_CHECK_FAILED
+        and _quick_check_stamp_valid(path, key)
+    )
     with _QUICK_CHECK_LOCK:
         cached = _QUICK_CHECK_CACHE.get(key)
         if cached is not None:
             _QUICK_CHECK_CACHE.move_to_end(key)
             if now - cached[0] <= _QUICK_CHECK_TTL_SECONDS or _schedule_quick_check_refresh(path, key):
                 return cached[1]
-        elif not wait and key not in _QUICK_CHECK_FAILED and _schedule_quick_check_refresh(path, key):
-            return None
-    result = quick_check(path)
-    with _QUICK_CHECK_LOCK:
-        if result != "ok":
+        elif key not in _QUICK_CHECK_FAILED:
+            if stamp_ok:
+                # Stored before the thread starts so its fresh verdict is not
+                # overwritten by this stale one.
+                _store_quick_check_ok(key, now - _QUICK_CHECK_TTL_SECONDS - 1.0)
+                if _schedule_quick_check_refresh(path, key):
+                    return "ok"
+                _QUICK_CHECK_CACHE.pop(key, None)
+            if not wait and _schedule_quick_check_refresh(path, key):
+                return None
+    scan_wall = time.time()
+    try:
+        result = quick_check(path)
+    except Exception:
+        _delete_quick_check_stamp(path)
+        raise
+    if result != "ok":
+        _delete_quick_check_stamp(path)
+        with _QUICK_CHECK_LOCK:
             _record_quick_check_failure(key)
-            return result
+        return result
+    with _QUICK_CHECK_LOCK:
         _store_quick_check_ok(key, now)
+    _write_quick_check_stamp(path, key, scan_wall)
     return result
 
 

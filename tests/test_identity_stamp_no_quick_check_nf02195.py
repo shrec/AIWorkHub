@@ -24,6 +24,9 @@ from aiworkhub import core, task_store  # noqa: E402
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # NF-2026-03394: a cold process with no shared verdict (see
+    # test_quick_check_shared_stamp_nf03394 for the stamp itself).
+    monkeypatch.setattr(task_store, "_quick_check_stamp_path", lambda path: None)
     root = tmp_path / "repo"
     root.mkdir()
     assert task_store.initialize_repository(root)["ok"]

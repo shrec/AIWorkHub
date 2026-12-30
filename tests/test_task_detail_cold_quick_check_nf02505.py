@@ -31,7 +31,10 @@ _NOT_OK = "row 1 missing from index nf02505"
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache():
+def _clean_cache(monkeypatch: pytest.MonkeyPatch):
+    # NF-2026-03394: these tests model a cold process with no shared verdict;
+    # the cross-process stamp is covered by test_quick_check_shared_stamp_nf03394.
+    monkeypatch.setattr(task_store, "_quick_check_stamp_path", lambda path: None)
     task_store.reset_storage_readiness_cache()
     yield
     _join_refreshes()
