@@ -100,10 +100,17 @@ class Record:
         return tuple(self.inputs["passed"])
 
     @property
+    def excluded(self) -> tuple[str, ...]:
+        """The node ids the header left out of the run by exact id (NF-2026-03403): owed to a
+        serial rerun, so never passed and never carried."""
+
+        return tuple(self.inputs.get("excluded", ()))
+
+    @property
     def passed(self) -> frozenset[str]:
         """Every node the record holds as passed: carried and not run again, or finished so."""
 
-        ran = {*self.outcomes, *self.in_flight}
+        ran = {*self.outcomes, *self.in_flight, *self.excluded}
         carried = [node for node in self.carried if node not in ran]
         finished = [node for node, (outcome, _) in self.outcomes.items() if outcome == "passed"]
         return frozenset([*carried, *finished])
@@ -137,7 +144,11 @@ def _header(line: bytes) -> tuple[dict[str, Any] | None, str]:
     passed = inputs.get("passed") if isinstance(inputs, dict) else None
     if not isinstance(value["inputs_digest"], str) or not isinstance(passed, list):
         return None, "header_schema_mismatch"
-    if not all(isinstance(node, str) and node for node in passed):
+    # ``excluded`` is optional; when present it is a list of node ids like ``passed``.
+    excluded = inputs.get("excluded", [])
+    if not isinstance(excluded, list):
+        return None, "header_schema_mismatch"
+    if not all(isinstance(node, str) and node for node in [*passed, *excluded]):
         return None, "header_schema_mismatch"
     return value, ""
 
@@ -219,18 +230,40 @@ def read_record(path: Path) -> tuple[Record | None, str]:
     return Record(inputs, digest, outcomes, in_flight, collected), ""
 
 
-def carried_passed(path: Path) -> frozenset[str]:
-    """The node ids the header at ``path`` carries as passed; none when it cannot be read."""
+def _first_header(path: Path) -> dict[str, Any] | None:
+    """The header at ``path`` read from its first line alone; None when it cannot be."""
 
     try:
         with path.open("rb") as handle:
             first = handle.readline(MAX_RECORD_BYTES + 1)
     except OSError:
-        return frozenset()
+        return None
     if not first.endswith(b"\n"):
-        return frozenset()
-    header, _why = _header(first[:-1])
+        return None
+    return _header(first[:-1])[0]
+
+
+def carried_passed(path: Path) -> frozenset[str]:
+    """The node ids the header at ``path`` carries as passed; none when it cannot be read."""
+
+    header = _first_header(path)
     return frozenset(header["inputs"]["passed"]) if header is not None else frozenset()
+
+
+def skipped_nodes(path: Path) -> frozenset[str]:
+    """Every node id the run must not collect: the header's passed ones it carries and the
+    ones it excludes by exact id (``inputs["excluded"]``, NF-2026-03403); none when the
+    header cannot be read.
+
+    Exact ids only, as ``pytest --deselect`` matches by prefix: a node whose id merely starts
+    with an excluded one still runs.
+    """
+
+    header = _first_header(path)
+    if header is None:
+        return frozenset()
+    inputs = header["inputs"]
+    return frozenset([*inputs["passed"], *inputs.get("excluded", ())])
 
 
 def write_header(path: Path, inputs: Mapping[str, Any], digest: str) -> None:
@@ -286,7 +319,7 @@ class NodeProgress:
         self._file: Any = None
 
     def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> None:
-        carried = carried_passed(self.path)
+        carried = skipped_nodes(self.path)
         dropped = [item for item in items if item.nodeid in carried]
         if dropped:
             config.hook.pytest_deselected(items=dropped)

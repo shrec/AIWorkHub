@@ -971,7 +971,9 @@ def test_a_run_a_crashed_worker_ended_fails_its_step_and_the_rerun_runs_what_it_
     # Never green on the serial rerun, which would pass both failed nodes: the record holds
     # the crashed worker's node unfinished, and its count of what the run collected shows
     # LATER's, which no line names, never started.
-    assert len(runner.argv_of("pytest")) == 1
+    # NF-2026-03403: the step goes on once by itself with what the first run passed; this
+    # response crashes the second run as well, so the step fails with no third run.
+    assert len(runner.argv_of("pytest")) == 2
     assert (
         f"but 3 of the {len(_suite(cut))} node(s) the run collected have no finished outcome "
         f"in {HOST_RECORD} (1 on a worker that crashed, 2 never started); a rerun of this "

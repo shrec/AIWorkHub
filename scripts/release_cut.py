@@ -1470,6 +1470,7 @@ def referencing_tests(
     is_test_module: Callable[[str], bool],
     *,
     workers: int = 1,
+    unreferenced_ok: bool = False,
 ) -> tuple[dict[str, tuple[str, ...]], str]:
     """NF-2026-00976: the test modules under tests/ that reference or load each of ``paths``.
 
@@ -1493,6 +1494,10 @@ def referencing_tests(
     to (``every_test_loads:FILE``), so does a file that is not Python
     (``named_outside_python:FILE``), or a path is followed through more than
     REFERENCE_SCAN_MAX_FOLLOWED files. Either answer is the caller's whole suite.
+
+    ``unreferenced_ok`` (NF-2026-03403, a changed test module: no other test need name it)
+    answers a path no test names with no test for it instead of ``impact_map_unmapped``; the
+    undecided answers stay. Shared by the host cut only; the WSL suite is out of scope.
     """
 
     sources, unreadable = _test_tree_sources(root, workers)
@@ -1535,7 +1540,7 @@ def referencing_tests(
                         return {}, f"impact_map_unmapped_undecided:{path}:{why}"
                     followed.add(relative)
                     pending.append(relative)
-        if not selected:
+        if not selected and not unreferenced_ok:
             return {}, f"impact_map_unmapped:{path}"
     return {test: tuple(sorted(reasons)) for test, reasons in sorted(picked.items())}, ""
 
@@ -2191,6 +2196,9 @@ class ReleaseCut:
         # (_carry); the scratch directory as WSL names it once _wsl_scratch translated it;
         # and HEAD's commit id once this cut asked for it (_head_once).
         self.carried: dict[str, tuple[str, ...]] = {}
+        # NF-2026-03403: the nodes a crashed worker ended, which the continued host run leaves
+        # out by exact id and the serial rerun runs instead (_continue_after_crash).
+        self.left_out: dict[str, tuple[str, ...]] = {}
         self.wsl_scratch: PurePosixPath | None = None
         self._head: str | None = None
         self._head_asked = False
@@ -3555,18 +3563,25 @@ class ReleaseCut:
         return f"{step}{NODE_RERUN_IN_FLIGHT_SUFFIX if nodes else NODE_IN_FLIGHT_SUFFIX}"
 
     def _progress_inputs(
-        self, step: str, since: str | None, passed: Sequence[str]
+        self,
+        step: str,
+        since: str | None,
+        passed: Sequence[str],
+        excluded: Sequence[str] = (),
     ) -> dict[str, Any]:
         """What one suite run's progress record holds for, which keys its header.
 
         The inputs a resume record entry holds for (_resume_inputs), with the node ids the
         run carries as passed in place of the failed ones, so an edited header matches no
-        cut either.
+        cut either. A run that leaves nodes out by exact id (NF-2026-03403) names them
+        under ``excluded``; without any the key is absent, as before.
         """
 
         inputs = self._resume_inputs(step, since, ())
         del inputs["failed"]
         inputs["passed"] = sorted(passed)
+        if excluded:
+            inputs["excluded"] = sorted(excluded)
         return inputs
 
     def _head_once(self) -> str | None:
@@ -3595,7 +3610,8 @@ class ReleaseCut:
             since = None if self._dirty_unvouched() else self._head_once()
         else:
             since = self.release_commit if _is_commit_id(self.release_commit) else None
-        inputs = self._progress_inputs(step, since, self.carried.get(step, ()))
+        carried, left_out = self.carried.get(step, ()), self.left_out.get(step, ())
+        inputs = self._progress_inputs(step, since, carried, left_out)
         _node_progress().write_header(self._progress_path(step), inputs, _resume_digest(inputs))
 
     def _start_record(self, step: str, nodes: Sequence[str] = ()) -> None:
@@ -3647,7 +3663,7 @@ class ReleaseCut:
         if not _is_commit_id(since):
             return skipped("no_commit_recorded")
         if record.inputs_digest != _resume_digest(
-            self._progress_inputs(step, since, record.carried)
+            self._progress_inputs(step, since, record.carried, record.excluded)
         ):
             return skipped("inputs_digest_mismatch")
         targets, reason = self._guarded_impact_targets(since, head_only=True)
@@ -3683,8 +3699,16 @@ class ReleaseCut:
         self._start_record("wsl_tests")
         return self._wsl_in(tree, self._wsl_test_command())
 
-    def _require_finished(self, step: str, done: Completed, log: str) -> None:
-        """Fail ``step`` unless its run's record holds each node the run collected as finished.
+    def _check_record(
+        self, step: str, done: Completed, log: str
+    ) -> tuple[Any, tuple[str, ...], str]:
+        """``(record, crashed, why)``: what ``step``'s run left unfinished in its record.
+
+        ``why`` is the text of the failure, ``""`` when the record holds each node the run
+        collected as finished; ``crashed`` the nodes a crashed worker was running. A record
+        that cannot be read whole, lacks its collected line or names more nodes than it
+        counts raises StepFailed here. _require_finished and _continue_after_crash decide
+        what an unfinished run means.
 
         NF-2026-01147: pytest exits 1 alike for a run whose tests failed and for one a crashed
         worker ended (XDIST_NO_RESTART_OPTION), and 0 for the latter when no node it ran
@@ -3732,7 +3756,7 @@ class ReleaseCut:
             )
         unfinished = [*record.in_flight, *crashed]
         if not unfinished and not never:
-            return
+            return record, (), ""
         counts = (
             (len(record.in_flight), "started and never finished"),
             (len(crashed), "on a worker that crashed"),
@@ -3740,11 +3764,65 @@ class ReleaseCut:
         )
         kinds = ", ".join(f"{count} {kind}" for count, kind in counts if count)
         listed = f": {_listing(unfinished)}" if unfinished else ""
-        raise StepFailed(
+        message = (
             f"{exited}, but {len(unfinished) + never} of the {record.collected} node(s) the "
             f"run collected have no finished outcome in {where} ({kinds}); a rerun of this "
             f"version runs them again{listed}"
         )
+        return record, tuple(crashed), message
+
+    def _require_finished(self, step: str, done: Completed, log: str) -> tuple[str, ...]:
+        """Fail ``step`` unless its run's record holds each node the run collected as finished.
+
+        What _check_record finds unfinished fails the step with its text (NF-2026-01147).
+        Returns the nodes the run's header left out by exact id (NF-2026-03403): they were
+        not collected, so the count above never names them, and they are still owed to the
+        serial rerun, not finished. WSL suites leave none out (out of scope).
+        """
+
+        record, _crashed, shortfall = self._check_record(step, done, log)
+        if shortfall:
+            raise StepFailed(shortfall)
+        return record.excluded
+
+    def _continue_after_crash(
+        self, done: Completed, log: str
+    ) -> tuple[Completed, str, str] | None:
+        """NF-2026-03403: run the host suite once more after a run a crashed worker ended.
+
+        Only for the whole-suite run that streamed its progress record (_streams) and whose
+        record reads whole but names unfinished nodes (_check_record; an unreadable or
+        uncounted record raises as before). HEAD has not moved inside the step, so what the
+        record holds as passed is carried without an impact selection. The nodes a crashed
+        worker was running are left out of the second run by exact id through the progress
+        plugin, never by --deselect, which matches by prefix: they crash the next worker
+        too, so the serial rerun runs them, and the record names them neither as passed nor
+        carried. The first run's log keeps its own name. Once: a crash of the second run
+        fails the step in _require_finished. ``None`` when nothing was unfinished.
+        Otherwise ``(second run, its log, the note for the step's detail)``.
+        """
+
+        if not self._streams("host_tests", self.test_targets):
+            return None
+        record, crashed, shortfall = self._check_record("host_tests", done, log)
+        if not shortfall:
+            return None
+        passed = tuple(sorted(record.passed))
+        self.carried["host_tests"] = passed
+        self.left_out["host_tests"] = crashed
+        first_log = self._write_log("host_tests_crashed", done)
+        note = f"host_tests_continued:passed:{len(passed)}"
+        self.lane_notes["host_tests"] = ";".join(
+            part for part in (self.lane_notes.get("host_tests", ""), note) if part
+        )
+        self._note_test_selection()
+        second = self._host_suite()
+        named = _listing(crashed) if crashed else "no node"
+        text = (
+            f"the run was ended by a crashed worker and continued once: crashed {named}, "
+            f"{len(passed)} passed node(s) carried (first log {first_log})"
+        )
+        return second, self._write_log("host_tests", second), text
 
     def _metadata_full_suite_reason(self) -> str:
         """Why the release metadata requires the whole suite, else ``""``.
@@ -3908,6 +3986,14 @@ class ReleaseCut:
         --allow-dirty path HEAD does not hold out of the map check (``_untracked_allowed``):
         the recorded verdicts describe commits, and no commit holds it. A dirty path HEAD
         does hold, or an untracked one outside --allow-dirty, is checked as before.
+
+        NF-2026-03403: with ``head_only`` and every path the selector saw changed since
+        ``base`` a test module, the map's drift on the other paths says nothing about them, so
+        it no longer refuses with impact_map_stale_dependency. The selection is those test
+        files whole, the tests the selector picked for them, the test modules that name one
+        of them (``referencing_tests``; an undecided answer falls back to the refusal) and
+        the invariants. Any other changed path, or ``head_only`` false, keeps the rule. The
+        WSL suite is out of scope.
         """
 
         neighbours, impact = _impact_modules()
@@ -3977,15 +4063,37 @@ class ReleaseCut:
         # of a cut whose suite did not finds an older one, whose drift since then says nothing
         # about ``base``: it neither picks a test nor refuses the selection.
         since_base = bool(result.changed_paths)
+        # NF-2026-03403: a change of test modules alone makes no dependency of the map stale.
+        only_tests = (
+            head_only
+            and since_base
+            and all(impact.is_test_module(path) for path in result.changed_paths)
+        )
+        drifted = ""
         for path in sorted(set(digests) - set(changed)) if since_base else ():
             # Untracked scratch is no dependency: a map recorded before NF-2026-01148 holds
             # the suite's tmp_path reads under .scratch/, which every cut's basetemp rewrites.
             if impact.is_test_module(path) or impact.is_ignored(path):
                 continue
             if neighbours._map_state(self.root, digests, path):
-                return (), f"impact_map_stale_dependency:{path}"
+                if not only_tests:
+                    return (), f"impact_map_stale_dependency:{path}"
+                drifted = path
+                break
+        named: dict[str, tuple[str, ...]] = {}
+        if drifted:
+            # No test need name a changed test module; an undecided scan is today's refusal.
+            named, unknown = referencing_tests(
+                self.root,
+                list(result.changed_paths),
+                impact.is_test_module,
+                workers=self.workers,
+                unreferenced_ok=True,
+            )
+            if unknown:
+                return (), f"impact_map_stale_dependency:{drifted}"
         entries: dict[str, tuple[str, ...]] = dict(result.selected) if since_base else {}
-        for test, reasons in referencing.items():
+        for test, reasons in (*referencing.items(), *named.items()):
             entries.setdefault(test, reasons)
         for test in neighbours.INVARIANT_TESTS:
             entries.setdefault(test, ("invariant",))
@@ -4070,21 +4178,33 @@ class ReleaseCut:
             self._drop_carried("host_tests", f"pytest_exit_{done.returncode}")
             done = self._host_suite()
         log = self._write_log("host_tests", done)
+        owed: tuple[str, ...] = ()
+        continued = ""
         if done.returncode in PYTEST_VERDICT_EXITS:
             # NF-2026-01147: a run a crashed worker ended exits 1 as well, leaving nodes
-            # unrun, and the serial rerun below never vouches for those.
-            self._require_finished("host_tests", done, log)
+            # unrun, and the serial rerun below never vouches for those. NF-2026-03403: the
+            # whole-suite run goes on once by itself, then owes the crashed nodes to that rerun.
+            again = self._continue_after_crash(done, log)
+            if again is not None:
+                done, log, continued = again
+            if done.returncode in PYTEST_VERDICT_EXITS:
+                owed = self._require_finished("host_tests", done, log)
         cores = max(1, int(self.host.cpu_count or 1))
         detail = f"{_last_line(done.output)} with {self.workers} worker(s) on {cores} core(s)"
-        if done.returncode == 0:
+        if continued:
+            detail = f"{detail}; {continued}"
+        if done.returncode == 0 and not owed:
             self._verdict("host_tests", ())
             return detail
         # Exit 1 names failed tests; any other exit is no verdict about a node. One
-        # serial rerun of those nodes tells full-load time bounds from a real failure.
-        nodes = failing_node_ids(done.output) if done.returncode == 1 else []
-        if not _rerunnable(nodes):
+        # serial rerun of those nodes, and of the ones a crashed worker left out of this
+        # run, tells full-load time bounds from a real failure.
+        failed = failing_node_ids(done.output) if done.returncode == 1 else []
+        nodes = [*dict.fromkeys([*failed, *owed])]
+        if done.returncode not in PYTEST_VERDICT_EXITS or not _rerunnable(nodes):
             raise StepFailed(
                 f"pytest exited {done.returncode}: {_last_line(done.output)} (log {log})"
+                + (f"; {continued}" if continued else "")
             )
         self._verdict("host_tests", nodes)
         self._start_record("host_tests", nodes)
@@ -4094,6 +4214,7 @@ class ReleaseCut:
             raise StepFailed(
                 f"the serial rerun of {len(nodes)} failed node(s) exited {redone.returncode}: "
                 f"{_listing(nodes)} (logs {log}, {rerun_log})"
+                + (f"; {continued}" if continued else "")
             )
         return f"{detail}; {len(nodes)} failed node(s) passed alone: {', '.join(nodes)}"
 

@@ -438,8 +438,10 @@ def test_a_run_whose_record_leaves_a_node_unfinished_fails_its_step_without_a_ve
     assert result.detail == f"{exited}, {why.format(record=record)}"
     # It failed before the serial rerun of the failed nodes, which would have passed them, and
     # before any verdict: no resume record entry vouches for what the run never finished, so a
-    # rerun of the version runs it again.
-    assert len(runner.suites) == 1
+    # rerun of the version runs it again. NF-2026-03403: a host run whose record reads whole
+    # but names unfinished nodes was continued once, and this shape ends the second run alike.
+    continued = step == "host_tests" and shape not in (_uncounted, _overcounted, _unreadable)
+    assert len(runner.suites) == (2 if continued else 1)
     assert release.verdicts == {}
 
 
