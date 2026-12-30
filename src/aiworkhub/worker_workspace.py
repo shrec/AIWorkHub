@@ -10494,12 +10494,14 @@ def _tokenize_validation_command(command: str) -> list[str]:
         lexed = _lex_validation_command(command, ";|<>") if set(command) & operators else []
         separated = any(token and set(token) <= operators for token in lexed)
         # cmd.exe re-parses a batch file's arguments, quoted or not.
-        if lexed and any(token.casefold().endswith((".cmd", ".bat")) for token in argv):
-            separated = True
+        batch = bool(lexed) and any(token.casefold().endswith((".cmd", ".bat")) for token in argv)
     except ValueError as exc:
         raise WorkspaceError(f"validation_parse_failed:{exc}") from exc
-    if separated:
-        raise WorkspaceError(f"validation_shell_syntax_forbidden:{command[:120]}")
+    if separated or batch:
+        hint = "a .cmd/.bat file cannot take ; | < >" if batch else (
+            'rows run without a shell: quote an argument that holds ; | < >, as in ctest -R "a|b"'
+        )
+        raise WorkspaceError(f"validation_shell_syntax_forbidden:{command[:120]}: {hint}")
     if not argv:
         raise WorkspaceError("validation_argv_empty")
     return argv

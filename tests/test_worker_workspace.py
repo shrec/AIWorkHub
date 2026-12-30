@@ -4604,6 +4604,16 @@ def test_validation_pythonpath_preserves_shell_metacharacter_rejection(command: 
         worker_workspace.parse_validation_command(command)
 
 
+def test_an_unquoted_operator_refusal_names_the_quoted_form_that_works() -> None:
+    with pytest.raises(worker_workspace.WorkspaceError) as refused:
+        worker_workspace._tokenize_validation_command("ctest -R alpha|beta")
+    assert str(refused.value).startswith("validation_shell_syntax_forbidden:ctest -R alpha|beta: ")
+    assert 'ctest -R "a|b"' in str(refused.value)
+    assert worker_workspace._tokenize_validation_command('ctest -R "a|b"') == ["ctest", "-R", "a|b"]
+    with pytest.raises(worker_workspace.WorkspaceError, match=r"\.cmd/\.bat file cannot take"):
+        worker_workspace._tokenize_validation_command('run.cmd "a|b"')
+
+
 def test_validation_pythonpath_resolution_is_beneath_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
