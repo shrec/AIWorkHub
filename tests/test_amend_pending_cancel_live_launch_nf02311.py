@@ -32,15 +32,27 @@ STAMP = "2026-01-01T00:00:00+00:00"
 
 
 class _FakeManager:
-    def __init__(self, state: str = "cancelled", *, raises: Exception | None = None) -> None:
+    def __init__(
+        self,
+        state: str = "cancelled",
+        *,
+        raises: Exception | None = None,
+        later: list[str] | None = None,
+    ) -> None:
         self.state = state
         self.raises = raises
+        self.later = list(later or [])  # the states status() reports, one per call
         self.calls: list[tuple[str, str]] = []
 
     def cancel(self, request_id: str, reason: str = "owner_cancelled") -> dict[str, Any]:
         self.calls.append((request_id, reason))
         if self.raises is not None:
             raise self.raises
+        return {"ok": True, "request_id": request_id, "state": self.state}
+
+    def status(self, request_id: str) -> dict[str, Any]:
+        if self.later:
+            self.state = self.later.pop(0)
         return {"ok": True, "request_id": request_id, "state": self.state}
 
 
@@ -221,6 +233,26 @@ def test_live_launch_request_reads_only_a_matching_cancelled_launch() -> None:
     assert task_store._live_launch_request(card) is False
 
 
+def test_a_requested_cancel_is_awaited_and_the_same_call_amends(
+    manager_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _insert_card(manager_repo, "T_WAIT", **CLAIMED)
+    monkeypatch.setattr(manager_card_amend, "CANCEL_SETTLE_POLL_SECONDS", 0.005)
+    manager = _use_manager(
+        monkeypatch,
+        _FakeManager("cancel_requested", later=["cancel_requested", "finalizing", "cancelled"]),
+    )
+
+    result = manager_card_amend.amend_pending(
+        "T_WAIT", allowed_writes=[TEST_FILE], cancel_live_launch=True
+    )
+
+    assert result["ok"] is True, result
+    assert manager.calls == [(REQUEST_ID, "manager_cancel_for_amend")]
+    assert manager.later == []
+    assert _row(manager_repo, "T_WAIT")["status"] == "pending"
+
+
 # --------------------------------------------------------------- regression
 
 
@@ -250,6 +282,8 @@ def test_non_terminal_cancel_refuses_and_leaves_card_unchanged(
 ) -> None:
     _insert_card(manager_repo, "T_NT", **CLAIMED)
     before = _row(manager_repo, "T_NT")
+    monkeypatch.setattr(manager_card_amend, "CANCEL_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(manager_card_amend, "CANCEL_SETTLE_POLL_SECONDS", 0.005)
     manager = _use_manager(monkeypatch, _FakeManager(state))
 
     result = manager_card_amend.amend_pending(

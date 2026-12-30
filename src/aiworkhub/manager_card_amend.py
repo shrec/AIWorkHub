@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -272,6 +273,9 @@ def amend_runner_refusal(runner: str) -> tuple[str, str]:
 
 
 CANCEL_FOR_AMEND_REASON = "manager_cancel_for_amend"
+# How long one amend call waits for a requested cancel to become terminal.
+CANCEL_SETTLE_SECONDS = 15.0
+CANCEL_SETTLE_POLL_SECONDS = 0.5
 # NF-2026-02807: a cancel whose sealed candidate cannot be pinned as the
 # relaunch's predecessor would drop the worker's delta, so it is refused.
 CANCEL_SEALED_DELTA_REMEDY = (
@@ -315,9 +319,17 @@ def _cancel_live_launch_for_amend(
     if sealed_refusal:
         return _sealed_delta_refusal(task_id, sealed_refusal, request_id=request_id), ""
     try:
-        cancelled = process_launcher.default_manager().cancel(
-            request_id, reason=CANCEL_FOR_AMEND_REASON
-        )
+        manager = process_launcher.default_manager()
+        cancelled = manager.cancel(request_id, reason=CANCEL_FOR_AMEND_REASON)
+        if isinstance(cancelled, Mapping) and cancelled.get("state") == "cancel_requested":
+            # The supervisor ends the worker a few seconds after the request.
+            deadline = time.monotonic() + CANCEL_SETTLE_SECONDS
+            while (
+                cancelled.get("state") not in process_launcher.TERMINAL_PROCESS_STATES
+                and time.monotonic() < deadline
+            ):
+                time.sleep(CANCEL_SETTLE_POLL_SECONDS)
+                cancelled = manager.status(request_id)
     except Exception as exc:  # noqa: BLE001 -- refused by name, never treated as cancelled
         return _refusal(
             f"task_amend_pending_refused:cancel_failed:{type(exc).__name__}",
