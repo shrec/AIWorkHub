@@ -130,8 +130,8 @@ def claude_idempotency_key(session_id: str, item_id: str) -> str:
     return f"claude-item-{digest}"
 
 
-def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict[str, Any]:
-    """Append one completed Claude message, redacted, as a manager event."""
+def _claude_event_fields(message: ClaudeChatMessage) -> dict[str, Any]:
+    """The ``append_event`` arguments of one completed Claude message, redacted and bounded."""
     content, redaction = vscode_lm_activity.redact_captured_message(message.content)
     truncated = message.truncated
     full_sha256 = message.full_content_sha256
@@ -153,22 +153,26 @@ def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict
         metadata["truncated"] = True
         metadata["full_content_sha256"] = full_sha256
         metadata["full_content_bytes"] = full_bytes
-    return context_graph.append_event(
-        repo,
-        thread_id=message.session_id,
-        session_id=message.session_id,
-        provider=_PROVIDER,
-        role=message.role,
-        event_type=message.event_type,
-        content=content,
-        source_ref=f"{context_graph.CLAUDE_TRANSCRIPT_REF_PREFIX}{message.item_id}",
-        idempotency_key=claude_idempotency_key(message.session_id, message.item_id),
-        metadata=metadata,
-        occurred_at=message.occurred_at,
+    return {
+        "thread_id": message.session_id,
+        "session_id": message.session_id,
+        "provider": _PROVIDER,
+        "role": message.role,
+        "event_type": message.event_type,
+        "content": content,
+        "source_ref": f"{context_graph.CLAUDE_TRANSCRIPT_REF_PREFIX}{message.item_id}",
+        "idempotency_key": claude_idempotency_key(message.session_id, message.item_id),
+        "metadata": metadata,
+        "occurred_at": message.occurred_at,
         # NF-2026-03008: a resumed/forked session repeats the prior history under the same
         # uuid and a new sessionId; the uuid's first stored event is that message.
-        dedupe_by_source_ref=True,
-    )
+        "dedupe_by_source_ref": True,
+    }
+
+
+def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict[str, Any]:
+    """Append one completed Claude message, redacted, as a manager event."""
+    return context_graph.append_event(repo, **_claude_event_fields(message))
 
 
 # Bound the named-rejection detail so an adversarial transcript cannot grow the
@@ -211,7 +215,7 @@ def capture_claude_records(
             "rejected_records": rejected_records,
             **counts,
         }
-    repaired = False
+    events: list[dict[str, Any]] = []
     for record in records:
         counts["seen"] += 1
         message = extract_claude_completed_message(record)
@@ -232,18 +236,19 @@ def capture_claude_records(
                     }
                 )
             continue
-        if not repaired:
-            # NF-2026-03008: copies stored before the fix go once per batch that writes;
-            # incremental past the recorded mark, so a clean ledger is not rescanned.
-            context_graph.remove_claude_fork_duplicates(repo)
-            repaired = True
-        result = capture_claude_message(repo, message)
-        if result.get("idempotent"):
-            counts["idempotent"] += 1
-        elif result.get("ok") and result.get("event_id"):
-            counts["captured"] += 1
-        else:
-            counts["skipped"] += 1
+        events.append(_claude_event_fields(message))
+    if events:
+        # NF-2026-03008: copies stored before the fix go once per call that writes, before
+        # the append; incremental past the recorded mark, so a clean ledger is not rescanned.
+        context_graph.remove_claude_fork_duplicates(repo)
+        # NF-2026-03393: the whole call is one write transaction, results in input order.
+        for result in context_graph.append_events(repo, events):
+            if result.get("idempotent"):
+                counts["idempotent"] += 1
+            elif result.get("ok") and result.get("event_id"):
+                counts["captured"] += 1
+            else:
+                counts["skipped"] += 1
     return {
         "ok": True,
         "provider": _PROVIDER,

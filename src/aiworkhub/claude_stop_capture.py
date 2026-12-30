@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -66,6 +67,9 @@ CURSOR_SCHEMA_ID = "aiworkhub.claude_stop_capture.cursor.v1"
 # is checked before every message after the first, so one run outlives it by
 # at most a single Context Graph append.
 MAX_MESSAGES_PER_RUN = 100
+# NF-2026-03393: one capture call, and so one write transaction, per this many messages;
+# the deadline is checked between batches, so a run outlives it by at most one batch.
+CAPTURE_BATCH_MESSAGES = 25
 MAX_RUN_SECONDS = CLAUDE_CAPTURE_RUN_SECONDS
 MAX_SCAN_BYTES = _TRANSCRIPT_SCAN_MAX_BYTES
 # A line longer than this cannot hold a capturable message (content bound plus
@@ -476,6 +480,21 @@ def _transcript(path: object) -> Path | None:
     return resolved
 
 
+def _capture_items(root: Path, items: list[_Pending]) -> dict[str, Any] | None:
+    """One ``capture_claude_records`` call over ``items``; its summary, or None when it failed.
+
+    A failed call stored nothing of the batch (one write transaction), so the caller repeats
+    it one message at a time; the idempotency keys make any repeat harmless.
+    """
+    try:
+        summary = context_capture.capture_claude_records(root, [item.record for item in items])
+    except (context_graph.ContextGraphError, sqlite3.Error):
+        return None
+    if not summary.get("ok") or summary.get("seen") != len(items):
+        return None
+    return summary
+
+
 def capture_transcript(
     repo: Path | str,
     transcript_path: str,
@@ -563,22 +582,40 @@ def capture_transcript(
         _write_cursor(cursor_file, session, *passed, kind)
     processed = 0
     deadline = started + max_seconds
-    for index, item in enumerate(pending):
-        # The deadline is checked before every message but the first, so a run
-        # always makes progress and never outlives its bound by more than one
-        # append; the cursor follows every captured message.
-        if index and clock() >= deadline:
+    halted = False
+    for first in range(0, len(pending), CAPTURE_BATCH_MESSAGES):
+        # The deadline is checked before every batch but the first, so a run always makes
+        # progress and never outlives its bound by more than one batch.
+        if first and clock() >= deadline:
             stop_cause = "time_bound"
             break
-        summary = context_capture.capture_claude_records(root, [item.record])
-        if not summary.get("ok") or summary.get("seen") != 1:
-            stop_cause = "capture_unavailable"
+        batch = pending[first : first + CAPTURE_BATCH_MESSAGES]
+        summary = _capture_items(root, batch)
+        if summary is not None:
+            # Committed: the cursor moves once, to the last message of the batch.
+            for key in totals:
+                totals[key] += int(summary.get(key) or 0)
+            processed += len(batch)
+            position = batch[-1].uuid, batch[-1].start
+            _write_cursor(cursor_file, session, *position, kind)
+            continue
+        # The batch failed as a whole and the cursor stayed: one message at a time, so the
+        # cursor still advances up to the message that cannot be stored.
+        for index, item in enumerate(batch):
+            if index and clock() >= deadline:
+                stop_cause, halted = "time_bound", True
+                break
+            summary = _capture_items(root, [item])
+            if summary is None:
+                stop_cause, halted = "capture_unavailable", True
+                break
+            for key in totals:
+                totals[key] += int(summary.get(key) or 0)
+            processed += 1
+            position = item.uuid, item.start
+            _write_cursor(cursor_file, session, *position, kind)
+        if halted:
             break
-        for key in totals:
-            totals[key] += int(summary.get(key) or 0)
-        processed += 1
-        position = item.uuid, item.start
-        _write_cursor(cursor_file, session, *position, kind)
     complete = stop_cause == "end_of_transcript" and processed == len(pending)
     if advance_past_tail and complete and passed:
         # ``passed`` is at or after every collected message: _collect updates it

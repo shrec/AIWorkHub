@@ -16,6 +16,7 @@ import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -690,6 +691,140 @@ def _project_row(con: sqlite3.Connection, row: sqlite3.Row) -> None:
         _edge(con, f"event:{previous['event_uid']}", "PRECEDES", event_node, event_id, timestamp)
 
 
+@dataclass(frozen=True)
+class _PreparedEvent:
+    """One validated, hashed ledger event; built without a database (NF-2026-03393)."""
+
+    thread_id: str
+    session_id: str
+    provider: str
+    role: str
+    event_type: str
+    task_id: str
+    content: str
+    source_ref: str
+    idempotency_key: str
+    metadata_json: str
+    occurred_at: str
+    ingested_at: str
+    content_sha: str
+    dedupe_by_source_ref: bool
+
+
+def _prepare_event(
+    *,
+    thread_id: str,
+    session_id: str,
+    provider: str,
+    role: str,
+    event_type: str,
+    content: str,
+    source_ref: str,
+    idempotency_key: str,
+    task_id: str = "",
+    metadata: Mapping[str, Any] | None = None,
+    occurred_at: str = "",
+    dedupe_by_source_ref: bool = False,
+) -> _PreparedEvent:
+    """Validate and hash one event; raises ``ContextGraphError``, never touches the database."""
+    thread_id = _token(thread_id, "thread_id")
+    session_id = _token(session_id, "session_id")
+    provider = _token(provider, "provider")
+    role = _token(role, "role")
+    if role not in ROLES:
+        raise ContextGraphError("invalid_role")
+    event_type = _token(event_type, "event_type")
+    task_id = _token(task_id, "task_id", required=False)
+    content = _bounded(content, "content", MAX_CONTENT_BYTES, required=False)
+    source_ref = _bounded(source_ref, "source_ref", MAX_SOURCE_REF_BYTES)
+    if not _IDEMPOTENCY_RE.fullmatch(idempotency_key):
+        raise ContextGraphError("invalid_idempotency_key")
+    metadata_json = _metadata(metadata)
+    occurred_at = occurred_at.strip() or datetime.now(timezone.utc).isoformat()
+    occurred_at = _bounded(occurred_at, "occurred_at", 80)
+    return _PreparedEvent(
+        thread_id=thread_id,
+        session_id=session_id,
+        provider=provider,
+        role=role,
+        event_type=event_type,
+        task_id=task_id,
+        content=content,
+        source_ref=source_ref,
+        idempotency_key=idempotency_key,
+        metadata_json=metadata_json,
+        occurred_at=occurred_at,
+        ingested_at=datetime.now(timezone.utc).isoformat(),
+        content_sha=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        dedupe_by_source_ref=dedupe_by_source_ref,
+    )
+
+
+def _insert_prepared_event(
+    con: sqlite3.Connection, repo_id: str, event: _PreparedEvent
+) -> dict[str, Any]:
+    """Store one prepared event inside the caller's open write transaction.
+
+    Returns the result ``append_event`` reports; the caller commits, or rolls back when the
+    result is idempotent and nothing was written.  An earlier event of the same transaction
+    is visible here, so idempotency, ``dedupe_by_source_ref`` and PRECEDES edges hold inside
+    one batch exactly as across single appends.
+    """
+    event_uid = hashlib.sha256(f"{repo_id}\0{event.idempotency_key}".encode()).hexdigest()
+    existing = con.execute(
+        "SELECT event_id,event_uid,occurred_at,content_sha256 FROM conversation_events WHERE event_uid=?",
+        (event_uid,),
+    ).fetchone()
+    if existing is None and event.dedupe_by_source_ref:
+        existing = con.execute(
+            SOURCE_REF_FIRST_EVENT_SQL, (event.source_ref, event.provider)
+        ).fetchone()
+    if existing is not None:
+        # NF-2026-02532: a known key never overwrites its row, but a retry carrying other
+        # content is named, so the caller does not mistake the old row for its own write.
+        existing_sha = str(existing["content_sha256"])
+        return {
+            "ok": True,
+            "idempotent": True,
+            "content_conflict": existing_sha != event.content_sha,
+            "existing_content_sha256": existing_sha,
+            "event_id": int(existing["event_id"]),
+            "event_uid": str(existing["event_uid"]),
+            "occurred_at": str(existing["occurred_at"]),
+        }
+    cur = con.execute(
+        "INSERT INTO conversation_events(event_uid,repo_id,thread_id,session_id,task_id,provider,"
+        "role,event_type,content,metadata_json,source_ref,occurred_at,ingested_at,content_sha256) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (event_uid, repo_id, event.thread_id, event.session_id, event.task_id, event.provider,
+         event.role, event.event_type, event.content, event.metadata_json, event.source_ref,
+         event.occurred_at, event.ingested_at, event.content_sha),
+    )
+    if cur.lastrowid is None:
+        raise ContextGraphError("context_graph_event_id_missing")
+    event_id = int(cur.lastrowid)
+    con.execute(
+        "INSERT INTO conversation_events_fts(rowid,event_uid,content,source_ref) VALUES(?,?,?,?)",
+        (event_id, event_uid, event.content, event.source_ref),
+    )
+    row = con.execute("SELECT * FROM conversation_events WHERE event_id=?", (event_id,)).fetchone()
+    assert row is not None
+    _project_row(con, row)
+    con.execute(
+        "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES('last_event_id',?)",
+        (str(event_id),),
+    )
+    return {
+        "ok": True,
+        "idempotent": False,
+        "schema_id": SCHEMA_ID,
+        "event_id": event_id,
+        "event_uid": event_uid,
+        "occurred_at": event.occurred_at,
+        "content_sha256": event.content_sha,
+    }
+
+
 def append_event(
     repo: Path | str,
     *,
@@ -714,80 +849,83 @@ def append_event(
     """
     if not feature_settings.enabled(repo, "context_graph"):
         return feature_settings.disabled_result("context_graph")
-    thread_id = _token(thread_id, "thread_id")
-    session_id = _token(session_id, "session_id")
-    provider = _token(provider, "provider")
-    role = _token(role, "role")
-    if role not in ROLES:
-        raise ContextGraphError("invalid_role")
-    event_type = _token(event_type, "event_type")
-    task_id = _token(task_id, "task_id", required=False)
-    content = _bounded(content, "content", MAX_CONTENT_BYTES, required=False)
-    source_ref = _bounded(source_ref, "source_ref", MAX_SOURCE_REF_BYTES)
-    if not _IDEMPOTENCY_RE.fullmatch(idempotency_key):
-        raise ContextGraphError("invalid_idempotency_key")
-    metadata_json = _metadata(metadata)
-    occurred_at = occurred_at.strip() or datetime.now(timezone.utc).isoformat()
-    occurred_at = _bounded(occurred_at, "occurred_at", 80)
-    ingested_at = datetime.now(timezone.utc).isoformat()
-    content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
-
+    event = _prepare_event(
+        thread_id=thread_id,
+        session_id=session_id,
+        provider=provider,
+        role=role,
+        event_type=event_type,
+        content=content,
+        source_ref=source_ref,
+        idempotency_key=idempotency_key,
+        task_id=task_id,
+        metadata=metadata,
+        occurred_at=occurred_at,
+        dedupe_by_source_ref=dedupe_by_source_ref,
+    )
     con, repo_id = _connect(repo)
     try:
         _prepare_schema(con)
-        event_uid = hashlib.sha256(f"{repo_id}\0{idempotency_key}".encode()).hexdigest()
         con.execute("BEGIN IMMEDIATE")
-        existing = con.execute(
-            "SELECT event_id,event_uid,occurred_at,content_sha256 FROM conversation_events WHERE event_uid=?",
-            (event_uid,),
-        ).fetchone()
-        if existing is None and dedupe_by_source_ref:
-            existing = con.execute(SOURCE_REF_FIRST_EVENT_SQL, (source_ref, provider)).fetchone()
-        if existing is not None:
+        result = _insert_prepared_event(con, repo_id, event)
+        if result["idempotent"]:
             con.rollback()
-            # NF-2026-02532: a known key never overwrites its row, but a retry carrying other
-            # content is named, so the caller does not mistake the old row for its own write.
-            existing_sha = str(existing["content_sha256"])
-            return {
-                "ok": True,
-                "idempotent": True,
-                "content_conflict": existing_sha != content_sha,
-                "existing_content_sha256": existing_sha,
-                "event_id": int(existing["event_id"]),
-                "event_uid": str(existing["event_uid"]),
-                "occurred_at": str(existing["occurred_at"]),
-            }
-        cur = con.execute(
-            "INSERT INTO conversation_events(event_uid,repo_id,thread_id,session_id,task_id,provider,"
-            "role,event_type,content,metadata_json,source_ref,occurred_at,ingested_at,content_sha256) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_uid, repo_id, thread_id, session_id, task_id, provider, role, event_type,
-             content, metadata_json, source_ref, occurred_at, ingested_at, content_sha),
-        )
-        if cur.lastrowid is None:
-            raise ContextGraphError("context_graph_event_id_missing")
-        event_id = int(cur.lastrowid)
-        con.execute(
-            "INSERT INTO conversation_events_fts(rowid,event_uid,content,source_ref) VALUES(?,?,?,?)",
-            (event_id, event_uid, content, source_ref),
-        )
-        row = con.execute("SELECT * FROM conversation_events WHERE event_id=?", (event_id,)).fetchone()
-        assert row is not None
-        _project_row(con, row)
-        con.execute(
-            "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES('last_event_id',?)",
-            (str(event_id),),
-        )
-        con.commit()
-        return {
-            "ok": True,
-            "idempotent": False,
-            "schema_id": SCHEMA_ID,
-            "event_id": event_id,
-            "event_uid": event_uid,
-            "occurred_at": occurred_at,
-            "content_sha256": content_sha,
-        }
+        else:
+            con.commit()
+        return result
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def append_events(
+    repo: Path | str, events: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Append ``events`` over ONE connection in ONE write transaction (NF-2026-03393).
+
+    Each item holds the keyword arguments of :func:`append_event`; the reply holds one result
+    per item, in order, each equal to what ``append_event`` returns for it.  Every event is
+    validated and hashed before ``BEGIN IMMEDIATE``, so the write lock is held for the inserts
+    only.  An event that fails validation, or whose insert raises ``ContextGraphError``, gets
+    ``{"ok": False, "idempotent": False, "error": <code>}`` as its result and loses none of
+    its neighbours (its own SAVEPOINT).  Any other failure, the commit included, rolls the
+    whole batch back and raises: nothing is reported before the commit succeeded.
+    """
+    if not feature_settings.enabled(repo, "context_graph"):
+        return [feature_settings.disabled_result("context_graph") for _ in events]
+    results: list[dict[str, Any]] = [{} for _ in events]
+    prepared: list[tuple[int, _PreparedEvent]] = []
+    for index, fields in enumerate(events):
+        try:
+            prepared.append((index, _prepare_event(**fields)))
+        except ContextGraphError as exc:
+            results[index] = {"ok": False, "idempotent": False, "error": str(exc)}
+    if not prepared:
+        return results
+    con, repo_id = _connect(repo)
+    try:
+        _prepare_schema(con)
+        con.execute("BEGIN IMMEDIATE")
+        wrote = False
+        for index, event in prepared:
+            con.execute("SAVEPOINT append_one")
+            try:
+                result = _insert_prepared_event(con, repo_id, event)
+            except ContextGraphError as exc:
+                con.execute("ROLLBACK TO append_one")
+                con.execute("RELEASE append_one")
+                results[index] = {"ok": False, "idempotent": False, "error": str(exc)}
+                continue
+            con.execute("RELEASE append_one")
+            results[index] = result
+            wrote = wrote or not result["idempotent"]
+        if wrote:
+            con.commit()
+        else:
+            con.rollback()
+        return results
     except Exception:
         con.rollback()
         raise
@@ -1098,11 +1236,13 @@ def remove_claude_fork_duplicates(repo: Path | str) -> dict[str, Any]:
         top = int(con.execute("SELECT COALESCE(MAX(event_id),0) FROM conversation_events").fetchone()[0])
         if top <= checked:
             return {"ok": True, "removed_events": 0, "checked_through_event_id": checked}
-        removed = _purge_events(
-            con,
-            _FORK_DUPLICATE_WHERE,
-            (checked, CLAUDE_PROVIDER, CLAUDE_TRANSCRIPT_REF_PREFIX, _CLAUDE_TRANSCRIPT_REF_END),
-        )
+        params = (checked, CLAUDE_PROVIDER, CLAUDE_TRANSCRIPT_REF_PREFIX, _CLAUDE_TRANSCRIPT_REF_END)
+        # NF-2026-03393: a read settles whether any copy exists, so a clean ledger costs one
+        # write transaction (the mark) instead of two; _purge_events always opens one.
+        has_copy = con.execute(
+            f"SELECT 1 FROM conversation_events WHERE {_FORK_DUPLICATE_WHERE} LIMIT 1", params
+        ).fetchone()
+        removed = _purge_events(con, _FORK_DUPLICATE_WHERE, params) if has_copy else 0
         con.execute("BEGIN IMMEDIATE")
         if removed:
             con.execute(_STALE_SEARCH_REFS_SQL)
@@ -1658,6 +1798,7 @@ def related(
 
 __all__ = [
     "ContextGraphError", "REPLY_MAX_BYTES", "ReplyBudget", "SCHEMA", "SCHEMA_ID", "append_event",
+    "append_events",
     "append_session_document_in_transaction", "ensure_schema", "get_range",
     "is_test_provider", "is_valid_token", "json_bytes", "rebuild_projection", "record_followup",
     "related", "remove_claude_fork_duplicates", "search", "status", "thread_event_counts",

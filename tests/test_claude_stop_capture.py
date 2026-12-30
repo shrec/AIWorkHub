@@ -220,25 +220,29 @@ def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path, cloc
     assert capture.capture_transcript(repo, str(transcript), SESSION, clock=clock)["captured"] == 0
 
 
-def test_wall_clock_bound_stops_between_messages_and_resumes(tmp_path: Path) -> None:
+def test_wall_clock_bound_stops_between_batches_and_resumes(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _set_context_graph(repo, True)
-    records = [_message(f"w-{index}", "user", f"timed message {index}", repo) for index in range(3)]
+    batch = capture.CAPTURE_BATCH_MESSAGES
+    total = batch + 2
+    records = [
+        _message(f"w-{index}", "user", f"timed message {index}", repo) for index in range(total)
+    ]
     transcript = _write(tmp_path / "session.jsonl", records)
-    # Every clock read jumps past MAX_RUN_SECONDS: one message, then the bound.
+    # Every clock read jumps past MAX_RUN_SECONDS: one batch (NF-2026-03393), then the bound.
     ticks = iter(range(0, 10_000, 100))
 
     first = capture.capture_transcript(
         repo, str(transcript), SESSION, clock=lambda: float(next(ticks))
     )
     assert first["reason"] == "time_bound" and first["complete"] is False
-    assert first["captured"] == 1
-    assert first["cursor"] == "w-0" and _cursor(repo)["uuid"] == "w-0"
+    assert first["captured"] == batch
+    assert first["cursor"] == f"w-{batch - 1}" and _cursor(repo)["uuid"] == f"w-{batch - 1}"
 
     rest = _drain(repo, transcript)
     assert rest["captured"] == 2 and rest["complete"] is True
-    assert _cursor(repo)["uuid"] == "w-2"
-    assert _events(repo) == 3
+    assert _cursor(repo)["uuid"] == f"w-{total - 1}"
+    assert _events(repo) == total
 
 
 def test_partial_last_line_is_not_captured_until_complete(tmp_path: Path) -> None:
