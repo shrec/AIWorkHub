@@ -121,21 +121,20 @@ def _beneath(path: str, folder: str) -> bool:
 
 
 @pytest.fixture
-def tolerant_listing(monkeypatch):
-    """The deny-only plan lists every ancestor up to the drive root; a sandboxed
-    runner cannot list those, which says nothing about the folder rules."""
+def listing_within_tmp(monkeypatch, tmp_path):
+    """The deny-only plan lists every ancestor up to the drive root. What lies beside the
+    test's own directory says nothing about the folder rules: a sandboxed runner cannot
+    list it, and a long suite run leaves more siblings there than the rule cap allows."""
     real = lrr._list_dir
+    base = _real(tmp_path)
 
     def listing(directory):
-        try:
-            return real(directory)
-        except OSError:
-            return []
+        return real(directory) if _beneath(directory, base) else []
 
     monkeypatch.setattr(lrr, "_list_dir", listing)
 
 
-def test_landlock_plan_has_no_rule_on_or_beneath_a_denied_folder(root, tolerant_listing):
+def test_landlock_plan_has_no_rule_on_or_beneath_a_denied_folder(root, listing_within_tmp):
     folder = _real(root / "src")
     inner = root / "src" / "pkg"
     for kwargs in ({}, {"allow_roots": [_real(root)]}):
@@ -146,7 +145,7 @@ def test_landlock_plan_has_no_rule_on_or_beneath_a_denied_folder(root, tolerant_
             assert (_real(root), lrr.LANDLOCK_ACCESS_FS_READ_DIR) in rules
 
 
-def test_landlock_entry_inside_a_denied_folder_is_redundant(root, tolerant_listing):
+def test_landlock_entry_inside_a_denied_folder_is_redundant(root, listing_within_tmp):
     folder = _real(root / "src")
     inner = _real(root / "src" / "a.py")
     rules = lrr.plan_read_layer(read_roots=[], denied=[folder, inner])
@@ -179,7 +178,7 @@ def test_appcontainer_folder_entry_also_denies_a_protected_descendant(root):
     ]
 
 
-def test_receipt_counts_entries_and_directories(root, tmp_path, tolerant_listing):
+def test_receipt_counts_entries_and_directories(root, tmp_path, listing_within_tmp):
     _fill(root / "src" / "big", 5)
     _argv, receipt, _spec = lrr.prepare_launch_visibility(
         backend="landlock",

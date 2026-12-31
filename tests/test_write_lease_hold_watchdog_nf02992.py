@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import threading
@@ -38,6 +39,9 @@ class _Collect(logging.Handler):
 
 @pytest.fixture
 def dumps(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Collect]:
+    # An earlier test of this process can leak a lease with its unclosed connection. It is
+    # held until cyclic GC finalizes it, and these tests read the process-wide registry.
+    gc.collect()
     monkeypatch.setattr(db_writer, "WRITE_LEASE_HOLD_BUDGET_S", _BUDGET_S)
     logger = logging.getLogger(db_writer.__name__)
     handler = _Collect()

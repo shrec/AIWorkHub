@@ -179,12 +179,13 @@ def _timed(path: Path, data: bytes) -> float:
 
 
 def test_a_megabyte_line_without_a_match_is_not_quadratic(tmp_path: Path) -> None:
-    small = b"from aiworkhub import " + b"a, " * 85_000 + b"target_mod_x\n"
+    small = b"from aiworkhub import " + b"a, " * 21_250 + b"target_mod_x\n"
     big = b"from aiworkhub import " + b"a, " * 340_000 + b"target_mod_x\n"
     t_small = _timed(tmp_path / "tests" / "small.py", small)
     t_big = _timed(tmp_path / "tests" / "big.py", big)
-    # Linear: 4x the bytes costs about 4x the time; quadratic would cost about 16x.
-    assert t_big <= 8 * t_small + 0.01
+    # Linear: 16x the bytes costs about 16x the time; quadratic would cost about 256x. The
+    # bound lies 4x from both, so a busy machine does not decide the answer.
+    assert t_big <= 64 * t_small + 0.01
 
 
 def test_an_unclosed_import_list_of_100000_names_is_not_quadratic(tmp_path: Path) -> None:
@@ -192,9 +193,9 @@ def test_an_unclosed_import_list_of_100000_names_is_not_quadratic(tmp_path: Path
         names = b"".join(b"    name_%d,\n" % index for index in range(count))
         return b"from aiworkhub import (\n" + names + b"target_mod_x\n"
 
-    t_small = _timed(tmp_path / "tests" / "small.py", unclosed(25_000))
+    t_small = _timed(tmp_path / "tests" / "small.py", unclosed(6_250))
     t_big = _timed(tmp_path / "tests" / "big.py", unclosed(100_000))
-    assert t_big <= 8 * t_small + 0.01
+    assert t_big <= 64 * t_small + 0.01
 
 
 def test_the_result_keeps_candidate_order_for_any_worker_count(tmp_path: Path) -> None:
