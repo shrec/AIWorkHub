@@ -39,11 +39,16 @@ wrote before the run and nothing rewrites during it, so a worker xdist starts la
 what the others did. A header that cannot be read carries nothing, and the run runs all it
 selected. A write that fails ends the record, which the terminal summary names, and never
 fails the run: whatever the record lacks runs again.
+
+Where a process collects for longer than STACK_SECONDS (half the stall budget) it dumps its
+Python stacks into a file beside the record (``stack_path``), which the stall line names. The
+timer that dumps them is cancelled once collection ends, so no test runs with it armed.
 """
 
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import json
 import os
 from dataclasses import dataclass
@@ -76,6 +81,11 @@ _HEADER_KEYS = frozenset({"schema_id", "inputs", "inputs_digest"})
 _START_KEYS = frozenset({"event", "nodeid"})
 _FINISH_KEYS = frozenset({"event", "nodeid", "outcome", "when"})
 _COLLECTED_KEYS = frozenset({"event", "count"})
+# NF-2026-03413: half of release_cut's STALL_BUDGET_SECONDS (1200 s), after which the stall guard
+# ends a silent run. A process still collecting after this long dumps its stacks beside the record
+# (CollectionStacks). A test sets it on this module; it is not an option.
+STACK_SECONDS = 600.0
+STACK_SUFFIX = ".stacks.txt"
 
 
 @dataclass(frozen=True)
@@ -408,3 +418,119 @@ def pytest_configure(config: Any) -> None:
         progress = NodeProgress(Path(path), reports=not hasattr(config, "workerinput"))
         config.pluginmanager.register(progress, _PLUGIN_NAME)
         config.add_cleanup(progress.close)
+        if progress.reports:
+            # NF-2026-03413: before any worker collects, the stacks an earlier run left go.
+            remove_stacks(progress.path)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_collection(session: Any) -> Any:
+    """Bound this process's collection (NF-2026-03413).
+
+    A process still collecting after STACK_SECONDS dumps its stacks beside the record. The
+    timer is cancelled whenever collection ends, however it ends, so no test runs with it
+    armed: pytest's faulthandler plugin uses the same single timer.
+    """
+
+    watch = _collection_watch(session.config)
+    if watch is None:
+        yield
+        return
+    watch.start()
+    try:
+        yield
+    finally:
+        watch.stop()
+
+
+def _collection_watch(config: Any) -> CollectionStacks | None:
+    """This process's stack watch; None without a record, and in the xdist controller, which
+    collects nothing."""
+
+    progress = config.pluginmanager.get_plugin(_PLUGIN_NAME)
+    if not isinstance(progress, NodeProgress):
+        return None
+    if progress.reports and config.pluginmanager.hasplugin("dsession"):
+        return None
+    workerinput = getattr(config, "workerinput", None)
+    who = "main" if workerinput is None else str(workerinput["workerid"])
+    return CollectionStacks(progress.path, who, STACK_SECONDS)
+
+
+def stack_path(record: Path, who: str) -> Path:
+    """The stack file of the process ``who`` (``main`` or an xdist worker id) beside ``record``."""
+
+    return record.with_name(f"{record.name}.{who}{STACK_SUFFIX}")
+
+
+def _stack_names(record: Path) -> list[str]:
+    """The names of the stack files beside ``record``, of any size; none when they cannot be listed."""
+
+    prefix = f"{record.name}."
+    try:
+        with os.scandir(record.parent) as entries:
+            return [
+                entry.name
+                for entry in entries
+                if entry.name.startswith(prefix)
+                and entry.name.endswith(STACK_SUFFIX)
+                and entry.is_file(follow_symlinks=False)
+            ]
+    except OSError:
+        return []
+
+
+def stack_files(record: Path) -> list[str]:
+    """The names of the non-empty stack files beside ``record``, sorted."""
+
+    named = []
+    for name in _stack_names(record):
+        with contextlib.suppress(OSError):
+            if (record.parent / name).stat().st_size > 0:
+                named.append(name)
+    return sorted(named)
+
+
+def remove_stacks(record: Path) -> None:
+    """Remove the stack files an earlier run of ``record`` left; one that cannot be removed
+    stays, and nothing raises."""
+
+    for name in _stack_names(record):
+        with contextlib.suppress(OSError):
+            (record.parent / name).unlink()
+
+
+class CollectionStacks:
+    """One process's stack file and the faulthandler timer that dumps into it (NF-2026-03413).
+
+    ``start`` opens the file and arms the timer; a file that cannot be opened arms nothing and
+    never fails the run. ``stop`` cancels the timer, closes the file and removes it when no
+    stack was dumped into it.
+    """
+
+    def __init__(self, record: Path, who: str, seconds: float) -> None:
+        self.path = stack_path(record, who)
+        self.seconds = seconds
+        self._file: Any = None
+
+    def start(self) -> None:
+        try:
+            self._file = self.path.open("wb")
+        except OSError:
+            self._file = None
+            return
+        try:
+            faulthandler.dump_traceback_later(self.seconds, repeat=False, file=self._file)
+        except (OSError, RuntimeError, ValueError):
+            self.stop()
+
+    def stop(self) -> None:
+        if self._file is None:
+            return
+        faulthandler.cancel_dump_traceback_later()
+        handle, self._file = self._file, None
+        with contextlib.suppress(OSError):
+            handle.close()
+        with contextlib.suppress(OSError):
+            if self.path.stat().st_size == 0:
+                self.path.unlink()

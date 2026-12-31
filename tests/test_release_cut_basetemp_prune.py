@@ -327,7 +327,10 @@ def test_the_cuts_own_basetemps_are_gone_from_their_names_before_the_thread_dele
             raise TimeoutError("the test never released the prune")
         shutil.rmtree(path, onexc=onexc)
 
-    prune = release_cut.BasetempPrune(tmp_path, CURRENT, rmtree=held).start()
+    prune = release_cut.BasetempPrune(tmp_path, CURRENT, rmtree=held)
+    # What the cut does before its host suite; start() only starts the thread (NF-2026-03413).
+    prune.move_aside()
+    prune.start()
     try:
         assert entered.wait(WAIT_SECONDS), "the prune thread never reached rmtree"
         # Nothing has been deleted yet, and pytest would find neither name.

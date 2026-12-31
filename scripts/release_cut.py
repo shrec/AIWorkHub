@@ -479,18 +479,19 @@ RELEASE_SCRATCH_PARTS: tuple[str, ...] = (".scratch", "release")
 # background (BasetempPrune).
 # NF-2026-03135: a rerun of a cut finds its own, and pytest deletes an existing basetemp
 # serially at its start (about 17 minutes without output, 0.13.50, 2026-12-24), so the cut
-# renames them aside, to BASETEMP_ASIDE_PREFIX and a number, before its first step, and the
-# same background prune deletes what it renamed and every version's leftover of an
-# interrupted prune. The prefix stays short, as the name b does: Windows path length.
+# renames them aside, to BASETEMP_ASIDE_PREFIX and a number, before each start of its host
+# suite (_host_suite); the background prune, started once that suite passed, deletes what it
+# renamed and every version's leftover of an interrupted prune. The prefix stays short, as
+# the name b does: Windows path length.
 HOST_BASETEMP = "b"
 HOST_RERUN_BASETEMP = "br"
 HOST_BASETEMP_DIRS: tuple[str, ...] = (HOST_BASETEMP, HOST_RERUN_BASETEMP)
 BASETEMP_ASIDE_PREFIX = "bx-"
 # More renamed leftovers than this in one version directory leave a basetemp where it is.
 MAX_BASETEMP_ASIDE = 1000
-# How long a cut's report waits for that prune: a cut that fails in its first minute
-# reports at most this much later, and what a prune still running then leaves, the
-# next cut removes.
+# How long a cut's report waits for that prune: a cut that fails before its host suite
+# passed starts no prune, and its renamed basetemps wait for the next cut; a prune still
+# running when the report waits leaves what it has not removed to the next cut.
 BASETEMP_PRUNE_JOIN_SECONDS = 60.0
 MAX_BASELINE_BYTES = 1024 * 1024
 MAX_BASELINE_IDS = 10_000
@@ -848,32 +849,52 @@ def _suite_option(argv: Sequence[str], prefix: str) -> str | None:
     return found[-1] if found else None
 
 
-def _in_flight(argv: Sequence[str], cwd: Path) -> list[str]:
-    """The nodes a suite run's progress record holds as started and not finished.
+def _record_of(argv: Sequence[str], cwd: Path) -> Path | None:
+    """The progress record a suite run names with NODE_PROGRESS_OPTION, under ``cwd``.
 
-    The record is the one the run names with NODE_PROGRESS_OPTION (NF-2026-01131): a host
-    run's path as given, relative to its ``cwd``; a WSL run's /mnt/ path read as the same
-    file under ``cwd``, the repository root, by its RELEASE_SCRATCH_PARTS/VERSION/NAME
-    tail. A run naming none, a WSL path of another shape and a record that cannot be read
-    whole name nothing, and nothing here raises.
+    A host run's path as given, relative to its ``cwd``; a WSL run's /mnt/ path read as the
+    same file under ``cwd``, the repository root, by its RELEASE_SCRATCH_PARTS/VERSION/NAME
+    tail (NF-2026-01131). None for a run naming none, and for a WSL path of another shape.
     """
 
     value = _suite_option(argv, f"{NODE_PROGRESS_OPTION}=")
     if not value:
-        return []
+        return None
     if _is_wsl(argv[0]):
         parts = PurePosixPath(value).parts
         tail = parts[-4:]
         if len(parts) < 5 or ".." in parts or tail[:2] != RELEASE_SCRATCH_PARTS:
-            return []
-        path = cwd.joinpath(*tail)
-    else:
-        path = cwd / value
+            return None
+        return cwd.joinpath(*tail)
+    return cwd / value
+
+
+def _in_flight(argv: Sequence[str], cwd: Path) -> list[str]:
+    """The nodes a suite run's progress record holds as started and not finished.
+
+    A record that cannot be read whole names nothing, and nothing here raises.
+    """
+
+    path = _record_of(argv, cwd)
+    if path is None:
+        return []
     try:
         record, _why = _node_progress().read_record(path)
     except Exception:  # a stalled run's diagnosis never changes how it is reported
         return []
     return list(record.in_flight) if record is not None else []
+
+
+def _stacks_of(argv: Sequence[str], cwd: Path) -> tuple[str, ...]:
+    """NF-2026-03413: the names of the non-empty stack files beside a suite run's record."""
+
+    path = _record_of(argv, cwd)
+    if path is None:
+        return ()
+    try:
+        return tuple(_node_progress().stack_files(path))
+    except Exception:  # a stalled run's diagnosis never changes how it is reported
+        return ()
 
 
 def _run_watched(
@@ -936,7 +957,11 @@ def _run_watched(
     kind, seconds = verdict
     if kind == "timeout":
         raise subprocess.TimeoutExpired(command, seconds, output=out, stderr=err)
-    line = _stall_line(seconds, watched, basetemp, tree.reach, _in_flight(command, cwd))
+    # NF-2026-03413: the WSL run's stall line stays as it is; its stack files are not named.
+    stacks = () if wsl else _stacks_of(command, cwd)
+    line = _stall_line(
+        seconds, watched, basetemp, tree.reach, _in_flight(command, cwd), stacks
+    )
     return Completed(-1, _decode(out, wsl=wsl), f"{_decode(err, wsl=wsl)}\n{line}")
 
 
@@ -987,36 +1012,49 @@ def _progress(
     return sum(drain.size for drain in drains), tests
 
 
+# NF-2026-03413: at most this many of a stalled run's stack files are named on its stall line.
+STACK_FILES_NAMED = 3
+
+
 def _stall_line(
     seconds: float,
     watched: Path | None,
     basetemp: str | None,
     reach: str,
     in_flight: Sequence[str] = (),
+    stacks: Sequence[str] = (),
 ) -> str:
     """A stalled suite run's last stderr line: how long, what was ended, what ran last.
 
     What ran last is the nodes the run's progress record holds as started and not finished
     (_in_flight, NF-2026-01131); without them, on this host, the basetemp entries touched
-    last, the line it always was.
+    last, the line it always was. A process still collecting past its bound left stack files
+    beside its record (_stacks_of, NF-2026-03413): they are named after that line, at most
+    STACK_FILES_NAMED of them, and a stall with none reads exactly as before.
     """
 
     flight = f"; in flight: {_listing(in_flight)}" if in_flight else ""
     if basetemp is None:
         # NF-2026-03193: a first-contact replay has no basetemp, only its output to watch.
-        return f"stalled {seconds:.0f} s (no new output), {reach}"
-    if watched is None:
-        return (
+        text = f"stalled {seconds:.0f} s (no new output), {reach}"
+    elif watched is None:
+        text = (
             f"stalled {seconds:.0f} s (no new output; the WSL basetemp {basetemp} is not "
             f"visible from this host), {reach}{flight}"
         )
-    if in_flight:
-        return f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}{flight}"
-    touched = _basetemp_scan(watched)[1]
-    return (
-        f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}; "
-        f"last touched: {_listing(touched) if touched else 'nothing under the basetemp'}"
-    )
+    elif in_flight:
+        text = (
+            f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}{flight}"
+        )
+    else:
+        touched = _basetemp_scan(watched)[1]
+        text = (
+            f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}; "
+            f"last touched: {_listing(touched) if touched else 'nothing under the basetemp'}"
+        )
+    if not stacks:
+        return text
+    return f"{text}; stacks: {_listing(stacks[:STACK_FILES_NAMED])}"
 
 
 def _listed(directory: str | Path, limit: int) -> list[os.DirEntry[str]]:
@@ -1928,7 +1966,7 @@ def _remove_tree(path: Path, rmtree: Callable[..., Any]) -> str | None:
 
 
 class BasetempPrune:
-    """Removes the host basetemps of earlier cuts on a daemon thread while a cut runs.
+    """Removes the host basetemps of earlier cuts on a daemon thread, once a cut's host suite passed.
 
     NF-2026-02429: each cut leaves its host suite's basetemps (HOST_BASETEMP_DIRS) in its
     scratch directory, ~5 GB a release, and deleting the whole run's measured 203 s, so
@@ -1938,15 +1976,16 @@ class BasetempPrune:
     them stays, and nothing behind a link is touched.
 
     NF-2026-03135: pytest deletes a ``--basetemp`` that exists serially at its start, which
-    measured about 17 minutes without output, so a rerun of ``keep_version`` would stall.
-    ``move_aside`` therefore renames ``keep_version``'s own b and br to BASETEMP_ASIDE_PREFIX
-    names in the same directory before the thread starts (``start`` does it first), and the
-    thread deletes those as it does every version's renamed leftover of an interrupted prune.
-    A rename that fails is recorded and the directory stays, as before. A removal that fails
-    is recorded with its cause and never raised, so a prune cannot change a cut's result.
-    ``run`` moves aside and prunes in the calling thread; ``start`` runs the prune on a
-    daemon thread; ``join`` returns the summary once it ended or its timeout passed, whose
-    state is RUNNING for a prune that has not ended.
+    measured about 17 minutes without output, so each start of a suite must find none.
+    ``move_aside`` renames ``keep_version``'s own b and br to BASETEMP_ASIDE_PREFIX names in
+    the same directory; ReleaseCut calls it before every host suite start (``_host_suite``,
+    the serial rerun included). A rename that fails is recorded and the directory stays, as
+    before. A removal that fails is recorded with its cause and never raised, so a prune
+    cannot change a cut's result. ``run`` moves aside and prunes in the calling thread;
+    ``start`` runs the prune on a daemon thread, which the cut starts only once its host suite
+    passed (NF-2026-03413), so a cut that fails before then deletes nothing; ``join`` returns
+    the summary once it ended or its timeout passed, whose state is RUNNING for a prune that
+    has not ended.
     """
 
     NOT_RUN = "not_run"
@@ -1972,10 +2011,12 @@ class BasetempPrune:
         self._errors: list[str] = []
 
     def start(self) -> BasetempPrune:
-        """Move ``keep_version``'s basetemps aside, then prune on a daemon thread, which the
-        process's exit does not wait for."""
+        """Prune on a daemon thread, which the process's exit does not wait for.
 
-        self.move_aside()
+        NF-2026-03413: the caller moved ``keep_version``'s basetemps aside before its suite
+        (``move_aside``) and starts the thread once that suite passed, so nothing is deleted
+        while a suite collects.
+        """
         thread = threading.Thread(target=self._prune, name="release-basetemp-prune", daemon=True)
         try:
             thread.start()
@@ -2207,8 +2248,9 @@ class ReleaseCut:
         self._untracked: frozenset[str] | None = None
         self._digests: tuple[dict[str, str] | None] | None = None
         # NF-2026-02429: earlier versions' host basetemps, removed on a daemon thread the
-        # cut starts with its first cut step (_run_steps) and joins before it reports.
+        # cut starts once its host suite passed (_run_steps) and joins before it reports.
         self.basetemp_prune = BasetempPrune(self.root, self.version, rmtree=host.rmtree)
+        self._prune_started = False  # NF-2026-03413: set when the thread starts (_run_steps)
         self.pruned_basetemps: dict[str, Any] = self.basetemp_prune.summary()
         self._steps: dict[str, Callable[[], str]] = {
             "version": self._step_version,
@@ -2434,9 +2476,12 @@ class ReleaseCut:
             elif dry_run and name in CUT_STEPS + WATCH_STEPS:
                 self.results.append(StepResult(name, "planned", self._plan(name)))
             else:
-                if name == CUT_STEPS[0]:
-                    # The cut starts: its own old basetemps are renamed aside before pytest
-                    # sees them, and they and earlier versions' go while its suite runs.
+                host_suite_passed = STEPS.index(name) > STEPS.index("host_tests")
+                if host_suite_passed and not self._prune_started:
+                    # NF-2026-03413: the prune starts once the host suite has passed (or a cut that
+                    # carried it did not run it), before the first step after it. A cut that fails
+                    # before then deletes nothing, and its renamed basetemps wait for the next cut.
+                    self._prune_started = True
                     self.basetemp_prune.start()
                 if name == TAIL_STEPS[0] and continue_at is None:
                     self._start_continuation()
@@ -2633,7 +2678,7 @@ class ReleaseCut:
     def _host_test_argv(self, nodes: Sequence[str] = ()) -> list[str]:
         # With nodes: the serial rerun of exactly those ids, in a basetemp of its own
         # because deleting the full run's basetemp measured 203 s; a later cut's
-        # BasetempPrune removes both while its own suite runs, and a rerun of this cut
+        # BasetempPrune removes both once a cut's host suite has passed, and a rerun of this cut
         # renames them aside first, as pytest would delete them serially. Both runs pass the
         # per-test --timeout, so a stuck test fails with its stack instead of hanging,
         # PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends, and right
@@ -3688,8 +3733,14 @@ class ReleaseCut:
         self._note_test_selection()
 
     def _host_suite(self) -> Completed:
-        """The host suite's run of its targets, the record it names started first."""
+        """The host suite's run of its targets, the record it names started first.
 
+        NF-2026-03413: pytest deletes an existing basetemp serially at its start, and a start
+        after a crashed run (_continue_after_crash) finds the basetemps that run filled, so
+        they are renamed aside before every start (move_aside), here at the one place.
+        """
+
+        self.basetemp_prune.move_aside()
         self._start_record("host_tests")
         return self._run(self._host_test_argv())
 
@@ -4208,6 +4259,8 @@ class ReleaseCut:
             )
         self._verdict("host_tests", nodes)
         self._start_record("host_tests", nodes)
+        # NF-2026-03413: the serial rerun's br is renamed aside as _host_suite's b is.
+        self.basetemp_prune.move_aside()
         redone = self._run(self._host_test_argv(nodes))
         rerun_log = self._write_log("host_tests_rerun", redone)
         if redone.returncode != 0:

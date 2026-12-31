@@ -1681,7 +1681,7 @@ def _earlier_cut_scratch(root: Path) -> Path:
     return earlier
 
 
-def test_a_cut_prunes_earlier_versions_basetemps_while_its_host_suite_runs(
+def test_a_cut_prunes_earlier_versions_basetemps_once_its_host_suite_passed(
     tmp_path: Path,
 ) -> None:
     root = _repo(tmp_path)
@@ -1690,22 +1690,18 @@ def test_a_cut_prunes_earlier_versions_basetemps_while_its_host_suite_runs(
     # An earlier attempt of this very cut left its basetemps (NF-2026-03135).
     _write(scratch / "b" / "kept.txt", "an earlier attempt's basetemp")
     _write(scratch / "br" / "kept.txt", "an earlier attempt's rerun basetemp")
-    pruning, suite_ran = threading.Event(), threading.Event()
+    order: list[str] = []
     seen: list[bool] = []
 
     def host_suite(_call: Call) -> None:
-        # The prune started with the cut, so it is under way before this suite ends ...
-        assert pruning.wait(30), "no prune ran beside the host suite"
-        # ... and pytest finds neither basetemp of the earlier attempt to delete serially.
+        # NF-2026-03413: pytest finds neither basetemp of the earlier attempt, renamed aside
+        # before its start, and no prune runs beside the suite: the prune starts once it passed.
+        order.append("suite")
         seen.append((scratch / "b").exists() or (scratch / "br").exists())
-        suite_ran.set()
         return None  # the passing default
 
     def rmtree(path: str, *, onexc: Any) -> None:
-        # ... and it removes only once the suite runs, so the cut never waits for it first.
-        pruning.set()
-        if not suite_ran.wait(30):
-            raise TimeoutError("the host suite never ran beside the prune")
+        order.append("prune")
         shutil.rmtree(path, onexc=onexc)
 
     runner = FakeRunner(root, {"pytest": host_suite})
@@ -1713,6 +1709,8 @@ def test_a_cut_prunes_earlier_versions_basetemps_while_its_host_suite_runs(
 
     assert code == 0, summary["reason"]
     assert seen == [False]
+    # The prune starts once the suite passed, so no deletion precedes the suite (NF-2026-03413).
+    assert order[0] == "suite" and set(order[1:]) == {"prune"}
     removed = [
         f".scratch/release/{CURRENT}/b",
         f".scratch/release/{CURRENT}/br",

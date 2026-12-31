@@ -360,10 +360,23 @@ def test_a_silent_suite_run_is_ended_with_its_tree_and_fails_naming_the_tests_st
     _budget(monkeypatch, HANG_BUDGET_SECONDS)
     cut, work = _cut(tmp_path, "hang")
     # What workers that sit in their current tests leave: each worker's newest directory
-    # names its running test, and an older one names a test that already finished.
-    for relative in ("popen-gw0/test_finished0", "popen-gw0/test_stuck1", "popen-gw1/test_slow0"):
-        (cut.scratch / "b" / relative).mkdir(parents=True)
-        time.sleep(0.05)
+    # names its running test, and an older one names a test that already finished. The cut
+    # renames its earlier basetemps aside before its host suite starts (NF-2026-03413), so
+    # the workers' directories are left after that rename, in the basetemp the run uses.
+    left_by_workers = (
+        "popen-gw0/test_finished0",
+        "popen-gw0/test_stuck1",
+        "popen-gw1/test_slow0",
+    )
+    move_aside = cut.basetemp_prune.move_aside
+
+    def move_aside_then_leave_workers() -> None:
+        move_aside()
+        for relative in left_by_workers:
+            (cut.scratch / "b" / relative).mkdir(parents=True)
+            time.sleep(0.05)
+
+    cut.basetemp_prune.move_aside = move_aside_then_leave_workers
 
     try:
         result = cut._run_step("host_tests")
