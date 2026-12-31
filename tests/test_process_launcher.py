@@ -10949,6 +10949,8 @@ def _quality_reviewer_launch_harness(tmp_path, monkeypatch):
             order.append("thread")
 
     monkeypatch.setattr(process_launcher.core, "create_task", fake_create)
+    # The cards live in memory: a refused launch must not open the developer's own store.
+    monkeypatch.setattr(process_launcher.core, "release_review_wake", lambda *_a: False)
     monkeypatch.setattr(process_launcher.task_engine, "claim_start_exact", fake_claim)
     # The Thread patch below is process-wide: keep the write-lease watchdog out.
     monkeypatch.setattr(db_writer, "_ensure_watchdog", lambda: None)
