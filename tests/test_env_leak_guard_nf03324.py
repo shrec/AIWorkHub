@@ -24,6 +24,8 @@ TOOLCHAINS = os.path.join(tempfile.gettempdir(), "aiworkhub-tests-no-machine-too
 CHILD_TESTS = '''
 import os
 import tempfile
+import threading
+import time
 
 TOOLCHAINS = os.path.join(tempfile.gettempdir(), "aiworkhub-tests-no-machine-toolchains", "toolchains.json")
 
@@ -48,6 +50,14 @@ def test_d_monkeypatch_changes_are_undone_and_pass(monkeypatch):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/elsewhere")
 
 
+def test_e_leaves_a_cleanup_thread():
+    threading.Thread(target=time.sleep, args=(1,), name="aiworkhub-storage-retention", daemon=True).start()
+
+
+def test_f_does_not_meet_that_thread():
+    assert "aiworkhub-storage-retention" not in {thread.name for thread in threading.enumerate()}
+
+
 def test_z_last_is_not_reported():
     assert os.environ["AIWORKHUB_MAX_PROCESSES"] == "8"
 '''
@@ -57,6 +67,8 @@ CHILD_CASES = {
     "test_b_deletes_a_forced_variable",
     "test_c_sees_the_forced_value_again",
     "test_d_monkeypatch_changes_are_undone_and_pass",
+    "test_e_leaves_a_cleanup_thread",
+    "test_f_does_not_meet_that_thread",
     "test_z_last_is_not_reported",
 }
 

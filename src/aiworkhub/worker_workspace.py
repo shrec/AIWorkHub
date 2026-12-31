@@ -4060,6 +4060,10 @@ def _rmtree_workspace_owned(root: Path) -> None:
         try:
             function(target)
         except OSError as exc:
+            # Another cleanup removed it first; Python 3.13 skips this itself. On
+            # Windows the same error also means a path too long: retried below.
+            if isinstance(exc, FileNotFoundError) and not is_windows():
+                return
             if is_windows():
                 try:
                     info = os.lstat(target)

@@ -26,6 +26,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -418,6 +420,9 @@ _GUARDED_ENV = (
     "AIWORKHUB_TOOLCHAINS_FILE",
     "AIWORKHUB_MAX_PROCESSES",
     "GIT_CEILING_DIRECTORIES",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
 )
 _SESSION_OWNED_ENV = frozenset({"AIWORKHUB_MAX_PROCESSES", "GIT_CEILING_DIRECTORIES"})
 _SESSION_PINS: dict[str, str] = {}
@@ -452,6 +457,36 @@ def _env_text(value: str | None) -> str:
     return "<unset>" if value is None else repr(value)
 
 
+# Background jobs the product starts and never waits for. Each ends by itself; loops and idle
+# pool workers are left out, a wait for them would only cost the bound.
+_ONE_SHOT_THREADS = (
+    "aiworkhub-storage-", "aiworkhub-retention-preview", "aiworkhub-quick-check-refresh",
+    "aiworkhub-learning-mining", "aiworkhub-truth-gate", "aiworkhub-recipe-seed:",
+    "workspace-background-delete",
+)
+
+
+def _finish_one_shot_threads(seconds: float = 10.0) -> None:
+    """Let the background jobs a test started end before the next test begins.
+
+    A cleanup sweep left by one test ran git, deleted files and opened stores while a later
+    test counted or replaced exactly those calls: two red CI runs of 0.13.62. Runs after the
+    complete teardown, so a job meets the real functions again; a job still busy at the bound
+    is left as before.
+    """
+    deadline = time.monotonic() + seconds
+    for thread in threading.enumerate():
+        if thread.name.startswith(_ONE_SHOT_THREADS):
+            thread.join(max(0.0, deadline - time.monotonic()))
+    retention = sys.modules.get("aiworkhub.storage_retention")
+    if retention is not None:
+        with retention._AUTO_HYGIENE_GUARD:
+            timers = list(retention._AUTO_HYGIENE_TIMERS.values())
+            retention._AUTO_HYGIENE_TIMERS.clear()
+        for timer in timers:
+            timer.cancel()
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item):
     item.stash[_ENV_BEFORE_KEY] = _env_snapshot()
@@ -462,7 +497,10 @@ def pytest_runtest_setup(item: pytest.Item):
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
     before = item.stash.get(_ENV_BEFORE_KEY, None)
     try:
-        result = yield
+        try:
+            result = yield
+        finally:
+            _finish_one_shot_threads()
     except BaseException:
         # The teardown error is the report; restore silently so later tests see the forced values.
         if before is not None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -173,6 +174,26 @@ def test_a_non_lock_failure_still_fails_closed(tmp_path, monkeypatch, sleeps):
 
     with pytest.raises(worker_workspace.WorkspaceError, match="workspace_cleanup_remove_failed"):
         worker_workspace.cleanup_workspace(repo, path, home)
+    assert sleeps == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows retries with the extended-length path")
+def test_a_file_another_cleanup_removed_first_is_not_a_failure(tmp_path, monkeypatch, sleeps):
+    """The retention sweep and a card's own cleanup can remove one tree at the same time."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    path, home, locked = _layout(tmp_path / "worktrees", "REQ_RACED")
+    real_rmtree = worker_workspace.shutil.rmtree
+
+    def raced(target: Any, *, onexc: Any) -> None:
+        locked.unlink(missing_ok=True)  # what Python 3.12 reports for a file already gone
+        onexc(os.unlink, str(locked), FileNotFoundError(errno.ENOENT, "gone", str(locked)))
+        real_rmtree(target, onexc=onexc)
+
+    monkeypatch.setattr(worker_workspace.shutil, "rmtree", raced)
+
+    assert worker_workspace.cleanup_workspace(repo, path, home) is None
+    assert not path.parent.exists()
     assert sleeps == []
 
 

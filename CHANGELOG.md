@@ -6,7 +6,7 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.62] - 2026-12-31
+## [0.13.62] - 2027-01-01
 
 ### Highlights
 
@@ -130,6 +130,7 @@ Manager Chat:
 Storage:
 
 - The storage cleaner keeps a workspace that a waiting card or a review still needs, and a scratch folder in which something was edited recently (NF-2026-03379, NF-2026-03380)
+- On Linux and macOS with Python 3.12, a card's clean-up no longer fails when the storage cleaner removed the same file a moment earlier
 
 Dashboard:
 
