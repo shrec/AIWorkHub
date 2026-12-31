@@ -74,6 +74,7 @@ from .source_graph_bodygrep_text import (
 )
 from . import source_graph_analytics as sganalytics
 from . import source_graph_ext3 as sgext3
+from . import source_graph_target_suggest as sgsuggest
 from . import source_graph_generation_spare as sgspare
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
@@ -5628,8 +5629,8 @@ def _bodygrep_repo_scope(repo_root: Path) -> tuple[Callable[[str], int], str]:
     return tier, "git_tracked_first"
 
 
-def _bodygrep_cursor_digest(term: str, target: str, budget: int) -> str:
-    payload = f"{term}\x1f{target}\x1f{budget}".encode("utf-8")
+def _bodygrep_cursor_digest(term: str, target: str) -> str:
+    payload = f"{term}\x1f{target}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
@@ -5645,7 +5646,7 @@ def _encode_bodygrep_cursor(
     """
 
     af_hex = after_file.encode("utf-8").hex()
-    base = f"{af_hex}-{int(after_line)}-{_bodygrep_cursor_digest(term, target, budget)}"
+    base = f"{af_hex}-{int(after_line)}-{_bodygrep_cursor_digest(term, target)}"
     if byte_offset is None:
         return base
     return f"{base}-{int(byte_offset)}-{int(offset_line)}"
@@ -5678,7 +5679,7 @@ def _decode_bodygrep_cursor_position(
     # ``str.isdigit()`` accepts Unicode digits (e.g. U+00B2, U+2464) that
     # ``int()`` cannot convert; require an exact ASCII-decimal field so the
     # line offset is always int-convertible and never leaks a ValueError.
-    if digest != _bodygrep_cursor_digest(term, target, budget):
+    if digest != _bodygrep_cursor_digest(term, target):
         raise SourceGraphError("invalid_cursor")
     after_line = _bodygrep_cursor_number(after_line_text)
     byte_offset = _bodygrep_cursor_number(parts[3]) if len(parts) == 5 else 0
@@ -5965,7 +5966,7 @@ def _bodygrep_literal_probe(
 
 def _iter_bodygrep_candidates(
     repo_root: Path, normalized_target: str, exact_target: bool, resume_file: str | None,
-    scan_tier: Callable[[str], int] = _bodygrep_scan_tier,
+    scan_tier: Callable[[str], int] = _bodygrep_scan_tier, name_prefix: bool = False,
 ) -> Iterator[str]:
     """Yield indexed candidate paths in scan order, from one ordered query.
 
@@ -5990,8 +5991,9 @@ def _iter_bodygrep_candidates(
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
-        scope_sql = "file_path LIKE ? ESCAPE '\\'"
-        scope_params = (f"{escaped}/%",)
+        scope_sql = "substr(file_path, 1, ?) = ?" if name_prefix else "file_path LIKE ? ESCAPE '\\'"
+        scope_params = (len(normalized_target), normalized_target) if name_prefix else (
+            f"{escaped}/%",)
         if omit_roots:
             scope_sql += " AND NOT discovery_omitted(file_path)"
     else:
@@ -6333,10 +6335,8 @@ def _bodygrep_scan_page(
     # (NF-2026-01363). A cursor resumes at ``(tier, file_path) >= (tier of
     # resume_file, resume_file)`` and skips lines already returned inside that
     # file, so the rest of the repository stays reachable across pages instead
-    # of the scan ending forever at the first byte-cap or file-cap overrun. The
-    # tier is derived from the cursor's own file, so the same cursor always
-    # yields the same page. The cursor is bound to this exact (term, target,
-    # budget) tuple.
+    # of the scan ending forever at the first byte-cap or file-cap overrun. The tier is
+    # derived from the cursor's own file; the cursor binds (term, target), not the budget.
     resume = _decode_bodygrep_cursor_position(
         cursor, term=cursor_term, target=normalized_target, budget=budget,
     )
@@ -6348,11 +6348,10 @@ def _bodygrep_scan_page(
     resume_offset_line = resume[3] if resume else 0
     exact_target, indexed_target = _bodygrep_target_resolution(repo_root, normalized_target)
     named_scope = False
-    if normalized_target and not indexed_target:
+    name_prefix = sgsuggest.name_prefix_indexed(repo_root, normalized_target, indexed_target)
+    if normalized_target and not indexed_target and not name_prefix:
         if not _bodygrep_target_on_disk(repo_root, normalized_target):
-            # NF-2026-01957: a target naming neither a repository path nor an
-            # indexed directory is refused by name, never answered as a silent
-            # zero-hit scan.
+            # NF-2026-01957: refused by name, never answered as a silent zero-hit scan.
             raise SourceGraphError(f"target_not_found:{normalized_target}")
         # NF-2026-02535: on disk but nothing under it is indexed. A target the policy
         # leaves out and the caller NAMED is searched from disk (NF-2026-03170); any
@@ -6377,7 +6376,7 @@ def _bodygrep_scan_page(
     candidates = (
         sgbodygrepnamed.iter_candidates(repo_root, normalized_target, resume_file, scan_tier)
         if named_scope else _iter_bodygrep_candidates(
-            repo_root, normalized_target, exact_target, resume_file, scan_tier,
+            repo_root, normalized_target, exact_target, resume_file, scan_tier, name_prefix,
         )
     )
     scan_truncated = False
@@ -6764,6 +6763,7 @@ def _bodygrep_scan_page(
         "oversized_files": oversized_skipped[:8],
         "target": normalized_target or None,
         **({"target_scope": "not_indexed"} if named_scope else {}),
+        **({"target_match": "name_prefix"} if name_prefix else {}),
         "cursor": cursor,
         "next_cursor": next_cursor,
         "truncated": bool(output_truncated or scan_truncated or next_cursor is not None),

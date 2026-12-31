@@ -5106,7 +5106,8 @@ def _merge_rework_overlay_payload(
 
             if target is not None:
                 scope = str(target).strip().replace("\\", "/").strip("/")
-                if not _source_graph_mod._row_under_include_roots(relative, (scope,)):
+                prefixed = payload.get("target_match") == "name_prefix" and relative.startswith(scope)
+                if not prefixed and not _source_graph_mod._row_under_include_roots(relative, (scope,)):
                     continue
             for line_number, line in enumerate(lines, 1):
                 if query_lower in line.casefold():
@@ -6977,18 +6978,19 @@ def audit_target_sha256(target: str | None) -> str:
 
 
 _INVALID_CURSOR_HINT = (
-    "a bodygrep cursor belongs to one exact query, target, budget and files_only setting: "
-    "repeat the call with the same four, or start again without a cursor"
+    "a bodygrep cursor belongs to one exact query, target and files_only setting: "
+    "repeat the call with the same three, or start again without a cursor"
 )
 
 
-def _violation_with_hint(ctx: WorkerToolContext, tool: str, reason: str) -> dict[str, Any]:
-    """``_violation`` that explains ``invalid_cursor`` (NF-2026-03170).
-
-    The engine's error token stays the bare ``invalid_cursor`` (the cursor resume retry
-    compares it); only this reply layer adds the hint.
-    """
-
+def _violation_with_hint(
+    ctx: WorkerToolContext, tool: str, reason: str, repo: Any = None,
+) -> dict[str, Any]:
+    """``_violation`` that explains ``invalid_cursor`` and names the nearest real paths."""
+    if reason.startswith("target_not_found:") and repo is not None:
+        from . import source_graph_target_suggest as _suggest_mod
+        target = reason.partition(":")[2]
+        return _violation(ctx, tool, reason, nearest_paths=_suggest_mod.nearest_paths(repo, target))
     if reason != "invalid_cursor":
         return _violation(ctx, tool, reason)
     return _violation(ctx, tool, reason, hint=_INVALID_CURSOR_HINT)
@@ -7163,22 +7165,19 @@ def source_graph_query(
                 valid_next_call=_CONTINUATION_CURSOR_NEXT_CALL["cursor_not_supported_for_mode"],
                 analytic_modes=sorted(SOURCE_GRAPH_ANALYTIC_MODES),
             )
-        # Analytic cursors are short offset:digest tokens (64 bytes). A bodygrep
-        # scan cursor hex-encodes the resume path, so it needs a larger bound.
-        # The bound only rejects unbounded input; the engine still checks the
-        # digest, the path, and the line field.
+        # A bodygrep scan cursor hex-encodes its path, so it takes the larger bound.
         cursor_max_bytes = 4096 if bodygrep_scan_cursor else 64
         bounded_cursor = _bounded_query(cursor, max_bytes=cursor_max_bytes)
         if bounded_cursor is None:
             return _violation_with_hint(ctx, tool, "invalid_cursor")
         cursor = bounded_cursor
-        if files_only:
-            # NF-2026-03170: a files_only cursor is the engine cursor behind a mark.
-            from . import source_graph_bodygrep_named as _named_cursor_mod
-
-            unmarked = _named_cursor_mod.split_files_only_cursor(cursor)
-            if unmarked is None:
-                return _violation_with_hint(ctx, tool, "invalid_cursor")
+        # NF-2026-03170: a files_only cursor carries its own mark: it resumes as files_only.
+        from . import source_graph_bodygrep_named as _named_cursor_mod
+        unmarked = _named_cursor_mod.split_files_only_cursor(cursor)
+        if unmarked is None and files_only:
+            return _violation_with_hint(ctx, tool, "invalid_cursor")
+        if unmarked is not None and bodygrep_scan_cursor:
+            files_only = True
             cursor = unmarked
 
     scope: str | None = None
@@ -7242,7 +7241,7 @@ def source_graph_query(
         )
 
     _source_graph_phase("resolve_binding")
-    from . import source_graph as _source_graph_mod
+    from . import source_graph as _source_graph_mod, source_graph_target_suggest as _suggest_mod
     try:
         if ctx.rework_overlay_packet is None:
             binding = _resolve_source_graph_db(ctx)
@@ -7504,7 +7503,7 @@ def source_graph_query(
                     target=scope, cursor=cursor,
                 )
     except _source_graph_mod.SourceGraphError as exc:
-        return _violation_with_hint(ctx, tool, str(exc)[:160])
+        return _violation_with_hint(ctx, tool, str(exc)[:160], query_repo)
     if read_root_file is None:
         payload, overlay_applied = _apply_rework_overlay_query(
             ctx,
@@ -7580,6 +7579,7 @@ def source_graph_query(
             payload.setdefault("scope", "target_selector")
     elif scope is not None and (
         is_analytic_mode or read_root_file is not None or raw_window_served
+        or isinstance(payload, dict) and payload.get("target_match") == "name_prefix"
     ):
         # A read-root raw window (NF-2026-01092) is already exactly the
         # confined target; it is not a repository-relative prefix to filter.
@@ -7788,6 +7788,7 @@ def source_graph_query(
             return _violation(
                 ctx, tool, "lines_window_unavailable",
                 requested_target=scope,
+                **_suggest_mod.lines_window_detail(payload, query_repo, scope),
                 valid_next_call=(
                     "mode=lines needs an exact file target that Source Graph or the "
                     "worktree can serve and a START-END range inside the file."

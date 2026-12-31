@@ -232,8 +232,8 @@ def test_engine_error_token_stays_exact(named_repo):
 
 @pytest.mark.parametrize(
     "change",
-    [{"query": LITERAL + "_other"}, {"target": "archive/sub"}, {"budget": _BUDGET + 1}],
-    ids=["query", "target", "budget"],
+    [{"query": LITERAL + "_other"}, {"target": "archive/sub"}],
+    ids=["query", "target"],
 )
 def test_reused_cursor_is_invalid_and_the_reply_carries_a_hint(ctx, change):
     cursor = _query(ctx)["next_cursor"]
@@ -244,7 +244,7 @@ def test_reused_cursor_is_invalid_and_the_reply_carries_a_hint(ctx, change):
 
     assert reply["ok"] is False
     assert reply["reason"] == "invalid_cursor"
-    for word in ("query", "target", "budget", "cursor"):
+    for word in ("query", "target", "cursor"):
         assert word in reply["hint"]
 
 
@@ -288,12 +288,13 @@ def test_files_only_cursor_is_bound_to_the_mode_budget_and_query(ctx):
     rows_cursor = _query(ctx)["next_cursor"]
     files_cursor = _query(ctx, files_only=True)["next_cursor"]
     assert _query(ctx, files_cursor, files_only=True)["ok"] is True
+    # The mark carries files_only, and a changed budget is not part of the cursor.
+    assert _query(ctx, files_cursor)["ok"] is True
+    assert _query(ctx, files_cursor, files_only=True, budget=_BUDGET + 1)["ok"] is True
 
     for reply in (
         _query(ctx, rows_cursor, files_only=True),
-        _query(ctx, files_cursor),
         _query(ctx, "fo:", files_only=True),
-        _query(ctx, files_cursor, files_only=True, budget=_BUDGET + 1),
         _query(ctx, files_cursor, files_only=True, query=LITERAL + "_other"),
     ):
         assert reply["ok"] is False

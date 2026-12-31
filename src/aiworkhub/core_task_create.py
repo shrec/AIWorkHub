@@ -729,9 +729,16 @@ def create_task(
                 repo_root(), read_first2, writes2, dependency_writes
             )
     if missing_read_first:
+        from .source_graph_target_suggest import nearest_paths as _nearest_paths
+        nearest = {}
+        for entry in missing_read_first:
+            found = _nearest_paths(repo_root(), entry.split(":", 1)[0])
+            if found:
+                nearest[entry[:240]] = found
         return {
             **_lifecycle_error(f"read_first_path_missing:{missing_read_first[0][:240]}", 2),
             "read_first_missing": [entry[:240] for entry in missing_read_first],
+            "nearest_paths": nearest,
         }
     if read_only:
         if writes2:
