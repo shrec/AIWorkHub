@@ -1456,6 +1456,19 @@ def _stale_reviewer_member(conn: sqlite3.Connection, member: sqlite3.Row) -> boo
     )
 
 
+def _is_decision_outcome_member(member: Any) -> bool:
+    """NF-2026-03412: the one test for "this member is a decision-outcome wake".
+
+    Such a row announces a decision already made, so no rule that drops the wake
+    of a decided card may drop it. A member without an ``episode_id`` (a Row
+    that did not select it, a dict that does not carry it) is not one."""
+    try:
+        episode = member["episode_id"]
+    except (KeyError, IndexError):
+        return False
+    return str(episode or "").startswith(DECISION_OUTCOME_EPISODE_PREFIX)
+
+
 def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
     """The one delivery-eligibility predicate for an outbox member
     (NF-2026-02261): is its task STILL in the terminal state/episode the row
@@ -1470,7 +1483,7 @@ def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) ->
 
     NF-2026-02739: a decision-outcome wake (``DECISION_OUTCOME_EPISODE_PREFIX``)
     passes while its task row exists: the decision it announces is final."""
-    if str(member["episode_id"] or "").startswith(DECISION_OUTCOME_EPISODE_PREFIX):
+    if _is_decision_outcome_member(member):
         return conn.execute(
             "SELECT 1 FROM tasks WHERE task_id=?", (member["task_id"],)
         ).fetchone() is not None
@@ -1487,9 +1500,7 @@ def _outbox_member_held(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
     or the hold expires -- ``_deferred_review_wake_held``, the predicate the
     seed uses. A member that is no longer deliverable is not held: the claim
     supersedes it as before. An unreadable card is not held. Read-only."""
-    if str(member["transition"] or "") != "review_ready" or str(
-        member["episode_id"] or ""
-    ).startswith(DECISION_OUTCOME_EPISODE_PREFIX):
+    if str(member["transition"] or "") != "review_ready" or _is_decision_outcome_member(member):
         return False
     try:
         row = conn.execute(
@@ -1977,7 +1988,12 @@ def _outbox_member_decided(conn: sqlite3.Connection, member: sqlite3.Row) -> boo
     task whose raw ``status`` is done/finished/archived or whose
     ``archived_at`` is set (NF-2026-01112).  ``worker_status`` never counts.
     A missing tasks table or task row is unknown, and unknown is never stale,
-    so the member still wakes the watch.  Read-only."""
+    so the member still wakes the watch.  Read-only.
+
+    NF-2026-03412: a decision-outcome wake (``DECISION_OUTCOME_EPISODE_PREFIX``)
+    is never decided: it announces the decision, so the watch must wake on it."""
+    if _is_decision_outcome_member(member):
+        return False
     if str(member["transition"] or "").strip().lower() not in DECIDED_SKIPPABLE_TRANSITIONS:
         return False
     if not _table_exists(conn, "tasks"):
@@ -2011,7 +2027,11 @@ def peek_batch_decided(conn: sqlite3.Connection, batch: dict | None) -> bool:
     for member in members:
         if not isinstance(member, dict):
             return False
-        row = {"task_id": member.get("task_id"), "transition": member.get("state")}
+        row = {
+            "task_id": member.get("task_id"),
+            "transition": member.get("state"),
+            "episode_id": member.get("episode_id"),
+        }
         if not _outbox_member_decided(conn, row):  # type: ignore[arg-type]
             return False
     return True
@@ -2128,11 +2148,19 @@ def peek_claimable_callback(
             skipped_outbox_ids.update(outbox_ids)
     return {
         "batch_id": batch_id,
+        # NF-2026-03412: only a decision-outcome member names its episode, so
+        # peek_batch_decided can tell it from an ordinary review wake; every
+        # other member keeps the three-key shape its readers already compare.
         "members": [
             {
                 "task_id": str(row["task_id"]),
                 "request_id": str(row["request_id"]),
                 "state": str(row["transition"]),
+                **(
+                    {"episode_id": str(row["episode_id"])}
+                    if _is_decision_outcome_member(row)
+                    else {}
+                ),
             }
             for row in rows
         ],
@@ -2751,12 +2779,9 @@ def rebind_pending_callbacks(
         rows = []
         now = utc_now()
         for row in candidates:
-            if _task_still_in_matching_terminal_state(
-                conn,
-                row["task_id"],
-                row["transition"],
-                row["episode_id"],
-            ):
+            # NF-2026-03412: the one delivery predicate, so a decision-outcome row
+            # is moved with the rest and a stale reviewer row is pruned as the claim does.
+            if _outbox_member_deliverable(conn, row):
                 rows.append(row)
                 continue
             conn.execute(
@@ -2930,7 +2955,7 @@ def adopt_pending_callbacks(
         batches: set[str] = set()
         for row in candidates:
             key = (row["task_id"], row["transition"], row["episode_id"])
-            if not _task_still_in_matching_terminal_state(conn, *key):
+            if not _outbox_member_deliverable(conn, row):
                 continue  # stale: prune/claim supersede it, adoption never revives it
             mine = conn.execute(
                 "SELECT state FROM callback_outbox WHERE task_id=? AND provider=? "
@@ -3041,7 +3066,7 @@ def prune_stale_pending_callbacks(
     conn.execute("BEGIN IMMEDIATE")
     try:
         candidates = conn.execute(
-            "SELECT outbox_id, batch_id, task_id, transition, episode_id "
+            "SELECT outbox_id, batch_id, task_id, transition, episode_id, request_id "
             "FROM callback_outbox WHERE state='pending'" + provider_where +
             " ORDER BY created_at ASC, outbox_id ASC",
             params,
@@ -3050,9 +3075,7 @@ def prune_stale_pending_callbacks(
         touched_batches: set[str] = set()
         now = utc_now()
         for row in candidates:
-            if _task_still_in_matching_terminal_state(
-                conn, row["task_id"], row["transition"], row["episode_id"],
-            ):
+            if _outbox_member_deliverable(conn, row):
                 continue
             conn.execute(
                 "UPDATE callback_outbox SET state='superseded', "
@@ -3403,6 +3426,8 @@ def _outbox_member_settled_by_decision(
     (accept, reject_review, archive, supersede): its review wake is decided
     even when the card went back to ``pending``.  Unknown is never decided.
     """
+    if _is_decision_outcome_member(member):
+        return False  # NF-2026-03412: an outcome wake is never settled by a decision
     if _outbox_member_decided(conn, member):
         return True
     if str(member["transition"] or "").strip().lower() not in DECIDED_SKIPPABLE_TRANSITIONS:
@@ -3428,7 +3453,7 @@ def _settle_batch_inside_transaction(
     member -- or no inflight member at all -- is left untouched.
     """
     members = conn.execute(
-        "SELECT outbox_id, task_id, request_id, transition FROM callback_outbox "
+        "SELECT outbox_id, task_id, request_id, transition, episode_id FROM callback_outbox "
         "WHERE batch_id=? AND state='inflight' ORDER BY created_at ASC, outbox_id ASC",
         (batch_id,),
     ).fetchall()
@@ -4445,7 +4470,7 @@ def recover_dead_letter_row(conn: sqlite3.Connection, outbox_id: int) -> tuple[b
     if row["state"] != "dead_letter":
         return False, "not_dead_letter"
     now = utc_now()
-    if _task_still_in_matching_terminal_state(conn, row["task_id"], row["transition"], row["episode_id"]):
+    if _outbox_member_deliverable(conn, row):
         conn.execute(
             """
             UPDATE callback_outbox
