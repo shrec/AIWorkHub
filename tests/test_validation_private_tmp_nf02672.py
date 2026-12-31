@@ -183,10 +183,11 @@ def _landlock_child(
     """Run ``_landlock_exec`` past the ruleset, stopping before any exec."""
     applied: list[dict[str, Any]] = []
     for name in _TMP_KEYS:
+        # Set first, even to delete: monkeypatch records no undo for a name that is already
+        # unset, and the child's own export would then outlive this test.
+        monkeypatch.setenv(name, inherited or "")
         if inherited is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, inherited)
+            monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)  # the child chdirs into the worktree; restored after
 
     def _apply(*args: Any, **kwargs: Any) -> None:

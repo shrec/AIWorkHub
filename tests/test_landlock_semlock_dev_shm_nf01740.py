@@ -396,6 +396,8 @@ class TestArgvComposition:
             raise _Stop
 
         monkeypatch.delenv(worker_workspace._METADATA_BROKER_EVIDENCE_ENV, raising=False)
+        for name in ("TMPDIR", "TMP", "TEMP"):
+            monkeypatch.setenv(name, str(scratch))  # the child exports these; undone here
         monkeypatch.setattr(worker_workspace, "_apply_landlock", fake_apply)
         base = [
             "--landlock-exec",

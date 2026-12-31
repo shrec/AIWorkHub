@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+import threading
 import time
 
 import pytest
@@ -95,6 +96,13 @@ def _serve(monkeypatch, card):
     served = None if card is None else copy.deepcopy(card)
     monkeypatch.setattr(task_store, "get_task", lambda _repo, _task_id: served)
     writes: list[str] = []
+    caller = threading.get_ident()
+
+    def record(name: str) -> None:
+        # A background thread left by an earlier test is not this reconciler.
+        if threading.get_ident() == caller:
+            writes.append(name)
+
     writers = [
         name
         for name, value in vars(task_store).items()
@@ -103,7 +111,7 @@ def _serve(monkeypatch, card):
     assert "archive_task" in writers  # the recorder is not vacuous
     for name in writers:
         monkeypatch.setattr(
-            task_store, name, lambda *_a, _name=name, **_k: writes.append(_name)
+            task_store, name, lambda *_a, _name=name, **_k: record(_name)
         )
     return writes
 

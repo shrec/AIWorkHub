@@ -17,6 +17,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -316,18 +317,24 @@ def test_create_work_counts_for_one_new_card(repo: Path, monkeypatch: pytest.Mon
     """Measured on a fresh card: 27 repo_root() calls, 7 sqlite3.connect, 2 subprocesses."""
     counts = {"repo_root": 0, "sqlite_connect": 0, "popen": 0}
     real_root, real_connect, real_popen = core.repo_root, sqlite3.connect, subprocess.Popen
+    caller = threading.get_ident()
+
+    def count(name: str) -> None:
+        # A background thread left by an earlier test is not work of this create.
+        if threading.get_ident() == caller:
+            counts[name] += 1
 
     def counting_root() -> Path:
-        counts["repo_root"] += 1
+        count("repo_root")
         return real_root()
 
     def counting_connect(*args: Any, **kwargs: Any) -> Any:
-        counts["sqlite_connect"] += 1
+        count("sqlite_connect")
         return real_connect(*args, **kwargs)
 
     class CountingPopen(real_popen):  # type: ignore[misc, valid-type]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
-            counts["popen"] += 1
+            count("popen")
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(core, "repo_root", counting_root)

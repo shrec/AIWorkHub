@@ -14,6 +14,7 @@ dominate (and ``compile`` holds the GIL), so it stays sequential.
 from __future__ import annotations
 
 import ast
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -82,13 +83,18 @@ def _count_resolve_and_parse(monkeypatch: pytest.MonkeyPatch) -> tuple[Counter, 
     parsed: Counter[str] = Counter()
     original_resolve = Path.resolve
     original_parse = ast.parse
+    # The patches are process-wide: a background thread an earlier test left running
+    # resolves paths of its own, which are not the resolver's.
+    caller = threading.get_ident()
 
     def counting_resolve(self: Path, strict: bool = False) -> Path:
-        resolved[str(self)] += 1
+        if threading.get_ident() == caller:
+            resolved[str(self)] += 1
         return original_resolve(self, strict=strict)
 
     def counting_parse(source, filename="<unknown>", *args, **kwargs):
-        parsed[str(filename)] += 1
+        if threading.get_ident() == caller:
+            parsed[str(filename)] += 1
         return original_parse(source, filename, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", counting_resolve)

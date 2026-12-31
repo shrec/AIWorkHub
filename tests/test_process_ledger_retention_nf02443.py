@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -203,9 +204,12 @@ def test_second_reconcile_scan_over_unchanged_ledger_reads_zero_archive_bytes(
 
     opened: list[str] = []
     original_open = pathlib.Path.open
+    caller = threading.get_ident()
 
     def counting_open(self, *args, **kwargs):
-        opened.append(str(self))
+        # A background thread left by an earlier test is not part of this scan.
+        if threading.get_ident() == caller:
+            opened.append(str(self))
         return original_open(self, *args, **kwargs)
 
     monkeypatch.setattr(pathlib.Path, "open", counting_open)
