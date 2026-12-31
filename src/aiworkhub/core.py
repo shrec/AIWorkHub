@@ -153,7 +153,7 @@ def _canonical_db_path(repo: str | Path | None = None) -> Path:
 
 
 def _canonical_connect(
-    *, readonly: bool = False, repo: str | Path | None = None
+    *, readonly: bool = False, repo: str | Path | None = None, lease_timeout_s: float | None = None
 ) -> sqlite3.Connection:
     path = _canonical_db_path() if repo is None else _canonical_db_path(repo)
     if readonly:
@@ -166,7 +166,7 @@ def _canonical_connect(
         conn.row_factory = sqlite3.Row
         return conn
     stack = ExitStack()
-    stack.enter_context(db_writer.write_lease(path))
+    stack.enter_context(db_writer.write_lease(path, timeout_s=lease_timeout_s))
     try:
         conn = sqlite3.connect(str(path), factory=db_writer._LeasedConnection)
         conn.row_factory = sqlite3.Row
@@ -11269,25 +11269,14 @@ def dispatcher_ensure_started() -> dict[str, Any]:
             ).strip() if isinstance(route, dict) else ""
             if _valid_origin_thread_id(candidate):
                 manager_origin_thread_id = candidate
-        conn = _canonical_connect()
-        try:
-            rebound_count = 0
-            if manager_origin_thread_id:
-                rebound_count = callback_store.rebind_pending_callbacks(
-                    conn,
-                    provider=provider,
-                    origin_thread_id=manager_origin_thread_id,
-                )
-            seeded_review_callback_count = callback_store.seed_missing_review_callbacks(
-                conn,
-                provider=provider,
-                origin_thread_id=manager_origin_thread_id or None,
+        rebound_count, seeded_review_callback_count, _, reconcile_error = (
+            callback_store.reconcile_dispatcher_callbacks(
+                _canonical_connect, root, provider=provider, origin_thread_id=manager_origin_thread_id
             )
-        finally:
-            conn.close()
+        )
         return {
             "ok": True,
-            "healthy": True,
+            "healthy": not reconcile_error,
             "status": "manager_inbox",
             "dispatcher_started": False,
             "repo": str(root),
@@ -11296,6 +11285,7 @@ def dispatcher_ensure_started() -> dict[str, Any]:
             "manager_route": manager_identity or {},
             "rebound_callback_count": rebound_count,
             "seeded_review_callback_count": seeded_review_callback_count,
+            **callback_store.callback_reconcile_report({}, reconcile_error),
         }
     if claude_identity is not None and provider == "claude":
         # A second ``claude --resume --print`` process cannot wake an already
@@ -11304,25 +11294,18 @@ def dispatcher_ensure_started() -> dict[str, Any]:
         # start the old CLI dispatcher and do not consume its retry budget.
         bridge = _callback_bridge_module()
         bridge.stop_dispatcher(root)
-        conn = _canonical_connect()
-        try:
-            # NF-2026-01962: expire THIS provider's pending callbacks older than
-            # the store's bound BEFORE rebinding, so an abandoned backlog never
-            # becomes the current manager's inbox. Another provider's rows are
-            # never touched. A write path, never the health read.
-            expired_backlog = callback_store.expire_stale_pending_backlog(conn, provider="claude")
-            rebound_count = callback_store.rebind_pending_callbacks(
-                conn,
+        # NF-2026-01962: the reconcile expires THIS provider's pending callbacks older
+        # than the store's bound BEFORE rebinding, so an abandoned backlog never
+        # becomes the current manager's inbox. Another provider's rows are never touched.
+        rebound_count, seeded_review_callback_count, expired_backlog, reconcile_error = (
+            callback_store.reconcile_dispatcher_callbacks(
+                _canonical_connect,
+                root,
                 provider="claude",
                 origin_thread_id=claude_identity["session_id"],
+                expire_backlog=True,
             )
-            seeded_review_callback_count = callback_store.seed_missing_review_callbacks(
-                conn,
-                provider="claude",
-                origin_thread_id=claude_identity["session_id"],
-            )
-        finally:
-            conn.close()
+        )
         return {
             "ok": True,
             "status": "manager_inbox",
@@ -11333,7 +11316,8 @@ def dispatcher_ensure_started() -> dict[str, Any]:
             "reason": "claude_manager_uses_mcp_callback_wait",
             "rebound_callback_count": rebound_count,
             "seeded_review_callback_count": seeded_review_callback_count,
-            "expired_backlog_count": expired_backlog["expired"],
+            "expired_backlog_count": expired_backlog,
+            **callback_store.callback_reconcile_report({}, reconcile_error),
         }
     if not window_id:
         # Headless worker MCP processes never own callback dispatch. They
@@ -11399,8 +11383,10 @@ def dispatcher_ensure_started() -> dict[str, Any]:
     # later Reload Window.
     # NF-2026-01064: a reconcile failure (e.g. a legacy UNIQUE collision) never keeps the
     # dispatcher down; it is reported and recorded per repo for dispatcher_health.
-    rebound_count, seeded_review_callback_count, reconcile_error = callback_store.reconcile_dispatcher_callbacks(
-        _canonical_connect, root, provider=provider, origin_thread_id=route_origin_thread_id
+    rebound_count, seeded_review_callback_count, _, reconcile_error = (
+        callback_store.reconcile_dispatcher_callbacks(
+            _canonical_connect, root, provider=provider, origin_thread_id=route_origin_thread_id
+        )
     )
     dispatcher = bridge.ensure_dispatcher(
         root,

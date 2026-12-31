@@ -4646,35 +4646,61 @@ def last_callback_reconcile_error(root: Path) -> str:
         return _CALLBACK_RECONCILE_ERRORS.get(str(root), "")
 
 
+# NF-2026-03409: the longest a reconcile waits for the write lease. The caller
+# comes back every ~35 s and does the work then, so a long wait only piles up
+# calls behind a busy writer.
+RECONCILE_LEASE_TIMEOUT_S = 5.0
+
+
 def reconcile_dispatcher_callbacks(
-    connect: Callable[[], sqlite3.Connection],
+    connect: Callable[..., sqlite3.Connection],
     root: Path,
     *,
     provider: str,
     origin_thread_id: str,
-) -> tuple[int, int, str]:
-    """Rebind and seed pending callbacks; return ``(rebound, seeded, reconcile_error)``.
+    expire_backlog: bool = False,
+) -> tuple[int, int, int, str]:
+    """Expire, rebind and seed pending callbacks.
 
-    A ``sqlite3.Error`` is reported as ``reconcile_error`` and recorded for
-    ``dispatcher_health`` instead of raised, so the caller still starts its
-    dispatcher (NF-2026-01064).
+    Returns ``(rebound, seeded, expired, reconcile_error)``.
+
+    ``connect(readonly=True)`` opens the read-only connection the idle decision
+    uses; ``connect(lease_timeout_s=...)`` opens the write connection. When
+    ``callback_poll_write_reason`` finds nothing to do, no write lease is taken
+    (NF-2026-03409). A ``sqlite3.Error`` or ``db_writer.WriteLeaseError`` is
+    reported as ``reconcile_error`` and recorded for ``dispatcher_health``
+    instead of raised, so the caller still starts its dispatcher
+    (NF-2026-01064). ``expire_backlog`` runs the NF-2026-01962 expiry of this
+    provider's stale pending rows before the rebind.
     """
-    rebound = seeded = 0
+    rebound = seeded = expired = 0
     reconcile_error = ""
     try:
-        conn = connect()
-        try:
-            if origin_thread_id:
-                rebound = rebind_pending_callbacks(conn, provider=provider, origin_thread_id=origin_thread_id)
-            seeded = seed_missing_review_callbacks(
-                conn, provider=provider, origin_thread_id=origin_thread_id or None
-            )
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
+        reason = callback_poll_write_reason(
+            lambda: connect(readonly=True),
+            provider=provider,
+            origin_thread_id=origin_thread_id,
+            rebind=bool(origin_thread_id),
+            skip_live_origins=False,
+            stamps=True,
+            include_seed=True,
+        )
+        if reason:
+            conn = connect(lease_timeout_s=RECONCILE_LEASE_TIMEOUT_S)
+            try:
+                if expire_backlog:
+                    expired = expire_stale_pending_backlog(conn, provider=provider)["expired"]
+                if origin_thread_id:
+                    rebound = rebind_pending_callbacks(conn, provider=provider, origin_thread_id=origin_thread_id)
+                seeded = seed_missing_review_callbacks(
+                    conn, provider=provider, origin_thread_id=origin_thread_id or None
+                )
+            finally:
+                conn.close()
+    except (sqlite3.Error, db_writer.WriteLeaseError) as exc:
         reconcile_error = callback_reconcile_error_text(exc)
     record_callback_reconcile_error(root, reconcile_error)
-    return rebound, seeded, reconcile_error
+    return rebound, seeded, expired, reconcile_error
 
 
 def callback_reconcile_report(health: dict[str, Any], reconcile_error: str) -> dict[str, Any]:
