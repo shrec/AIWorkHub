@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 OWNER = ROOT / "tests" / "test_release_cut.py"
 PROGRESS_RECORD = "host_progress.jsonl"
-# Small enough that a test's import or sleep outlasts it; the tests sleep 0.6 s in all.
-CHILD_STACK_SECONDS = 0.2
+# Long enough that a busy machine reaches the module's import before the stacks are dumped.
+CHILD_STACK_SECONDS = 1.0
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -131,12 +131,39 @@ def test_a_failing_host_suite_deletes_nothing_and_leaves_its_renamed_basetemps_t
     assert (scratch / "bx-1" / "kept.txt").is_file()
 
 
-SLOW_IMPORT = "import time\n\ntime.sleep(0.6)\n\n\ndef test_imported():\n    pass\n"
-SLOW_TEST = "import time\n\n\ndef test_sleeps():\n    time.sleep(0.6)\n"
+# Its import lasts until the stacks were dumped, so a slow machine only makes it longer.
+SLOW_IMPORT = f"""\
+import time
+from pathlib import Path
+
+STACKS = Path(__file__).with_name("{PROGRESS_RECORD}.main.stacks.txt")
+DEADLINE = time.monotonic() + 30
+while not STACKS.stat().st_size and time.monotonic() < DEADLINE:
+    time.sleep(0.02)
 
 
-def _pytest_child(tmp_path: Path, module: str) -> subprocess.CompletedProcess[str]:
-    """Run pytest on ``module`` in a child process, its plugin's bound set to CHILD_STACK_SECONDS."""
+def test_imported():
+    pass
+"""
+TIMER_TEST = """\
+import aiworkhub.release_node_progress as progress
+
+
+def test_the_timer_was_cancelled():
+    assert progress.timer_events == ["armed", "cancelled"]
+"""
+RECORDED_TIMER = """\
+import types
+progress.timer_events = []
+progress.faulthandler = types.SimpleNamespace(
+    dump_traceback_later=lambda *_a, **_k: progress.timer_events.append("armed"),
+    cancel_dump_traceback_later=lambda: progress.timer_events.append("cancelled"),
+)
+"""
+
+
+def _pytest_child(tmp_path: Path, module: str, setup: str) -> subprocess.CompletedProcess[str]:
+    """Run pytest on ``module`` in a child process whose plugin module ``setup`` changed first."""
 
     (tmp_path / "test_under_test.py").write_text(module, encoding="utf-8")
     # An ini of its own, so the child never walks up to the repository's pyproject.toml.
@@ -144,7 +171,7 @@ def _pytest_child(tmp_path: Path, module: str) -> subprocess.CompletedProcess[st
     bootstrap = (
         "import sys\n"
         "import aiworkhub.release_node_progress as progress\n"
-        f"progress.STACK_SECONDS = {CHILD_STACK_SECONDS!r}\n"
+        f"{setup}"
         "import pytest\n"
         "sys.exit(pytest.main(sys.argv[1:]))\n"
     )
@@ -179,7 +206,7 @@ def _pytest_child(tmp_path: Path, module: str) -> subprocess.CompletedProcess[st
 def test_a_process_still_collecting_after_the_bound_names_its_module_in_its_stack_file(
     tmp_path: Path,
 ) -> None:
-    result = _pytest_child(tmp_path, SLOW_IMPORT)
+    result = _pytest_child(tmp_path, SLOW_IMPORT, f"progress.STACK_SECONDS = {CHILD_STACK_SECONDS!r}\n")
 
     assert result.returncode == 0, result.stdout + result.stderr
     stacks = sorted(path.name for path in tmp_path.glob("*.stacks.txt"))
@@ -191,12 +218,11 @@ def test_a_process_still_collecting_after_the_bound_names_its_module_in_its_stac
 def test_a_quick_collection_leaves_no_stack_file_and_no_timer_armed_for_the_tests(
     tmp_path: Path,
 ) -> None:
-    result = _pytest_child(tmp_path, SLOW_TEST)
+    # The child's own test sees the timer armed and cancelled before it runs, on any machine.
+    result = _pytest_child(tmp_path, TIMER_TEST, RECORDED_TIMER)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert list(tmp_path.glob("*.stacks.txt")) == []
-    # A timer still armed would dump the sleeping test's stacks to stderr at the bound.
-    assert "Thread 0x" not in result.stderr and "Current thread" not in result.stderr
 
 
 def test_the_stall_line_names_the_stack_files_after_today_s_line(tmp_path: Path) -> None:
