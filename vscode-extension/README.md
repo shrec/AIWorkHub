@@ -101,14 +101,15 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
 
 Highlights since 0.13.61:
 
-- **Nineteen parts of AIWorkHub were audited, and 93 defects are fixed.** Each defect was first proven by a failing test, and those tests stay in the suite.
+- **Twenty-three parts of AIWorkHub were audited, and 112 defects are fixed.** Each defect was first proven by a failing test, and those tests stay in the suite.
 - **Your repositories tell AIWorkHub what goes wrong, and hear about the fix.** You run a small Exchange server on your own network. One setting joins every repository on the computer. A repeated tool failure is reported by itself, without prompts, code or paths, and the repository that reported it hears which version fixes it.
 - **The Claude hooks work in every project.** In a project without AIWorkHub in its own Python, a finished worker did not wake the manager, conversations were not stored, and nothing was restored after a compaction. No message said so.
 - **Several finished cards are accepted side by side.** The main branch is locked only while a change is copied and committed, not during the checks. An automatic accept survives a restart of the server.
 - **Workers start sooner.** The worker's copy of the repository is checked out in parallel. For 3 409 files this took 8 to 24 seconds and now mostly takes 3 to 8.
 - **A waiting card starts by itself.** A card that was refused for a passing reason, such as no free slot, is tried again when its wait is over. Before, it could wait until somebody launched it.
 - **A busy database no longer blocks a finished card.** When the task database was locked for a moment, a card with green tests could end as failed. Now the last step is tried again.
-- **Manager Chat keeps your message.** A message sent while the session was changing over could disappear. A provider that crashed could hold the turn for up to an hour; now you see the reason at once.
+- **Manager Chat keeps your message.** A message sent while the session was changing over could disappear. A provider that crashed could hold the turn for up to an hour; now you see the reason at once. A second window no longer closes the conversation of the first.
+- **The dashboard shows correct numbers.** The KPI page counted reviewers and running tasks in the workers' success rate, and the Tool Use page listed many successful calls as not successful.
 - **A new test failure no longer passes as an old one.** Two cases of the same parametrized test could be taken for one, so a failure that the change had caused counted as already known.
 - **A restart of the computer no longer costs finished work.** When the process that watches a worker disappears, nobody sees how the worker ended, and this used to count as a failure. Now a worker that had already written its result goes to review without a second paid run, and the edits of an unfinished one are carried into its retry.
 
