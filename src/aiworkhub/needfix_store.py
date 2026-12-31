@@ -4692,8 +4692,33 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
 # ``validate_task_plan``.
 TASK_PLAN_STRAY_KEYS = ("action", "task_id")
 TASK_PLAN_STR_TO_LIST_FIELDS = ("acceptance",)
+TASK_PLAN_FIELD_SYNONYMS = {
+    "validation_commands": "validation",
+    "acceptance_criteria": "acceptance",
+}
 TASK_PLAN_VALUE_SYNONYMS = {
-    "priority": {"medium": "normal"},
+    "priority": {
+        "medium": "normal",
+        "P0": "critical",
+        "p0": "critical",
+        "P1": "high",
+        "p1": "high",
+        "P2": "normal",
+        "p2": "normal",
+        "P3": "low",
+        "p3": "low",
+    },
+    "difficulty": {
+        "low": "bounded",
+        "easy": "bounded",
+        "small": "bounded",
+        "medium": "standard",
+        "normal": "standard",
+        "moderate": "standard",
+        "high": "complex",
+        "hard": "complex",
+        "large": "complex",
+    },
     "work_kind": {"feature": "generic"},
 }
 
@@ -4715,6 +4740,12 @@ def coerce_task_plan_shape(
         return task_plan, []
     plan = dict(task_plan)
     normalizations: list[dict[str, str]] = []
+    for alias, field in TASK_PLAN_FIELD_SYNONYMS.items():
+        # Rename only when the real field is absent; when both are present the
+        # alias stays and validate_task_plan refuses it as an unknown field.
+        if alias in plan and field not in plan:
+            plan[field] = plan.pop(alias)
+            normalizations.append({"field": alias, "normalization": f"renamed_to:{field}"})
     for field in TASK_PLAN_STR_TO_LIST_FIELDS:
         value = plan.get(field)
         if isinstance(value, str) and value.strip():

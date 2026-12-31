@@ -2030,6 +2030,8 @@ def _normalize_needfix_task_plan(
     """
 
     plan, normalizations = needfix_store.coerce_task_plan_shape(task_plan)
+    # Refuse a bad plan before the workforce ranking runs; same validator convert uses.
+    needfix_store.validate_task_plan(plan)
     filled_from: dict[str, str] = {}
     if not isinstance(plan, dict) or "runner" in plan:
         return plan, normalizations, filled_from
