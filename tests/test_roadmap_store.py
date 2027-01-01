@@ -39,7 +39,8 @@ def test_store_is_repo_local_and_records_bounded_events(tmp_path: Path) -> None:
     assert initialized["db_path"] == str(
         repo / ".aiworkhub" / "tasking" / "roadmap.sqlite"
     )
-    assert item["id"] == "RM-2026-00001"
+    # The id carries the UTC year of its creation.
+    assert item["id"] == f"RM-{item['created_at'][:4]}-00001"
     assert item["status"] == "proposed"
     assert roadmap_store.list_items(repo) == [item]
     assert roadmap_store.list_events(repo, item["id"])[0]["event"] == "created"
